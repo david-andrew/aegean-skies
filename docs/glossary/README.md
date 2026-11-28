@@ -3197,11 +3197,13 @@ On the rivers branch until it lands.
     Italian-held Dodecanese): white and indigo, wide straw hats, a rust sash now and then; the women
     in indigo or white with white aprons and kerchiefs; in their towns the Italian light suit,
     boater and cloche.
-  - **The cities** (the capitals): about half in town clothes, Kalyra's dark suits and felt hats,
-    Orenthia's town best (three-piece suits, ties; long dark dresses, cloches).
+  - **The cities** (the capitals, and Porto Vecchio, the original archipelago's one port): about
+    half in town clothes: Kalyra's dark suits and felt hats, Orenthia's town best (three-piece
+    suits, ties; long dark dresses, cloches), the islands' light suits with boaters or fedoras and
+    drop-waist dresses with cloches.
   The flyers, the patrol, the priest, the nurse and the mechanic's overalls are the same everywhere.
-  A person dresses by where they live (`Person.far_home`; the original towns' people as the
-  islands); a town's crowd and an air meeting's spectators by their town.
+  A person dresses by where they live (`Person.far_home`, or the original towns' `home`); a town's
+  crowd, an original town's walkers and an air meeting's spectators by their town.
 - **Code:** `src/regional_dress.jo` (`DressPlace`, `dress_place_of`, `dress_place_of_id`);
   `outfit_for`'s `place` and `_kalyra_outfit`, `_south_island_outfit`, `_orenthia_outfit`,
   `_town_best_outfit`, `_orenthia_isles_outfit` in `src/wardrobe.jo`; the trousered sash, boots and
