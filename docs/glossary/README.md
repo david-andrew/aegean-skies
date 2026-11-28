@@ -308,15 +308,18 @@ blue discs that stay in every frame are **speed flecks**.
     bow cheeks aft and churns out astern.
 - **Code:** `src/surf.jo` (`surf_local_energy`, `surf_beach_mask`, `surf_travel_time`,
   `surf_set_amp`, `surf_wave_lift`, `surf_sea_eval`, `surf_beach_lace`, `surf_swash_ground`,
-  `surf_ship_foam`). Used by `src/sea.jo` (`sea_vs_of(..., surf_water=true)`,
-  `sea_material(..., surf=true)`, `sea_mid_material(..., surf=true)`, and storm sea shaders when
-  `u.surf.x > 0.5`) and `src/terrain.jo` (`ground_material(..., surf=true)`); these are their own
-  shader variants, made the first time Surf is needed. Ships: `src/vessel_spray.jo`.
+  `surf_ship_foam`). Used by `src/sea.jo` (`sea_vs_of(..., surf_water=true)` computing a single
+  per-vertex near-shore `surf_hint`, `sea_material(..., surf=true)` on `sea_near_mesh` within
+  620 m, and `coast_sea_storm_sh` when `u.surf.x > 0.5`; ship white water uses a dedicated
+  `ships=true` variant only when vessels are nearby) and `src/terrain.jo` (`draw_coast_batches`
+  partitions 14 m coastal cells by elevation so only the narrow waterline ribbon runs
+  `coast_surf_sh`). Ships: `src/vessel_spray.jo`.
 - **Rules:** with Surf off, the sea and coast are drawn by exactly the plain shaders (the
   sea-detail guard's output is identical). The open sea, its [speed flecks](#speed-flecks) and its
-  fine detail are untouched either way: the surf is zero beyond 5.4 m depth and 1.5 km. No
-  graphics tiers for beach surf; all edges and lace are analytically band-limited by pixel
-  footprint (`tests/temporal_stability_test.py` `beach_surf`, `tests/beach_surf_test.jo`).
+  fine detail are untouched either way: the surf is zero beyond 4.3 m depth and 620 m (except
+  nearby ship wakes). No graphics tiers for beach surf; all edges and lace are analytically
+  band-limited by pixel footprint (`tests/temporal_stability_test.py` `beach_surf`,
+  `tests/beach_surf_test.jo`).
 - **Capture:**
   - `AEGEAN_VIEW="5436 14 5098 0.87 -0.26 13.5" AEGEAN_WEATHER=calm|meltemi`;
   - `tools/coast_capture.jo` with `COAST_RUN=1` (the sea's time runs) and
