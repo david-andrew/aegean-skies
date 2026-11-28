@@ -286,28 +286,39 @@ blue discs that stay in every frame are **speed flecks**.
 ### Surf
 
 - **Aliases:** the Surf tweak, breaking waves, run-up, swash, lace foam, ships' white water.
-- **Definition:** waves breaking on the shore and ships' white water, on by default since
-  2026-11-20 (the Tweaks page's "Surf" box; `AEGEAN_SURF=0` at start turns it off), replacing
-  [shore foam](#shore-foam).
-  - **Waves:** waves peel in along the shore, each stretch a little out of step. A wave breaks as
-    a crisp white **lip** at the break line (1.6–2.7 m deep, deeper in a fresh sea) and runs in as
-    a **bore** with **lace foam** behind it: pale foam broken by dark rounded holes, thinning as it
-    ages.
-  - **Swash:** the water riding up the sand thins to a crisp foam edge with lace through the thin
-    sheet, then slides back. The sand it reached stays dark and wet.
-  - **Rock:** on rock faces white water bursts up the face as each wave strikes.
+- **Definition:** waves breaking on beaches, rocky-shore splashes, and ships' white water, on by
+  default since 2026-11-20 (the Tweaks page's "Surf" box; `AEGEAN_SURF=0` at start turns it off),
+  replacing [shore foam](#shore-foam).
+  - **Shoaling & breaking waves (beaches):** refracted shore-parallel wave trains arrive in uneven
+    sets of 3–6 crests (WKB shallow-water travel time on smooth macro bathymetry so waves slow and
+    compress in wavelength toward the sand). Each wave lifts and steepens with a sunlit translucent
+    emerald crest and cool shadowed shoreward face, breaks where depth is about its height as a
+    crisp painted cream-white spilling **lip**, and trails directional aerated **lace foam** behind
+    it. Scaled by wind and sea state (gentle 15–35 cm spilling wavelets on calm days; 3–5 wider
+    breaking lines in a fresh breeze or meltemi). Sheltered harbours damp wave energy to gentle
+    lapping wavelets on harbour beaches while keeping quays calm.
+  - **Swash & wet sand (beaches):** bores sweep seamlessly across the waterline up the sand as a
+    thin translucent swash sheet (slope-scaled run-up, fast climb, brief pause, slower backwash)
+    with a crisp scalloped foam edge and wispy trailing lace, leaving a rich dark glossy wet-sand
+    band that catches sky reflection and gradually dries between wave sets.
+  - **Rock:** on steep rock faces and cliffs (no beach shoaling sets), white water bursts up the
+    face as each wave strikes with narrow rocky-edge surge foam.
   - **Ships:** ships under way in a rough sea throw painted spray off the bow each time it digs
     into a crest (the [spray bank](#spray-banks)'s lobes). Lace white water hugs the hull from the
     bow cheeks aft and churns out astern.
-- **Code:** `src/surf.jo` (`surf_phase`, `surf_lace`, `surf_sea_foam`, `surf_swash`,
-  `surf_ship_foam`). Used by `src/sea.jo` `sea_material(..., surf=true)` and `src/terrain.jo`
-  `ground_material(..., surf=true)`; these are their own shader variants, made the first time Surf is
-  needed. Ships: `src/vessel_spray.jo`.
+- **Code:** `src/surf.jo` (`surf_local_energy`, `surf_beach_mask`, `surf_travel_time`,
+  `surf_set_amp`, `surf_wave_lift`, `surf_sea_eval`, `surf_beach_lace`, `surf_swash_ground`,
+  `surf_ship_foam`). Used by `src/sea.jo` (`sea_vs_of(..., surf_water=true)`,
+  `sea_material(..., surf=true)`, `sea_mid_material(..., surf=true)`, and storm sea shaders when
+  `u.surf.x > 0.5`) and `src/terrain.jo` (`ground_material(..., surf=true)`); these are their own
+  shader variants, made the first time Surf is needed. Ships: `src/vessel_spray.jo`.
 - **Rules:** with Surf off, the sea and coast are drawn by exactly the plain shaders (the
   sea-detail guard's output is identical). The open sea, its [speed flecks](#speed-flecks) and its
-  fine detail are untouched either way: the surf is zero beyond the surf zone's depth and
-  1.5 km. The lace's edges stay about a pixel wide near or far.
+  fine detail are untouched either way: the surf is zero beyond 5.4 m depth and 1.5 km. No
+  graphics tiers for beach surf; all edges and lace are analytically band-limited by pixel
+  footprint (`tests/temporal_stability_test.py` `beach_surf`, `tests/beach_surf_test.jo`).
 - **Capture:**
+  - `AEGEAN_VIEW="5436 14 5098 0.87 -0.26 13.5" AEGEAN_WEATHER=calm|meltemi`;
   - `tools/coast_capture.jo` with `COAST_RUN=1` (the sea's time runs) and
     `COAST_FRAMES="dir from to step"`;
   - `tools/vessellab.jo` with `VESSEL_MOVE=1`, `VESSEL_WIND=14` and `VESSEL_FRAMES=...`.
