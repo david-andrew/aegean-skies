@@ -20,7 +20,7 @@ use 'objects.jo'
 use 'living_types.jo'
 use 'cat_bonds.jo'
 
-enum CatAct: sit, loaf, walk, lean, eat, sniff, stretch, groom, crouch, curl, leap
+enum CatAct: sit, loaf, walk, lean, eat, sniff, stretch, groom, crouch, curl, leap, held
 
 const CAT_SEEN = 70.0              # cats are kept alive within this of the player (their spots)
 const CAT_DRAWN = 48.0             # and drawn within this
@@ -41,6 +41,9 @@ const CM_LEAP = 1
 const CM_ABOARD = 2
 const CM_STAY = 3                  # (in the room with him: drawn there, draw_stay_cat)
 const CM_ARMS = 4                  # (in the pilot's jacket: he took it with him)
+const CM_CARRIED = 5               # (in his arms: picked up)
+const CM_HELD = 6                  # (in the arms of someone he handed it to)
+const CAT_HOLD_SECONDS = 75.0      # someone given the cat holds it about this long, then sets it down
 
 # after a leap: down on the ground, on to the seat, settled aboard
 const LEAP_GROUND = 0
@@ -136,6 +139,14 @@ struct CatScene:
     purr: Sound
     purr_voice = -1
     sound_ready = false
+    # (the cat in someone's arms: who, where they stand and face this frame (the game says), since
+    # when, and how long they keep it before setting it down)
+    holder = -1
+    holder_at: vec3 = vec3(0, 0, 0)
+    holder_yaw = 0.0
+    holder_here = false
+    holder_since = 0.0
+    hold_secs = CAT_HOLD_SECONDS
 
 # coats: the fur, the lighter fur (muzzle, chest, paws), the eyes, and whether it is striped
 _COAT_FUR = [rgb(0.83, 0.48, 0.18), rgb(0.1, 0.09, 0.1), rgb(0.5, 0.49, 0.47), rgb(0.93, 0.91, 0.87), rgb(0.11, 0.1, 0.11), rgb(0.47, 0.35, 0.23)]
@@ -349,7 +360,7 @@ _sync_cats = (s: mut CatScene, homes: vec4[], player: vec3, pet: CatCompanion, b
     i = 0
     loop i < s.cats.len():
         c = s.cats[i]
-        gone = if c.companion: false else: if c.following or c.waiting: _flat(c.pos, player) > CAT_SEEN * 2.0 else: not c.seen and _flat(c.home, player) > CAT_SEEN
+        gone = if c.companion or c.mode == CM_CARRIED: false else: if c.following or c.waiting: _flat(c.pos, player) > CAT_SEEN * 2.0 else: not c.seen and _flat(c.home, player) > CAT_SEEN
         if gone and i != s.focus:
             if s.focus > i: s.focus -= 1
             s.cats.remove_at(i)
@@ -426,7 +437,9 @@ update_cats = (s: mut CatScene, homes: vec4[], me: CatPilot, cr: CatCraft, bonds
             news.said = out.said; news.adopted = out.adopted
     loop k in 0..s.cats.len():
         c = s.cats[k]
-        if k == s.focus: _focus_step(s, c, me.pos, ground, dt, t)
+        if c.mode == CM_CARRIED: _carried_step(s, c, me, cr, pet, news, ground, dt, t)
+        else if c.mode == CM_HELD: _held_step(s, c, pet, ground, dt, t)
+        else if k == s.focus: _focus_step(s, c, me.pos, ground, dt, t)
         else if c.companion and pet.with == CAT_WITH: _pet_step(s, c, homes, me, cr, pet, minute, news, ground, dt, t)
         else: _town_step(s, c, me, cr, bonds, pet, minute, ground, dt, t)
         # (the head turns to watch a player near, as far as a neck turns)
@@ -636,16 +649,17 @@ _town_step = (s: mut CatScene, c: mut Cat, me: CatPilot, cr: CatCraft, bonds: {i
     if friend:
         goal = cat_goal(c, friend, player, me.on_foot, me.anchor, cr.pos)
         c.following = goal.1 and not kept; c.waiting = goal.2 and not kept
-        if c.following and c.companion and pet.with == CAT_ROAMING:
-            # (its own pilot back in the town: it is with him again)
+        # (its own pilot in sight on foot, left in the town or kept by someone: it knows nothing of
+        # what was agreed, and is with him again; a word to its keeper is then owed)
+        sees = me.on_foot and dp < CAT_GREET
+        if c.companion and (pet.with == CAT_ROAMING and c.following or kept and sees):
             cat_rejoin(pet, minute)
             c.trail = []
             return
         if not c.following: c.step = -1
         to = goal.0
         if kept:
-            # (kept by someone: it comes over to him, but stays by their door)
-            c.following = me.on_foot and dp < 8.0 and _flat(c.home, player) < 10.0
+            c.following = false; c.waiting = false
             to = c.home
         if c.waiting and ground(f64(to.x), f64(to.z)) < 0.3:
             # (no quay that far inland: by the anchor itself)
@@ -773,30 +787,115 @@ cat_stop = (s: mut CatScene, bonds: mut {int: CatBond}, pet: mut CatCompanion, m
 
 # ---- the pilot's own cat: what the game does with it ----
 
-# Left with someone, there: it walks over to them and sits by their door (the spot given).
-pet_hand_over = (s: mut CatScene, pet: mut CatCompanion, person: int, place: int, door: vec3, minute: int) -> bool:
-    if not cat_leave_with(pet, person, place, door, minute): return false
-    k = pet_index(s)
-    if k >= 0:
-        s.cats[k].home = door; s.cats[k].following = false; s.cats[k].trail = []; s.cats[k].idle = 0
-    true
+# ---- carrying ----
 
-# Collected from them: it comes to him from where it is.
-pet_collect = (s: mut CatScene, pet: mut CatCompanion, person: int, minute: int) -> bool:
-    if not cat_collect(pet, person, minute): return false
-    k = pet_index(s)
-    if k >= 0: s.cats[k].greeted = false
-    # (not about here: it waits at their door, and comes to him when he passes)
-    if k < 0: pet.with = CAT_ROAMING
-    true
+# the cat in his arms (its index), -1 none
+cat_carried = (s: CatScene) -> int:
+    loop k in 0..s.cats.len():
+        if s.cats[k].mode == CM_CARRIED: return k
+    -1
 
-# Left here on purpose ("stay"): it keeps to the nearest doorstep.
-pet_stay_here = (s: mut CatScene, pet: mut CatCompanion, homes: vec4[], minute: int):
-    k = pet_index(s)
+# the cat in someone's arms (its index), -1 none
+cat_held = (s: CatScene) -> int:
+    loop k in 0..s.cats.len():
+        if s.cats[k].mode == CM_HELD: return k
+    -1
+
+# whether he may pick this cat up: on the ground, his own or one that knows him, nothing else in
+# his arms
+cat_can_pick = (s: CatScene, k: int, bonds: {int: CatBond}, minute: int) -> bool:
+    if k < 0 or k >= s.cats.len() or cat_carried(s) >= 0 or k == s.focus: return false
+    c = s.cats[k]
+    c.mode == CM_GROUND and (c.companion or cat_is_friend(bonds, c.key, minute))
+
+# where a cat is held: across the arms of someone standing at `at`, facing `yaw`
+cat_arms_at = (at: vec3, yaw: f64) -> vec3:
+    at + vec3(f32(sin(yaw) * 0.3), 1.0, f32(cos(yaw) * 0.3))
+
+# from where it was (leap_from) into the arms, over a moment
+_into_arms = (c: mut Cat, mode: int):
+    c.leap_from = c.pos; c.leap_t = 0.0; c.leap_len = 0.45
+    c.mode = mode; c.following = false; c.waiting = false; c.idle = 0; c.rub = 0.0; c.trail = []
+
+# He picks it up. His own cat left in a town or with someone is his again (from a keeper, a word
+# owed them); a town cat is carried about and goes home when set down.
+cat_pick_up = (s: mut CatScene, k: int, pet: mut CatCompanion, minute: int):
+    if k < 0 or k >= s.cats.len(): return
+    c = s.cats[k]
+    _into_arms(c, CM_CARRIED)
+    s.cats[k] = c
+    if c.companion and pet.with != CAT_WITH: cat_rejoin(pet, minute)
+
+# He sets it down beside him (a hop from his arms).
+cat_put_down = (s: mut CatScene, me: CatPilot, ground: (f64, f64) -> f64):
+    k = cat_carried(s)
     if k < 0: return
-    spot = _doorstep(homes, s.cats[k].pos)
-    cat_leave_alone(pet, spot, minute)
-    s.cats[k].home = spot; s.cats[k].following = false; s.cats[k].trail = []
+    c = s.cats[k]
+    c.mode = CM_GROUND
+    _leap(c, _beside(me, ground), false, LEAP_GROUND, CatCraft())
+    s.cats[k] = c
+
+# He hands his own cat (in his arms) to someone, who takes it in theirs and looks after it: kept
+# by them, at their place (`at`: where they are).
+pet_hand_to = (s: mut CatScene, pet: mut CatCompanion, person: int, place: int, at: vec3, minute: int, t: f64) -> bool:
+    k = cat_carried(s)
+    if k < 0 or not s.cats[k].companion or pet.with != CAT_WITH: return false
+    if not cat_leave_with(pet, person, place, at, minute): return false
+    c = s.cats[k]
+    _into_arms(c, CM_HELD)
+    c.home = at
+    s.cats[k] = c
+    s.holder = person; s.holder_since = t
+    true
+
+# They hand it back to him, from their arms into his.
+pet_take_back = (s: mut CatScene, pet: mut CatCompanion, person: int, minute: int) -> bool:
+    k = cat_held(s)
+    if k < 0 or s.holder != person or not s.cats[k].companion: return false
+    if not cat_collect(pet, person, minute, true): return false
+    c = s.cats[k]
+    _into_arms(c, CM_CARRIED)
+    s.cats[k] = c
+    s.holder = -1
+    true
+
+# in his arms: where he is, or into the cockpit with him, the room with him, his jacket
+_carried_step = (s: mut CatScene, c: mut Cat, me: CatPilot, cr: CatCraft, pet: mut CatCompanion, news: mut CatNews, ground: (f64, f64) -> f64, dt: f64, t: f64):
+    want = cat_arms_at(me.pos, me.yaw)
+    c.leap_t += dt
+    u = clamp(c.leap_t / c.leap_len, 0.0, 1.0)
+    c.pos = c.leap_from + (want - c.leap_from) * f32(u * u * (3.0 - 2.0 * u))
+    c.yaw = me.yaw + PI * 0.5
+    c.act = .held; c.phase = t; c.still = 0.0
+    if me.aboard:
+        if c.companion:
+            # (he sets it in the cockpit as he climbs in)
+            c.mode = CM_ABOARD; c.ride = vec3(0, 0, 0); c.jolt = 0.0
+            c.pos = _craft_point(cr, cr.seat)
+            news.aboard = true
+        else:
+            # (a cat not his: set down on the quay before he went)
+            c.mode = CM_GROUND; c.pos = vec3(s.left_from.x, f32(ground(f64(s.left_from.x), f64(s.left_from.z))), s.left_from.z)
+    else if me.stay and c.companion: c.mode = CM_STAY
+    else if me.bailing and c.companion: c.mode = CM_ARMS
+
+# in the arms of whoever he handed it to, while they are about; set down at their feet after a
+# while, or when they go (indoors, out of the scene)
+_held_step = (s: mut CatScene, c: mut Cat, pet: mut CatCompanion, ground: (f64, f64) -> f64, dt: f64, t: f64):
+    if not s.holder_here or t - s.holder_since > s.hold_secs or not c.companion or pet.with != CAT_KEPT:
+        feet = s.holder_at + vec3(f32(sin(s.holder_yaw) * 0.45), 0, f32(cos(s.holder_yaw) * 0.45))
+        c.mode = CM_GROUND
+        _leap(c, vec3(feet.x, f32(ground(f64(feet.x), f64(feet.z))), feet.z), false, LEAP_GROUND, CatCraft())
+        c.home = c.leap_to
+        if c.companion and pet.with == CAT_KEPT: pet.at = c.leap_to
+        s.holder = -1
+        return
+    want = cat_arms_at(s.holder_at, s.holder_yaw)
+    c.leap_t += dt
+    u = clamp(c.leap_t / c.leap_len, 0.0, 1.0)
+    c.pos = c.leap_from + (want - c.leap_from) * f32(u * u * (3.0 - 2.0 * u))
+    c.yaw = s.holder_yaw + PI * 0.5
+    c.act = .held; c.phase = t
 
 # whether the pilot's own cat is with him and near (for the talk and the cards)
 pet_near = (s: CatScene, pet: CatCompanion, p: vec3, reach: f64) -> bool:
@@ -917,6 +1016,14 @@ cat_pose = (act: CatAct, phase: f64, t: f64, seed: int, speed: f64 = 1.0) -> Cat
             p.legs = [0.9 - u * 0.6, 0.9 - u * 0.6, -0.9 + u * 0.5, -0.9 + u * 0.5]
             p.head = 0.1
             p.tail = [vec2(-0.3, 0), vec2(-0.1, 0), vec2(0.0, 0), vec2(0.1, 0)]
+        .held:
+            # (carried across someone's arms: the body along them, the legs hanging, head up, the
+            # tail hanging down and swinging a little)
+            p.body_y = 0.0; p.pitch = 0.12
+            p.legs = [-0.25, -0.15, 0.2, 0.3]
+            p.leg_len = [1.05, 1.05, 1.0, 1.0]
+            p.head = 0.35 + sin(t * 0.6) * 0.1
+            p.tail = [vec2(1.2, 0), vec2(0.25, f32(sin(t * 1.4) * 0.2)), vec2(0.1, 0), vec2(0.05, 0)]
         .lean:
             # (standing, pushing its head up into the hand, rubbing side to side, tail high)
             p.pitch = 0.14; p.body_y = 0.21
