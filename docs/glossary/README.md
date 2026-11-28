@@ -2240,9 +2240,9 @@ On the rivers branch until it lands.
   `billow_vertex`) and painted with the crowns' deep emerald/pine palette and 3D octahedral leaf tufts;
   near and mid-range crowns
   use true-spherical sculpted 12-sided 3-ring domes (morphed seamlessly from the 8-sided 2-ring mesh
-  across 250–190 m) with 5 protruding round 8-sided 3-ring lobes growing gently over 120–50 m while
-  the core dome tucks slightly underneath, drawn solid with Early-Z (`billow_near_solid_sh`, zero
-  view-dependent edge re-cutting or hexagonal facets), luminance-matched flat bands smoothly over 80–220 m ([Crowns](#crowns), banded), and 3D object-space leaf-tuft cushion modelling with inner foliage pockets below 95 m. Clumps keep partial canopy-sheet texture down to 320 m so mid-range woods never expose bald smooth domes before crowns cover them. Its light is grouped as a painter groups a wood's values: near,
+  across 250–190 m) with 5 protruding round 8-sided 3-ring lobes growing gently over 130–50 m while
+  the core dome tucks slightly underneath (`env_dome=0.92`), drawn solid with Early-Z (`billow_near_solid_sh`, zero
+  view-dependent edge re-cutting or hexagonal facets), lifted sunlit-foot occlusion (`open=clamp(up*1.35+0.14,0,1)` matched continuously at 250 m so closed woods knit together without 360-degree dark marble halos), luminance-matched flat bands smoothly over 80–220 m ([Crowns](#crowns), banded), and 3D object-space leaf-tuft cushion modelling with inner foliage pockets below 95 m. Direct sun on 3D canopy billows, shells and grove crowns fades cleanly to shade across `sun_dir.y = -0.02..0.12` on the CPU so dusk woods never glow after sunset. Clumps keep partial canopy-sheet texture down to 320 m so mid-range woods never expose bald smooth domes before crowns cover them. Its light is grouped as a painter groups a wood's values: near,
   every dome has its own light and deep hollows; from a few hundred metres a crown takes most
   of its light from the mass it stands on and the hollows are shallow, a few crowns a dark pine
   or a warmer oak among the rest. The steps between the painted values are never crisper than
@@ -2318,17 +2318,22 @@ On the rivers branch until it lands.
 
 ### Far land layers
 
-- **Definition:** the far land's aerial perspective, stratified by terrain elevation and smooth
-  distance: the land keeps its own colour a long way (about two thirds at 5 km, half at 10, a
-  quarter at 20), turning toward a Mediterranean cerulean-teal before meeting the horizon haze far
-  off. Low valleys hold extra air (`LAND_MIST=0.78`, thinning upward at `LAND_MIST_FALL=0.0023` per
-  metre over a smooth `1.2–7.5 km` onset), so a far ridge's foot is paler than its crest and nearer
-  ridges stand out cleanly against farther ranges without circular distance bands on flat or gently
-  sloped land. **Painted layers** (off by default; Tweaks › Look to compare, `AEGEAN_PAINTED_LAYERS=1`
-  turns them on) is an optional trial that quantises distance into 1, 2, 4 … 32 km bands.
-- **Code:** `land_aerial` in `src/canopy.jo` (`LAND_FADE`, `LAND_MIST`; `land_step_scale` and
-  `GroundParams.land_steps` for the layers; `land_aerial_terms` per vertex for the crowns and
-  the woods' canopy). Other objects use look.jo `aerial`; foliage that should layer with the ground
+- **Definition:** the far land's aerial perspective, stratified by terrain elevation, erosion ridge
+  relief and smooth distance: the land keeps its own colour a long way (`LAND_FADE=19500`, about
+  two thirds at 6 km, half at 12, a quarter at 24), turning toward a time-of-day aware atmospheric
+  tint (`land_air_tint`: Mediterranean cerulean-teal under cool noon haze, shifting smoothly to
+  deep twilight violet-indigo under warm golden-hour and dusk haze — shared by the ground, canopy
+  and ridge silhouettes) before meeting the horizon haze far off. Low valleys hold extra air
+  (`LAND_MIST=0.96`, thinning upward at `LAND_MIST_FALL=0.0030` per metre over a smooth `1.2–7.5 km`
+  onset and modulated by vertex erosion `ridge` in `tint.z` so valley pockets hold extra mist while
+  ridge crests rise crisp and dark above them), separating nearer ridges cleanly from farther ranges
+  without circular distance bands on flat or gently sloped land. **Painted layers** (off by default;
+  Tweaks › Look to compare, `AEGEAN_PAINTED_LAYERS=1` turns them on) is an optional trial that
+  quantises distance into 1, 2, 4 … 32 km bands.
+- **Code:** `land_aerial`, `land_air_tint` and `apply_land_air` in `src/canopy.jo` (`LAND_FADE`,
+  `LAND_MIST`; `land_step_scale` and `GroundParams.land_steps` for the layers; `land_aerial_terms`
+  and `land_air_weights` per vertex for the terrain, crowns and woods' canopy; `src/silhouette.jo`
+  for ridge crowns). Other objects use look.jo `aerial`; foliage that should layer with the ground
   calls `land_aerial` or `land_aerial_terms`.
 
 ### Far canopy
@@ -2342,25 +2347,24 @@ On the rivers branch until it lands.
   nothing is painted where no mesh stands; past it the painted crown is the tree, the tier's
   thinned trees arriving cell by cell over the next 400 m), and the **maquis** (the summer
   cover's scrub and understory: a sheet of scalloped crowns at about 9 m, scattered on dry grass
-  at its edges and closed over a shaded floor where it is dense, and farther off the **clumps**
+  at its edges and closed over a shaded floor where it is dense, suppressed cleanly on terraced
+  orchards `(1 - orchard * 0.92)`, and farther off the **clumps**
   they gather in, about 55 m, lightening and darkening the ground's own colour so its mean and its
   patch edges stay put). On medium and high each crown is lit by its own rounded normal through a
   wrapped painted ramp (its terminator shifted crown to crown), with a short sunward shadow; on
-  low its light is painted into its colour and the trees are the meshes alone, with their mean
-  past their reach.
-  Far off, a single world-fixed 36 m cluster fetch (`canopy_far_relief`, exact UV phase and scale
-  aligned with `world_shell_fragment` octave 2) sampled with explicit clamped `sample_lod`
-  (mip 0.20..1.35) keeps directional dome normals crisp instead of mip-averaging
-  to flat grey, and tints lush sunlit emerald crests and cool pine-shaded hollows (`canopy_relief_tint`)
-  identically across low, medium and high tiers so woods at 1–15 km and 4,000 m altitude read as a
-  contiguous, furry 3D canopy carpet matching the canopy sheet handover. Every cluster is modelled
-  by the **canopy light**, the sun's bearing held low at every hour,
-  so even at noon each lump has a lit side and a shaded side. The far land itself is shaded by a
-  **land light** (the same held-low sun, weighted in; medium and high), so slopes turned from the
-  sun band darker, and takes the **land aerial**: with distance, scaled to the eye's height, it
-  turns toward a rich Mediterranean cerulean-teal (`LAND_FADE=16500`, `LAND_MIST=0.68`, slower
-  horizon-haze turnover `exp(-optical*0.35)`) before the shared haze takes it far off, so far
-  ridges read as saturated layered blue silhouettes under the sky.
+  low its light is painted into its colour (`canopy_paint_low`, dusk-gated with softened rims and
+  shaded floor transitioning smoothly across `footprint 2.2–5.2 m` so town-margin shelves never read
+  as stamped polka-dots) and the trees are the meshes alone, with their mean past their reach.
+  Far off, two band-limited world-fixed hardware-mipmapped octaves (`canopy_far_relief`: 36 m
+  clusters aligned with `world_shell_fragment` for 1–8 km, smoothly handing off across `footprint
+  24–56 m` to a 108 m forest-swell octave up to `205 m` footprint) tint lush sunlit emerald crests
+  and cool pine-shaded hollows (`canopy_relief_tint`) identically across low, medium and high tiers
+  so wooded ranges at 1–15 km and 4,000 m altitude keep plush 3D forest texture with zero pan
+  shimmer. Every cluster is modelled by the **canopy light**, the sun's bearing held low at every
+  hour and faded smoothly before sunset (`sun.y = 0.06..0.28`), so even at noon each lump has a lit
+  side and a shaded side while dusk woods stay quiet. The far land itself is shaded by a **land
+  light** (the same held-low sun, weighted in; pre-blended on CPU for low tier), so slopes turned
+  from the sun band darker, and takes the **land aerial** ([Far land layers](#far-land-layers)).
 - **Code:** `src/canopy.jo` (`grove_layout`, `grove_chances`, `grove_sibling`, `grove_keep`,
   `grove_kind_at`, `grove_field`, `grove_crown`, `canopy_sheet_pixel`, `canopy_paint`,
   `canopy_paint_low`, `canopy_far_relief`, `canopy_relief_tint`, `canopy_light`, `land_light`,
@@ -2384,13 +2388,16 @@ On the rivers branch until it lands.
 - **Definition:** the gentle lowland drawn as a patchwork of straight-edged fields (about 34 to
   115 m), each one flat crop colour (greens, straw, tilled brown, striped vines and olive rows),
   in districts of about 500 m whose direction varies, as the film's farmland is. Hedgerows, tree
-  lines and low pale dry-stone walls run along parcel borders, lit on their sun side and casting
-  directional shadows onto the field away from the canopy light (held low, so they read at noon).
-  Tilled parcels carry parallel ploughed furrows inside clean headlands; olive parcels carry
-  ordered tree rows; lanes run between districts with darker shoulders; hillside terraces show pale
-  stone retaining risers and shadowed feet; rough uncultivated ground shows scattered limestone
-  cobbles and scrub tufts, contrasting with the smooth, even, slightly lighter main roads framed
-  by darker verges. One look on every tier, at low's register budget: each terrain sample's field
+  lines and weathered low dry-stone walls (`0.44` pale, anti-aliased to prevent 3.5 m/texel
+  diagonal staircases) run along parcel borders, lit on their sun side and casting directional
+  shadows onto the field away from the canopy light (held low, so they read at noon). Tilled
+  parcels carry subtle painterly ploughed furrows inside clean headlands; olive parcels carry
+  ordered tree rows; subordinate dusty farm lanes (`0.60` pale) run between districts without
+  competing with the smooth, even, slightly lighter main roads (framed by clean verges that avoid
+  double-darkening at lane junctions); hillside terraces show crisp limestone retaining risers and
+  shadowed feet out to `footprint < 22 m`; beyond the field map, broad horizon patchwork modulation
+  reuses `canopy.w` at zero extra fetch cost; rough uncultivated ground shows scattered limestone
+  cobbles and scrub tufts. One look on every tier, at low's register budget: each terrain sample's field
   colour and share are baked on the CPU (preserving parcel/district patchwork through L3/L4 tiles),
   and the hedgerows, orchard rows, lanes, dry-stone walls, furrows, crisp parcel relief and
   shadows come from the field map, a forward-biased wrap-around mipmapped texture (2048×2048 of
