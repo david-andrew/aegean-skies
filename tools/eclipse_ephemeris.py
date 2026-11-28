@@ -167,6 +167,31 @@ def site(lat, lon, theta):
     up = (math.cos(phi) * math.cos(lst), math.cos(phi) * math.sin(lst), math.sin(phi))
     return pos, up
 
+def body_height(b, body, lat, lon):
+    """A body's height (deg) seen from (lat, lon) and whether it is in the east (rising side)."""
+    pos, up = site(lat, lon, b.theta)
+    v = unit(sub(body, pos))
+    lst = b.theta + lon * RAD
+    east = (-math.sin(lst), math.cos(lst), 0.0)
+    return math.asin(dot(v, up)) / RAD, dot(v, east) > 0
+
+def game_hour_for(height_deg, east, sun=True):
+    """The game's hour (its fixed-season sun: up at 6, down at 18, 70 deg at noon) at which the Sun
+    (or, sun=False, the point opposite it, where a full Moon stands) is at that height on that side."""
+    s = math.sin(max(height_deg, -8.0) * RAD) / 0.93969262
+    a = math.asin(max(-1.0, min(1.0, s))) * 12.0 / math.pi      # hours from rising
+    if sun: return 6.0 + a if east else 18.0 - a
+    return (18.0 + a) % 24.0 if east else (6.0 - a) % 24.0
+
+def game_shift_minutes(real_jd, height_deg, east, sun=True):
+    """Minutes to add to a real moment so the game's sky stands as the real one did."""
+    local = ((real_jd - jd_of(START)) * 1440.0 + 570.0) % 1440.0
+    want = game_hour_for(height_deg, east, sun) * 60.0
+    d = want - local
+    if d > 720.0: d -= 1440.0
+    if d < -720.0: d += 1440.0
+    return d
+
 def map_site(x_km, z_km):
     lat = MAP_LAT - z_km / 111.13
     lon = MAP_LON + x_km / (111.32 * math.cos(MAP_LAT * RAD))
@@ -355,8 +380,14 @@ def solar_eclipse(jd_new):
                 o = overlap(math.hypot(ox, oy), 1.0, kk)
                 if o > best[0]: best = (o, x, z, j, alt)
     if best[0] < 0.005: return None
+    # (on the game's clock: the hour its sun stands as high, on the same side, as the real one did at the
+    # map's middle at greatest)
+    lat0, lon0 = map_site(0, 0)
+    tc, _ = minimise(lambda j: math.hypot(*solar_local(Bodies(j), lat0, lon0)[:2]), j0, j1)
+    hgt, east = body_height(Bodies(tc), Bodies(tc).sun, lat0, lon0)
+    shift = game_shift_minutes(tc, hgt, east, True)
     when = START + datetime.timedelta(days=ref - jd_of(START))
-    return dict(kind='solar', ref=ref, minute=minute_of(ref), hours=hours, cx=cx, cy=cy, k=k, gamma=g,
+    return dict(kind='solar', ref=ref, minute=minute_of(ref) + shift, shift=shift, real_hgt=hgt, hours=hours, cx=cx, cy=cy, k=k, gamma=g,
                 err=err, best=best, date=when, greatest=tg)
 
 def lunar_eclipse(jd_full):
@@ -405,8 +436,12 @@ def lunar_eclipse(jd_full):
     if umag < -0.45: return None        # (a penumbral eclipse too slight to see)
     cx = fit(rows_x, 3); cy = fit(rows_y, 3)
     umag = (umb + rm - s) / (2 * rm)
+    # (on the game's clock: the hour the point opposite its sun stands as high as the real Moon did)
+    bt = Bodies(tg)
+    hgt, east = body_height(bt, bt.moon, lat, lon)
+    shift = game_shift_minutes(tg, max(hgt, 3.0), east, False)
     when = START + datetime.timedelta(days=ref - jd_of(START))
-    return dict(kind='lunar', ref=ref, minute=minute_of(ref), hours=(j1 - j0) * 24.0, cx=cx, cy=cy,
+    return dict(kind='lunar', ref=ref, minute=minute_of(ref) + shift, shift=shift, real_hgt=hgt, hours=(j1 - j0) * 24.0, cx=cx, cy=cy,
                 umb=umb / rm, pen=pen / rm, umag=umag, date=when, greatest=tg)
 
 def main():
@@ -421,7 +456,7 @@ def main():
     found.sort(key=lambda e: e['ref'])
     lines = []
     lines.append("# The real eclipses seen over the map from the game's start, written by tools/eclipse_ephemeris.py")
-    lines.append("# (do not edit: run it again). Each row: the reference minute of the world's clock, the span")
+    lines.append("# (do not edit: run it again). Each row: the reference minute of the world's clock (moved to the hour the game's sun, or for a lunar one the point opposite it, stands as the real Sun or Moon did), the span")
     lines.append("# either side of it (minutes), and the model src/eclipse.jo evaluates:")
     lines.append("#   solar: the Moon's offset from the Sun in the Sun's radii (x to the right facing the Sun, y up),")
     lines.append("#          x and y each a polynomial in t (hours from the reference) and the place (x east, z")
@@ -445,12 +480,12 @@ def main():
         lt = e['date'] + datetime.timedelta(hours=ZONE_HOURS)
         if e['kind'] == 'solar':
             o, bx, bz, bj, alt = e['best']
-            gl = START + datetime.timedelta(days=bj - jd_of(START), hours=ZONE_HOURS)
+            gl = START + datetime.timedelta(days=bj - jd_of(START), hours=ZONE_HOURS, minutes=e['shift'])
             kind = 'total' if e['k'] > 1.0 and o >= 0.9999 else ('annular' if o > 0.0 and e['k'] < 1.0 and o > (e['k'] ** 2) * 0.999 else 'partial')
             label = f"{lt:%d %b %Y} solar, {kind} at best on the map ({o*100:.0f}% of the Sun at {gl:%H:%M}, sun {alt:.0f} deg up)"
             cx = ", ".join(f"{c:.6g}" for c in e['cx']); cy = ", ".join(f"{c:.6g}" for c in e['cy'])
             lines.append(f"    EclipseRow(true, {e['minute']:.2f}, {e['hours']*30:.1f}, [{cx}], [{cy}], {e['k']:.6f}, seed = {i * 7919 % 9973}, label = \"{label}\"),")
-            print(label, f"best at x {bx} z {bz} km;", f"fit err {e['err']:.4f} sun radii, gamma {e['gamma']:+.3f}")
+            print(label, f"shift {e['shift']:+.0f} min (real sun {e['real_hgt']:.1f} deg);", f"best at x {bx} z {bz} km;", f"fit err {e['err']:.4f} sun radii, gamma {e['gamma']:+.3f}")
         else:
             label = f"{lt:%d %b %Y} lunar, umbral magnitude {e['umag']:.2f}"
             cx = ", ".join(f"{c:.6g}" for c in e['cx']); cy = ", ".join(f"{c:.6g}" for c in e['cy'])
