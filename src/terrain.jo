@@ -78,6 +78,7 @@ struct GroundParams:
     land_steps: f32 = 0.0               # Painted layers (Tweaks, on by default): the far land's haze in steps (canopy.jo land_step_scale)
     land_palette: f32 = 1.0             # the fields' palette: 1 green valleys, 0 dry straw (src/fields.jo)
     surf: vec4 = vec4(0,0,0,0)      # Surf (surf.jo): x on, y the sea's energy 0..1
+    surf_harbour: vec4 = vec4(0,0,-2,-1) # render-local harbour shelter circle (surf.jo)
     shell: vec4 = vec4(0,0,0,0)         # the woods' canopy's draw: w below zero, its fragments discarded at once (timing; src/world_terrain.jo)
     cliff_map: Texture = Texture()
     cloud_shadow: Texture = Texture()
@@ -277,6 +278,7 @@ draw_coast_batches = (batches: CoastInstance[][],given: GroundParams,large: bool
     collect_coast_height(batches,true)
     params = given
     params.surf = surf_uniform()
+    params.surf_harbour = surf_harbour_uniform(params.origin)
     if render_quality.tier > 0:
         cs_tex = cloud_shadow_map()
         params.cloud_shadow = if cs_tex.id != 0: cs_tex else: unread_map()
@@ -288,17 +290,46 @@ draw_coast_batches = (batches: CoastInstance[][],given: GroundParams,large: bool
         params.cloud_shadow = unread_map()
     loop level in 0..COAST_LEVELS:
         if batches[level].len() == 0: continue
-        sh=if large:coast_world_sh else:coast_sh
+        plain_sh = if large: coast_world_sh else: coast_sh
         if tweaks.surf:
-            coast_surf_shaders()
-            sh=if large:coast_world_surf_sh else:coast_surf_sh
-        else if params.meadow_c.w > 0.0:
-            terrain_study_shaders()
-            sh=if large:coast_world_sh_ws else:coast_sh_ws
-        draw_instanced(sh,coast_grids[level],batches[level],params)
-        coast_triangles += coast_grids[level].index_count/3*batches[level].len()
-        coast_instances += batches[level].len()
-        coast_draws += 1
+            # Partition 14 m coastal cells by corner elevation so dry sandbars (> mix(0.36, 0.72, energy)),
+            # hills, and submerged seabed (< -0.35 m) draw with the plain coastal shader (zero surf
+            # register cost), while only the narrow active waterline ribbon runs coast_surf_sh.
+            plain_cells: CoastInstance[] = []
+            surf_cells: CoastInstance[] = []
+            beach_top = mix(0.36, 0.72, params.surf.y)
+            loop inst in batches[level]:
+                h = inst.heights
+                lo = min(min(h.x, h.y), min(h.z, h.w))
+                hi = max(max(h.x, h.y), max(h.z, h.w))
+                top_lim = if hi - lo > 2.2: 2.3 else: beach_top
+                if lo <= top_lim and hi >= -0.35: surf_cells.push(inst)
+                else: plain_cells.push(inst)
+            if plain_cells.len() > 0:
+                sh_p = plain_sh
+                if params.meadow_c.w > 0.0:
+                    terrain_study_shaders()
+                    sh_p = if large: coast_world_sh_ws else: coast_sh_ws
+                draw_instanced(sh_p, coast_grids[level], plain_cells, params)
+                coast_triangles += coast_grids[level].index_count / 3 * plain_cells.len()
+                coast_instances += plain_cells.len()
+                coast_draws += 1
+            if surf_cells.len() > 0:
+                coast_surf_shaders()
+                sh_s = if large: coast_world_surf_sh else: coast_surf_sh
+                draw_instanced(sh_s, coast_grids[level], surf_cells, params)
+                coast_triangles += coast_grids[level].index_count / 3 * surf_cells.len()
+                coast_instances += surf_cells.len()
+                coast_draws += 1
+        else:
+            sh = plain_sh
+            if params.meadow_c.w > 0.0:
+                terrain_study_shaders()
+                sh = if large: coast_world_sh_ws else: coast_sh_ws
+            draw_instanced(sh, coast_grids[level], batches[level], params)
+            coast_triangles += coast_grids[level].index_count / 3 * batches[level].len()
+            coast_instances += batches[level].len()
+            coast_draws += 1
 
 ground_vs = (v: TerrainVertex, inst: TerrainInstance, u: GroundParams) -> GroundOut:
     p = v.cell
@@ -608,15 +639,6 @@ ground_surface=(i:GroundOut,u:GroundParams,large_terrain:bool,coastal:bool,footp
         shore_color = mix(shore_color, stone * 0.8, smoothstep(0.35, 0.6, slope))
         shore_color = mix(shore_color,vec3(0.39,0.40,0.37),contact.x)
         c = if coastal: mix(c,shore_color,1.0-smoothstep(0.25,0.9,y)) else: shore_color
-        # Surf: the run-up's thin sheet, its foam and the wet sand it leaves (surf.jo).
-        if surf and coastal and y > -0.3 and y < 1.4:
-            near_eye = length(i.world-u.cam)
-            if near_eye < 1200.0:
-                sw = surf_swash(world.xz,u.time,y,slope,u.surf.y,u.surf.z,near_eye,footprint,canopy_detail==0)
-                fade = 1.0-smoothstep(800.0,1200.0,near_eye)
-                wet_sand = c*vec3(0.58,0.60,0.64)+u.sky*0.05
-                c = mix(c,wet_sand,sw.z*fade)
-                c = mix(c,vec3(0.92,0.95,0.97),sw.y*fade)
         # Offshore opaque water hides this material. Restrict its extra work
         # to the shallow seabed and filter fine blades out in the distance.
         if y < -0.5 and y > -38.0 and length(i.world-u.cam) < 650.0:
@@ -727,6 +749,31 @@ ground_surface=(i:GroundOut,u:GroundParams,large_terrain:bool,coastal:bool,footp
     shade = mix(u.shade,vec3(dot(u.shade,vec3(0.22,0.62,0.16))),(1.0-veg)*0.28)
     light = mix(shade*vec3(0.76,0.96,1.12)+vec3(0.03,0.04,0.06)*min(u.sun,vec3(1,1,1)),u.sun*vec3(1.02,1.0,0.94),lit)
     col = c * light
+    # Surf: animated swash sheet, scalloped bright foam rim, drying wet-sand band on beaches,
+    # glossy sky reflection, and white-water bursts on rocky shores (surf.jo). Kept after lighting
+    # so zero surf registers stay live across ground_surface's main lighting block.
+    if surf and coastal and y > -0.18 and y < mix(0.65, 2.2, u.surf.y):
+        near_eye = length(i.world - u.cam)
+        if near_eye < 1200.0:
+            calm_g = if u.surf_harbour.w > 0.0: 1.0 - smoothstep(u.surf_harbour.z, u.surf_harbour.w, length(i.world.xz - u.surf_harbour.xy)) else: 0.0
+            sw = surf_swash_ground(world.xz, u.time, y, slope, contact.x, u.surf.y, calm_g, near_eye, footprint)
+            surf_fade = 1.0 - smoothstep(800.0, 1200.0, near_eye)
+            # Wet Mediterranean sand: darker and slightly richer, never muddy grey
+            col = mix(col, col * vec3(0.54, 0.52, 0.48), sw.wet * surf_fade)
+            # Thin translucent swash water tint over the wet sand
+            col = mix(col, mix(col, vec3(0.42, 0.72, 0.74) * light, 0.25), sw.sheet * surf_fade)
+            # Crisp bright painted cream-white leading foam rim & swash lace (or rock splash burst)
+            sw_sun = dot(u.sun, vec3(0.30, 0.50, 0.20))
+            sw_sky = dot(u.sky, vec3(0.30, 0.50, 0.20))
+            foam_white = vec3(0.99, 0.995, 0.99) * clamp(sw_sun * lit * 0.80 + sw_sky * 0.28, 0.08, 0.92)
+            col = mix(col, foam_white, sw.foam * surf_fade)
+            surf_spec = (0.28 * sw.gloss + 0.24 * sw.sheet) * (1.0 - sw.foam * 0.85) * surf_fade
+            if surf_spec > 0.005:
+                f1 = 1.0 - clamp((u.cam.y - i.world.y) / max(near_eye, 0.1), 0.0, 1.0)
+                f2 = f1 * f1
+                fres_s = 0.05 + 0.95 * f2 * f2
+                sky_sheen = mix(u.haze, u.sky, 0.55) * (0.45 + 0.55 * lit)
+                col = mix(col, sky_sheen, clamp(fres_s * surf_spec, 0.0, 0.52))
     # seabed and underwater rocks: sunlit caustics in the shallows (src/caustics.jo)
     if y < -0.02 and coastal and canopy_detail > 0 and footprint < 0.45 and u.caustic_a.x > 0.005:
         col = caustic_seabed(col, u.coast_pattern, i.world, footprint, lit, i.tile_level, u.caustic_a, u.caustic_b, u.caustic_c, u.caustic_d)
