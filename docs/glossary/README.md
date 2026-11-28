@@ -1734,9 +1734,10 @@ On the rivers branch until it lands.
   maritime air, the baseline over-bright cream-white emitter in a red aureole on bold `red`
   hazy/dusty days, flat readable crimson, copper/rust/dark-brown or rose/burgundy discs in dust and
   smoke, warm-white/cream discs inside magenta or lilac volcanic glows, and rare blue, purple,
-  blue-green or green discs in aged smoke. The disc is its real size, 0.53 degrees across
-  (`SUN_DISC_RADIUS`; the size drawn is one setting, `SKY_DISC_DEGREES` in `src/celestial.jo`, also
-  `AEGEAN_SKY_DISC=<degrees>` and the World debug page's "Sun and Moon" row, with the Moon in proportion); the aureole, glow and corona about it keep the reach they were painted with
+  blue-green or green discs in aged smoke. The disc is drawn 3.14 degrees across, six times its real
+  0.53 (`SUN_DISC_RADIUS`); the size drawn is one setting, `SKY_DISC_DEGREES` in `src/celestial.jo` (3.14
+  degrees, the user's choice: how the Sun and the Moon feel in person, not their real size), also
+  `AEGEAN_SKY_DISC=<degrees>` and the World debug page's "Sun and Moon" row, with the Moon in proportion; the aureole, glow and corona about it keep the reach they were painted with
   at the old 3-degree disc (`SKY_DISC_RADIUS` units), so the sunsets' light is as it was. Flattened
   by the air and drawn larger near the horizon,
   its foot wavering in slices into a short mirage where it meets the water. Once it has set, a
@@ -1852,7 +1853,8 @@ On the rivers branch until it lands.
 ### Moon
 
 - **Definition:** a sphere lit by the actual sun direction, never a painted phase mask, its disc
-  its real size, 0.52 degrees across (`MOON_DISC_RADIUS`; the sun's is 0.53). Its age and its height
+  drawn the Sun's size, 3.05 degrees across (six times its real 0.52, `MOON_DISC_RADIUS`, scaled with
+  `SKY_DISC_DEGREES`). Its age and its height
   above or below the sun's path keep the real calendar from the world's start, 7 June 1926 (new
   moon on the 10th, full on the 25th: `moon_elongation_latitude`), so its eclipses come on their
   real dates. By day it is seen through the sky in front of it: its lit
@@ -1941,8 +1943,17 @@ On the rivers branch until it lands.
   Totality lasts minutes of the world's clock; near greatest the eclipse's own time runs slower,
   set from the clock's rate so totality lasts about half a minute of real time whatever the rate
   (`ECLIPSE_STRETCH`, `eclipse_set_clock`; `AEGEAN_ECLIPSE_STRETCH=1` for the sky's own pace), the
-  contacts kept within a quarter of an hour of their real times. People talk of one in the days before and after
-  (the weather topic), only when it is worth remarking.
+  contacts kept within a quarter of an hour of their real times. The real dates are kept; the hour
+  is moved onto the game's clock (its fixed-season sun rises at six) to the moment its sun stands as
+  high, on the same side, as the real one did (the 1936 totality comes at 06:36).
+- **Foreknowledge:** the paper carries a notice from three weeks before (the date, the hour here,
+  how long, the line of totality town by town), a reminder the day before and a report after. The
+  schoolteacher, the harbour office, the telegraphist and the sailors know a month ahead and have it
+  exactly; the rest hear in the last ten days, from them: a day, a part of the day, one town on the
+  path, now and then the wrong one nearby (the weather topic). Only the eclipses worth remarking.
+- **People look up:** through a deep partial and totality (and the Moon deep in the umbra) the
+  townsfolk standing about turn to face it and tip their heads back, each in their own time, those
+  walking look up as they go; the crowd standing about turns to it (`eclipse_watching`).
 - **First impressions:** never on the title screen nor in a new world's first five days
   (`EARLY_WORLD_DAYS`), unless forced; the first real one comes weeks later anyway.
 - **Debug:** the World page's **Eclipse** row: every phase at once about the eye (first contact,
@@ -1954,8 +1965,11 @@ On the rivers branch until it lands.
 - **Code:** `tools/eclipse_ephemeris.py` (the main terms of the lunar theory and the Sun's orbit,
   topocentric, the map placed at 38.3 N 25.2 E; `--check` compares with well-known modern eclipses)
   writes `src/eclipse_table.jo`; `eclipse_at`, `eclipse_light`, `eclipse_force_phase` in
-  `src/eclipse.jo`; the disc in `sun_disc_fs` (`src/sky.jo`); `eclipse_talk_lines` in
-  `src/eclipse_talk.jo`; `birds_settle` in `src/birds.jo`.
+  `src/eclipse.jo`; the table's numbers and local circumstances in `src/eclipse_rows.jo`; the disc
+  in `sun_disc_fs` (`src/sky.jo`); `eclipse_paper_notices` and `eclipse_talk_lines` in
+  `src/eclipse_talk.jo` (the gazetteer of places from the harbours and the map's towns,
+  `eclipse_fill_gazetteer` in aegean.jo); `birds_settle` in `src/birds.jo`; `folk_watch` in
+  `src/townsfolk.jo` (a figure's `gaze`, `src/folk.jo`) and `ambient_watch` in `src/ambient_crowd.jo`.
 
 ### Eclipse corona
 
