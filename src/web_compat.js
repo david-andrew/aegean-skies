@@ -344,25 +344,12 @@
     });
   }
   const proto = WebGL2RenderingContext.prototype;
-  const shaderSource = proto.shaderSource, linkProgram = proto.linkProgram, uniformLocation = proto.getUniformLocation;
+  const shaderSource = proto.shaderSource, uniformLocation = proto.getUniformLocation;
   proto.shaderSource = function (shader, source) {
     return shaderSource.call(this, shader, specializeUniforms(source));
   };
   proto.getUniformLocation = function (program, name) {
     return uniformLocation.call(this, program, name.replace(/^u\./, "aegean_u_"));
-  };
-  proto.linkProgram = function (program) {
-    linkProgram.call(this, program);
-    if (this.getProgramParameter(program, this.LINK_STATUS)) return;
-    const stages = this.getAttachedShaders(program).map(s => {
-      const stage = this.getShaderParameter(s, this.SHADER_TYPE) === this.VERTEX_SHADER ? "vertex" : "fragment";
-      const source = this.getShaderSource(s);
-      const main = source.slice(source.lastIndexOf("void main"));
-      return `${stage}: ${this.getShaderInfoLog(s) || "(empty shader log)"}\n${main}`;
-    });
-    const limits = ["MAX_VERTEX_UNIFORM_VECTORS", "MAX_FRAGMENT_UNIFORM_VECTORS", "MAX_VARYING_VECTORS", "MAX_TEXTURE_IMAGE_UNITS"]
-      .map(n => `${n}=${this.getParameter(this[n])}`).join(", ");
-    throw Error(`Shader link failed: ${this.getProgramInfoLog(program) || "(driver returned an empty link log)"}\n${limits}\n${stages.join("\n")}`);
   };
 })(globalThis);
 
