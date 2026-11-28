@@ -286,28 +286,42 @@ blue discs that stay in every frame are **speed flecks**.
 ### Surf
 
 - **Aliases:** the Surf tweak, breaking waves, run-up, swash, lace foam, ships' white water.
-- **Definition:** waves breaking on the shore and ships' white water, on by default since
-  2026-11-20 (the Tweaks page's "Surf" box; `AEGEAN_SURF=0` at start turns it off), replacing
-  [shore foam](#shore-foam).
-  - **Waves:** waves peel in along the shore, each stretch a little out of step. A wave breaks as
-    a crisp white **lip** at the break line (1.6–2.7 m deep, deeper in a fresh sea) and runs in as
-    a **bore** with **lace foam** behind it: pale foam broken by dark rounded holes, thinning as it
-    ages.
-  - **Swash:** the water riding up the sand thins to a crisp foam edge with lace through the thin
-    sheet, then slides back. The sand it reached stays dark and wet.
-  - **Rock:** on rock faces white water bursts up the face as each wave strikes.
+- **Definition:** waves breaking on beaches, rocky-shore splashes, and ships' white water, on by
+  default since 2026-11-20 (the Tweaks page's "Surf" box; `AEGEAN_SURF=0` at start turns it off),
+  replacing [shore foam](#shore-foam).
+  - **Shoaling & breaking waves (beaches):** refracted shore-parallel wave trains arrive in uneven
+    sets of 3–6 crests (WKB shallow-water travel time on smooth macro bathymetry so waves slow and
+    compress in wavelength toward the sand). Each wave lifts and steepens with a sunlit translucent
+    emerald crest and cool shadowed shoreward face, breaks where depth is about its height as a
+    crisp painted cream-white spilling **lip**, and trails directional aerated **lace foam** behind
+    it. Scaled by wind and sea state (gentle 15–35 cm spilling wavelets on calm days; 3–5 wider
+    breaking lines in a fresh breeze or meltemi). Sheltered harbours damp wave energy to gentle
+    lapping wavelets on harbour beaches while keeping quays calm.
+  - **Swash & wet sand (beaches):** bores sweep seamlessly across the waterline up the sand as a
+    thin translucent swash sheet (slope-scaled run-up, fast climb, brief pause, slower backwash)
+    with a crisp scalloped foam edge and wispy trailing lace, leaving a rich dark glossy wet-sand
+    band that catches sky reflection and gradually dries between wave sets.
+  - **Rock:** on steep rock faces and cliffs (no beach shoaling sets), white water bursts up the
+    face as each wave strikes with narrow rocky-edge surge foam.
   - **Ships:** ships under way in a rough sea throw painted spray off the bow each time it digs
     into a crest (the [spray bank](#spray-banks)'s lobes). Lace white water hugs the hull from the
     bow cheeks aft and churns out astern.
-- **Code:** `src/surf.jo` (`surf_phase`, `surf_lace`, `surf_sea_foam`, `surf_swash`,
-  `surf_ship_foam`). Used by `src/sea.jo` `sea_material(..., surf=true)` and `src/terrain.jo`
-  `ground_material(..., surf=true)`; these are their own shader variants, made the first time Surf is
-  needed. Ships: `src/vessel_spray.jo`.
+- **Code:** `src/surf.jo` (`surf_local_energy`, `surf_beach_mask`, `surf_travel_time`,
+  `surf_set_amp`, `surf_wave_lift`, `surf_sea_eval`, `surf_beach_lace`, `surf_swash_ground`,
+  `surf_ship_foam`). Used by `src/sea.jo` (`sea_vs_of(..., surf_water=true)` computing a single
+  per-vertex near-shore `surf_hint`, `sea_material(..., surf=true)` on `sea_near_mesh` within
+  620 m, and `coast_sea_storm_sh` when `u.surf.x > 0.5`; ship white water uses a dedicated
+  `ships=true` variant only when vessels are nearby) and `src/terrain.jo` (`draw_coast_batches`
+  partitions 14 m coastal cells by elevation so only the narrow waterline ribbon runs
+  `coast_surf_sh`). Ships: `src/vessel_spray.jo`.
 - **Rules:** with Surf off, the sea and coast are drawn by exactly the plain shaders (the
   sea-detail guard's output is identical). The open sea, its [speed flecks](#speed-flecks) and its
-  fine detail are untouched either way: the surf is zero beyond the surf zone's depth and
-  1.5 km. The lace's edges stay about a pixel wide near or far.
+  fine detail are untouched either way: the surf is zero beyond 4.3 m depth and 620 m (except
+  nearby ship wakes). No graphics tiers for beach surf; all edges and lace are analytically
+  band-limited by pixel footprint (`tests/temporal_stability_test.py` `beach_surf`,
+  `tests/beach_surf_test.jo`).
 - **Capture:**
+  - `AEGEAN_VIEW="5436 14 5098 0.87 -0.26 13.5" AEGEAN_WEATHER=calm|meltemi`;
   - `tools/coast_capture.jo` with `COAST_RUN=1` (the sea's time runs) and
     `COAST_FRAMES="dir from to step"`;
   - `tools/vessellab.jo` with `VESSEL_MOVE=1`, `VESSEL_WIND=14` and `VESSEL_FRAMES=...`.
@@ -2848,11 +2862,19 @@ On the rivers branch until it lands.
   it), hops aboard after him from where he went aboard (by the float or the deck when it is far),
   rides low on his right in the cockpit (swaying to the seat's g, crouching through bumps, loops and
   hard pulls), hops off after him when he goes ashore, curls up on the bed when he stays the night,
-  and goes in his jacket if he bales out. Left with someone he knows (`CAT_KEPT`: an innkeeper,
-  people who'd put him up) it keeps by their door until he fetches it; left in a town
-  (`CAT_ROAMING`: he flew without it, or left it with G) it keeps to a doorstep there and is with
-  him again when he comes back. It doesn't fade with him or kept; alone it stays his for a week
-  or so (until under 70), then goes its own ways. People notice it in talk and ask its name.
+  and goes in his jacket if he bales out. A cat that knows him (or his own) can be **picked up**
+  and carried in his arms (G), and set down again. His own cat is **handed** to someone he knows
+  (an innkeeper, people who'd put him up): carried to them, asked in talk, it goes from his arms
+  into theirs (`CAT_KEPT`); they hold it a while (`CAT_HOLD_SECONDS`) and set it down about their
+  place. He gets it back from their arms ("I've come for ..."), or it simply comes to him when it
+  sees him (it knows nothing of what was agreed); then a word to them is owed (`owed`): telling
+  them warms their regard a little, flying off without it cools it. Left in a town (he flew
+  without it) it keeps to a doorstep there and is with him again when he comes back. It doesn't
+  fade with him or kept; alone it stays his for a week
+  or so (until under 70), then goes its own ways. People notice it in talk and ask its name; he
+  names it on a small card with a line to type in, the name the harbour gives it already there.
+  From his seat the cockpit cat sits well over on the right, drawn over the cockpit's wall so the
+  gauges stay clear.
 - **Code:** `src/cats.jo` (`_pet_step`, `_follow`, `_ride_step`, `_leap`, `pet_hand_over`,
   `pet_collect`, `draw_pet_aboard`, `draw_stay_cat`), `src/cat_bonds.jo` (the companion's rules);
   glue in `aegean.jo` (`cat_step`, `cat_craft_now`, `cat_seat_local`, `cat_talk_answers`,
@@ -2861,8 +2883,8 @@ On the rivers branch until it lands.
   or vanishes from it. Nothing harms it: before a fight (the strait's battle, the patrol at war) a
   friend near, or the pilot himself, says to leave it ashore. The debug page's World tab has the
   cat row (the nearest cat's stage, temper and hunger; a cat spawned; his own put aboard, named,
-  left with the nearest person, fetched, left in the town, a week apart).
-- **Capture:** `AEGEAN_PET_CAPTURE=follow|ride|keeper`.
+  handed to the nearest person, fetched, left in the town, a week apart).
+- **Capture:** `AEGEAN_PET_CAPTURE=follow|ride|keeper|keeper-wander|carry|name|stay`.
 
 ### Wildlife
 
@@ -4325,8 +4347,9 @@ of it. There are no needs meters and no penalties, ever (`docs/leisure.md`).
   he stays sat; one who wants can get up and walk over). A few things have a button beside them,
   in the talk replies' pill with its key in a dark badge, a short leader line to the thing: each
   dish or glass ("Eat"/"Drink", 1 to 6, filled as far as there is still of it, held to eat or
-  drink; the one in hand follows the hand), the menu card ("Read", M), and the pilot's own ("Wait
-  an hour", W; "Get up" or "Put it down", Esc). Getting up is only ever chosen. The tip jar is not
+  drink; the one in hand follows the hand), the menu card ("Read", M), "Put it down" (Esc) beside
+  the hand holding something, else "Get up" (Esc) beside the pilot; and "Wait an hour" (W), which
+  is nothing's, a free button low on the screen with no leader. Getting up is only ever chosen. The tip jar is not
   used from a seat.
 - **Code:** `seat_things`, `seat_frame`, `seat_use`, `server_frame` (leisure stage 23),
   `menu_card_at`, `build_menu_card` in `aegean.jo`; `seat_pills`, `SeatPill` in
@@ -4345,14 +4368,19 @@ of it. There are no needs meters and no penalties, ever (`docs/leisure.md`).
   and carries its instruments in to the room's stand; once all are in, the hotel's places move
   inside and the band goes on from the first note after that breath, on its downbeat. One sat
   at his table outside stays there in the rain until he gets up (his table's places stay out).
-  A count-in before they go on (four soft knocks of a bow's wood on the violin) is a sound awaiting
-  the user's ok: off unless `AEGEAN_COUNT_IN=1`.
-- **Code:** `RainMove`, `rain_move_step`, `rain_move_place`, `draw_band_going_in`, `make_count_in`
+  Before they go on they are counted in, seen and not heard: the one at the front of the stand
+  leans in on each of four beats (the number's own pulse where it goes on, `count_in_beat`), and
+  a beat mark (a short stroke to a dot) floats off from them with each, as the rising notes do,
+  in the notes' ink; the band comes in on the next beat.
+- **Code:** `RainMove`, `rain_move_step`, `rain_move_place`, `draw_band_going_in`, `count_mark`,
+  `count_lean`, `draw_count_marks` in `aegean.jo`; `count_in_beat` in `src/bar_band.jo`; `set_band_lean`
+  in `src/bar_scene.jo`; `draw_beat_mark` in `src/note_cue.jo`;
   in `aegean.jo`; `band_hold`, `band_resume`, `band_paused` (`BandState.paused_at`, `held`) in
   `src/band_life.jo`; `bar_phrase_break` in `src/bar_band.jo`; `room_settle(.., keep_table)` in
   `src/bar_room.jo`; `tests/band_life_test.jo`, `tests/bar_phrase_test.jo`.
 - **Capture:** `AEGEAN_RAIN_AT=<seconds>` (dry until then, rain after: a `RAIN` trace), with
-  `AEGEAN_LEISURE=terrace` at an evening hour; `AEGEAN_COUNT_IN_WAV=<path>` writes the count-in.
+  `AEGEAN_LEISURE=rain-watch` (a free view over the terrace to the stand and the bar's doorway) at
+  an evening hour.
 
 ### Bill of fare
 

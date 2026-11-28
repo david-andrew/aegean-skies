@@ -1,99 +1,414 @@
-# Surf (on by default; the Tweaks page's "Surf" box, AEGEAN_SURF=0 turns it off): waves arriving on a beach or rocks as the film
-# paints them. Each wave peels in along the shore (its phase drifts along the coast), breaks as a
-# crisp rolled white lip at the break line, and runs in as a bore with a sheet of lace foam behind
-# it: pale foam broken by dark rounded holes, thinning as it ages. Over the sand the bore runs up
-# as a thin sheet with a bright foam edge, climbs fast, slides back slowly, and leaves dark glossy
-# wet sand that dries until the next wave. On rocks it bursts up the face instead.
+# Surf (on by default; the Tweaks page's "Surf" box, AEGEAN_SURF=0 turns it off): breaking waves
+# on beaches, swash run-up and drying wet sand, rocky-coast splashes, and ships' white water.
 #
-# Shared by the sea's material (the bore and lace in the water, sea.jo) and the coastal ground's
-# (the run-up, the wet sand and the bursts, terrain.jo), so the two meet exactly. Shader code
-# only, closed form in time: nothing is stepped, and the open sea is not touched (all of it is
-# exactly zero beyond the surf zone's depth).
+# Beaches: refracted shore-parallel wave trains in uneven sets of 3-6 crests that slow and
+# compress in wavelength as depth drops (WKB shallow-water travel time on smooth macro
+# bathymetry), steepen with a sunlit translucent emerald crest and cool shadowed front face,
+# spill into a crisp painted white-water lip with trailing directional lace foam, then sweep
+# seamlessly across y = 0 up the sand as a thin glassy swash sheet (Hunt's slope-scaled run-up)
+# that pauses, slides back, and leaves a dark glossy wet-sand band that dries between sets.
+# Steep rocky shores get rock-face splash bursts and narrow edge foam instead; sheltered
+# harbours damp the surf to gentle lapping wavelets on harbour beaches and calm quays.
+#
+# Shared by the sea's material (shoaling waves, lip, bore and lace, sea.jo) and the coastal
+# ground's (swash sheet, drying wet sand and rock bursts, terrain.jo), so both meet seamlessly
+# at y = 0. Shader code only, closed form in time: nothing is stepped, no graphics tiers, and
+# zero work away from shores.
 use 'look.jo'
 use 'tweaks.jo'
 use 'world_point.jo'
 use 'quality.jo'
 use 'world.jo'
 
-# (CPU) Surf's uniform: x 1 when on, y the sea's energy from the wind (0 calm .. 1 a fresh blow)
-surf_uniform = () -> vec4: vec4(if tweaks.surf: 1.0 else: 0.0, f32(smoothstep(2.0,12.0,wind_now.speed)), f32(0.3+0.5*smoothstep(2.0,12.0,wind_now.speed)), 0)
+# Synced from sea.jo so terrain.jo and sea.jo see the exact same sea roughness and harbour basin
+# without a circular import.
+surf_rough = 1.0
+surf_harbour_world = vec4(0, 0, -2, -1)
 
-# The wave's phase here, 0..1 (0: the lip breaks at the break line; 0.55: the bore reaches the
-# waterline; then the run-up and the backwash). Neighbouring stretches of shore are a little
-# out of step, so a wave peels along the coast instead of arriving everywhere at once.
+set_surf_rough = (r: f64):
+    global surf_rough
+    surf_rough = max(r, 0.0)
+
+set_surf_harbour = (x: f64, z: f64, inner: f64, outer: f64):
+    global surf_harbour_world
+    surf_harbour_world = if outer > 0.0: vec4(f32(x), f32(z), f32(inner), f32(outer)) else: vec4(0, 0, -2, -1)
+
+surf_harbour_uniform = (origin: vec3) -> vec4:
+    if surf_harbour_world.w <= 0.0: return vec4(0, 0, -2, -1)
+    vec4(surf_harbour_world.x - origin.x, surf_harbour_world.y - origin.z, surf_harbour_world.z, surf_harbour_world.w)
+
+# (CPU) Sea energy driving beach surf (0 glassy .. 0.12 calm residual swell .. 1.0 meltemi/storm).
+surf_energy_now = () -> f32:
+    ws = wind_now.speed * surf_rough
+    rough_on = smoothstep(0.0, 0.25, surf_rough)
+    f32((0.12 + 0.88 * smoothstep(1.5, 13.2, ws)) * rough_on)
+
+# (CPU) Surf's uniform: x 1 when on, y sea energy (0..1), z/w used by sea.jo for ships.
+surf_uniform = () -> vec4:
+    e = surf_energy_now()
+    vec4(if tweaks.surf: 1.0 else: 0.0, e, f32(0.25 + 0.55 * f64(e)), 0)
+
+# Local wave energy after harbour shelter (calm 0 open coast .. 1 inside harbour basin).
+# Sheltered beaches beside docks keep gentle lapping wavelets and calm swash; exposed beaches
+# take the full wind/sea-state surf.
+surf_local_energy = (energy: f32, calm: f32) -> f32:
+    sheltered = min(energy * 0.22 + 0.05, 0.15) * smoothstep(0.0, 0.04, energy)
+    mix(energy, sheltered, calm)
+
+# Beach vs rocky coast factor from smooth macro seabed slope (|grad depth|, ~0.03-0.11 on sandy
+# beaches, >0.25 on steep cliffs and rock stacks).
+surf_beach_mask = (macro_slope: f32) -> f32:
+    1.0 - smoothstep(0.13, 0.25, macro_slope)
+
+# Wave period (s): shorter gentle wavelets on calm Aegean days, longer heavier wind-sea sets in
+# a fresh blow or meltemi.
+surf_period = (eff: f32) -> f32: mix(4.2, 5.4, eff)
+
+# Smooth along-shore phase offset so wave crests curve gently and peel along the beach instead
+# of arriving in unison. Analytic 2-sine interference (zero vnoise, C-infinity smooth); depends
+# only on world xz so sea.jo and terrain.jo match identically at y = 0.
+surf_peel = (p: vec2) -> f32:
+    0.85 * sin(p.x * 0.017 + p.y * 0.013) + 0.55 * sin(p.x * 0.031 - p.y * 0.023)
+
+# Medium-scale shoreline scallop for natural overlapping swash tongues (zero extra vnoise).
+surf_scallop = (p: vec2, peel: f32 = 0.0) -> f32:
+    0.26 * sin(p.x * 0.21 + p.y * 0.17 + peel * 2.4) + 0.18 * sin(p.x * 0.37 - p.y * 0.29)
+
+# WKB shallow-water travel time (s) from smooth macro depth d (m) to the waterline (d = 0) on a
+# beach of slope `slope`: c(d) = sqrt(g * (d + 0.14)) / 1.48, slowing smoothly toward the shore
+# so crests bunch closer together as they shoal and never run fast near the sand.
+surf_travel_time = (depth: f32, slope: f32) -> f32:
+    m = clamp(slope, 0.048, 0.20)
+    d = max(depth, 0.0)
+    2.96 * (sqrt(d + 0.14) - 0.3741657) / (m * 3.130495)
+
+# Uneven wave-set amplitude (0.26..1.0) from comoving wave index u + smooth along-shore offset.
+# Beating incommensurate periods (~4.4 and ~7.1 crests) form uneven sets of 3-6 taller crests
+# separated by quieter lulls, traveling with each individual wave from offshore onto the sand.
+surf_set_amp_at = (u: f32, phase_off: f32) -> f32:
+    g = u + phase_off
+    clamp(0.58 + 0.28 * sin(g * 1.43) + 0.18 * sin(g * 0.89 + 1.8), 0.26, 1.0)
+
+surf_set_amp = (u: f32, p: vec2) -> f32:
+    surf_set_amp_at(u, surf_peel(p) * 1.15)
+
+# Strictly monotonic subtle spacing irregularity between individual crests (du_w/du >= 0.77).
+surf_warp_u = (u: f32) -> f32:
+    u + 0.12 * sin(u * 1.87 + 0.4)
+
+# Legacy break-depth helper kept for tests and callers.
+surf_break_depth = (energy: f32) -> f32: mix(0.65, 2.65, energy)
+
+# Legacy phase helper (used by rock splash bursts).
 surf_phase = (p: vec2, t: f32, energy: f32) -> f32:
-    period = mix(8.5, 6.0, energy)
-    offset = vnoise(p*0.011)*1.9
-    fract(t/period+offset)
+    period = surf_period(energy)
+    fract(t / period + surf_peel(p))
 
-# How deep (m) the waves break: deeper in a fresh sea.
-surf_break_depth = (energy: f32) -> f32: mix(1.6, 2.7, energy)
-
-# Lace foam: pale foam with dark rounded holes, denser (0..1) the fresher the foam. Beyond a few
-# hundred metres it is drawn as its average, so it never sparkles.
+# Lace foam (also used by ships' hull foam): pale painted foam with dark rounded windows,
+# band-limited by pixel size `pix` so it converges smoothly to its mean without shimmering.
 surf_lace = (p: vec2, t: f32, density: f32, dist: f32, pix: f32, low: bool = false) -> f32:
-    # (far off, or with nothing to draw, its average: no noise evaluated; the low tier draws the
-    # lace itself only within 200 m, and with one octave)
-    if dist > (if low: 200.0 else: 420.0) or density <= 0.01: return clamp(density,0.0,1.0)*0.7
-    q = p*0.32+vec2(sin(t*0.13)*1.5+t*0.05, cos(t*0.11)*1.5)
-    n = if low: vnoise(q) else: vnoise(q)*0.62+vnoise(q*2.7+vec2(3.1,1.7))*0.38
-    threshold = mix(0.82, 0.22, clamp(density,0.0,1.0))
-    # (a crisp painted edge about a pixel wide, near or far: pix is a pixel's size in metres; the
-    # noise's slope is about 0.9 per metre of q, so one pixel spans pix*0.32*0.9 of it)
-    soft = max(pix*0.32*0.9*0.7, 0.002)
-    lace = smoothstep(threshold-soft, threshold+soft, n)
-    mix(lace, clamp(density,0.0,1.0)*0.7, smoothstep(if low: 80.0 else: 140.0, if low: 200.0 else: 420.0, dist))
+    if dist > 420.0 or density <= 0.01: return clamp(density, 0.0, 1.0) * 0.65
+    d = clamp(density, 0.0, 1.0)
+    mean_v = d * 0.65
+    q = p * 0.36 + vec2(sin(t * 0.13) * 1.2 + t * 0.04, cos(t * 0.11) * 1.2)
+    n1 = vnoise(q)
+    fine_vis = 1.0 - smoothstep(0.06, 0.24, pix)
+    n2 = if fine_vis > 0.01: vnoise(q * 2.4 + vec2(3.1, 1.7)) else: 0.5
+    n = n1 * (1.0 - 0.34 * fine_vis) + n2 * (0.34 * fine_vis)
+    threshold = mix(0.80, 0.24, d)
+    soft = max(pix * 0.62, 0.022)
+    lace = smoothstep(threshold - soft, threshold + soft, n)
+    mix(lace, mean_v, max(smoothstep(130.0, 380.0, dist), smoothstep(0.32, 1.15, pix)))
 
-# The foam on the water at depth `depth` (m): the breaking lip and the bore's front as crisp
-# lines, the lace behind them, and the backwash's foam draining back. Zero beyond the surf zone.
-surf_sea_foam = (p: vec2, t: f32, depth: f32, ddepth: f32, energy: f32, dist: f32, pix: f32, film: f32 = 9.0, dfilm: f32 = 0.0, low: bool = false) -> f32:
-    db = surf_break_depth(energy)
-    # The swash: where the water riding up the sand thins to nothing, a crisp foam edge, and lace
-    # through the thin sheet behind it (film: the water's depth this instant over the ground).
-    swash: f32 = 0.0
-    if film < 0.35:
-        edge_w = max(0.035, dfilm*2.0)
-        # (the sheet itself stays thin clear water with a scatter of lace; only its edge is white)
-        sheet_lace = 0.42*smoothstep(edge_w, edge_w*3.0, film)*(1.0-film/0.35)
-        swash = max(1.0-smoothstep(edge_w*0.5, edge_w, film), surf_lace(p+vec2(5.0,3.0), t, sheet_lace, dist, pix, low))
-    if depth > db*1.35: return swash
-    c = surf_phase(p, t, energy)
-    zone = 1.0-smoothstep(db*1.0, db*1.35, depth)
-    foam: f32 = 0.0
-    density: f32 = 0.38*(1.0-smoothstep(0.0, db*1.1, depth))
-    if c < 0.55:
-        front = db*pow(1.0-c/0.55, 1.15)
-        # (in depth: at least a couple of pixels wide on screen, however flat the beach)
-        width = max(0.05+0.04*energy, ddepth*2.5)
-        # (the rolled lip at the front: brightest as it breaks, a crisp line all the way in)
-        line = (1.0-smoothstep(width*0.4, width, abs(depth-front)))*(1.0-c*0.5)
-        foam = line
-        # (the lace behind it, fresh at the front and thinning seaward)
-        behind = depth-front
-        if behind > 0.0: density = max(density, exp(-behind/(0.5*db))*(1.0-0.5*c))
-    else:
-        # (the backwash: the inner surf's foam drains back seaward, thinning)
-        x = (c-0.55)/0.45
-        density = max(density, 0.55*(1.0-smoothstep(0.0, db*0.6, depth))*(1.0-x))
-    max(max(foam, surf_lace(p, t, density, dist, pix, low))*zone, swash)
+# Painted beach lace foam: single trig-warped world-space noise with crisp rounded water
+# windows and analytical band-limiting (zero shimmer from 2 m to 1 km, half the ALU).
+surf_beach_lace_uv = (p: vec2, t: f32) -> vec2:
+    p * 0.44 + vec2(sin(p.y * 0.24 + t * 0.16), cos(p.x * 0.24 - t * 0.13)) * 0.82 + vec2(sin(t * 0.17) * 0.7, cos(t * 0.13) * 0.7)
 
-# The land at height y (m above the still sea): (spray cover, foam, wet), each 0..1. The water's
-# own run-up over sand is the sea surface riding the swell (sea.jo); here, the sand it wets
-# (dark and glossy below the swell's reach, drying toward its top) and, on steep rock, the bursts
-# of white water thrown up the face as each wave strikes.
-surf_swash = (p: vec2, t: f32, y: f32, slope: f32, energy: f32, reach: f32, dist: f32, pix: f32, low: bool = false) -> vec3:
-    if y > reach*2.4+0.3 or y < -0.3: return vec3(0, 0, 0)
-    wet = 1.0-smoothstep(reach*0.55, reach*1.05+0.05, y)
-    rocky = smoothstep(0.3, 0.55, slope)
+surf_beach_lace_eval = (n: f32, density: f32, dist: f32, pix: f32) -> f32:
+    if density <= 0.01: return 0.0
+    d = clamp(density, 0.0, 1.0)
+    mean_v = d * 0.68
+    if dist > 380.0 or pix > 1.05: return mean_v
+    threshold = mix(0.76, 0.18, d)
+    soft = max(pix * 0.65, 0.024)
+    lace = smoothstep(threshold - soft, threshold + soft, n)
+    far_fade = max(smoothstep(120.0, 360.0, dist), smoothstep(0.26, 0.98, pix))
+    mix(lace, mean_v, far_fade)
+
+surf_beach_lace = (p: vec2, t: f32, density: f32, dist: f32, pix: f32) -> f32:
+    if density <= 0.01: return 0.0
+    if dist > 380.0 or pix > 1.05: return clamp(density, 0.0, 1.0) * 0.68
+    surf_beach_lace_eval(vnoise(surf_beach_lace_uv(p, t)), density, dist, pix)
+
+# Single-wave swash profile: asymmetric fast run-up (s in 0..0.34), brief apex pause, slow smooth
+# backwash draining to 0 at s = 1.15. C1-continuous polynomial (zero trig).
+surf_swash_curve = (s: f32) -> f32:
+    if s <= 0.0 or s >= 1.15: return 0.0
+    if s < 0.34:
+        r = s / 0.34
+        return r * (2.0 - r)
+    b = (1.15 - s) / 0.81
+    b * b * (3.0 - 2.0 * b)
+
+# Hunt's slope-scaled vertical swash run-up (m above still sea level) for wave index k:
+# horizontal swash reach stays ~2.5-4 m on calm days, ~4.5-6.5 m fair, ~6.5-9 m windy on both flat
+# sandbars and steeper cove beaches (never floods 25 m inland across a flat sandbar).
+surf_swash_reach = (k: f32, set_off: f32, eff: f32, scallop: f32, grade: f32) -> f32:
+    amp = surf_set_amp_at(k, set_off)
+    horiz = mix(3.2, 8.6, eff) * (0.50 + 0.50 * amp) * (1.0 + scallop * 0.85)
+    min(horiz * grade, mix(0.28, 0.66, eff) * (0.55 + 0.45 * amp))
+
+# (Vertex shader) Lightweight 3D vertical wave lift (m) for shoaling beach waves on near rings.
+surf_wave_lift = (p: vec2, t: f32, depth: f32, macro_slope: f32, energy: f32, calm: f32) -> f32:
+    if depth <= 0.15 or depth >= mix(2.2, 4.2, energy) or energy <= 0.005: return 0.0
+    beach = surf_beach_mask(macro_slope)
+    if beach <= 0.01: return 0.0
+    eff = surf_local_energy(energy, calm)
+    period = surf_period(eff)
+    peel = surf_peel(p)
+    u = t / period + peel - surf_travel_time(depth, macro_slope) / period
+    amp = surf_set_amp_at(u, peel * 1.15)
+    psi = fract(surf_warp_u(u)) * 6.2831853
+    db = mix(0.55, 2.35, eff) * (0.64 + 0.48 * amp)
+    shoal = (1.0 - smoothstep(db * 1.10, min(db * 1.85 + 0.65, 4.1), depth)) * smoothstep(0.15, min(db * 0.45 + 0.16, 0.80), depth)
+    if shoal <= 0.001: return 0.0
+    h0 = mix(0.22, 1.12, eff) * (0.50 + 0.50 * amp)
+    prof = cos(psi) + 0.30 * cos(2.0 * psi + 0.45)
+    clamp(h0 * 0.44 * shoal * (prof * 0.72 + 0.28) * beach, -depth * 0.28, 0.62)
+
+# Result of evaluating beach surf on a sea fragment.
+struct SurfSea:
+    slope_in: f32 = 0.0       # kept for struct compatibility
+    crest_glow: f32 = 0.0     # translucent sunlit aqua at steep pre-break crest
+    trough_shade: f32 = 0.0   # cool painted shade directly ahead of steep/breaking roller
+    ridge_body: f32 = 0.0     # optical thickness boost on steep rising wave walls over clear sand
+    lip: f32 = 0.0            # crisp bright cream-white spilling lip & bore front
+    lace: f32 = 0.0           # aerated trailing foam & swash backwash lace
+    rock_foam: f32 = 0.0      # rocky-shore splash foam (non-beach shores only)
+
+# (Fragment shader) Compact single-pass shoaling, breaking, bore, and waterline-swash evaluation.
+# Zero exp/pow, 1 shared sqrt, at most 1 noise evaluation (or 0 procedural vnoise when storm_water
+# supplies a pre-sampled noise value from storm_noise), calibrated for crisp bright white water.
+surf_sea_eval = (p: vec2, t: f32, contact_depth: f32, macro_depth: f32, shore_in: vec2, macro_slope: f32, energy: f32, calm: f32, dist: f32, pix: f32, du_hint: f32 = 0.0, tex_lace: bool = false, pre_n: f32 = 0.5) -> SurfSea:
+    out = SurfSea()
+    if energy <= 0.005 or min(contact_depth, macro_depth) > mix(2.25, 4.3, energy): return out
+    eff = surf_local_energy(energy, calm)
+    beach = surf_beach_mask(macro_slope)
+    rock = 1.0 - beach
+
+    # --- 1. Sandy beach shoaling waves, crisp bright breaking front & trailing lace ---
+    d_break = min(contact_depth, macro_depth)
+    lace_p = p
+    lace_d: f32 = 0.0
+    lace_w: f32 = 0.0
+    if beach > 0.01 and d_break < mix(2.2, 4.2, eff):
+        period = surf_period(eff)
+        peel = surf_peel(p)
+        m_eff = clamp(macro_slope, 0.048, 0.20)
+        sd = sqrt(max(macro_depth, 0.0) + 0.14)
+        tau = 2.96 * (sd - 0.3741657) / (m_eff * 3.130495)
+        u = t / period + peel - tau / period
+        amp = surf_set_amp_at(u, peel * 1.15)
+        phi = fract(surf_warp_u(u))
+        sphi = if phi > 0.5: phi - 1.0 else: phi
+
+        db = mix(0.58, 2.40, eff) * (0.64 + 0.48 * amp)
+        outer = min(db * 1.85 + 0.70, 4.15)
+        in_zone = 1.0 - smoothstep(db * 1.10, outer, d_break)
+
+        if in_zone > 0.001:
+            du_pix = max(pix * (1.48 / (3.130495 * sd * period)), du_hint)
+            wave_vis = 1.0 - smoothstep(0.18, 0.58, du_pix)
+            shore_decay = smoothstep(0.0, min(db * 0.30 + 0.05, 0.40), contact_depth)
+
+            # Optical thickness & sunlit emerald crest on steepening wave wall (polynomial, 0 exp/pow)
+            ridge_band = 1.0 - smoothstep(0.06, max(0.24, du_pix * 1.8), abs(sphi - 0.05))
+            out.ridge_body = ridge_band * in_zone * shore_decay * (0.28 + 0.72 * eff) * (0.55 + 0.45 * amp) * wave_vis * beach
+
+            pb_t = max(1.0 - abs(macro_depth - db * 1.02) / max(db * 0.56, 0.24), 0.0)
+            crest_narrow = 1.0 - smoothstep(0.03, max(0.15, du_pix * 1.5), abs(sphi + 0.02))
+            out.crest_glow = crest_narrow * pb_t * pb_t * (0.35 + 0.65 * eff) * wave_vis * beach
+
+            # Along-shore breakup (zero vnoise: fast dual-sine interference)
+            along_n = 0.5 + 0.28 * sin(p.x * 0.23 + p.y * 0.19 + t * 0.08) + 0.22 * sin(p.x * 0.41 - p.y * 0.37 - t * 0.06)
+            db_local = db * (0.86 + 0.30 * along_n)
+            broken = 1.0 - smoothstep(db_local * 0.64, db_local * 1.18, d_break)
+            lip_shore = smoothstep(0.0, 0.03, contact_depth)
+
+            # Cool painted roller underside shadow directly ahead (shoreward) of the steep/spilling face
+            ahead = 1.0 - smoothstep(0.03, max(0.18, du_pix * 1.7), abs(sphi - 0.12))
+            out.trough_shade = ahead * smoothstep(0.03, 0.22, contact_depth) * (0.40 + 0.60 * broken) * (0.32 + 0.68 * eff) * (0.60 + 0.40 * amp) * wave_vis * beach
+
+            # Crisp bright painted white-water spilling lip: clear thin broken white line on calm
+            # days, fuller tumbling snowy white breaking crest on windy days.
+            scallop_vis = 1.0 - smoothstep(0.18, 0.72, pix)
+            lip_shift = (along_n - 0.5) * 0.088 * scallop_vis
+            lip_w = max(mix(0.068, 0.135, eff) * (0.78 + 0.34 * amp), du_pix * 1.45)
+            d_lip = sphi - (0.025 + lip_shift)
+            lip_front = 1.0 - smoothstep(lip_w * 0.24, lip_w * 0.80, max(d_lip, 0.0))
+            lip_back = 1.0 - smoothstep(lip_w * 0.34, lip_w * (1.38 + 0.48 * along_n * scallop_vis), max(-d_lip, 0.0))
+            lip_core = lip_front * lip_back
+            spill_break = mix(smoothstep(0.18, 0.56, along_n), 1.0, smoothstep(0.32, 0.82, broken) * (0.45 + 0.55 * eff) + smoothstep(0.25, 0.75, du_pix))
+            lip_val = mix(lip_core * spill_break, clamp(lip_w * 1.85, 0.0, 0.82), smoothstep(0.28, 0.72, du_pix))
+            crest_lip = clamp(lip_val * broken * lip_shore * (0.90 + 0.20 * amp) * mix(1.24, 1.42, eff), 0.0, 1.0)
+
+            # Trailing aerated bore foam behind each broken crest (polynomial falloff, 0 exp)
+            behind_frac = if sphi < 0.03: 0.03 - sphi else: 1.03 - sphi
+            trail_span = mix(0.46, 0.90, eff) * (0.78 + 0.34 * amp)
+            tr = max(1.0 - behind_frac / trail_span, 0.0)
+            trail_d = tr * tr * broken * smoothstep(0.0, 0.035, behind_frac)
+            inner_bed = (0.20 + 0.34 * eff) * (1.0 - smoothstep(0.0, db * 0.72, d_break)) * broken
+            # Waterline swash continuity: crisp bright white water right where each wave spills and
+            # laps onto the sand (even on calm days).
+            swash_edge = 0.0
+            edge_lip = 0.0
+            if contact_depth < 0.34:
+                u0 = t / period + peel
+                s0 = u0 - floor(u0)
+                sw_act = max(surf_swash_curve(s0), surf_swash_curve(s0 + 1.0))
+                edge_band = 1.0 - smoothstep(0.0, 0.34, contact_depth)
+                swash_edge = edge_band * smoothstep(0.02, 0.20, sw_act) * mix(0.58, 0.78, eff)
+                edge_lip = (1.0 - smoothstep(0.0, 0.14, contact_depth)) * smoothstep(0.12, 0.44, sw_act) * smoothstep(0.22, 0.64, along_n) * mix(0.84, 0.94, eff)
+            out.lip = clamp(max(crest_lip, edge_lip), 0.0, 1.0) * beach
+            if out.lip < 0.92:
+                lace_d = clamp(max(max(trail_d * (0.64 + 0.24 * eff), inner_bed), swash_edge), 0.0, 0.88)
+                lace_w = beach * in_zone
+
+    # --- 2. Steep rocky shores: narrow splash & surge foam right against the rock (no beach sets) ---
+    is_rock_lace = false
+    if rock > 0.01 and contact_depth < 2.8 and lace_w < 0.5:
+        r_reach = mix(1.0, 2.6, eff)
+        r_zone = 1.0 - smoothstep(0.12, r_reach, contact_depth)
+        if r_zone > 0.005:
+            c_r = fract(t / surf_period(eff) + surf_peel(p))
+            pulse = 0.40 + 0.60 * sin(c_r * 6.2831853)
+            r_dens = r_zone * (0.36 + 0.60 * eff) * (0.55 + 0.45 * pulse) * (1.0 - calm * 0.75)
+            if r_dens > 0.01:
+                lace_p = p * 1.2
+                lace_d = r_dens
+                lace_w = rock
+                is_rock_lace = true
+
+    # Single shared lace evaluation (uses pre-sampled texture noise when storm_water supplies one,
+    # eliminating procedural vnoise from coast_sea_storm_sh so it stays in SIMD16 on Intel Xe)
+    if lace_d > 0.01 and lace_w > 0.005:
+        lv = (if tex_lace: surf_beach_lace_eval(pre_n, lace_d, dist, pix) else: surf_beach_lace(lace_p, t, lace_d, dist, pix)) * lace_w
+        if is_rock_lace: out.rock_foam = lv
+        else: out.lace = lv
+
+    out
+
+# Result of evaluating surf on coastal terrain (y above still sea level):
+#   sheet: translucent swash water sheet cover on sand (0..1)
+#   foam:  crisp white leading swash rim, trailing swash lace, or rocky splash burst (0..1)
+#   wet:   darkened wet sand / wet rock foot (0..1)
+#   gloss: sky-mirror specular gloss on wet sand & active swash sheet (0..1)
+struct SurfGround:
+    sheet: f32 = 0.0
     foam: f32 = 0.0
-    if rocky > 0.0 and dist < 500.0 and not low:
-        c = surf_phase(p, t, energy)
-        # (the strike as the bore arrives: white water leaps up the face and falls back)
-        x = clamp((c-0.5)/0.35, 0.0, 1.0)
-        top = (reach*2.2+0.2)*sin(x*3.1415927)*(0.6+0.4*energy)
-        burst = (1.0-smoothstep(top*0.7, top, y))*step(0.0, top-0.02)
-        foam = burst*surf_lace(p*1.7, t, 0.9-x*0.6, dist, pix)*rocky
-    vec3(0, foam, wet*(1.0-rocky*0.4))
+    wet: f32 = 0.0
+    gloss: f32 = 0.0
+
+# (Terrain fragment shader) Compact animated swash run-up, backwash, drying wet-sand band on
+# beaches, and white-water splash bursts on steep rocky coasts. Zero exp/pow, at most 2 vnoise.
+surf_swash_ground = (p: vec2, t: f32, y: f32, slope: f32, cliff_contact: f32, energy: f32, calm: f32, dist: f32, pix: f32) -> SurfGround:
+    out = SurfGround()
+    if energy <= 0.005 or y < -0.18 or y > 2.2: return out
+    eff = surf_local_energy(energy, calm)
+
+    rocky = max(smoothstep(0.18, 0.36, slope), cliff_contact)
+    beach = (1.0 - smoothstep(0.06, 0.19, slope)) * (1.0 - cliff_contact)
+
+    # --- 1. Sandy beach: bright scalloped white swash rim, lacy sheet & drying wet sand ---
+    # Shared single vnoise coordinate so beach & rocky branches compile only 1 vnoise into coast_surf_sh.
+    need_noise = false
+    noise_q = vec2(0, 0)
+    b_rim: f32 = 0.0; b_fresh: f32 = 0.0; b_ldens: f32 = 0.0; b_above: f32 = 0.0
+    r_burst: f32 = 0.0; r_th: f32 = 0.5
+    if beach > 0.01 and y > -0.08 and y < 0.95:
+        period = surf_period(eff)
+        peel = surf_peel(p)
+        u0 = t / period + peel
+        set_off = peel * 1.15
+        scallop = surf_scallop(p, peel)
+        k0 = floor(u0)
+        s0 = u0 - k0
+
+        grade = clamp(sqrt(max(2.0 * slope, 0.0012)), 0.042, 0.26)
+        r0 = surf_swash_reach(k0, set_off, eff, scallop, grade)
+        r1 = surf_swash_reach(k0 - 1.0, set_off, eff, scallop, grade)
+
+        y0 = r0 * surf_swash_curve(s0)
+        y1 = r1 * surf_swash_curve(s0 + 1.0)
+        y_sheet = y0
+        fresh = 1.0 - smoothstep(0.28, 0.88, s0)
+        active_r = r0
+        if y1 > y0:
+            y_sheet = y1
+            fresh = 0.16 * (1.0 - smoothstep(1.0, 1.15, s0 + 1.0))
+            active_r = r1
+
+        # 2-wave drying wet-sand band memory (linear decay, zero exp)
+        aa = max(pix * grade * 1.1, 0.010)
+        w0_hi = if s0 < 0.34: y0 else: r0
+        w0_cov = (1.0 - smoothstep(-aa * 2.2, aa * 2.2, y - w0_hi)) * max(1.0 - max(0.0, s0 - 0.34) * 0.36, 0.0)
+        w1_cov = (1.0 - smoothstep(-aa * 2.6, aa * 2.6, y - r1)) * max(1.0 - (s0 + 0.66) * 0.36, 0.0)
+        capillary = 1.0 - smoothstep(0.0, max(grade * mix(0.7, 1.5, eff), 0.045), y)
+        wet_mem = max(max(w0_cov, w1_cov), capillary * 0.72)
+
+        above = smoothstep(-0.03, 0.010, y)
+        sheet_cov = (1.0 - smoothstep(-aa, aa, y - y_sheet)) * smoothstep(0.010, 0.040, y_sheet) * above
+
+        # Crisp bright white leading swash edge & wispy lacy foam streaks
+        dist_edge = y_sheet - y
+        rim_w = max(mix(0.62, 0.96, eff) * grade * (0.82 + 0.28 * fresh), aa * 2.4)
+        rim = (1.0 - smoothstep(0.0, rim_w, abs(dist_edge - rim_w * 0.38))) * smoothstep(-aa, aa * 0.4, dist_edge) * smoothstep(0.010, 0.036, y_sheet)
+        if (rim > 0.01 or sheet_cov > 0.01) and dist < 420.0:
+            need_noise = true
+            noise_q = p * 0.56 + vec2(sin(p.y * 0.32 + t * 0.14), cos(p.x * 0.32 - t * 0.11)) * 0.68
+            b_rim = rim; b_fresh = fresh; b_above = above
+            depth_in = clamp(dist_edge / max(active_r, 0.05), 0.0, 1.0)
+            b_ldens = sheet_cov * mix(0.52, 0.72, eff) * (0.62 + 0.38 * fresh) * (1.0 - depth_in * 0.28)
+        else if rim > 0.01:
+            out.foam = clamp(rim * (0.78 + 0.24 * fresh), 0.0, 1.0) * above * beach
+
+        out.sheet = sheet_cov * beach
+        out.wet = clamp(max(wet_mem, sheet_cov) * above, 0.0, 1.0) * beach
+        out.gloss = clamp(max(sheet_cov * 0.88, wet_mem * wet_mem * 0.76) * above, 0.0, 1.0) * beach
+
+    # --- 2. Steep rocky shores: dark wet rock foot & rhythmic white-water splash bursts ---
+    if rocky > 0.01 and y > -0.12 and y < 2.15:
+        reach_r = mix(0.22, 0.92, eff) * (1.0 - calm * 0.75)
+        wet_r = (1.0 - smoothstep(reach_r * 0.45, reach_r * 1.15 + 0.10, y)) * smoothstep(-0.12, 0.02, y)
+        out.wet = max(out.wet, wet_r * rocky * 0.78)
+        out.gloss = max(out.gloss, wet_r * rocky * 0.28)
+        if dist < 620.0 and y > -0.04 and not need_noise:
+            c = fract(t / surf_period(eff) + surf_peel(p))
+            x = clamp((c - 0.42) / 0.42, 0.0, 1.0)
+            top = (reach_r * 2.2 + 0.18) * sin(x * 3.1415927) * (0.50 + 0.50 * eff)
+            burst = (1.0 - smoothstep(top * 0.58, max(top, 0.04), y)) * step(0.04, top)
+            if burst > 0.01:
+                need_noise = true
+                noise_q = p * 0.72 + vec2(sin(t * 0.17) * 0.8, cos(t * 0.13) * 0.8)
+                r_burst = burst * rocky * (1.0 - calm * 0.78)
+                r_th = mix(0.76, 0.28, clamp(0.90 - x * 0.52, 0.0, 1.0))
+
+    if need_noise:
+        fn = vnoise(noise_q)
+        if b_above > 0.0:
+            far_m = max(smoothstep(130.0, 380.0, dist), smoothstep(0.28, 0.95, pix))
+            rim_break = mix(smoothstep(0.14, 0.48, fn), 1.0, b_fresh * 0.68 + far_m * 0.78)
+            rim_foam = clamp(b_rim * (0.82 + 0.24 * b_fresh) * (0.92 + 0.08 * eff) * rim_break * 1.15, 0.0, 1.0)
+            soft = max(pix * 0.62, 0.024)
+            th = mix(0.76, 0.18, clamp(b_ldens, 0.0, 1.0))
+            swash_lace = mix(smoothstep(th - soft, th + soft, fn), b_ldens * 0.66, far_m) * smoothstep(0.01, 0.06, b_ldens) * 0.96
+            out.foam = max(out.foam, clamp(max(rim_foam, swash_lace) * b_above, 0.0, 1.0) * beach)
+        else:
+            soft = max(pix * 0.55, 0.03)
+            out.foam = max(out.foam, r_burst * smoothstep(r_th - soft, r_th + soft, fn))
+
+    out
 
 # The ships whose white water the sea paints this frame (vessel_spray.jo fills it): where each is,
 # its heading, half length and half beam, how fast it goes (0..1 of its top speed).
@@ -126,7 +441,6 @@ surf_ship_foam = (q: vec2, p: vec2, t: f32, a: vec4, b: vec4, energy: f32, dist:
     along = d.x*a.z+d.y*a.w
     across = abs(d.x*a.w-d.y*a.z)
     hl = b.x; hb = b.y
-    # (nothing ahead of the stem but its own cushion; the wake runs out astern)
     if along > hl+hb*0.4 or along < -hl*2.6 or across > hb*4.0: return 0.0
     strength = (0.3+0.7*energy)*(0.25+0.75*b.z)
     x = clamp(along/hl, -1.0, 1.0)
@@ -138,12 +452,10 @@ surf_ship_foam = (q: vec2, p: vec2, t: f32, a: vec4, b: vec4, energy: f32, dist:
     if along > -hl:
         density = (1.0-smoothstep(0.0, width, out_by))*step(-hb*0.05, out_by)*(0.7+0.5*smoothstep(0.4, 1.0, x)+0.3*aft)
     else:
-        # (behind the stern: the wake's churn, widening and thinning)
         behind = (-along-hl)/hl
         spread = hb*(1.6+behind*1.0)
         density = (1.0-smoothstep(spread*0.35, spread, across))*exp(-behind*0.8)*1.1
     if density <= 0.0: return 0.0
-    # (the lace drifts aft along the hull at the ship's pace)
     flow = vec2(a.z, a.w)*(t*(1.5+4.0*b.z))
     surf_lace(p-flow+vec2(b.x*13.0, b.y*7.0), t, density*strength, dist, pix, low)
 
@@ -157,22 +469,22 @@ surf_ship_box = (ships: vec4[8], n: int) -> vec4:
         lo = min(lo, a.xy-vec2(r,r)); hi = max(hi, a.xy+vec2(r,r))
     vec4(lo.x,lo.y,hi.x,hi.y)
 
-# (CPU) Is there surf work in reach of the eye: shallows within the surf's reach (600 m on the low
-# tier, 1.5 km otherwise), or a ship under way near? Only then do Surf's own, heavier sea
-# shaders draw; on open water the plain shaders do. Rechecked as the eye moves (24 samples).
+# (CPU) Is there near-shore surf work inside sea_near_mesh (620 m + margin), or a ship under way
+# near? Only then do Surf's own sea shaders draw; on open water the plain shaders do (zero added
+# cost away from shores). Rechecked as the eye moves (24 samples).
 surf_near_shore = false
 surf_checked_at = vec3(1e9,1e9,1e9)
 surf_needed = (eye: vec3, ships_near: bool) -> bool:
     global surf_near_shore, surf_checked_at
-    if length(eye-surf_checked_at) > 60.0:
+    if length(eye-surf_checked_at) > 50.0:
         surf_checked_at = eye
-        reach = if render_quality.tier == 0: 600.0 else: 1500.0
-        found = surface_height(f64(eye.x),f64(eye.z)) > -3.5
+        reach = 660.0
+        found = surface_height(f64(eye.x),f64(eye.z)) > -5.5
         loop ring in 1..4:
             loop k in 0..8:
                 if found: break
                 a = f64(k)*TAU/8.0+f64(ring)*0.4
                 r = reach*f64(ring)/3.0
-                found = surface_height(f64(eye.x)+cos(a)*r,f64(eye.z)+sin(a)*r) > -3.5
+                found = surface_height(f64(eye.x)+cos(a)*r,f64(eye.z)+sin(a)*r) > -5.5
         surf_near_shore = found
     surf_near_shore or ships_near
