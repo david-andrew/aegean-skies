@@ -2680,7 +2680,14 @@ On the rivers branch until it lands.
 - **Aliases:** the original six towns, the original archipelago.
 - **Definition:** the hand-placed first towns and islands, which predate the generated world.
 - **Rules:** their house, close-kit, prop and paving fingerprints must stay byte-identical through
-  town work (checked by `tools/town_legacy_probe.jo`).
+  town work (checked by `tools/town_legacy_probe.jo`). Their look and feel do not change without
+  the user's leave.
+- **Walkers:** each town with three houses or more keeps its few unnamed walkers (up to six, the
+  `walkers` in `aegean.jo`), wandering between its houses and quays as they always have, dressed as
+  the islands. Walked up to (Space, a tap), one stops and turns to the pilot and, as he reaches them,
+  becomes one of the town's named people where they stand, from the town's own district, in their
+  own figure and trade ([Met in the crowd](#met-in-the-crowd); `walker_meet`, `walker_name`,
+  `walker_check_met`). Capture: `AEGEAN_FOOT_GO=200:walker` from the home town's start.
 
 ### Cliff stair
 
@@ -2946,11 +2953,19 @@ On the rivers branch until it lands.
   it), hops aboard after him from where he went aboard (by the float or the deck when it is far),
   rides low on his right in the cockpit (swaying to the seat's g, crouching through bumps, loops and
   hard pulls), hops off after him when he goes ashore, curls up on the bed when he stays the night,
-  and goes in his jacket if he bales out. Left with someone he knows (`CAT_KEPT`: an innkeeper,
-  people who'd put him up) it keeps by their door until he fetches it; left in a town
-  (`CAT_ROAMING`: he flew without it, or left it with G) it keeps to a doorstep there and is with
-  him again when he comes back. It doesn't fade with him or kept; alone it stays his for a week
-  or so (until under 70), then goes its own ways. People notice it in talk and ask its name.
+  and goes in his jacket if he bales out. A cat that knows him (or his own) can be **picked up**
+  and carried in his arms (G), and set down again. His own cat is **handed** to someone he knows
+  (an innkeeper, people who'd put him up): carried to them, asked in talk, it goes from his arms
+  into theirs (`CAT_KEPT`); they hold it a while (`CAT_HOLD_SECONDS`) and set it down about their
+  place. He gets it back from their arms ("I've come for ..."), or it simply comes to him when it
+  sees him (it knows nothing of what was agreed); then a word to them is owed (`owed`): telling
+  them warms their regard a little, flying off without it cools it. Left in a town (he flew
+  without it) it keeps to a doorstep there and is with him again when he comes back. It doesn't
+  fade with him or kept; alone it stays his for a week
+  or so (until under 70), then goes its own ways. People notice it in talk and ask its name; he
+  names it on a small card with a line to type in, the name the harbour gives it already there.
+  From his seat the cockpit cat sits well over on the right, drawn over the cockpit's wall so the
+  gauges stay clear.
 - **Code:** `src/cats.jo` (`_pet_step`, `_follow`, `_ride_step`, `_leap`, `pet_hand_over`,
   `pet_collect`, `draw_pet_aboard`, `draw_stay_cat`), `src/cat_bonds.jo` (the companion's rules);
   glue in `aegean.jo` (`cat_step`, `cat_craft_now`, `cat_seat_local`, `cat_talk_answers`,
@@ -2959,8 +2974,8 @@ On the rivers branch until it lands.
   or vanishes from it. Nothing harms it: before a fight (the strait's battle, the patrol at war) a
   friend near, or the pilot himself, says to leave it ashore. The debug page's World tab has the
   cat row (the nearest cat's stage, temper and hunger; a cat spawned; his own put aboard, named,
-  left with the nearest person, fetched, left in the town, a week apart).
-- **Capture:** `AEGEAN_PET_CAPTURE=follow|ride|keeper`.
+  handed to the nearest person, fetched, left in the town, a week apart).
+- **Capture:** `AEGEAN_PET_CAPTURE=follow|ride|keeper|keeper-wander|carry|name|stay`.
 
 ### Wildlife
 
@@ -3158,28 +3173,37 @@ On the rivers branch until it lands.
 
 ### Regional dress
 
-- **Aliases:** Orenthian dress, the country's clothes.
-- **Definition:** the people of Orenthia (the eastern mainland: low white terraces, domed chapels,
-  blue signs, see [Regional character](#regional-character)) wear their own country's clothes,
-  as the coast towns of the eastern Aegean and the Levant did in the 1920s-30s, built from the
-  same garments as the [wardrobe](#wardrobe)'s. Three directions are put to the user:
-  - **Sash and waistcoat** (the default): a collarless shirt, a dark waistcoat and a broad cloth
-    sash (deep red, madder brown, indigo, olive, saffron) wound round the waist over loose
-    trousers, a brimless felt cap or a flat cap; the women in long skirts with a long apron and a
-    large white headscarf; the old in black.
-  - **White and indigo**: faded indigo cotton jackets and trousers over white shirts, wide straw
-    hats, a rust-red sash now and then; the women in indigo or white with white aprons and
-    kerchiefs, like the terraces and the signs.
-  - **Town best**: the port's best in a modernising country: dark three-piece suits, ties, felt
-    hats and flat caps; the women in long dark dresses with a cloche or a dark headscarf.
-  The flyers, the patrol, the priest, the nurse and the mechanic's overalls are the same
-  everywhere. Kalyra and the archipelago dress as the wardrobe has it.
-- **Code:** `orenthian_outfit`, `regional_dress`, `set_regional_dress` in `src/wardrobe.jo`
-  (`outfit_for`'s `country`); `person_outfit` in `src/townsfolk.jo` (by citizenship); the
-  trousered sash and the brimless cap (hat kind 10) in `src/folk.jo`; `tests/crowd_met_test.jo`.
-- **Option:** a debug switch until the user chooses: `AEGEAN_REGION_DRESS=sash|indigo|town`, or
-  the pause menu's World page, "Orenthian dress" (the crowd and the Orenthians about are dressed
-  anew in place).
+- **Aliases:** the country's clothes, Orenthian dress, Kalyran dress.
+- **Definition:** each kind of place dresses as its like did around the Aegean in the 1920s-30s,
+  built from the same garments as the [wardrobe](#wardrobe)'s; the game's geography maps to real
+  places (`src/regional_dress.jo`):
+  - **The islands** (the original archipelago, and the small islands in Kalyra's seas): the
+    wardrobe as it is.
+  - **Kalyra** (the western mainland and its peninsulas, with its clay gables and campaniles: the
+    Venetian-held Adriatic and Ionian coast): dark waistcoats over white shirts, a red neckerchief,
+    flat caps of brown tweed and dark felt hats; the women in dark skirts, kerchiefs and coloured
+    aprons.
+  - **Kalyra's great southern island** (as Crete): black shirts, dark blue breeches, tall black
+    boots, a sash and the fringed black head-kerchief (hat kind 11); the women in long dark skirts
+    and white headscarves.
+  - **Orenthia** (the eastern mainland's coast: the Anatolian coast and the Levant; Saryanyra): a
+    collarless shirt, a dark waistcoat and a broad cloth sash over loose trousers, a brimless felt
+    cap (hat kind 10) or a flat cap; the women in long skirts with a long apron and a large white
+    headscarf, the old in black.
+  - **Orenthia's isles** (the eastern islands and the small islands in its seas, as the
+    Italian-held Dodecanese): white and indigo, wide straw hats, a rust sash now and then; the women
+    in indigo or white with white aprons and kerchiefs; in their towns the Italian light suit,
+    boater and cloche.
+  - **The cities** (the capitals): about half in town clothes, Kalyra's dark suits and felt hats,
+    Orenthia's town best (three-piece suits, ties; long dark dresses, cloches).
+  The flyers, the patrol, the priest, the nurse and the mechanic's overalls are the same everywhere.
+  A person dresses by where they live (`Person.far_home`; the original towns' people as the
+  islands); a town's crowd and an air meeting's spectators by their town.
+- **Code:** `src/regional_dress.jo` (`DressPlace`, `dress_place_of`, `dress_place_of_id`);
+  `outfit_for`'s `place` and `_kalyra_outfit`, `_south_island_outfit`, `_orenthia_outfit`,
+  `_town_best_outfit`, `_orenthia_isles_outfit` in `src/wardrobe.jo`; the trousered sash, boots and
+  hat kinds 10 and 11 in `src/folk.jo`; `person_outfit` in `src/townsfolk.jo`;
+  `tests/crowd_met_test.jo`. A group of each: `tools/dress_sheet.jo` (`DS_GROUP=0..6`).
 
 ### Town look
 
@@ -4423,8 +4447,9 @@ of it. There are no needs meters and no penalties, ever (`docs/leisure.md`).
   he stays sat; one who wants can get up and walk over). A few things have a button beside them,
   in the talk replies' pill with its key in a dark badge, a short leader line to the thing: each
   dish or glass ("Eat"/"Drink", 1 to 6, filled as far as there is still of it, held to eat or
-  drink; the one in hand follows the hand), the menu card ("Read", M), and the pilot's own ("Wait
-  an hour", W; "Get up" or "Put it down", Esc). Getting up is only ever chosen. The tip jar is not
+  drink; the one in hand follows the hand), the menu card ("Read", M), "Put it down" (Esc) beside
+  the hand holding something, else "Get up" (Esc) beside the pilot; and "Wait an hour" (W), which
+  is nothing's, a free button low on the screen with no leader. Getting up is only ever chosen. The tip jar is not
   used from a seat.
 - **Code:** `seat_things`, `seat_frame`, `seat_use`, `server_frame` (leisure stage 23),
   `menu_card_at`, `build_menu_card` in `aegean.jo`; `seat_pills`, `SeatPill` in
@@ -4443,14 +4468,19 @@ of it. There are no needs meters and no penalties, ever (`docs/leisure.md`).
   and carries its instruments in to the room's stand; once all are in, the hotel's places move
   inside and the band goes on from the first note after that breath, on its downbeat. One sat
   at his table outside stays there in the rain until he gets up (his table's places stay out).
-  A count-in before they go on (four soft knocks of a bow's wood on the violin) is a sound awaiting
-  the user's ok: off unless `AEGEAN_COUNT_IN=1`.
-- **Code:** `RainMove`, `rain_move_step`, `rain_move_place`, `draw_band_going_in`, `make_count_in`
+  Before they go on they are counted in, seen and not heard: the one at the front of the stand
+  leans in on each of four beats (the number's own pulse where it goes on, `count_in_beat`), and
+  a beat mark (a short stroke to a dot) floats off from them with each, as the rising notes do,
+  in the notes' ink; the band comes in on the next beat.
+- **Code:** `RainMove`, `rain_move_step`, `rain_move_place`, `draw_band_going_in`, `count_mark`,
+  `count_lean`, `draw_count_marks` in `aegean.jo`; `count_in_beat` in `src/bar_band.jo`; `set_band_lean`
+  in `src/bar_scene.jo`; `draw_beat_mark` in `src/note_cue.jo`;
   in `aegean.jo`; `band_hold`, `band_resume`, `band_paused` (`BandState.paused_at`, `held`) in
   `src/band_life.jo`; `bar_phrase_break` in `src/bar_band.jo`; `room_settle(.., keep_table)` in
   `src/bar_room.jo`; `tests/band_life_test.jo`, `tests/bar_phrase_test.jo`.
 - **Capture:** `AEGEAN_RAIN_AT=<seconds>` (dry until then, rain after: a `RAIN` trace), with
-  `AEGEAN_LEISURE=terrace` at an evening hour; `AEGEAN_COUNT_IN_WAV=<path>` writes the count-in.
+  `AEGEAN_LEISURE=rain-watch` (a free view over the terrace to the stand and the bar's doorway) at
+  an evening hour.
 
 ### Bill of fare
 
