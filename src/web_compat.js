@@ -344,25 +344,44 @@
     });
   }
   const proto = WebGL2RenderingContext.prototype;
-  const shaderSource = proto.shaderSource, linkProgram = proto.linkProgram, uniformLocation = proto.getUniformLocation;
+  const shaderSource = proto.shaderSource, uniformLocation = proto.getUniformLocation;
+  const attachShader = proto.attachShader, linkProgram = proto.linkProgram;
+  const getShaderParameter = proto.getShaderParameter, getProgramParameter = proto.getProgramParameter;
+  // Querying COMPILE_STATUS before LINK_STATUS forces ANGLE to compile individual GLSL stages
+  // instead of hitting Chrome's linked program binary cache. Defer COMPILE_STATUS until
+  // LINK_STATUS runs; real compile errors still fail LINK_STATUS and log full info in progFinish.
+  const progShaders = new WeakMap();
+  const deferCompile = new WeakSet();
   proto.shaderSource = function (shader, source) {
     return shaderSource.call(this, shader, specializeUniforms(source));
   };
   proto.getUniformLocation = function (program, name) {
     return uniformLocation.call(this, program, name.replace(/^u\./, "aegean_u_"));
   };
+  proto.attachShader = function (program, shader) {
+    let list = progShaders.get(program);
+    if (!list) { list = []; progShaders.set(program, list); }
+    list.push(shader);
+    return attachShader.call(this, program, shader);
+  };
   proto.linkProgram = function (program) {
-    linkProgram.call(this, program);
-    if (this.getProgramParameter(program, this.LINK_STATUS)) return;
-    const stages = this.getAttachedShaders(program).map(s => {
-      const stage = this.getShaderParameter(s, this.SHADER_TYPE) === this.VERTEX_SHADER ? "vertex" : "fragment";
-      const source = this.getShaderSource(s);
-      const main = source.slice(source.lastIndexOf("void main"));
-      return `${stage}: ${this.getShaderInfoLog(s) || "(empty shader log)"}\n${main}`;
-    });
-    const limits = ["MAX_VERTEX_UNIFORM_VECTORS", "MAX_FRAGMENT_UNIFORM_VECTORS", "MAX_VARYING_VECTORS", "MAX_TEXTURE_IMAGE_UNITS"]
-      .map(n => `${n}=${this.getParameter(this[n])}`).join(", ");
-    throw Error(`Shader link failed: ${this.getProgramInfoLog(program) || "(driver returned an empty link log)"}\n${limits}\n${stages.join("\n")}`);
+    const list = progShaders.get(program);
+    if (list) for (let i = 0; i < list.length; i++) deferCompile.add(list[i]);
+    return linkProgram.call(this, program);
+  };
+  proto.getShaderParameter = function (shader, pname) {
+    if (pname === 0x8B81 && deferCompile.has(shader)) return true;
+    return getShaderParameter.call(this, shader, pname);
+  };
+  proto.getProgramParameter = function (program, pname) {
+    if (pname === 0x8B82) {
+      const list = progShaders.get(program);
+      if (list) {
+        for (let i = 0; i < list.length; i++) deferCompile.delete(list[i]);
+        progShaders.delete(program);
+      }
+    }
+    return getProgramParameter.call(this, program, pname);
   };
 })(globalThis);
 
