@@ -1,0 +1,112 @@
+# Unit checks for Mediterranean beach surf (src/surf.jo): wind/sea-state energy scaling, harbour
+# shelter damping, beach vs rocky-coast classification, shallow-water shoaling wave speed, uneven
+# wave sets (3-6 crests), C1-continuous swash run-up/backwash, drying wet sand, and zero offshore
+# activation.
+# SLOPPY_THREADS=1 sloppy test tests/beach_surf_test.jo
+use '../src/surf.jo'
+use '../src/look.jo'
+
+test "surf energy scales smoothly with wind and sea roughness and damps inside harbours":
+    old_wind = wind_now
+    old_rough = surf_rough
+    set_surf_rough(0.0)
+    wind_now = Wind(vec2(1, 0), 12.0, vec2(0, 0))
+    assert(surf_energy_now() == 0.0, "glassy sea should disable surf")
+    set_surf_rough(1.0)
+    wind_now = Wind(vec2(1, 0), 1.0, vec2(0, 0))
+    e_calm = surf_energy_now()
+    wind_now = Wind(vec2(1, 0), 6.0, vec2(0, 0))
+    e_fair = surf_energy_now()
+    wind_now = Wind(vec2(1, 0), 13.5, vec2(0, 0))
+    e_windy = surf_energy_now()
+    assert(e_calm >= 0.08 and e_calm <= 0.15, "calm residual swell: {e_calm}")
+    assert(e_fair > e_calm + 0.15 and e_fair < e_windy - 0.25, "fair energy {e_fair}")
+    assert(e_windy > 0.95, "meltemi/windy energy {e_windy}")
+    # Harbour shelter keeps town beaches gentle while open beaches take full energy
+    assert(abs(surf_local_energy(e_windy, 0.0) - e_windy) < 0.0001)
+    assert(surf_local_energy(e_windy, 1.0) <= 0.15, "sheltered harbour surf too energetic")
+    assert(surf_local_energy(e_calm, 1.0) > 0.03 and surf_local_energy(e_calm, 1.0) < e_calm)
+    wind_now = old_wind
+    set_surf_rough(old_rough)
+
+test "beach classification separates gentle sandy shelves from steep rocky cliffs":
+    assert(surf_beach_mask(0.04) > 0.99, "gentle cay beach")
+    assert(surf_beach_mask(0.09) > 0.99, "moderate sandy beach")
+    assert(surf_beach_mask(0.28) == 0.0, "steep cliff")
+    assert(surf_beach_mask(0.55) == 0.0, "rock stack")
+
+test "shoaling waves slow toward the shore and arrive in uneven sets of 3-6 crests":
+    # Shallow-water travel time strictly increases with depth and slows near shore
+    slope: f32 = 0.07
+    t0 = surf_travel_time(0.0, slope)
+    t_near = surf_travel_time(0.3, slope)
+    t_mid = surf_travel_time(1.0, slope)
+    t_far = surf_travel_time(2.5, slope)
+    assert(abs(t0) < 0.0001)
+    assert(t_near > 0.0 and t_mid > t_near and t_far > t_mid)
+    # Local horizontal speed c = (dd/dt) / slope must be slower in 0.25 m than in 2.0 m and <= sqrt(g*(d+0.14))
+    eps: f32 = 0.02
+    c_near = (2.0 * eps / slope) / (surf_travel_time(0.25 + eps, slope) - surf_travel_time(0.25 - eps, slope))
+    c_far = (2.0 * eps / slope) / (surf_travel_time(2.0 + eps, slope) - surf_travel_time(2.0 - eps, slope))
+    assert(c_near < c_far * 0.6, "waves must slow as depth drops: near={c_near} far={c_far}")
+    assert(c_near <= sqrt(9.8 * 0.39) + 0.05 and c_far <= sqrt(9.8 * 2.14) + 0.05)
+    # Uneven crest spacing is strictly monotonic (waves never overtake)
+    prev = surf_warp_u(-10.0)
+    loop i in 1..2000:
+        cur = surf_warp_u(-10.0 + f32(i) * 0.02)
+        assert(cur > prev, "surf_warp_u must be strictly monotonic")
+        prev = cur
+    # Wave sets modulate crest heights with distinct peaks and lulls
+    lo: f32 = 10.0; hi: f32 = 0.0
+    loop i in 0..400:
+        a = surf_set_amp(f32(i) * 0.1, vec2(5400.0, 5060.0))
+        lo = min(lo, a); hi = max(hi, a)
+    assert(lo < 0.35 and hi > 0.85, "sets need clear lull/peak contrast: {lo}..{hi}")
+
+test "swash run-up is asymmetric, C1-continuous, and wet sand dries over time":
+    assert(surf_swash_curve(0.0) == 0.0 and surf_swash_curve(1.15) == 0.0)
+    assert(abs(surf_swash_curve(0.34) - 1.0) < 0.001)
+    # Fast run-up (0.34) vs slower backwash (0.81): at s=0.17 already >0.7, at s=0.745 still ~0.5
+    assert(surf_swash_curve(0.17) > 0.68 and surf_swash_curve(0.745) > 0.45 and surf_swash_curve(0.745) < 0.55)
+    # Beach ground evaluation: active swash sheet and rim during run-up, drying wet sand on upper beach
+    p = vec2(5400.0, 5060.0)
+    eff: f32 = 0.75
+    period = surf_period(eff)
+    peel = surf_peel(p)
+    # Pick time right near peak run-up of a wave
+    t_peak = (10.30 - peel) * period
+    g_low = surf_swash_ground(p, t_peak, 0.08, 0.04, 0.0, eff, 0.0, 30.0, 0.04)
+    assert(g_low.sheet > 0.5 and g_low.wet > 0.8 and g_low.gloss > 0.5, "active beach swash missing")
+    # Rocky cliff gets zero beach swash sheet, only wet rock / bursts
+    g_rock = surf_swash_ground(p, t_peak, 0.08, 0.48, 0.0, eff, 0.0, 30.0, 0.04)
+    assert(g_rock.sheet == 0.0, "rocky coast must not get beach swash sheet")
+
+test "sea surf is zero offshore, builds breakers on beaches, and stays splash-only on rocky shores":
+    p = vec2(5400.0, 5060.0)
+    # Offshore (depth > 4.4 m): strictly zero
+    off = surf_sea_eval(p, 15.0, 6.0, 6.0, vec2(-0.7, -0.7), 0.06, 0.9, 0.0, 40.0, 0.05)
+    assert(off.lip == 0.0 and off.lace == 0.0 and off.slope_in == 0.0 and off.rock_foam == 0.0)
+    assert(surf_wave_lift(p, 15.0, 6.0, 0.06, 0.9, 0.0) == 0.0)
+    # Steep rocky coast: zero beach breaking lip or shoaling lift, only narrow rock foam
+    rk = surf_sea_eval(p, 15.0, 0.5, 0.5, vec2(-0.7, -0.7), 0.45, 0.9, 0.0, 40.0, 0.05)
+    assert(rk.lip == 0.0 and rk.slope_in == 0.0 and rk.crest_glow == 0.0 and rk.trough_shade == 0.0)
+    assert(surf_wave_lift(p, 15.0, 0.8, 0.45, 0.9, 0.0) == 0.0)
+    # Beach: breaking waves appear across a cycle; calm spills bright white near the edge, windy breaks further out
+    calm_near_lip: f32 = 0.0
+    calm_far_lip: f32 = 0.0
+    windy_far_lip: f32 = 0.0
+    windy_near_lip: f32 = 0.0
+    loop k in 0..60:
+        t = 10.0 + f32(k) * 0.15
+        c_near = surf_sea_eval(p, t, 0.35, 0.35, vec2(-0.7, -0.7), 0.06, 0.12, 0.0, 40.0, 0.05)
+        c_far = surf_sea_eval(p, t, 1.35, 1.35, vec2(-0.7, -0.7), 0.06, 0.12, 0.0, 40.0, 0.05)
+        w_far = surf_sea_eval(p, t, 1.35, 1.35, vec2(-0.7, -0.7), 0.06, 0.92, 0.0, 40.0, 0.05)
+        w_near = surf_sea_eval(p, t, 0.55, 0.55, vec2(-0.7, -0.7), 0.06, 0.92, 0.0, 40.0, 0.05)
+        calm_near_lip = max(calm_near_lip, c_near.lip)
+        calm_far_lip = max(calm_far_lip, c_far.lip)
+        windy_far_lip = max(windy_far_lip, w_far.lip)
+        windy_near_lip = max(windy_near_lip, w_near.lip)
+    assert(calm_near_lip > 0.65, "calm waves should spill with clear white water near the edge: {calm_near_lip}")
+    assert(calm_far_lip < 0.05, "calm waves should not break at 1.35 m depth: {calm_far_lip}")
+    assert(windy_far_lip > 0.45, "windy waves should break by 1.35 m depth: {windy_far_lip}")
+    assert(windy_near_lip > 0.70, "windy waves should have strong bright white breaking front: {windy_near_lip}")
