@@ -2862,11 +2862,19 @@ On the rivers branch until it lands.
   it), hops aboard after him from where he went aboard (by the float or the deck when it is far),
   rides low on his right in the cockpit (swaying to the seat's g, crouching through bumps, loops and
   hard pulls), hops off after him when he goes ashore, curls up on the bed when he stays the night,
-  and goes in his jacket if he bales out. Left with someone he knows (`CAT_KEPT`: an innkeeper,
-  people who'd put him up) it keeps by their door until he fetches it; left in a town
-  (`CAT_ROAMING`: he flew without it, or left it with G) it keeps to a doorstep there and is with
-  him again when he comes back. It doesn't fade with him or kept; alone it stays his for a week
-  or so (until under 70), then goes its own ways. People notice it in talk and ask its name.
+  and goes in his jacket if he bales out. A cat that knows him (or his own) can be **picked up**
+  and carried in his arms (G), and set down again. His own cat is **handed** to someone he knows
+  (an innkeeper, people who'd put him up): carried to them, asked in talk, it goes from his arms
+  into theirs (`CAT_KEPT`); they hold it a while (`CAT_HOLD_SECONDS`) and set it down about their
+  place. He gets it back from their arms ("I've come for ..."), or it simply comes to him when it
+  sees him (it knows nothing of what was agreed); then a word to them is owed (`owed`): telling
+  them warms their regard a little, flying off without it cools it. Left in a town (he flew
+  without it) it keeps to a doorstep there and is with him again when he comes back. It doesn't
+  fade with him or kept; alone it stays his for a week
+  or so (until under 70), then goes its own ways. People notice it in talk and ask its name; he
+  names it on a small card with a line to type in, the name the harbour gives it already there.
+  From his seat the cockpit cat sits well over on the right, drawn over the cockpit's wall so the
+  gauges stay clear.
 - **Code:** `src/cats.jo` (`_pet_step`, `_follow`, `_ride_step`, `_leap`, `pet_hand_over`,
   `pet_collect`, `draw_pet_aboard`, `draw_stay_cat`), `src/cat_bonds.jo` (the companion's rules);
   glue in `aegean.jo` (`cat_step`, `cat_craft_now`, `cat_seat_local`, `cat_talk_answers`,
@@ -2875,8 +2883,8 @@ On the rivers branch until it lands.
   or vanishes from it. Nothing harms it: before a fight (the strait's battle, the patrol at war) a
   friend near, or the pilot himself, says to leave it ashore. The debug page's World tab has the
   cat row (the nearest cat's stage, temper and hunger; a cat spawned; his own put aboard, named,
-  left with the nearest person, fetched, left in the town, a week apart).
-- **Capture:** `AEGEAN_PET_CAPTURE=follow|ride|keeper`.
+  handed to the nearest person, fetched, left in the town, a week apart).
+- **Capture:** `AEGEAN_PET_CAPTURE=follow|ride|keeper|keeper-wander|carry|name|stay`.
 
 ### Wildlife
 
