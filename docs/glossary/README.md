@@ -4347,8 +4347,9 @@ of it. There are no needs meters and no penalties, ever (`docs/leisure.md`).
   he stays sat; one who wants can get up and walk over). A few things have a button beside them,
   in the talk replies' pill with its key in a dark badge, a short leader line to the thing: each
   dish or glass ("Eat"/"Drink", 1 to 6, filled as far as there is still of it, held to eat or
-  drink; the one in hand follows the hand), the menu card ("Read", M), and the pilot's own ("Wait
-  an hour", W; "Get up" or "Put it down", Esc). Getting up is only ever chosen. The tip jar is not
+  drink; the one in hand follows the hand), the menu card ("Read", M), "Put it down" (Esc) beside
+  the hand holding something, else "Get up" (Esc) beside the pilot; and "Wait an hour" (W), which
+  is nothing's, a free button low on the screen with no leader. Getting up is only ever chosen. The tip jar is not
   used from a seat.
 - **Code:** `seat_things`, `seat_frame`, `seat_use`, `server_frame` (leisure stage 23),
   `menu_card_at`, `build_menu_card` in `aegean.jo`; `seat_pills`, `SeatPill` in
@@ -4367,14 +4368,19 @@ of it. There are no needs meters and no penalties, ever (`docs/leisure.md`).
   and carries its instruments in to the room's stand; once all are in, the hotel's places move
   inside and the band goes on from the first note after that breath, on its downbeat. One sat
   at his table outside stays there in the rain until he gets up (his table's places stay out).
-  A count-in before they go on (four soft knocks of a bow's wood on the violin) is a sound awaiting
-  the user's ok: off unless `AEGEAN_COUNT_IN=1`.
-- **Code:** `RainMove`, `rain_move_step`, `rain_move_place`, `draw_band_going_in`, `make_count_in`
+  Before they go on they are counted in, seen and not heard: the one at the front of the stand
+  leans in on each of four beats (the number's own pulse where it goes on, `count_in_beat`), and
+  a beat mark (a short stroke to a dot) floats off from them with each, as the rising notes do,
+  in the notes' ink; the band comes in on the next beat.
+- **Code:** `RainMove`, `rain_move_step`, `rain_move_place`, `draw_band_going_in`, `count_mark`,
+  `count_lean`, `draw_count_marks` in `aegean.jo`; `count_in_beat` in `src/bar_band.jo`; `set_band_lean`
+  in `src/bar_scene.jo`; `draw_beat_mark` in `src/note_cue.jo`;
   in `aegean.jo`; `band_hold`, `band_resume`, `band_paused` (`BandState.paused_at`, `held`) in
   `src/band_life.jo`; `bar_phrase_break` in `src/bar_band.jo`; `room_settle(.., keep_table)` in
   `src/bar_room.jo`; `tests/band_life_test.jo`, `tests/bar_phrase_test.jo`.
 - **Capture:** `AEGEAN_RAIN_AT=<seconds>` (dry until then, rain after: a `RAIN` trace), with
-  `AEGEAN_LEISURE=terrace` at an evening hour; `AEGEAN_COUNT_IN_WAV=<path>` writes the count-in.
+  `AEGEAN_LEISURE=rain-watch` (a free view over the terrace to the stand and the bar's doorway) at
+  an evening hour.
 
 ### Bill of fare
 
