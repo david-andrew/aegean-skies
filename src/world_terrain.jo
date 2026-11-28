@@ -126,6 +126,7 @@ world_cliff_map: Texture            # each tile's cliff stations, each beside th
 world_working:Texture              # each tile's fields, the same way
 world_cover:Texture                # each tile's orchard cover (r) and canopy rise (g), the same way
 world_ground_sh: Shader
+world_ground_near_sh: Shader
 
 world_tile_key = (x: int,z: int,level: int) -> int: level * 100000000 + x * 8192 + z
 world_tile_size = (level: int) -> f64: WORLD_TILE_SPAN * f64(1 << level)
@@ -1983,6 +1984,18 @@ world_fragment_low_log = (i: GroundOut, u: GroundParams) -> vec4:
     world_fragment_low(i, u)
 
 world_fragment_low = (i: GroundOut,u: GroundParams) -> vec4: world_fragment_at(i,u,0)
+world_fragment_near_at = (i: GroundOut,u: GroundParams,detail: int) -> vec4:
+    transmission = exp(-length(i.world-u.cam)*u.fog*exp(-max(min(i.world.y,u.cam.y),0.0)*0.0012))
+    if transmission < 0.001: return vec4(i.haze,1)
+    ground_material_body(i,u,true,false,detail,0,false)
+world_fragment_near = (i: GroundOut,u: GroundParams) -> vec4: world_fragment_near_at(i,u,1)
+world_fragment_near_log = (i: GroundOut, u: GroundParams) -> vec4:
+    set_depth(world_depth_encode(1.0 / i.pos.w))
+    world_fragment_near(i, u)
+world_fragment_near_low = (i: GroundOut,u: GroundParams) -> vec4: world_fragment_near_at(i,u,0)
+world_fragment_near_low_log = (i: GroundOut, u: GroundParams) -> vec4:
+    set_depth(world_depth_encode(1.0 / i.pos.w))
+    world_fragment_near_low(i, u)
 # (the wind study's (Tweaks): its sheen compiled in, made the first time its box is on)
 world_fragment_ws_log = (i: GroundOut, u: GroundParams) -> vec4:
     set_depth(world_depth_encode(1.0 / i.pos.w))
@@ -2022,7 +2035,7 @@ world_fragment_at = (i: GroundOut,u: GroundParams,detail: int,wind_study: int = 
 init_world_terrain = ():
     reset_coast_selection()
     global world_cover
-    global world_tiles,world_heights,world_materials,world_working,world_cliff_map,world_ground_sh,world_balance_input,world_balance_output,world_balance_registry
+    global world_tiles,world_heights,world_materials,world_working,world_cliff_map,world_ground_sh,world_ground_near_sh,world_balance_input,world_balance_output,world_balance_registry
     world_balance_input=[];world_balance_output=[];world_balance_registry={}
     if coast_grids.len() == 0: init_terrain()
     world_tiles = [loop i in 0..WORLD_CACHE_SLOTS: WorldTile()]
@@ -2035,6 +2048,7 @@ init_world_terrain = ():
     world_cover = texture(image(32*51,32*17),true)
     set_mipmaps(world_cover,false)
     world_ground_sh = make_shader(if render_quality.tier == 0: world_shader(shader(world_vertex, world_fragment_low), shader(world_vertex, world_fragment_low_log)) else: world_shader(shader(world_vertex, world_fragment), shader(world_vertex, world_fragment_log)))
+    world_ground_near_sh = make_shader(if render_quality.tier == 0: world_shader(shader(world_vertex, world_fragment_near_low), shader(world_vertex, world_fragment_near_low_log)) else: world_shader(shader(world_vertex, world_fragment_near), shader(world_vertex, world_fragment_near_log)))
 
 world_edge_state = (slot: int) -> (vec4,int):
     node = world_tiles[slot]
@@ -2348,6 +2362,7 @@ draw_world_terrain = (L: Light,t: f64):
     world_prepare_edge_states()
     zone_end()
     origin = render_origin(cam)
+    near_batches: WorldInstance[][] = [loop i in 0..16: []]
     batches: WorldInstance[][] = [loop i in 0..16: []]
     shells: WorldInstance[][] = [loop i in 0..16: []]
     world_shell_tiles = 0
@@ -2357,6 +2372,7 @@ draw_world_terrain = (L: Light,t: f64):
     focal = f64(length(vec3(vp[0].y,vp[1].y,vp[2].y)))*f64(screen_height())*0.5/render_quality.terrain_error
     # (timing only: AEGEAN_MAPS=mask, the maps the ground's vertices read)
     maps_mask = world_maps_mask
+    has_contact = world_contact_slots.len() == 9
     loop selected_index in 0..world_selected.len():
         if selected_index < world_selected_visible.len() and not world_selected_visible[selected_index]: continue
         slot=world_selected[selected_index]
@@ -2375,6 +2391,18 @@ draw_world_terrain = (L: Light,t: f64):
             limits = vec4(if edges.x > 0.0: 0.0 else: 6.0,if edges.y > 0.0: 0.0 else: 6.0,if edges.z > 0.0: 0.0 else: 6.0,if edges.w > 0.0: 0.0 else: 6.0)
             coast_add_patch(coastal,world_tiles[slot].cpu_heights,17,17,ox,oz,0,0,16,vec2(f32(slot%32*17),f32(slot/32*17)),cam,origin,focal,planes,limits,source_id=world_tiles[slot].key)
             continue
+        # Tiles wholly inside the world bounds, outside the legacy reserve, clear of the
+        # contact-rect cutout, and within 13.5 km can never discard() and keep hardware Early-Z.
+        clear_contact = tlev == 0 or not has_contact or ox + size <= f64(world_contact_rect.x) or ox >= f64(world_contact_rect.z) or oz + size <= f64(world_contact_rect.y) or oz >= f64(world_contact_rect.w)
+        clear_legacy = ox >= 20000.0 or ox + size <= -20000.0 or oz >= 20000.0 or oz + size <= -20000.0
+        inside_world = ox >= -250000.0 and ox + size < 250000.0 and oz >= -200000.0 and oz + size < 200000.0
+        if clear_contact and clear_legacy and inside_world:
+            fdx = max(abs(f64(cam.x) - ox), abs(f64(cam.x) - (ox + size)))
+            fdz = max(abs(f64(cam.z) - oz), abs(f64(cam.z) - (oz + size)))
+            fdy = max(abs(f64(cam.y) - world_tiles[slot].low), abs(f64(cam.y) - world_tiles[slot].high))
+            if fdx * fdx + fdy * fdy + fdz * fdz < 13500.0 * 13500.0:
+                near_batches[mask].push(instance)
+                continue
         batches[mask].push(instance)
     params = GroundParams(render_view_proj(origin),render_eye(origin),L.sun_dir,L.sun,L.sky_top,L.shade,air_down(L.haze,f64(scene_camera().y),tweaks.brighter_ocean),f32(L.fog_density),f32(t),meadow_wind(wind_now,origin),meadow_gust_w(origin),origin,world_heights,world_materials,scene_flow,vec4(0,0,0,0),vec4(0,0,0,0))
     params.pigment = paint_surface()
@@ -2432,6 +2460,11 @@ draw_world_terrain = (L: Light,t: f64):
             zone("world coast")
             draw_coast_batches(coastal,ground_params,true)
             zone_end()
+            loop i in 0..16:
+                if near_batches[i].len() == 0: continue
+                grid = terrain_grids[16+i]
+                draw_instanced(if ground_params.meadow_c.w > 0.0: world_study_shader() else: world_ground_near_sh,grid,near_batches[i],ground_params)
+                world_draws += 1; world_triangles += grid.index_count/3*near_batches[i].len()
             loop i in 0..16:
                 if batches[i].len() == 0: continue
                 grid = terrain_grids[16+i]
