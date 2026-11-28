@@ -12,6 +12,7 @@ use 'plants.jo'
 use 'terrain_data.jo'
 use 'terrain_lod.jo'
 use 'render_space.jo'
+use 'sky_air.jo'
 use 'coast_field.jo'
 use 'coast_pattern.jo'
 use 'coast_mesh.jo'
@@ -22,6 +23,8 @@ use 'canopy.jo'
 use 'fields.jo'
 use 'field_map.jo'
 use 'surf.jo'
+use 'caustics.jo'
+use 'cloud_shadow_map.jo'
 
 struct GroundParams:
     view_proj: mat4
@@ -53,6 +56,10 @@ struct GroundParams:
     meadow_b: vec4 = vec4(0,0,0,0)      # its two dab layers' offsets (meadow_study_dabs)
     meadow_c: vec4 = vec4(0,0,0,0)      # the gusts' reach (x, m), the dabs' (y), the dabs' travel (z, m/s), on (w: 1)
     meadow_noise: Texture = Texture()   # its noise tile (look.jo meadow_noise_texture)
+    haze_tangent: vec3 = vec3(-1,0,0)  # the sky's air at the horizon (sky_air.jo air_tangent): the far land's haze nears it; x < 0 none
+    horizon_dir: vec4 = vec4(0,1,0,0)  # (and the sky's sun terms there: sky_air.jo horizon_glow)
+    horizon_sun: vec3 = vec3(0,0,0)
+    horizon_warm: vec3 = vec3(0,0,0)
     grass_view: vec4 = vec4(0,1,1,1)  # the grass egg: look x, z, side reach, behind reach (src/grass.jo grass_shape)
     roads: Texture = Texture()
     road_rect: vec4 = vec4(0,0,0,0)
@@ -73,6 +80,13 @@ struct GroundParams:
     surf: vec4 = vec4(0,0,0,0)      # Surf (surf.jo): x on, y the sea's energy 0..1
     shell: vec4 = vec4(0,0,0,0)         # the woods' canopy's draw: w below zero, its fragments discarded at once (timing; src/world_terrain.jo)
     cliff_map: Texture = Texture()
+    cloud_shadow: Texture = Texture()
+    cloud_area: vec4 = vec4(0,0,0,0)
+    cloud_slope: vec4 = vec4(0,0,0,0)
+    caustic_a: vec4 = vec4(0,0,0,0)
+    caustic_b: vec4 = vec4(0,0,0,0)
+    caustic_c: vec4 = vec4(0,0,0,0)
+    caustic_d: vec4 = vec4(0,0,0,0)
 
 struct GroundOut:
     pos: vec4
@@ -90,6 +104,7 @@ struct GroundOut:
     air: vec2 = vec2(1,0)           # transmittance and the cool share of the haze
     wall_sun: f32 = 0.0
     cliff: vec4 = vec4(0,0,0,0)
+    haze: vec3 = vec3(0,0,0)        # the haze over it, toward the horizon from height (ground_haze; the new land's programs read it)
 
 # A map a draw leaves unread (no river or lake in its area: river_area/lake_area are zero) still
 # needs a texture bound in WebGL, or the browser warns on every draw ("no texture bound to the
@@ -133,7 +148,7 @@ coast_map = (t: Texture,materials: Texture,at: vec2) -> vec4:
     if at.x <= left: return a
     mix(a,sample_lod(t,vec2(left*3.0+3.5,at.y+0.5)/size,0.0),at.x-left)
 
-coast_vs = (v: TerrainVertex,inst: CoastInstance,u: GroundParams) -> GroundOut:
+coast_vs_base = (v: TerrainVertex,inst: CoastInstance,u: GroundParams,with_cloud_shadow: bool) -> GroundOut:
     p = inst.region.xy+v.cell*inst.region.z
     # Filtering the continuous material channels needs two cached reads,
     # rather than fetching/decoding all four full corner records per vertex.
@@ -152,7 +167,16 @@ coast_vs = (v: TerrainVertex,inst: CoastInstance,u: GroundParams) -> GroundOut:
     bent = render_warped(local,u.cam,u.warp_a,u.warp_b)
     orchard = orchard_cover(world.xz,y,length(base_normal.xz)/max(base_normal.y,0.1))
     working = coast_map(u.working_map,u.materials,inst.texel+p)
-    GroundOut(u.view_proj*vec4(bent,1),local,base_normal,s.tint,orchard,0,s.normal,ground_riparian(u,world.xz,y),land=dot(base_normal,u.land_light.xyz),working=working,air=land_air_weights(local,u.cam,u.fog),wall_sun=cliff_light(base_normal,local,u),cliff=cliff_vertex_data(coast_map(u.cliff_map,u.materials,inst.texel+p),y))
+    sun_lost: f32 = 0.0
+    if with_cloud_shadow and y < 0.0 and u.caustic_a.x > 0.005:
+        sun_lost = cloud_shadow_vertex(u.cloud_shadow,u.cloud_area,u.cloud_slope,local)
+    GroundOut(u.view_proj*vec4(bent,1),local,base_normal,s.tint,orchard,sun_lost,s.normal,ground_riparian(u,world.xz,y),land=dot(base_normal,u.land_light.xyz),working=working,air=land_air_weights(local,u.cam,u.fog),wall_sun=cliff_light(base_normal,local,u),cliff=cliff_vertex_data(coast_map(u.cliff_map,u.materials,inst.texel+p),y),haze=ground_haze(local,u))
+
+coast_vs = (v: TerrainVertex,inst: CoastInstance,u: GroundParams) -> GroundOut:
+    coast_vs_base(v,inst,u,true)
+
+coast_vs_low = (v: TerrainVertex,inst: CoastInstance,u: GroundParams) -> GroundOut:
+    coast_vs_base(v,inst,u,false)
 
 # The analytic detail gradient avoids derivative extensions and extra fragment
 # work on WebGL2. It converges to the same continuous field as the fine mesh.
@@ -229,8 +253,8 @@ coast_surf_shaders = ():
     global coast_surf_sh,coast_world_surf_sh,coast_surf_ready
     if coast_surf_ready: return
     low = render_quality.tier == 0
-    coast_surf_sh = make_shader(if low: world_shader(shader(coast_vs,coast_surf_fs_low), shader(coast_vs,coast_surf_fs_low_log)) else: world_shader(shader(coast_vs,coast_surf_fs), shader(coast_vs,coast_surf_fs_log)))
-    coast_world_surf_sh = make_shader(if low: world_shader(shader(coast_vs,coast_world_surf_fs_low), shader(coast_vs,coast_world_surf_fs_low_log)) else: world_shader(shader(coast_vs,coast_world_surf_fs), shader(coast_vs,coast_world_surf_fs_log)))
+    coast_surf_sh = make_shader(if low: world_shader(shader(coast_vs_low,coast_surf_fs_low), shader(coast_vs_low,coast_surf_fs_low_log)) else: world_shader(shader(coast_vs,coast_surf_fs), shader(coast_vs,coast_surf_fs_log)))
+    coast_world_surf_sh = make_shader(if low: world_shader(shader(coast_vs_low,coast_world_surf_fs_low), shader(coast_vs_low,coast_world_surf_fs_low_log)) else: world_shader(shader(coast_vs,coast_world_surf_fs), shader(coast_vs,coast_world_surf_fs_log)))
     coast_surf_ready = true
 coast_sh: Shader
 coast_world_sh: Shader
@@ -244,8 +268,8 @@ terrain_study_shaders = ():
     if terrain_study_ready: return
     low = render_quality.tier == 0
     ground_sh_ws = make_shader(if low: world_shader(shader(ground_vs, ground_fs_low_ws), shader(ground_vs, ground_fs_low_ws_log)) else: world_shader(shader(ground_vs, ground_fs_ws), shader(ground_vs, ground_fs_ws_log)),false)
-    coast_sh_ws = make_shader(if low: world_shader(shader(coast_vs, coast_fs_low_ws), shader(coast_vs, coast_fs_low_ws_log)) else: world_shader(shader(coast_vs, coast_fs_ws), shader(coast_vs, coast_fs_ws_log)),false)
-    coast_world_sh_ws = make_shader(if low: world_shader(shader(coast_vs, coast_world_fs_low_ws), shader(coast_vs, coast_world_fs_low_ws_log)) else: world_shader(shader(coast_vs, coast_world_fs_ws), shader(coast_vs, coast_world_fs_ws_log)),false)
+    coast_sh_ws = make_shader(if low: world_shader(shader(coast_vs_low, coast_fs_low_ws), shader(coast_vs_low, coast_fs_low_ws_log)) else: world_shader(shader(coast_vs, coast_fs_ws), shader(coast_vs, coast_fs_ws_log)),false)
+    coast_world_sh_ws = make_shader(if low: world_shader(shader(coast_vs_low, coast_world_fs_low_ws), shader(coast_vs_low, coast_world_fs_low_ws_log)) else: world_shader(shader(coast_vs, coast_world_fs_ws), shader(coast_vs, coast_world_fs_ws_log)),false)
     terrain_study_ready = true
 
 draw_coast_batches = (batches: CoastInstance[][],given: GroundParams,large: bool = false):
@@ -253,6 +277,15 @@ draw_coast_batches = (batches: CoastInstance[][],given: GroundParams,large: bool
     collect_coast_height(batches,true)
     params = given
     params.surf = surf_uniform()
+    if render_quality.tier > 0:
+        cs_tex = cloud_shadow_map()
+        params.cloud_shadow = if cs_tex.id != 0: cs_tex else: unread_map()
+        params.cloud_area = cloud_shadow_area(params.origin,"ground")
+        params.cloud_slope = cloud_shadow_slope()
+        ca, cb, cc, cd = caustic_uniforms(params.sun_dir, f64(params.time), params.origin, caustic_glare)
+        params.caustic_a = ca; params.caustic_b = cb; params.caustic_c = cc; params.caustic_d = cd
+    else:
+        params.cloud_shadow = unread_map()
     loop level in 0..COAST_LEVELS:
         if batches[level].len() == 0: continue
         sh=if large:coast_world_sh else:coast_sh
@@ -296,6 +329,11 @@ ground_strata=(i:GroundOut,u:GroundParams)->vec3:
     fracture=pigment.w-0.5
     wav=sin(world.x*0.013+world.z*0.009)*2.5+i.tint.y*6.0+fracture*34.0
     vec3((i.world.y+wav)*0.55,fracture,pigment.x)
+
+# (in shaders, at the vertices: GroundOut.haze) the land's haze: from height, nearing the sky's own air toward the horizon
+ground_haze = (world: vec3,u: GroundParams) -> vec3:
+    if u.haze_tangent.x < 0.0: return u.haze
+    air_tangent(u.haze,u.haze_tangent,world,u.cam,u.sky,u.horizon_dir,u.horizon_sun,u.horizon_warm)
 
 ground_material = (i: GroundOut,u:GroundParams,large_terrain:bool,coastal:bool=false,detail:int=1,wind_study:int=0,surf:bool=false)->vec4:
     if behind_sea(i.world,u.cam):discard()
@@ -530,7 +568,7 @@ ground_surface=(i:GroundOut,u:GroundParams,large_terrain:bool,coastal:bool,footp
         c = mix(c,i.working.xyz,farmed)
         if farmed > 0.01 and footprint < 6.0:
             rel = world.xz-u.field_window.xy
-            if rel.x > 0.0 and rel.y > 0.0 and rel.x < u.field_window.z and rel.y < u.field_window.z:
+            if rel.x > 24.0 and rel.y > 24.0 and rel.x < u.field_window.z-24.0 and rel.y < u.field_window.z-24.0:
                 m = sample(u.field_map,world.xz/u.field_window.w)
                 seen = clamp((6.0-footprint)*0.25,0.0,1.0)
                 seen = seen*seen*(3.0-2.0*seen)*farmed
@@ -630,7 +668,7 @@ ground_surface=(i:GroundOut,u:GroundParams,large_terrain:bool,coastal:bool,footp
         detail = mix(vec3(0.82, 0.86, 0.78), vec3(1.15, 1.12, 0.95), pn)
         earth = smoothstep(0.68, 0.8, pb) * veg
         c = mix(c, c * detail, near)
-        c = mix(c, vec3(0.55, 0.45, 0.32), earth * near * 0.55)
+        c = mix(c, vec3(0.55, 0.45, 0.32), earth * near * 0.24)
     if large_terrain and y>0.5:
         road=road_coverage(u.roads,u.road_rect,i.world.xz,footprint)
         c=mix(c,vec3(0.82,0.75,0.58),road);veg*=1.0-road;canopy_lit*=1.0-road;canopy_shadow*=1.0-road
@@ -665,8 +703,8 @@ ground_surface=(i:GroundOut,u:GroundParams,large_terrain:bool,coastal:bool,footp
     if canopy_detail > 0: bare_wall = max(bare_wall,smoothstep(0.3,0.55,slope))
     rn = render_normal(light_normal,i.world,u.cam)
     ndl = mix(dot(rn,normalize(u.sun_dir)),i.wall_sun,bare_wall*(1.0-veg))
-    # (medium and high: low's terrain shader sits at a register-pressure cliff on redfox's GPU,
-    # where this with the fields' colour cost half a millisecond; each alone cost nothing)
+    # (medium and high: low's ground draws pre-blend u.land_light into u.sun_dir on the CPU
+    # so low gets identical sculpted noon mountain relief with zero extra live registers)
     if canopy_detail > 0: ndl = mix(ndl,i.land,u.land_light.w)
     lit = paint_ramp(ndl,max(light_width,if coastal: 0.08 else: 0.015))
     # (bare rock on a cliff in bold planes, as the film paints it: a crisp terminator, nudged by the
@@ -689,22 +727,9 @@ ground_surface=(i:GroundOut,u:GroundParams,large_terrain:bool,coastal:bool,footp
     shade = mix(u.shade,vec3(dot(u.shade,vec3(0.22,0.62,0.16))),(1.0-veg)*0.28)
     light = mix(shade*vec3(0.76,0.96,1.12)+vec3(0.03,0.04,0.06)*min(u.sun,vec3(1,1,1)),u.sun*vec3(1.02,1.0,0.94),lit)
     col = c * light
-    # seabed: caustic shimmer in the shallows
-    # (a drifting network of thin bright lines where two incommensurate fields cross, the light
-    # focused by the surface, metre-sized; faded where a pixel spans more than a fraction of a cell
-    # and with depth, never a regular weave)
-    if y < 0.0 and coastal and canopy_detail > 0 and footprint < 0.4:
-        drift = vec2(u.time*0.07,u.time*0.05)
-        q = world.xz
-        net = caustic_net(u.coast_pattern,q,drift)
-        # (the net is the light the surface's metre-sized wavelets focus, so it moves as they do:
-        # over the last metre of water they slow and stand, a forward share and its reflection
-        # (sea.jo sea_band_travel for 1.6 m waves, and sea_shore_still over the last three metres of
-        # water), and at the waterline it only shimmers in place)
-        travel = sqrt(clamp(-y*1.25,0.0,1.0))*smoothstep(0.0,3.0,-y)
-        if travel < 1.0: net = net*(0.5+0.5*travel)+caustic_net(u.coast_pattern,q,-drift)*(0.5-0.5*travel)
-        fade = (1.0-smoothstep(0.08,0.4,footprint))*clamp(1.0+y*0.18,0.0,1.0)*smoothstep(0.0,0.4,-y)
-        col = col*(1.0+net*0.4*fade)
+    # seabed and underwater rocks: sunlit caustics in the shallows (src/caustics.jo)
+    if y < -0.02 and coastal and canopy_detail > 0 and footprint < 0.45 and u.caustic_a.x > 0.005:
+        col = caustic_seabed(col, u.coast_pattern, i.world, footprint, lit, i.tile_level, u.caustic_a, u.caustic_b, u.caustic_c, u.caustic_d)
     # Contrast affects diffuse colour only; sheen is common to both surfaces.
     col*=blade_response
     # the wind over the grass: gusts sweep across the meadows as waves of paler, bent blades
@@ -728,13 +753,11 @@ ground_surface=(i:GroundOut,u:GroundParams,large_terrain:bool,coastal:bool,footp
             # This is also the blade-root colour. No separate grass palette or
             # distant tint: the root-tip response is normalized in the blade shader.
     # (alpha: one less how wooded the land is; nothing else reads the picture's alpha)
-    vec4(apply_land_air(col,u.haze,i.air),1.0-wooded)
-
-# (the seabed's caustic net at q, its two fields slid by drift and against it)
-caustic_net = (pattern: Texture,q: vec2,drift: vec2) -> f32:
-    a1 = sample(pattern,q/5.3+drift).x
-    a2 = sample(pattern,vec2(q.x*0.8-q.y*0.6,q.x*0.6+q.y*0.8)/3.7-drift*1.3).y
-    1.0-smoothstep(0.0,0.07,abs(a1-a2))
+    # (the horizon air only on the new land's programs, a constant: the old islands' ground is
+    # always near. Worked out at the vertices, as it changes over kilometres: per pixel it cost
+    # the laptop's GPU half a millisecond over the mainland from height)
+    haze = if large_terrain: i.haze else: u.haze
+    vec4(apply_land_air(col,haze,i.air),1.0-wooded)
 
 # Both terrain paths share the same coastal and vegetation material rules.
 ground_fs_log = (i: GroundOut, u: GroundParams) -> vec4:
@@ -764,6 +787,7 @@ ground_sh: Shader
 draw_ground = (L: Light, t: f64):
     global terrain_draws, terrain_triangles, terrain_visible, terrain_upload, terrain_report, terrain_prepare
     global coast_triangles,coast_instances,coast_draws
+    caustic_set_glare(L.glare)
     begin_coast_frame()
     zone("terrain")
     prepare_start = time()
@@ -783,13 +807,23 @@ draw_ground = (L: Light, t: f64):
     origin = render_origin(cam)
     relative_vp = render_view_proj(origin)
     terrain_draws = 0; terrain_triangles = 0; terrain_visible = 0; terrain_upload = 0
+    inv_err_focal = focal / render_quality.terrain_error
+    base_ready = false
+    base_params = GroundParams(relative_vp, render_eye(origin), L.sun_dir, L.sun, L.sky_top, L.shade, air_down(L.haze, f64(cam.y), tweaks.brighter_ocean), f32(L.fog_density), f32(t),
+        vec4(0,0,0,0), vec2(0,0), origin, unread_map(), unread_map(), scene_flow, vec4(scene_warp_a.x - origin.x, scene_warp_a.y - origin.z, scene_warp_a.z, scene_warp_a.w), scene_warp_b)
     loop tile in terrain_tiles:
-        batches: TerrainInstance[][] = [loop i in 0..96: []]
-        coastal: CoastInstance[][] = [loop i in 0..COAST_LEVELS: []]
+        batches: TerrainInstance[][] = []
+        coastal: CoastInstance[][] = []
+        tile_visible = 0
         loop patch in tile.patches:
             p = patch.data
-            refined = coast_enabled and patch.lod == 0.0 and p.low < 192.0 and p.high > -10.0 and coast_patch_near(tile.x+f64(p.x)*14.0,tile.z+f64(p.z)*14.0,448.0,cam,focal/render_quality.terrain_error)
+            refined = coast_enabled and patch.lod == 0.0 and p.low < 192.0 and p.high > -10.0 and coast_patch_near(tile.x+f64(p.x)*14.0,tile.z+f64(p.z)*14.0,448.0,cam,inv_err_focal)
             if not land_visible(tile, p, cam, planes,refined): continue
+            if refined:
+                if coastal.len() == 0: coastal = [loop i in 0..COAST_LEVELS: []]
+                coast_add_patch(coastal,tile.cpu_heights,tile.heights.width,tile.heights.height,tile.x,tile.z,p.x,p.z,32,vec2(0,0),cam,origin,inv_err_focal,planes,source_id=tile.heights.id)
+                terrain_visible += 1; tile_visible += 1
+                continue
             lev = min(int(floor(patch.lod)), 5)
             edges = vec4(f32(patch.lod), f32(patch.lod), f32(patch.lod), f32(patch.lod))
             mask = 0
@@ -804,40 +838,43 @@ draw_ground = (L: Light, t: f64):
                     2: edges.z = e
                     _: edges.w = e
                 if int(floor(other)) < lev: mask = mask | (1 << side)
-            if refined:
-                coast_add_patch(coastal,tile.cpu_heights,tile.heights.width,tile.heights.height,tile.x,tile.z,p.x,p.z,32,vec2(0,0),cam,origin,focal/render_quality.terrain_error,planes,source_id=tile.heights.id)
-                terrain_visible += 1
-                continue
+            if batches.len() == 0: batches = [loop i in 0..96: []]
             at = vec2(f32(tile.x + f64(p.x) * MESH_STEP - f64(origin.x)), f32(tile.z + f64(p.z) * MESH_STEP - f64(origin.z)))
             batches[lev * 16 + mask].push(TerrainInstance(at, vec2(f32(p.x), f32(p.z)), vec2(f32(1 << lev), f32(patch.lod - f64(lev))), edges))
-            terrain_visible += 1
-        params = GroundParams(relative_vp, render_eye(origin), L.sun_dir, L.sun, L.sky_top, L.shade, air_down(L.haze, f64(cam.y), tweaks.brighter_ocean), f32(L.fog_density), f32(t),
-            meadow_wind(wind_now, origin), meadow_gust_w(origin), origin, tile.heights, tile.materials, scene_flow, vec4(scene_warp_a.x - origin.x, scene_warp_a.y - origin.z, scene_warp_a.z, scene_warp_a.w), scene_warp_b)
-        params.pigment = paint_surface()
-        params.canopy = canopy_sheet()
-        params.field_map = field_map_texture(); params.field_window = field_map_window
-        # (the islands' groves have their own placement: their painted crowns stand among them)
-        params.grove = grove_islands()
-        params.canopy_light = canopy_light(L.sun_dir)
-        params.land_light = land_light(L.sun_dir)
-        params.land_steps = if tweaks.painted_layers: 1.0 else: 0.0
-        params.land_palette = field_palette
-        params.coast_pattern = coast_pattern_texture
-        params = meadow_fill(params, origin)
-        params.river_map = unread_map(); params.lake_map = unread_map()
+            terrain_visible += 1; tile_visible += 1
+        if tile_visible == 0: continue
+        if not base_ready:
+            base_params.wind = meadow_wind(wind_now, origin)
+            base_params.drift = meadow_gust_w(origin)
+            base_params.pigment = paint_surface()
+            base_params.canopy = canopy_sheet()
+            base_params.field_map = field_map_texture(); base_params.field_window = field_map_window
+            # (the islands' groves have their own placement: their painted crowns stand among them)
+            base_params.grove = grove_islands()
+            base_params.canopy_light = canopy_light(L.sun_dir)
+            base_params.land_light = land_light(L.sun_dir)
+            base_params.land_steps = if tweaks.painted_layers: 1.0 else: 0.0
+            base_params.land_palette = field_palette
+            base_params.coast_pattern = coast_pattern_texture
+            base_params = meadow_fill(base_params, origin)
+            base_params.river_map = unread_map(); base_params.lake_map = unread_map()
+            base_ready = true
+        params = base_params
+        params.heights = tile.heights; params.materials = tile.materials
         params.cliff_map = tile.cliff_map
         params.working_map = tile.working
         terrain_prepare += time() - prepare_start
-        draw_coast_batches(coastal,params)
+        if coastal.len() > 0: draw_coast_batches(coastal,params)
         # (the wind study's ground programs are made the first time they are needed: here as well
         # as on the coast, which with Surf on never makes them)
         if params.meadow_c.w > 0.0: terrain_study_shaders()
-        loop i in 0..96:
-            if batches[i].len() == 0: continue
-            draw_instanced(if params.meadow_c.w > 0.0: ground_sh_ws else: ground_sh, terrain_grids[i], batches[i], params)
-            terrain_draws += 1
-            terrain_triangles += terrain_grids[i].index_count / 3 * batches[i].len()
-            terrain_upload += batches[i].len() * 40
+        if batches.len() > 0:
+            loop i in 0..96:
+                if batches[i].len() == 0: continue
+                draw_instanced(if params.meadow_c.w > 0.0: ground_sh_ws else: ground_sh, terrain_grids[i], batches[i], params)
+                terrain_draws += 1
+                terrain_triangles += terrain_grids[i].index_count / 3 * batches[i].len()
+                terrain_upload += batches[i].len() * 40
         prepare_start = time()
     if startup_aegean_lod_stats != none and (terrain_report < 0.0 or t - terrain_report > 1.0):
         print("LOD patches={terrain_visible} draws={terrain_draws} triangles={terrain_triangles} coast_triangles={coast_triangles} coast_cells={coast_instances} instance_bytes={terrain_upload} select_us={terrain_selection * 1000000.0:.1} prepare_us={terrain_prepare * 1000000.0:.1}")
@@ -851,5 +888,5 @@ init_terrain = ():
     ground_sh = make_shader(if low: world_shader(shader(ground_vs, ground_fs_low), shader(ground_vs, ground_fs_low_log)) else: world_shader(shader(ground_vs, ground_fs), shader(ground_vs, ground_fs_log)))
     init_coast_mesh()
     reset_coast_selection()
-    coast_sh = make_shader(if low: world_shader(shader(coast_vs, coast_fs_low), shader(coast_vs, coast_fs_low_log)) else: world_shader(shader(coast_vs, coast_fs), shader(coast_vs, coast_fs_log)))
-    coast_world_sh = make_shader(if low: world_shader(shader(coast_vs, coast_world_fs_low), shader(coast_vs, coast_world_fs_low_log)) else: world_shader(shader(coast_vs, coast_world_fs), shader(coast_vs, coast_world_fs_log)))
+    coast_sh = make_shader(if low: world_shader(shader(coast_vs_low, coast_fs_low), shader(coast_vs_low, coast_fs_low_log)) else: world_shader(shader(coast_vs, coast_fs), shader(coast_vs, coast_fs_log)))
+    coast_world_sh = make_shader(if low: world_shader(shader(coast_vs_low, coast_world_fs_low), shader(coast_vs_low, coast_world_fs_low_log)) else: world_shader(shader(coast_vs, coast_world_fs), shader(coast_vs, coast_world_fs_log)))

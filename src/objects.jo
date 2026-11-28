@@ -29,6 +29,8 @@ use 'paint.jo'
 use 'weather_scene.jo'
 use 'plants.jo'
 use 'render_space.jo'
+use 'coast_pattern.jo'
+use 'caustics.jo'
 
 # ---------------- the painted light for vertex-colored things ----------------
 
@@ -58,6 +60,14 @@ struct ObjParams:
     sway_phase: vec4 = vec4(0,0,0,0)
     plaster_bounce: vec3 = vec3(0,0,0)   # paint.jo paint_plaster_bounce for this frame's sun
 
+struct HullParams:
+    obj: ObjParams
+    caustics: Texture = Texture()
+    caustic_a: vec4 = vec4(0,0,0,0)
+    caustic_b: vec4 = vec4(0,0,0,0)
+    caustic_c: vec4 = vec4(0,0,0,0)
+    caustic_d: vec4 = vec4(0,0,0,0)
+
 struct ObjOut:
     pos: vec4
     world: vec3
@@ -75,6 +85,12 @@ obj_surface = (v: Vertex3D, sway: f32 = 0.0) -> vec3:
     material = if v.uv.x == 183.0: 4.0 else: if v.uv.x == 182.0: 3.0 else: if v.uv.x >= 180.0 and v.uv.x <= 181.0: 2.0 else: if (sway > 0.0 or v.uv.x == 173.0) and v.color.y > v.color.x*1.15: 1.0 else: 0.0
     vec3(v.uv.x-180.0,v.uv.y,material)
 
+obj_base_light_plain = (i: ObjOut,u: ObjParams,n: vec3,ndl: f32) -> vec3:
+    lit = paint_ramp(ndl,max(fwidth(ndl)*0.65,0.015))
+    light = mix(u.shade*1.12+vec3(0.06,0.07,0.09)*min(u.sun,vec3(1,1,1)),u.sun*vec3(1.02,1.0,0.94),lit)
+    light = light + vec3(0.03, 0.06, 0.08) * min(u.sun,vec3(1,1,1)) * clamp(-n.y, 0.0, 1.0)
+    i.color.xyz * light
+
 obj_base_light = (i: ObjOut,u: ObjParams,n: vec3,ndl: f32) -> vec3:
     lit = paint_ramp(ndl,max(fwidth(ndl)*0.65,0.015))
     light = mix(u.shade*1.12+vec3(0.06,0.07,0.09)*min(u.sun,vec3(1,1,1)),u.sun*vec3(1.02,1.0,0.94),lit)
@@ -86,6 +102,15 @@ obj_base_light = (i: ObjOut,u: ObjParams,n: vec3,ndl: f32) -> vec3:
     light = light + vec3(0.03, 0.06, 0.08) * min(u.sun,vec3(1,1,1)) * clamp(-n.y, 0.0, 1.0)
     i.color.xyz * light
 
+obj_finish_light_plain = (color: vec3,i: ObjOut,u: ObjParams,n: vec3) -> vec4:
+    c = color
+    if u.wet > 0.001:
+        wet = u.wet*smoothstep(0.2,0.8,n.y)
+        view = normalize(u.cam-i.world)
+        sheen = pow(max(dot(reflect(-view,n),normalize(u.sun_dir)),0.0),42.0)
+        c = c*(1.0-wet*0.24)+mix(u.sky,u.haze,0.5)*(wet*0.12)+u.sun*(wet*sheen*0.35)
+    vec4(aerial(c, i.world, u.cam, u.haze, u.fog)*paint_paper(i.pos.xy), 1.0)
+
 obj_finish_light = (color: vec3,i: ObjOut,u: ObjParams,n: vec3) -> vec4:
     c = color
     if u.wet > 0.001:
@@ -96,8 +121,19 @@ obj_finish_light = (color: vec3,i: ObjOut,u: ObjParams,n: vec3) -> vec4:
     # (alpha below 1 marks what glows after dark: lamps, lit windows)
     if i.color.w < 0.9:
         # (by the sun's height, not its brightness: a rainy morning is dim, but nobody lights lamps)
-        night = 1.0 - smoothstep(-0.04, 0.1, normalize(u.sun_dir).y)
-        c = mix(c, vec3(1.0, 0.72, 0.38) * (1.6 + 0.4 * i.color.w), night)
+        # People light lamps gradually through dusk (lamps along streets/quays first, then house
+        # windows staggered across evening). Cell hash mod 64 is invariant across 1024 m chart snaps.
+        sy = normalize(u.sun_dir).y
+        if sy < 0.11:
+            cell = floor(i.world.xz * 0.25) + floor(i.world.y * 0.25) * vec2(17.0, 31.0)
+            h1 = _wall_hash(cell)
+            h2 = fract(h1 * 17.31)
+            is_lamp = step(0.65, i.color.w)
+            onset = mix(mix(0.06, -0.14, h1), mix(0.085, -0.015, h1), is_lamp)
+            band = mix(0.022, 0.026, is_lamp)
+            night = 1.0 - smoothstep(onset - band, onset + band, sy)
+            warm = mix(vec3(1.0, 0.67, 0.31), vec3(1.0, 0.78, 0.46), h2)
+            c = mix(c, warm * (1.6 + 0.4 * i.color.w), night)
     vec4(aerial(c, i.world, u.cam, u.haze, u.fog)*paint_paper(i.pos.xy), 1.0)
 
 # Smooth value noise 0..1 on a grid repeating every 64 cells (so a world position's pattern holds
@@ -248,6 +284,33 @@ obj_light = (i: ObjOut,u: ObjParams) -> vec4:
         c += i.color.xyz*u.sun*(rim*0.16)
     obj_finish_light(c,i,u,n)
 
+# Dedicated hull lighting (boats, ships, floating seaplanes): omits building/foliage/roof branches
+# and adds water-surface caustics on hull undersides near the waterline without adding register
+# pressure to obj_sh / obj_inst_sh (groves, towns, folk).
+hull_light = (i: ObjOut, u: ObjParams, caustics: Texture, ca: vec4, cb: vec4, cc: vec4, cd: vec4) -> vec4:
+    n = normalize(i.normal)
+    ndl = dot(n,normalize(u.sun_dir))
+    c = obj_base_light(i,u,n,ndl)
+    paint_near = 1.0-smoothstep(120.0,300.0,length(i.world-u.cam))
+    if paint_near > 0.0:
+        uv = (i.world.xz+vec2(i.world.y*0.7,i.world.y*0.43))/18.0+u.pigment_phase.xy
+        wash = sample(u.pigment,uv).w-0.5
+        resolved = (1.0-smoothstep(0.04,0.14,max(fwidth(uv.x),fwidth(uv.y))))*paint_near
+        c *= 1.0+wash*0.28*resolved
+    if u.flex.w > 0.0:
+        view = normalize(u.cam-i.world)
+        rim = smoothstep(0.72,0.94,1.0-max(dot(n,view),0.0))*smoothstep(-0.15,0.25,ndl)
+        c += i.color.xyz*u.sun*(rim*0.16)
+    if i.world.y > -3.5 and i.world.y < 2.2 and ca.x > 0.005:
+        c = caustic_hull(c, caustics, i.world, n, u.cam, ndl, u.sun, ca, cb, cc, cd)
+    obj_finish_light(c,i,u,n)
+
+hull_vs = (v: Vertex3D, u: HullParams) -> ObjOut: obj_vs(v, u.obj)
+hull_fs = (i: ObjOut, u: HullParams) -> vec4: hull_light(i, u.obj, u.caustics, u.caustic_a, u.caustic_b, u.caustic_c, u.caustic_d)
+hull_fs_log = (i: ObjOut, u: HullParams) -> vec4:
+    set_depth(world_depth_encode(1.0 / i.pos.w))
+    hull_fs(i, u)
+
 obj_vs = (v: Vertex3D, u: ObjParams) -> ObjOut:
     p = v.pos
     if u.flex.w > 0.0:
@@ -291,10 +354,67 @@ obj_far_fs_log = (i: ObjOut, u: ObjParams) -> vec4:
     set_depth(world_depth_encode(1.0 / i.pos.w))
     obj_far_fs(i, u)
 
+# Streamlined instanced lighting (groves, olive rows, crowd figures, pylons, distant aircraft):
+# omits architecture (plaster/weather/roof/paving/masonry/recess), airframe flex, and night-lamp
+# branches that instanced meshes never carry, cutting register pressure on both desktop and mobile.
+obj_inst_light = (i: ObjOut,u: ObjParams) -> vec4:
+    n = normalize(i.normal)
+    ndl = dot(n,normalize(u.sun_dir))
+    c = obj_base_light_plain(i,u,n,ndl)
+    paint_near = 1.0-smoothstep(120.0,300.0,length(i.world-u.cam))
+    if paint_near > 0.0:
+        uv = (i.world.xz+vec2(i.world.y*0.7,i.world.y*0.43))/18.0+u.pigment_phase.xy
+        foliage = i.surface.z > 0.5 and i.surface.z < 1.5
+        if foliage: uv = i.world.xz/12.0+u.pigment_phase.zw+vec2(i.world.y*0.08,0)
+        pigment = sample(u.pigment,uv)
+        wash = pigment.w-0.5
+        resolved = (1.0-smoothstep(0.04,0.14,max(fwidth(uv.x),fwidth(uv.y))))*paint_near
+        roof = step(i.color.y*1.4,i.color.x)*step(i.color.z*1.3,i.color.x)
+        c *= 1.0+wash*(0.28+roof*0.45)*resolved
+        if foliage:
+            leaf = pigment.xyz*2.0-vec3(1,1,1)
+            dap = paint_ramp(dot(leaf,normalize(u.sun_dir)),0.18)
+            c *= mix(vec3(1,1,1),vec3(mix(0.88,1.12,dap))*vec3(1.04,1.0,0.95),resolved)
+    obj_finish_light_plain(c,i,u,n)
+
+# Streamlined interior room lighting for the baked bar room (<30 m, fog=0, wet=0, no architecture tags).
+bar_room_light = (i: ObjOut,u: ObjParams) -> vec4:
+    n = normalize(i.normal)
+    ndl = dot(n,normalize(u.sun_dir))
+    c = obj_base_light_plain(i,u,n,ndl)
+    uv = (i.world.xz+vec2(i.world.y*0.7,i.world.y*0.43))/18.0+u.pigment_phase.xy
+    wash = sample(u.pigment,uv).w-0.5
+    resolved = 1.0-smoothstep(0.04,0.14,max(fwidth(uv.x),fwidth(uv.y)))
+    roof = step(i.color.y*1.4,i.color.x)*step(i.color.z*1.3,i.color.x)
+    c *= 1.0+wash*(0.28+roof*0.45)*resolved
+    if i.color.w < 0.9:
+        sy = normalize(u.sun_dir).y
+        if sy < 0.11:
+            cell = floor(i.world.xz * 0.25) + floor(i.world.y * 0.25) * vec2(17.0, 31.0)
+            h1 = _wall_hash(cell)
+            h2 = fract(h1 * 17.31)
+            is_lamp = step(0.65, i.color.w)
+            onset = mix(mix(0.06, -0.14, h1), mix(0.085, -0.015, h1), is_lamp)
+            band = mix(0.022, 0.026, is_lamp)
+            night = 1.0 - smoothstep(onset - band, onset + band, sy)
+            warm = mix(vec3(1.0, 0.67, 0.31), vec3(1.0, 0.78, 0.46), h2)
+            c = mix(c, warm * (1.6 + 0.4 * i.color.w), night)
+    vec4(c * paint_paper(i.pos.xy), 1.0)
+
 obj_far_fs = (i: ObjOut, u: ObjParams) -> vec4:
     n = normalize(i.normal)
-    c = obj_base_light(i,u,n,dot(n,normalize(u.sun_dir)))
-    obj_finish_light(c,i,u,n)
+    c = obj_base_light_plain(i,u,n,dot(n,normalize(u.sun_dir)))
+    obj_finish_light_plain(c,i,u,n)
+
+obj_inst_fs_log = (i: ObjOut, u: ObjParams) -> vec4:
+    set_depth(world_depth_encode(1.0 / i.pos.w))
+    obj_inst_fs(i, u)
+obj_inst_fs = (i: ObjOut, u: ObjParams) -> vec4: obj_inst_light(i, u)
+
+bar_room_fs_log = (i: ObjOut, u: ObjParams) -> vec4:
+    set_depth(world_depth_encode(1.0 / i.pos.w))
+    bar_room_fs(i, u)
+bar_room_fs = (i: ObjOut, u: ObjParams) -> vec4: bar_room_light(i, u)
 
 obj_fs_log = (i: ObjOut, u: ObjParams) -> vec4:
     set_depth(world_depth_encode(1.0 / i.pos.w))
@@ -303,8 +423,11 @@ obj_fs_log = (i: ObjOut, u: ObjParams) -> vec4:
 obj_fs = (i: ObjOut, u: ObjParams) -> vec4: obj_light(i, u)
 
 obj_sh: Shader
+obj_horizon_sh: Shader
 obj_inst_sh: Shader
 obj_far_sh: Shader
+bar_room_sh: Shader
+hull_sh: Shader
 
 obj_params = (L: Light, t: f64, model: mat4 = mat4(), tint: vec4 = vec4(1, 1, 1, 1), sway: f64 = 0.0, flex: vec4 = vec4(0, 0, 0, 0), anchor: WorldPoint? = none) -> ObjParams:
     p = ObjParams(scene_view_proj(), model, tint, scene_camera(), L.sun_dir, L.sun, L.sky_top, L.shade, air_down(L.haze, f64(scene_camera().y), tweaks.brighter_ocean), f32(L.fog_density), f32(t), f32(sway),
@@ -324,6 +447,16 @@ obj_params = (L: Light, t: f64, model: mat4 = mat4(), tint: vec4 = vec4(1, 1, 1,
     p.sway_phase = vec4(render_phase(phase,TAU),render_phase(phase*0.8,TAU),render_phase(grass_phase,TAU),0)
     p.pigment = paint_surface()
     p
+
+hull_from = (p: ObjParams, L: Light, t: f64) -> HullParams:
+    ca, cb, cc, cd = caustic_uniforms(L.sun_dir, t, p.origin, L.glare)
+    HullParams(p, coast_pattern_texture, ca, cb, cc, cd)
+
+draw_hull_with = (mesh: Mesh, p: ObjParams, L: Light, t: f64):
+    if render_quality.tier > 0 and coast_pattern_texture.id != 0:
+        draw(hull_sh, mesh, hull_from(p, L, t))
+    else:
+        draw(obj_sh, mesh, p)
 
 # ---------------- building blocks ----------------
 
@@ -704,6 +837,25 @@ struct Town:
     chapels: vec3[]                 # presentation anchors, not new simulation places
     sites: TownSite[]               # exact existing footprints and near architectural anchors
     stairs: vec3[][]                # built stairways (treads are walking contact)
+    site_grid: {int: int[]} = {}    # 16 m spatial index over sites for O(1) walking/collision lookups
+
+_town_site_key = (x: int, z: int) -> int: (x + 131072) * 262144 + (z + 131072)
+_build_town_site_grid = (sites: TownSite[]) -> {int: int[]}:
+    grid: {int: int[]} = {}
+    loop i in 0..sites.len():
+        s = sites[i]
+        radius = max(s.width, s.depth) + (if s.rural == 2: 24.0 else: 4.0)
+        x0 = int(floor((f64(s.at.x) - radius) / 16.0))
+        x1 = int(floor((f64(s.at.x) + radius) / 16.0))
+        z0 = int(floor((f64(s.at.z) - radius) / 16.0))
+        z1 = int(floor((f64(s.at.z) + radius) / 16.0))
+        loop gz in z0..z1+1:
+            loop gx in x0..x1+1:
+                k = _town_site_key(gx, gz)
+                items = grid.get(k, [])
+                items.push(i)
+                grid[k] = items
+    grid
 
 struct Quay:
     a: vec2
@@ -974,7 +1126,7 @@ build_town = (s: Settlement) -> Town:
         add_box(vs, vec3(0, 5.0, -2.0), vec3(24, 10, 12), vec4(0.1, 0.09, 0.08, 1), m)
         add_box(vs, vec3(0, 10.5, 4.2), vec3(26, 1.2, 0.8), vec4(0.45, 0.3, 0.18, 1), m)
         loop x in [-12.6, 12.6]: add_box(vs, vec3(f32(x), 5.0, 4.2), vec3(0.8, 11.0, 0.8), vec4(0.45, 0.3, 0.18, 1), m)
-    tw = Town(s.name, vec3(coast.x, f32(QUAY_TOP), coast.y), out, docks, houses, quays, blocks, custom_mesh(vs), boats, custom_mesh(if s.kind == .hotel: vs else: far_vs),chapels,sites,stairs)
+    tw = Town(s.name, vec3(coast.x, f32(QUAY_TOP), coast.y), out, docks, houses, quays, blocks, custom_mesh(vs), boats, custom_mesh(if s.kind == .hotel: vs else: far_vs),chapels,sites,stairs,_build_town_site_grid(sites))
     board_spot = town_board_spot(tw)
     store_spot = town_store_spot(tw, tw.center - vec3(out.x, 0, out.y) * 8.0 + vec3(tangent.x, 0, tangent.y) + vec3(0, f32(QUAY_TOP) - tw.center.y, 0))
     register_legacy_town_excl(s.name, coast, out, [loop q in quays: q.a], [loop q in quays: q.b], [loop q in quays: f64(q.width)], stairs, houses, sites, docks, board_spot.xz, store_spot.xz)
@@ -1186,6 +1338,7 @@ draw_groves = (meshes: Mesh[], groves: Grove[], L: Light, t: f64):
     cam = scene_camera()
     p = obj_params(L, t, sway = 1.0)
     planes = land_planes(scene_view_proj())
+    cull(.back)
     loop g in groves:
         if f64(length(cam.xz - g.center)) > g.reach + render_quality.tree_distance: continue
         if g.bounds.w > 0:
@@ -1212,15 +1365,18 @@ draw_towns = (towns: Town[], L: Light, t: f64, part: int = 0):
         distance = length(scene_camera()-tw.center)
         if distance > 14000.0: continue
         if (part == 1 and distance > 1800.0) or (part == 2 and distance <= 1800.0): continue
-        draw(obj_sh,if distance > 1800.0 and tw.far_mesh.count > 0: tw.far_mesh else: tw.mesh,p)
+        draw(if distance > 13000.0: obj_horizon_sh else: obj_sh,if distance > 1800.0 and tw.far_mesh.count > 0: tw.far_mesh else: tw.mesh,p)
 
 # (the GPU programs: made once the window is open)
 init_objects = ():
-    global obj_sh, obj_inst_sh, obj_far_sh
-    # (the curved world's replace these three at the start: they link only where drawn)
+    global obj_sh, obj_horizon_sh, obj_inst_sh, obj_far_sh, bar_room_sh, hull_sh
+    # (the curved world's replace these at the start: they link only where drawn)
     obj_sh = make_shader(world_shader(shader(obj_vs, obj_fs), shader(obj_vs, obj_fs_log)),false)
-    obj_inst_sh = make_shader(world_shader(shader(obj_vs_inst, obj_fs), shader(obj_vs_inst, obj_fs_log)),false)
+    obj_horizon_sh = obj_sh
+    obj_inst_sh = make_shader(world_shader(shader(obj_vs_inst, obj_inst_fs), shader(obj_vs_inst, obj_inst_fs_log)),false)
     obj_far_sh = make_shader(world_shader(shader(obj_far_vs, obj_far_fs), shader(obj_far_vs, obj_far_fs_log)),false)
+    bar_room_sh = make_shader(world_shader(shader(obj_vs, bar_room_fs), shader(obj_vs, bar_room_fs_log)),false)
+    hull_sh = make_shader(world_shader(shader(hull_vs, hull_fs), shader(hull_vs, hull_fs_log)),false)
 
 # ---------------- walking ----------------
 
@@ -1266,13 +1422,24 @@ walk_height_from_surface = (towns: Town[], x: f64, z: f64, surface: f64) -> f64:
             off = abs(dot(p - q.a, vec2(-d.y, d.x) / l))
             if off <= q.width * 0.5: h = max(h, QUAY_TOP)
         loop stair in tw.stairs: h = stair_height(stair, STAIR_WIDTH, p, h)
-        loop site in tw.sites:
-            q=site_local(site,p)
-            if site.flat and site.floors<=2:
-                if abs(q.x)<f32(site.width*0.5) and abs(q.y)<f32(site.depth*0.5): h=max(h,f64(site.at.y)+site.height+0.3)
-                if abs(q.x-f32(site.width*0.5+0.85))<1.0 and abs(q.y)<f32(site.depth*0.5+0.6):
-                    if let roof=site_roof_entry(site,tw.sites): h=entry_height(roof,p,h)
-            if abs(q.x+f32(if site.chapel: 0.0 else: site.width*0.2))<1.5 and q.y>f32(site.depth*0.5) and q.y<f32(site.depth*0.5+2.6): h=entry_height(site_entry(site),p,h)
+        if tw.site_grid.len() > 0:
+            skey = _town_site_key(int(floor(x / 16.0)), int(floor(z / 16.0)))
+            loop idx in tw.site_grid.get(skey, []):
+                site = tw.sites[idx]
+                q=site_local(site,p)
+                if site.flat and site.floors<=2:
+                    if abs(q.x)<f32(site.width*0.5) and abs(q.y)<f32(site.depth*0.5): h=max(h,f64(site.at.y)+site.height+0.3)
+                    if abs(q.x-f32(site.width*0.5+0.85))<1.0 and abs(q.y)<f32(site.depth*0.5+0.6):
+                        if let roof=site_roof_entry(site,tw.sites): h=entry_height(roof,p,h)
+                if abs(q.x+f32(if site.chapel: 0.0 else: site.width*0.2))<1.5 and q.y>f32(site.depth*0.5) and q.y<f32(site.depth*0.5+2.6): h=entry_height(site_entry(site),p,h)
+        else:
+            loop site in tw.sites:
+                q=site_local(site,p)
+                if site.flat and site.floors<=2:
+                    if abs(q.x)<f32(site.width*0.5) and abs(q.y)<f32(site.depth*0.5): h=max(h,f64(site.at.y)+site.height+0.3)
+                    if abs(q.x-f32(site.width*0.5+0.85))<1.0 and abs(q.y)<f32(site.depth*0.5+0.6):
+                        if let roof=site_roof_entry(site,tw.sites): h=entry_height(roof,p,h)
+                if abs(q.x+f32(if site.chapel: 0.0 else: site.width*0.2))<1.5 and q.y>f32(site.depth*0.5) and q.y<f32(site.depth*0.5+2.6): h=entry_height(site_entry(site),p,h)
     if walk_floors.len()>0:h=walk_floor_height(p,h)
     landing_stair_height(p,access_bridge_height(p,working_contact(p,airfield_contact(x,z,thermal_contact(x,z,settlement_entry_height(p,port_quay_height_at(x,z,h)))))))
 
@@ -1428,8 +1595,14 @@ town_avoid_buildings = (towns: Town[],at: vec2,height: f64) -> vec2:
     loop tw in towns:
         if length(vec2(tw.center.x, tw.center.z) - np) > 400.0: continue
         if tw.sites.len()>0:
-            loop s in tw.sites:
-                if length(np-s.at.xz)<f32(max(s.width,s.depth)+1) and not (s.flat and s.floors<=2 and height>=f64(s.at.y)+s.height+0.05): np=walk_site_exclude(s,np,height)
+            if tw.site_grid.len() > 0:
+                skey = _town_site_key(int(floor(f64(np.x) / 16.0)), int(floor(f64(np.y) / 16.0)))
+                loop idx in tw.site_grid.get(skey, []):
+                    s = tw.sites[idx]
+                    if length(np-s.at.xz)<f32(max(s.width,s.depth)+1) and not (s.flat and s.floors<=2 and height>=f64(s.at.y)+s.height+0.05): np=walk_site_exclude(s,np,height)
+            else:
+                loop s in tw.sites:
+                    if length(np-s.at.xz)<f32(max(s.width,s.depth)+1) and not (s.flat and s.floors<=2 and height>=f64(s.at.y)+s.height+0.05): np=walk_site_exclude(s,np,height)
         else:
             loop b in tw.blocks:
                 d = np - vec2(b.x, b.y)
