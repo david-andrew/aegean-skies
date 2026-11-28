@@ -345,11 +345,43 @@
   }
   const proto = WebGL2RenderingContext.prototype;
   const shaderSource = proto.shaderSource, uniformLocation = proto.getUniformLocation;
+  const attachShader = proto.attachShader, linkProgram = proto.linkProgram;
+  const getShaderParameter = proto.getShaderParameter, getProgramParameter = proto.getProgramParameter;
+  // Querying COMPILE_STATUS before LINK_STATUS forces ANGLE to compile individual GLSL stages
+  // instead of hitting Chrome's linked program binary cache. Defer COMPILE_STATUS until
+  // LINK_STATUS runs; real compile errors still fail LINK_STATUS and log full info in progFinish.
+  const progShaders = new WeakMap();
+  const deferCompile = new WeakSet();
   proto.shaderSource = function (shader, source) {
     return shaderSource.call(this, shader, specializeUniforms(source));
   };
   proto.getUniformLocation = function (program, name) {
     return uniformLocation.call(this, program, name.replace(/^u\./, "aegean_u_"));
+  };
+  proto.attachShader = function (program, shader) {
+    let list = progShaders.get(program);
+    if (!list) { list = []; progShaders.set(program, list); }
+    list.push(shader);
+    return attachShader.call(this, program, shader);
+  };
+  proto.linkProgram = function (program) {
+    const list = progShaders.get(program);
+    if (list) for (let i = 0; i < list.length; i++) deferCompile.add(list[i]);
+    return linkProgram.call(this, program);
+  };
+  proto.getShaderParameter = function (shader, pname) {
+    if (pname === 0x8B81 && deferCompile.has(shader)) return true;
+    return getShaderParameter.call(this, shader, pname);
+  };
+  proto.getProgramParameter = function (program, pname) {
+    if (pname === 0x8B82) {
+      const list = progShaders.get(program);
+      if (list) {
+        for (let i = 0; i < list.length; i++) deferCompile.delete(list[i]);
+        progShaders.delete(program);
+      }
+    }
+    return getProgramParameter.call(this, program, pname);
   };
 })(globalThis);
 
