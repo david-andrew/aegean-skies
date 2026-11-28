@@ -2295,26 +2295,29 @@ On the rivers branch until it lands.
 
 ### Farmland
 
-- **Aliases:** the fields, the patchwork, hedgerows, tree lines, lanes.
-- **Definition:** the gentle lowland drawn as a patchwork of straight-edged fields (about 30 to
-  110 m), each one flat crop colour (greens, straw, tilled brown, striped vines and olive rows),
-  in districts of about 500 m whose direction varies, as the film's farmland is. Hedgerows and
-  tree lines run along a share of the field edges, scalloped, lit on their sun side, casting a
-  shadow onto the field away from the canopy light (held low, so they read at noon). Lanes run
-  between districts, a hedgerow along about half. A settlement's working land and the olive
-  country are drawn as the same patchwork, taking their own crops. Woods keep the pine stands;
-  the lowland's maquis gives way to the fields. Far off, the fields turn to their mean. One look
-  on every tier, at about low's cost: each terrain sample's field colour and share are baked on
-  the CPU (the new world's tiles, the old islands' tiles at load, each grass cell), and the
-  hedgerows, lanes, field edges and hedge shadows come from the field map, a wrap-around texture
-  of 3 m texels round the camera drawn in 64-texel blocks by a small GPU pass as the camera
-  moves (redrawn a few blocks a frame when the light's bearing turns). The ground reads it with
-  one sample.
+- **Aliases:** the fields, the patchwork, hedgerows, tree lines, lanes, dry-stone walls, ploughed
+  furrows, orchard rows, terraces.
+- **Definition:** the gentle lowland drawn as a patchwork of straight-edged fields (about 34 to
+  115 m), each one flat crop colour (greens, straw, tilled brown, striped vines and olive rows),
+  in districts of about 500 m whose direction varies, as the film's farmland is. Hedgerows, tree
+  lines and low pale dry-stone walls run along parcel borders, lit on their sun side and casting
+  directional shadows onto the field away from the canopy light (held low, so they read at noon).
+  Tilled parcels carry parallel ploughed furrows inside clean headlands; olive parcels carry
+  ordered tree rows; lanes run between districts with darker shoulders; hillside terraces show pale
+  stone retaining risers and shadowed feet; rough uncultivated ground shows scattered limestone
+  cobbles and scrub tufts, contrasting with the smooth, even, slightly lighter main roads framed
+  by darker verges. One look on every tier, at low's register budget: each terrain sample's field
+  colour and share are baked on the CPU (preserving parcel/district patchwork through L3/L4 tiles),
+  and the hedgerows, orchard rows, lanes, dry-stone walls, furrows, crisp parcel relief and
+  shadows come from the field map, a forward-biased wrap-around mipmapped texture (2048×2048 of
+  3.5 m texels, ~7.2 km square, biased ~2.3 km ahead along the look direction so detail reaches
+  ~5.9 km ahead with a soft window fade) drawn in 64-texel blocks by a small GPU pass as the
+  camera moves. The ground reads it with one sample.
 - **Code:** `src/fields.jo` (`field_at`, `field_share`, `field_bake`, `field_crop_low`,
   `field_colour`, `field_palette`); `src/field_map.jo` (`field_layout`, `update_field_map`);
-  used by `ground_surface` in `src/terrain.jo`; baked in `world_tile_job_rows`
-  (`src/world_terrain.jo`), `island_working` (`src/terrain_lod.jo`) and `grass_build_step`
-  (`src/grass.jo`).
+  `src/road_material.jo` (`prepare_road_field`, `road_coverage`); used by `ground_surface` in
+  `src/terrain.jo`; baked in `world_tile_job_rows` (`src/world_terrain.jo`), `island_working`
+  (`src/terrain_lod.jo`) and `grass_build_step` (`src/grass.jo`).
 - **Rules:** the palette is a switch until the look is decided: `AEGEAN_FIELD_PALETTE=dry` gives
   the dry straw summer (docs/ART.md); green valleys by default. Low's terrain shader is at a
   register-pressure cliff on redfox: measure any addition to its low path there, alone and
