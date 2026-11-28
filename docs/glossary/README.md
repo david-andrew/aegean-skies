@@ -3060,28 +3060,37 @@ On the rivers branch until it lands.
 
 ### Regional dress
 
-- **Aliases:** Orenthian dress, the country's clothes.
-- **Definition:** the people of Orenthia (the eastern mainland: low white terraces, domed chapels,
-  blue signs, see [Regional character](#regional-character)) wear their own country's clothes,
-  as the coast towns of the eastern Aegean and the Levant did in the 1920s-30s, built from the
-  same garments as the [wardrobe](#wardrobe)'s. Three directions are put to the user:
-  - **Sash and waistcoat** (the default): a collarless shirt, a dark waistcoat and a broad cloth
-    sash (deep red, madder brown, indigo, olive, saffron) wound round the waist over loose
-    trousers, a brimless felt cap or a flat cap; the women in long skirts with a long apron and a
-    large white headscarf; the old in black.
-  - **White and indigo**: faded indigo cotton jackets and trousers over white shirts, wide straw
-    hats, a rust-red sash now and then; the women in indigo or white with white aprons and
-    kerchiefs, like the terraces and the signs.
-  - **Town best**: the port's best in a modernising country: dark three-piece suits, ties, felt
-    hats and flat caps; the women in long dark dresses with a cloche or a dark headscarf.
-  The flyers, the patrol, the priest, the nurse and the mechanic's overalls are the same
-  everywhere. Kalyra and the archipelago dress as the wardrobe has it.
-- **Code:** `orenthian_outfit`, `regional_dress`, `set_regional_dress` in `src/wardrobe.jo`
-  (`outfit_for`'s `country`); `person_outfit` in `src/townsfolk.jo` (by citizenship); the
-  trousered sash and the brimless cap (hat kind 10) in `src/folk.jo`; `tests/crowd_met_test.jo`.
-- **Option:** a debug switch until the user chooses: `AEGEAN_REGION_DRESS=sash|indigo|town`, or
-  the pause menu's World page, "Orenthian dress" (the crowd and the Orenthians about are dressed
-  anew in place).
+- **Aliases:** the country's clothes, Orenthian dress, Kalyran dress.
+- **Definition:** each kind of place dresses as its like did around the Aegean in the 1920s-30s,
+  built from the same garments as the [wardrobe](#wardrobe)'s; the game's geography maps to real
+  places (`src/regional_dress.jo`):
+  - **The islands** (the original archipelago, and the small islands in Kalyra's seas): the
+    wardrobe as it is.
+  - **Kalyra** (the western mainland and its peninsulas, with its clay gables and campaniles: the
+    Venetian-held Adriatic and Ionian coast): dark waistcoats over white shirts, a red neckerchief,
+    flat caps of brown tweed and dark felt hats; the women in dark skirts, kerchiefs and coloured
+    aprons.
+  - **Kalyra's great southern island** (as Crete): black shirts, dark blue breeches, tall black
+    boots, a sash and the fringed black head-kerchief (hat kind 11); the women in long dark skirts
+    and white headscarves.
+  - **Orenthia** (the eastern mainland's coast: the Anatolian coast and the Levant; Saryanyra): a
+    collarless shirt, a dark waistcoat and a broad cloth sash over loose trousers, a brimless felt
+    cap (hat kind 10) or a flat cap; the women in long skirts with a long apron and a large white
+    headscarf, the old in black.
+  - **Orenthia's isles** (the eastern islands and the small islands in its seas, as the
+    Italian-held Dodecanese): white and indigo, wide straw hats, a rust sash now and then; the women
+    in indigo or white with white aprons and kerchiefs; in their towns the Italian light suit,
+    boater and cloche.
+  - **The cities** (the capitals): about half in town clothes, Kalyra's dark suits and felt hats,
+    Orenthia's town best (three-piece suits, ties; long dark dresses, cloches).
+  The flyers, the patrol, the priest, the nurse and the mechanic's overalls are the same everywhere.
+  A person dresses by where they live (`Person.far_home`; the original towns' people as the
+  islands); a town's crowd and an air meeting's spectators by their town.
+- **Code:** `src/regional_dress.jo` (`DressPlace`, `dress_place_of`, `dress_place_of_id`);
+  `outfit_for`'s `place` and `_kalyra_outfit`, `_south_island_outfit`, `_orenthia_outfit`,
+  `_town_best_outfit`, `_orenthia_isles_outfit` in `src/wardrobe.jo`; the trousered sash, boots and
+  hat kinds 10 and 11 in `src/folk.jo`; `person_outfit` in `src/townsfolk.jo`;
+  `tests/crowd_met_test.jo`. A group of each: `tools/dress_sheet.jo` (`DS_GROUP=0..6`).
 
 ### Town look
 
