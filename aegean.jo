@@ -25,6 +25,11 @@ use 'src/phoenix.jo'
 use 'src/depth_space.jo'
 use 'src/world_particles.jo'
 use 'src/world_point.jo'
+use 'src/world_blend.jo'
+use 'src/field_map.jo'
+use 'src/silhouette.jo'
+use 'src/cloud_shadow_apply.jo'
+use 'src/crowns.jo'
 # AEGEAN SKIES - a living-world seaplane sandbox in a sunlit, interwar Aegean.
 #
 # On foot: WASD to walk (Shift to run), the mouse (right button held) or Q/E to look around, F by
@@ -329,6 +334,16 @@ init_curved_world(legacy_clouds)
 init_prop_discs()
 init_local_particles()
 init_town_lights()
+init_eclipse_shadow()
+init_wing_vapour()
+init_wildlife_shaders()
+init_world_blend()
+init_field_map()
+init_silhouette()
+if not legacy_clouds:
+    init_cloud_shadow()
+    init_cloud_shadow_apply()
+crown_init()
 effect_pipelines_ready = false
 
 # how many times faster than designed the aircraft truly fly (handling kept at the designed turn
@@ -347,6 +362,7 @@ if (env("AEGEAN_WORLD") ?? "1") == "1":
     if not load_geography(embed("assets/world.bin")): panic("world.bin mismatch/corruption: run sloppy --release tools/bake_world.jo")
     geography_enabled = true
     init_world_terrain()
+    init_river_shaders()
     if env("AEGEAN_WORLD_CHECK") != none: print("geography fingerprint {geography_fingerprint()}")
 init_canal_geometry()
 depth_tex = build_depth_texture()
@@ -395,6 +411,7 @@ bird_mesh = build_bird()
 vessels = VesselFleet()
 vessel_bindings = VesselBindings()
 vessel_view = VesselView()
+vessel_view_init(vessel_view)
 vessel_mooring = VesselMooring()
 craft_models = build_craft_models()
 # The player's aircraft repainted (the pause menu's Paint page; saved with the game): its own model,
@@ -9325,18 +9342,23 @@ title_dip = () -> f64:
     max(into, out)
 
 # how far the one-time preparation has come (0 .. 1)
+title_shaders_total = -1
 title_prep_fraction = () -> f64:
-    if title_prep >= 2: return 1.0
+    if title_prep >= 2:
+        if title_shaders_total <= 0: return 1.0
+        return 0.75 + 0.25 * clamp(1.0 - f64(shaders_pending()) / f64(title_shaders_total), 0.0, 1.0)
     if title_prep == 1: return 0.7
     0.7 * f64(settlement_registry.settlement_island_cursor) / f64(max(small_islands.len(), 1))
 
 # Before the title shows: the islands' places a few a frame, then (after a frame that says so) the
 # towns' people and trade, in one step; the progress is on the loading card meanwhile.
 title_prepare = ():
-    global title_prep
+    global title_prep, title_shaders_total
     lay_out_screen()
     _ = process_game_saves()
     if loading_frames != none: return
+    if title_shaders_total < 0: title_shaders_total = shaders_pending()
+    if shaders_pending() > 0: _ = warm_up_shaders(max_count = 3, max_ms = 24.0)
     if title_prep == 0:
         if not settlement_registry.prepare_settlement_registry(): title_prep = 1
         return
@@ -9381,9 +9403,10 @@ title_update = (dt: f64):
     step_far_opening(if title_leaving != none: 0.15 else: if dusk: 0.06 else: build_slice(0.008), not dusk)
     if dusk: step_audio_build(false)
     if dusk and not vessels_prewarmed: vessels_prewarmed = vessel_view_prewarm(vessel_view, vessels)
-    # (the shaders play needs but the title has not drawn, linked one a dusk frame: about 60 ms
-    # each on a phone; the title's own link at their first draw, and play links the rest first)
-    if dusk and shaders_pending() > 0: _ = warm_up_shaders(max_count = 1)
+    # (all reachable shaders linked behind the loading card before the first shot shows, spread across
+    # frames so the loading propeller stays smooth and KHR_parallel_shader_compile finishes without blocking)
+    if dusk and shaders_pending() > 0:
+        _ = warm_up_shaders(max_count = (if title_first_waiting(): 3 else: 1), max_ms = 24.0)
     title_jobs_now = time() - jobs_began
     if process_game_saves():
         title_begin()
@@ -9393,14 +9416,15 @@ title_update = (dt: f64):
     # (the shot's own clock: the frame's time smoothed, a long frame never jumping the camera)
     title_dt = title_dt + (clamp(dt, 0.0, 0.05) - title_dt) * 0.15
     # (a new shot stays dark at its start until its view is drawn whole; the first, behind the
-    # loading card, until the title's frames run smoothly too)
+    # loading card, until every shader is linked and the title's frames run smoothly too)
     global title_calm, title_stalled
     # (the last frame's time without what its dusk jobs took: the sounds, the shaders queued for
     # play, the far economy, each a piece a dusk frame; the first shot's hold is dusk too)
     title_calm = if frame_time() - title_jobs_last < 0.1: title_calm + 1 else: 0
+    shaders_waiting = title_shown <= 1 and title_shot_age == 0.0 and shaders_pending() > 0 and title_dark < TITLE_FIRST_STALL_MOST
     stalling = title_shown <= 1 and title_shot_age == 0.0 and title_calm < TITLE_CALM_FRAMES and title_stalled < TITLE_FIRST_STALL_MOST
     if stalling: title_stalled += frame_time()
-    if stalling or (title_shot_age < 0.05 and title_dark < (if title_shown <= 1: TITLE_FIRST_DARK_MOST else: TITLE_DARK_MOST) and not (world_view_settled() and world_towns_settled())): title_dark += dt
+    if shaders_waiting or stalling or (title_shot_age < 0.05 and title_dark < (if title_shown <= 1: TITLE_FIRST_DARK_MOST else: TITLE_DARK_MOST) and not (world_view_settled() and world_towns_settled())): title_dark += dt
     else:
         if title_shown <= 1 and title_shot_age == 0.0: print("TITLE first shot shown at {elapsed():.2} s: held {title_dark:.2} s behind the loading card, {title_stalled:.2} s of it in stalled frames")
         if title_timing and title_shot_age == 0.0 and title_dark > 0.0: print("TITLE dark {title_dark:.2} s: land missing {world_view_missing}, districts pending {world_town_pending}, job {world_town_job.active}, groves {world_grove_visible} of {world_groves.len()} slots, {world_grove_count} trees")
@@ -9534,10 +9558,13 @@ draw_title_screen = ():
         return
     if title_bare: return
     if title_first_waiting():
-        # (the loading card's propeller turning on, its ring full, until the first shot is there;
+        # (the loading card's propeller turning on until shaders are linked and the first shot is there;
         # in a page the page's own card is still up over it)
+        when TARGET == "wasm":
+            __aegean_progress(2, title_prep_fraction())
+            return
         if loading_t0 < 0.0: loading_t0 = elapsed()
-        draw_loading_propeller(vec2(f32(f64(v.x) + f64(v.w) * 0.5), f32(f64(v.y) + f64(v.h) * 0.5)), elapsed() - loading_t0, 1.0)
+        draw_loading_propeller(vec2(f32(f64(v.x) + f64(v.w) * 0.5), f32(f64(v.y) + f64(v.h) * 0.5)), elapsed() - loading_t0, title_prep_fraction())
         return
     rows = game_rows(game_slot_views, -1)
     status = game_save_status()
@@ -15427,6 +15454,9 @@ draw_offers = (o: Offer[], bottom: f64):
 frame_stats_on = env("AEGEAN_FRAME_STATS") != none
 if frame_stats_on: record_stats()
 
+# Direct/staged starts without the title screen warm every queued shader before frame 1.
+if not title.open and shaders_pending() > 0: _ = warm_up_shaders()
+
 update = (dt: f64):
     chart_background_step()
     # (F11 fills the screen and back, everywhere: the title, play and the menus; a browser that keeps
@@ -16991,17 +17021,53 @@ draw_title_wing_vapour = (L: Light):
 draw_world = (L: Light):
     global cloud_cull,cloud_frame_list
     if not effect_pipelines_ready:
-        # Prepare the actual transparent-pass blend/target variant once. Vulkan
-        # otherwise compiles it and serializes its pipeline cache on first use.
+        # Prepare the actual opaque/transparent/additive blend/target variants once. Vulkan
+        # otherwise compiles them and serializes its pipeline cache on first use.
+        when TARGET != "wasm":
+            draw_custom(():
+                cull(.back)
+                warm_up(ground_sh); warm_up(ground_near_sh); warm_up(ground_sh_ws)
+                warm_up(coast_sh); warm_up(coast_world_sh); warm_up(coast_surf_sh); warm_up(coast_world_surf_sh)
+                warm_up(coast_sh_ws); warm_up(coast_world_sh_ws)
+                warm_up(grass_sh); warm_up(grass_sh_ws)
+                warm_up(crown_sh); warm_up(crown_depth_sh); warm_up(crown_limb_sh)
+                warm_up(obj_sh); warm_up(obj_plain_sh); warm_up(obj_horizon_sh); warm_up(obj_inst_sh); warm_up(obj_far_sh)
+                warm_up(bar_room_sh); warm_up(hull_sh); warm_up(bird_sh)
+                warm_up(vessel_view.shader); warm_up(vessel_view.near_shader)
+                warm_up(wild_mark_sh); warm_up(wild_sh)
+                warm_up(legacy_town_inst_sh); warm_up(world_town_sh); warm_up(world_town_inst_sh)
+                warm_up(world_town_near_sh); warm_up(world_town_near_inst_sh)
+                if geography_enabled:
+                    warm_up(world_ground_sh); warm_up(world_ground_near_sh); warm_up(world_ground_sh_ws)
+                    warm_up(world_shell_sh); warm_up(billow_solid_sh); warm_up(billow_mass_sh); warm_up(billow_near_solid_sh)
+                    warm_up(river_bank_sh); warm_up(river_bank_far_sh)
+                cull(.none)
+            )
+            draw_custom(():
+                depth_write(false); cull(.none)
+                warm_up(bolt_sh)
+                warm_up(local_particle_sh)
+            ,additive=true)
         draw_custom(():
             global effect_pipelines_ready
-            warm_up(prop_disc_shader)
-            warm_up(local_particle_sh)
-            warm_up_town_lights()
+            when TARGET != "wasm":
+                warm_up(prop_disc_shader)
+                warm_up(local_particle_sh)
+                warm_up_town_lights()
+                warm_up(rain_sh); warm_up(screen_rain_sh); warm_up(wing_vapour_sh)
+                warm_up(world_blend_shader); warm_up(wake_sh); warm_up(trail_sh)
+                warm_up(splash_shader); warm_up(flight_fx_shader); warm_up(combat_visual.trails.shader)
+                warm_up(vessel_view.smoke_shader)
+                if geography_enabled:
+                    warm_up(river_shader); warm_up(river_far_shader)
+                warm_up_sea_pipelines()
             when TARGET == "wasm":
                 # warm_up is a native API. WebGL also needs a real first draw
                 # to prepare ANGLE's pipeline, even after shader linking. These
                 # zero-area instances run the programs without covering pixels.
+                warm_up(prop_disc_shader)
+                warm_up(local_particle_sh)
+                warm_up_town_lights()
                 origin=render_origin(scene_camera());vp=render_view_proj(origin)
                 draw_instanced(prop_disc_shader,prop_disc_mesh,[PropDiscInstance(model=scaling(vec3(0,0,0)))],PropDiscParams(clouds=cloud_veil,vp=vp,cam=render_eye(origin)))
                 draw_instanced(local_particle_sh,local_particle_mesh,[LocalParticle(half=0)],LocalParticleParams(clouds=cloud_veil,vp=vp))
