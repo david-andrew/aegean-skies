@@ -2685,9 +2685,17 @@ On the rivers branch until it lands.
 - **Rules:** their house, close-kit, prop and paving fingerprints must stay byte-identical through
   town work (checked by `tools/town_legacy_probe.jo`). Their look and feel do not change without
   the user's leave.
+- **Their crowd:** the four with a street to them have an [ambient crowd](#ambient-crowd) laid out
+  from their own houses and quays (`_amb_legacy_layout`): a few pairs talking in front of the houses
+  and along the waterfront, a market stall at the harbour of Porto Vecchio (two) and Kalamos with
+  its vendor and a customer, and someone sitting on the edge of each quay over the water. Their
+  numbers follow the hour as the far towns' do; met sitting on a quay's edge, someone gets up back
+  onto the quay.
 - **Walkers:** each town with three houses or more keeps its few unnamed walkers (up to six, the
-  `walkers` in `aegean.jo`), wandering between its houses and quays as they always have, dressed as
-  the islands. Walked up to (Space, a tap), one stops and turns to the pilot and, as he reaches them,
+  `walkers` in `aegean.jo`), wandering between its houses and quays along the town's walk graph
+  (their way asked of the scenes' path desk, `scene_walk_path`, as the living world's people ask
+  theirs), dressed as the islands; they are their town's strollers. As the streets empty with
+  the hour they walk home and go in at their door, and come out of it again as they fill. Walked up to (Space, a tap), one stops and turns to the pilot and, as he reaches them,
   becomes one of the town's named people where they stand, from the town's own district, in their
   own figure and trade ([Met in the crowd](#met-in-the-crowd); `walker_meet`, `walker_name`,
   `walker_check_met`). Capture: `AEGEAN_FOOT_GO=200:walker` from the home town's start.
@@ -3072,7 +3080,8 @@ On the rivers branch until it lands.
 ### Ambient crowd
 
 - **Aliases:** unnamed townsfolk, the crowd, passers-by.
-- **Definition:** the unnamed people of a big far town (ports and capitals, not the legacy towns):
+- **Definition:** the unnamed people of a big far town (ports and capitals) and of the original
+  towns with a street to them (Porto Vecchio, Kalamos, Agios Nikolaos, Mikra):
   sitting at the square's benches and café tables, talking in pairs, a vendor behind a striped
   market stall in market hours with a customer in front of it, strolling round the square, along
   the waterfront and up the main streets. They look like everyone else: the world's figures
@@ -3197,11 +3206,13 @@ On the rivers branch until it lands.
     Italian-held Dodecanese): white and indigo, wide straw hats, a rust sash now and then; the women
     in indigo or white with white aprons and kerchiefs; in their towns the Italian light suit,
     boater and cloche.
-  - **The cities** (the capitals): about half in town clothes, Kalyra's dark suits and felt hats,
-    Orenthia's town best (three-piece suits, ties; long dark dresses, cloches).
+  - **The cities** (the capitals, and Porto Vecchio, the original archipelago's one port): about
+    half in town clothes: Kalyra's dark suits and felt hats, Orenthia's town best (three-piece
+    suits, ties; long dark dresses, cloches), the islands' light suits with boaters or fedoras and
+    drop-waist dresses with cloches.
   The flyers, the patrol, the priest, the nurse and the mechanic's overalls are the same everywhere.
-  A person dresses by where they live (`Person.far_home`; the original towns' people as the
-  islands); a town's crowd and an air meeting's spectators by their town.
+  A person dresses by where they live (`Person.far_home`, or the original towns' `home`); a town's
+  crowd, an original town's walkers and an air meeting's spectators by their town.
 - **Code:** `src/regional_dress.jo` (`DressPlace`, `dress_place_of`, `dress_place_of_id`);
   `outfit_for`'s `place` and `_kalyra_outfit`, `_south_island_outfit`, `_orenthia_outfit`,
   `_town_best_outfit`, `_orenthia_isles_outfit` in `src/wardrobe.jo`; the trousered sash, boots and
