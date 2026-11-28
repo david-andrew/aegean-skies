@@ -2686,8 +2686,9 @@ On the rivers branch until it lands.
   town work (checked by `tools/town_legacy_probe.jo`). Their look and feel do not change without
   the user's leave.
 - **Walkers:** each town with three houses or more keeps its few unnamed walkers (up to six, the
-  `walkers` in `aegean.jo`), wandering between its houses and quays as they always have, dressed as
-  the islands. Walked up to (Space, a tap), one stops and turns to the pilot and, as he reaches them,
+  `walkers` in `aegean.jo`), wandering between its houses and quays along the town's walk graph
+  (their way asked of the scenes' path desk, `scene_walk_path`, as the living world's people ask
+  theirs), dressed as the islands. Walked up to (Space, a tap), one stops and turns to the pilot and, as he reaches them,
   becomes one of the town's named people where they stand, from the town's own district, in their
   own figure and trade ([Met in the crowd](#met-in-the-crowd); `walker_meet`, `walker_name`,
   `walker_check_met`). Capture: `AEGEAN_FOOT_GO=200:walker` from the home town's start.
