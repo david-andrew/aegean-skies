@@ -27,6 +27,9 @@ def run(work, name, frames, script, draw=True, **extra):
     # (fixed steps: the same frames on any machine, and no real controller read; the menus drawn
     # over a blank sky, AEGEAN_NO_WORLD, so software rendering keeps up)
     env["SLOPPY_FIXED_STEP"] = "1"
+    # (calm weather and no physical stick: a gust or a plugged-in joystick changed the flight)
+    env.setdefault("AEGEAN_WEATHER", "calm")
+    env["SLOPPY_JOYSTICK"] = "0"
     if draw:
         env.update(SLOPPY_SCREENSHOT=str(Path(work) / f"{name}.png"), AEGEAN_NO_WORLD="1")
     else:
