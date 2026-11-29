@@ -26,7 +26,9 @@ use 'look.jo'
 use 'tweaks.jo'
 use 'render_space.jo'
 use 'coast_mesh.jo'
+use 'coast_support.jo'
 use 'coast_atlas.jo'
+use 'surf.jo'
 use 'coast_field.jo'
 use 'coast_pattern.jo'
 use 'road_material.jo'
@@ -1925,8 +1927,9 @@ billow_gather = (source: int,key: int,has: int[],ox: f64,oz: f64,size: f64,low: 
 island_billows: Billow[][][] = []
 island_billow_has: int[][] = []
 island_billow_at: {int:int} = {}
+island_billows_made = false
 island_billow_gather = (cam: vec3,planes: vec4[]):
-    global island_billows,island_billow_has,island_billow_at
+    global island_billows,island_billow_has,island_billow_at,island_billows_made
     made = false
     reach = f64(billow_reach(0.0))+50.0
     loop ti in 0..terrain_tiles.len():
@@ -1952,6 +1955,7 @@ island_billow_gather = (cam: vec3,planes: vec4[]):
                 index = island_billows.len()-1
                 island_billow_at[key] = index
             billow_gather(-1-index,900000000+key,island_billow_has[index],px,pz,448.0,p.low,p.high,cam,planes)
+    island_billows_made = made
 
 init_world_billows = ():
     global billow_sh,billow_solid_sh,billow_mass_sh,billow_near_sh,billow_near_solid_sh,billow_ready,billow_meshes,billow_buffers,billow_marks
@@ -2434,8 +2438,78 @@ _world_draw_pooled = (sh: Shader, grid: Mesh, items: WorldInstance[], params: Gr
     else: set_instances(world_buf_pool[slot], items)
     draw_instanced(sh, grid, world_buf_pool[slot], params)
 
+struct DwtBatchEntry:
+    mask: int
+    count: int
+    buf: InstanceBuffer[WorldInstance]
+
+struct DwtCoastEntry:
+    level: int
+    surf: bool
+    count: int
+    buf: InstanceBuffer[CoastInstance]
+
+_dwt_valid = false
+_dwt_gen = 0
+_dwt_cam = vec3(1e30, 1e30, 1e30)
+_dwt_vp = mat4(0.0)
+_dwt_origin = vec3(1e30, 1e30, 1e30)
+_dwt_cache_rev = -1
+_dwt_sel_n = -1
+_dwt_contact_n = -1
+_dwt_contact_rect = vec4(0,0,0,0)
+_dwt_maps_mask = -1
+_dwt_coast_enabled = false
+_dwt_coast_support = -1
+_dwt_coast_evict = -1
+_dwt_coast_store_n = -1
+_dwt_tweaks_surf = false
+_dwt_surf_lo: f32 = 1e9
+_dwt_surf_hi: f32 = -1e9
+_dwt_ws = false
+_dwt_sh = -1
+_dwt_err = -1.0
+_dwt_tier = -1
+_dwt_billow_settled = false
+_dwt_billow_lobes = false
+_dwt_tiles_len = -1
+_dwt_draws = 0
+_dwt_tris = 0
+_dwt_shell_tiles = 0
+_dwt_coast_draws = 0
+_dwt_coast_tris = 0
+_dwt_coast_insts = 0
+_dwt_near: DwtBatchEntry[] = []
+_dwt_near_n = 0
+_dwt_far: DwtBatchEntry[] = []
+_dwt_far_n = 0
+_dwt_shells: DwtBatchEntry[] = []
+_dwt_shells_n = 0
+_dwt_coast: DwtCoastEntry[] = []
+_dwt_coast_n = 0
+
+_dwt_push_batch = (dst: mut DwtBatchEntry[], n: mut int, mask: int, items: WorldInstance[]):
+    slot = n; n += 1
+    if slot >= dst.len(): dst.push(DwtBatchEntry(mask, items.len(), instance_buffer(items)))
+    else:
+        set_instances(dst[slot].buf, items)
+        dst[slot].mask = mask; dst[slot].count = items.len()
+
+_dwt_push_coast = (level: int, surf: bool, items: CoastInstance[]):
+    global _dwt_coast, _dwt_coast_n
+    slot = _dwt_coast_n; _dwt_coast_n += 1
+    if slot >= _dwt_coast.len(): _dwt_coast.push(DwtCoastEntry(level, surf, items.len(), instance_buffer(items)))
+    else:
+        set_instances(_dwt_coast[slot].buf, items)
+        _dwt_coast[slot].level = level; _dwt_coast[slot].surf = surf; _dwt_coast[slot].count = items.len()
+
 draw_world_terrain = (L: Light,t: f64):
     global world_frame,world_clock,world_generated,world_uploaded,world_selected,world_tiles,world_draws,world_triangles,world_shell_tiles,world_buf_used
+    global coast_triangles,coast_instances,coast_draws
+    global _dwt_valid,_dwt_gen,_dwt_cam,_dwt_vp,_dwt_origin,_dwt_cache_rev,_dwt_sel_n,_dwt_contact_n,_dwt_contact_rect,_dwt_maps_mask
+    global _dwt_coast_enabled,_dwt_coast_support,_dwt_coast_evict,_dwt_coast_store_n,_dwt_tweaks_surf,_dwt_surf_lo,_dwt_surf_hi,_dwt_ws,_dwt_sh,_dwt_err,_dwt_tier
+    global _dwt_billow_settled,_dwt_billow_lobes,_dwt_tiles_len,_dwt_draws,_dwt_tris,_dwt_shell_tiles,_dwt_coast_draws,_dwt_coast_tris,_dwt_coast_insts
+    global _dwt_near,_dwt_near_n,_dwt_far,_dwt_far_n,_dwt_shells,_dwt_shells_n,_dwt_coast_n
     if not geography_enabled: return
     world_buf_used = 0
     begin_coast_frame()
@@ -2453,49 +2527,82 @@ draw_world_terrain = (L: Light,t: f64):
     world_prepare_edge_states()
     zone_end()
     origin = render_origin(cam)
-    near_batches: WorldInstance[][] = [loop i in 0..16: []]
-    batches: WorldInstance[][] = [loop i in 0..16: []]
-    shells: WorldInstance[][] = [loop i in 0..16: []]
-    world_shell_tiles = 0
-    billow_gather_start()
-    coastal: CoastInstance[][] = [loop i in 0..COAST_LEVELS: []]
-    planes = land_planes(vp)
-    focal = f64(length(vec3(vp[0].y,vp[1].y,vp[2].y)))*f64(screen_height())*0.5/render_quality.terrain_error
-    # (timing only: AEGEAN_MAPS=mask, the maps the ground's vertices read)
-    maps_mask = world_maps_mask
-    has_contact = world_contact_slots.len() == 9
-    loop selected_index in 0..world_selected.len():
-        if selected_index < world_selected_visible.len() and not world_selected_visible[selected_index]: continue
-        slot=world_selected[selected_index]
-        if not world_tile_drawable_slot(slot,cam): continue
-        tlev = world_tiles[slot].level; tlod = world_tiles[slot].lod
-        edges,mask = world_cached_edge_state(selected_index)
-        ox,oz = world_tile_origin(world_tiles[slot].x,world_tiles[slot].z,tlev)
-        instance = WorldInstance(vec2(f32(ox-f64(origin.x)),f32(oz-f64(origin.z))),vec2(f32(slot%32*17),f32(slot/32*17)),vec4(f32(14.0*f64(1<<tlev)),f32(tlod-f64(tlev)),f32(tlev),f32(world_tiles[slot].maps & maps_mask)),edges-vec4(f32(tlev),f32(tlev),f32(tlev),f32(tlev)))
-        # (the far canopy's shells: tiles reaching past the crowns, below the treeline; over the
-        # coast's refined lowland too, the shells lifted off the plain tile, within a metre of it)
-        size = 14.0*16.0*f64(1<<tlev)
-        dx = max(max(ox-f64(cam.x),f64(cam.x)-ox-size),0.0); dz = max(max(oz-f64(cam.z),f64(cam.z)-oz-size),0.0)
-        near_edge = sqrt(dx*dx+dz*dz)
-        if world_tiles[slot].wooded > 0.05 and world_tiles[slot].low < 2200.0 and near_edge < f64(CANOPY_GROW_FAR)+600.0: shells[mask].push(instance); world_shell_tiles += 1
-        if coast_enabled and tlev == 0 and tlod == 0.0 and world_tiles[slot].low < 192.0 and world_tiles[slot].high > -10.0 and coast_patch_near(ox,oz,224.0,cam,focal):
-            limits = vec4(if edges.x > 0.0: 0.0 else: 6.0,if edges.y > 0.0: 0.0 else: 6.0,if edges.z > 0.0: 0.0 else: 6.0,if edges.w > 0.0: 0.0 else: 6.0)
-            coast_add_patch(coastal,world_tiles[slot].cpu_heights,17,17,ox,oz,0,0,16,vec2(f32(slot%32*17),f32(slot/32*17)),cam,origin,focal,planes,limits,source_id=world_tiles[slot].key)
-            continue
-        # Tiles wholly inside the world bounds, outside the legacy reserve, clear of the
-        # contact-rect cutout, and within 13.5 km can never discard() and keep hardware Early-Z.
-        clear_contact = tlev == 0 or not has_contact or ox + size <= f64(world_contact_rect.x) or ox >= f64(world_contact_rect.z) or oz + size <= f64(world_contact_rect.y) or oz >= f64(world_contact_rect.w)
-        clear_legacy = ox >= 20000.0 or ox + size <= -20000.0 or oz >= 20000.0 or oz + size <= -20000.0
-        inside_world = ox >= -250000.0 and ox + size < 250000.0 and oz >= -200000.0 and oz + size < 200000.0
-        if clear_contact and clear_legacy and inside_world:
-            fdx = max(abs(f64(cam.x) - ox), abs(f64(cam.x) - (ox + size)))
-            fdz = max(abs(f64(cam.z) - oz), abs(f64(cam.z) - (oz + size)))
-            fdy = max(abs(f64(cam.y) - world_tiles[slot].low), abs(f64(cam.y) - world_tiles[slot].high))
-            if fdx * fdx + fdy * fdy + fdz * fdz < 13500.0 * 13500.0:
-                near_batches[mask].push(instance)
+    sh_h = screen_height()
+    surf_y = surf_uniform().y
+    beach_top_now = mix(0.36, 0.72, surf_y)
+    ws_on = tweaks.wind_study_grass
+    surf_ok = not tweaks.surf or (beach_top_now >= _dwt_surf_lo and beach_top_now < _dwt_surf_hi)
+    dwt_hit = _dwt_valid and _wsel_valid and cam == _dwt_cam and vp == _dwt_vp and origin == _dwt_origin and world_cache_rev == _dwt_cache_rev and world_selected.len() == _dwt_sel_n and world_contact_slots.len() == _dwt_contact_n and world_contact_rect == _dwt_contact_rect and world_maps_mask == _dwt_maps_mask and coast_enabled == _dwt_coast_enabled and coast_support_epoch == _dwt_coast_support and coast_eviction_epoch == _dwt_coast_evict and coast_cell_store.len() == _dwt_coast_store_n and tweaks.surf == _dwt_tweaks_surf and surf_ok and ws_on == _dwt_ws and sh_h == _dwt_sh and render_quality.terrain_error == _dwt_err and render_quality.tier == _dwt_tier
+    build_surf_lo: f32 = -1e9
+    build_surf_hi: f32 = 1e9
+    planes: vec4[] = []
+    near_batches: WorldInstance[][] = []
+    batches: WorldInstance[][] = []
+    shells: WorldInstance[][] = []
+    coastal: CoastInstance[][] = []
+    cache_build = false
+    if not dwt_hit:
+        near_batches = [loop i in 0..16: []]
+        batches = [loop i in 0..16: []]
+        shells = [loop i in 0..16: []]
+        world_shell_tiles = 0
+        coastal = [loop i in 0..COAST_LEVELS: []]
+        planes = land_planes(vp)
+        focal = f64(length(vec3(vp[0].y,vp[1].y,vp[2].y)))*f64(sh_h)*0.5/render_quality.terrain_error
+        # (timing only: AEGEAN_MAPS=mask, the maps the ground's vertices read)
+        maps_mask = world_maps_mask
+        has_contact = world_contact_slots.len() == 9
+        loop selected_index in 0..world_selected.len():
+            if selected_index < world_selected_visible.len() and not world_selected_visible[selected_index]: continue
+            slot=world_selected[selected_index]
+            if not world_tile_drawable_slot(slot,cam): continue
+            tlev = world_tiles[slot].level; tlod = world_tiles[slot].lod
+            edges,mask = world_cached_edge_state(selected_index)
+            ox,oz = world_tile_origin(world_tiles[slot].x,world_tiles[slot].z,tlev)
+            instance = WorldInstance(vec2(f32(ox-f64(origin.x)),f32(oz-f64(origin.z))),vec2(f32(slot%32*17),f32(slot/32*17)),vec4(f32(14.0*f64(1<<tlev)),f32(tlod-f64(tlev)),f32(tlev),f32(world_tiles[slot].maps & maps_mask)),edges-vec4(f32(tlev),f32(tlev),f32(tlev),f32(tlev)))
+            # (the far canopy's shells: tiles reaching past the crowns, below the treeline; over the
+            # coast's refined lowland too, the shells lifted off the plain tile, within a metre of it)
+            size = 14.0*16.0*f64(1<<tlev)
+            dx = max(max(ox-f64(cam.x),f64(cam.x)-ox-size),0.0); dz = max(max(oz-f64(cam.z),f64(cam.z)-oz-size),0.0)
+            near_edge = sqrt(dx*dx+dz*dz)
+            if world_tiles[slot].wooded > 0.05 and world_tiles[slot].low < 2200.0 and near_edge < f64(CANOPY_GROW_FAR)+600.0: shells[mask].push(instance); world_shell_tiles += 1
+            if coast_enabled and tlev == 0 and tlod == 0.0 and world_tiles[slot].low < 192.0 and world_tiles[slot].high > -10.0 and coast_patch_near(ox,oz,224.0,cam,focal):
+                limits = vec4(if edges.x > 0.0: 0.0 else: 6.0,if edges.y > 0.0: 0.0 else: 6.0,if edges.z > 0.0: 0.0 else: 6.0,if edges.w > 0.0: 0.0 else: 6.0)
+                coast_add_patch(coastal,world_tiles[slot].cpu_heights,17,17,ox,oz,0,0,16,vec2(f32(slot%32*17),f32(slot/32*17)),cam,origin,focal,planes,limits,source_id=world_tiles[slot].key)
                 continue
-        batches[mask].push(instance)
-    params = GroundParams(render_view_proj(origin),render_eye(origin),L.sun_dir,L.sun,L.sky_top,L.shade,air_down(L.haze,f64(scene_camera().y),tweaks.brighter_ocean),f32(L.fog_density),f32(t),meadow_wind(wind_now,origin),meadow_gust_w(origin),origin,world_heights,world_materials,scene_flow,vec4(0,0,0,0),vec4(0,0,0,0))
+            # Tiles wholly inside the world bounds, outside the legacy reserve, clear of the
+            # contact-rect cutout, and within 13.5 km can never discard() and keep hardware Early-Z.
+            clear_contact = tlev == 0 or not has_contact or ox + size <= f64(world_contact_rect.x) or ox >= f64(world_contact_rect.z) or oz + size <= f64(world_contact_rect.y) or oz >= f64(world_contact_rect.w)
+            clear_legacy = ox >= 20000.0 or ox + size <= -20000.0 or oz >= 20000.0 or oz + size <= -20000.0
+            inside_world = ox >= -250000.0 and ox + size < 250000.0 and oz >= -200000.0 and oz + size < 200000.0
+            if clear_contact and clear_legacy and inside_world:
+                fdx = max(abs(f64(cam.x) - ox), abs(f64(cam.x) - (ox + size)))
+                fdz = max(abs(f64(cam.z) - oz), abs(f64(cam.z) - (oz + size)))
+                fdy = max(abs(f64(cam.y) - world_tiles[slot].low), abs(f64(cam.y) - world_tiles[slot].high))
+                if fdx * fdx + fdy * fdy + fdz * fdz < 13500.0 * 13500.0:
+                    near_batches[mask].push(instance)
+                    continue
+            batches[mask].push(instance)
+        cache_build = _wsel_valid
+        if cache_build:
+            _dwt_gen += 1
+            _dwt_near_n = 0; _dwt_far_n = 0; _dwt_shells_n = 0; _dwt_coast_n = 0
+            _dwt_draws = 0; _dwt_tris = 0; _dwt_coast_draws = 0; _dwt_coast_tris = 0; _dwt_coast_insts = 0
+            _dwt_shell_tiles = world_shell_tiles
+            coast_height_reset_slot(1)
+            loop i in 0..16:
+                if shells[i].len() > 0: _dwt_push_batch(_dwt_shells, _dwt_shells_n, i, shells[i])
+                if near_batches[i].len() > 0:
+                    _dwt_push_batch(_dwt_near, _dwt_near_n, i, near_batches[i])
+                    _dwt_draws += 1; _dwt_tris += terrain_grids[16+i].index_count/3*near_batches[i].len()
+                if batches[i].len() > 0:
+                    _dwt_push_batch(_dwt_far, _dwt_far_n, i, batches[i])
+                    _dwt_draws += 1; _dwt_tris += terrain_grids[16+i].index_count/3*batches[i].len()
+        else:
+            _dwt_valid = false
+    else:
+        world_shell_tiles = _dwt_shell_tiles
+    params = GroundParams(render_view_proj(origin),render_eye(origin),L.sun_dir,L.sun,L.sky_top,L.shade,air_down(L.haze,f64(cam.y),tweaks.brighter_ocean),f32(L.fog_density),f32(t),meadow_wind(wind_now,origin),meadow_gust_w(origin),origin,world_heights,world_materials,scene_flow,vec4(0,0,0,0),vec4(0,0,0,0))
     params.pigment = paint_surface()
     params.haze_tangent = if tweaks.brighter_ocean: vec3(-1,0,0) else: L.haze
     params.horizon_dir, params.horizon_sun, params.horizon_warm = horizon_glow(L)
@@ -2546,26 +2653,127 @@ draw_world_terrain = (L: Light,t: f64):
             zone("canopy")
             if not foliage_off("shells"):
                 if not foliage_off("billows"):
-                    billow_gather_view(cam,planes)
-                    island_billow_gather(cam,planes)
+                    billow_hit = dwt_hit and _dwt_billow_settled and billow_ready and billow_lobes == _dwt_billow_lobes and terrain_tiles.len() == _dwt_tiles_len
+                    if not billow_hit:
+                        if planes.len() == 0: planes = land_planes(vp)
+                        billow_gather_start()
+                        billow_gather_view(cam,planes)
+                        island_billow_gather(cam,planes)
+                        _dwt_billow_settled = _wsel_valid and not island_billows_made
+                        _dwt_billow_lobes = billow_lobes; _dwt_tiles_len = terrain_tiles.len()
                     draw_world_billows(canopy_params)
-                draw_world_shells(shells,canopy_params)
+                if dwt_hit or cache_build:
+                    init_world_shells()
+                    sp = canopy_params
+                    sp.shell = vec4(0,if foliage_off("cast"): 0.0 else: 1.0,0,if foliage_off("shellfs"): -1.0 else: 0.0)
+                    cull(.back)
+                    loop si in 0.._dwt_shells_n:
+                        se = _dwt_shells[si]
+                        draw_instanced(world_shell_sh, terrain_grids[16+se.mask], se.buf, sp)
+                else:
+                    draw_world_shells(shells,canopy_params)
             zone_end()
         else:
             cull(.back)
             zone("world coast")
-            draw_coast_batches(coastal,ground_params,true)
+            if dwt_hit:
+                if _dwt_coast_n > 0:
+                    coast_height_replay_slot(1, _dwt_gen)
+                    cp = coast_fill_params(ground_params)
+                    has_ws = cp.meadow_c.w > 0.0
+                    if has_ws: terrain_study_shaders()
+                    if tweaks.surf: coast_surf_shaders()
+                    loop ci in 0.._dwt_coast_n:
+                        ce = _dwt_coast[ci]
+                        csh = if ce.surf: coast_world_surf_sh else: if has_ws: coast_world_sh_ws else: coast_world_sh
+                        draw_instanced(csh, coast_grids[ce.level], ce.buf, cp)
+                    coast_draws += _dwt_coast_draws; coast_triangles += _dwt_coast_tris; coast_instances += _dwt_coast_insts
+            else if cache_build:
+                has_any_coast = false
+                loop k in 0..COAST_LEVELS:
+                    if coastal[k].len() > 0: has_any_coast = true; break
+                if has_any_coast:
+                    collect_coast_height(coastal, true)
+                    coast_height_save_slot(1, _dwt_gen, coastal, cam)
+                    cp = coast_fill_params(ground_params)
+                    has_ws = cp.meadow_c.w > 0.0
+                    if has_ws: terrain_study_shaders()
+                    if tweaks.surf: coast_surf_shaders()
+                    beach_top = mix(0.36, 0.72, cp.surf.y)
+                    loop k in 0..COAST_LEVELS:
+                        level = COAST_LEVELS - 1 - k
+                        if coastal[level].len() == 0: continue
+                        if tweaks.surf:
+                            plain_cells: CoastInstance[] = []
+                            surf_cells: CoastInstance[] = []
+                            loop inst in coastal[level]:
+                                h = inst.heights
+                                lo = min(min(h.x, h.y), min(h.z, h.w))
+                                hi = max(max(h.x, h.y), max(h.z, h.w))
+                                top_lim = if hi - lo > 2.2: 2.3 else: beach_top
+                                if lo <= top_lim and hi >= -0.35:
+                                    surf_cells.push(inst)
+                                    if hi - lo <= 2.2 and lo > build_surf_lo: build_surf_lo = lo
+                                else:
+                                    plain_cells.push(inst)
+                                    if hi - lo <= 2.2 and hi >= -0.35 and lo < build_surf_hi: build_surf_hi = lo
+                            if plain_cells.len() > 0:
+                                _dwt_push_coast(level, false, plain_cells)
+                                ce = _dwt_coast[_dwt_coast_n - 1]
+                                draw_instanced(if has_ws: coast_world_sh_ws else: coast_world_sh, coast_grids[level], ce.buf, cp)
+                                dt_tris = coast_grids[level].index_count / 3 * plain_cells.len()
+                                coast_triangles += dt_tris; coast_instances += plain_cells.len(); coast_draws += 1
+                                _dwt_coast_tris += dt_tris; _dwt_coast_insts += plain_cells.len(); _dwt_coast_draws += 1
+                            if surf_cells.len() > 0:
+                                _dwt_push_coast(level, true, surf_cells)
+                                ce = _dwt_coast[_dwt_coast_n - 1]
+                                draw_instanced(coast_world_surf_sh, coast_grids[level], ce.buf, cp)
+                                dt_tris = coast_grids[level].index_count / 3 * surf_cells.len()
+                                coast_triangles += dt_tris; coast_instances += surf_cells.len(); coast_draws += 1
+                                _dwt_coast_tris += dt_tris; _dwt_coast_insts += surf_cells.len(); _dwt_coast_draws += 1
+                        else:
+                            _dwt_push_coast(level, false, coastal[level])
+                            ce = _dwt_coast[_dwt_coast_n - 1]
+                            draw_instanced(if has_ws: coast_world_sh_ws else: coast_world_sh, coast_grids[level], ce.buf, cp)
+                            dt_tris = coast_grids[level].index_count / 3 * coastal[level].len()
+                            coast_triangles += dt_tris; coast_instances += coastal[level].len(); coast_draws += 1
+                            _dwt_coast_tris += dt_tris; _dwt_coast_insts += coastal[level].len(); _dwt_coast_draws += 1
+                else:
+                    collect_coast_height(coastal, true)
+            else:
+                draw_coast_batches(coastal,ground_params,true)
             zone_end()
-            loop i in 0..16:
-                if near_batches[i].len() == 0: continue
-                grid = terrain_grids[16+i]
-                _world_draw_pooled(if ground_params.meadow_c.w > 0.0: world_study_shader() else: world_ground_near_sh,grid,near_batches[i],ground_params)
-                world_draws += 1; world_triangles += grid.index_count/3*near_batches[i].len()
-            loop i in 0..16:
-                if batches[i].len() == 0: continue
-                grid = terrain_grids[16+i]
-                _world_draw_pooled(if ground_params.meadow_c.w > 0.0: world_study_shader() else: world_ground_sh,grid,batches[i],ground_params)
-                world_draws += 1; world_triangles += grid.index_count/3*batches[i].len()
+            if dwt_hit or cache_build:
+                sh_near = if ground_params.meadow_c.w > 0.0: world_study_shader() else: world_ground_near_sh
+                sh_far = if ground_params.meadow_c.w > 0.0: world_study_shader() else: world_ground_sh
+                loop ni in 0.._dwt_near_n:
+                    ne = _dwt_near[ni]
+                    draw_instanced(sh_near, terrain_grids[16+ne.mask], ne.buf, ground_params)
+                loop fi in 0.._dwt_far_n:
+                    fe = _dwt_far[fi]
+                    draw_instanced(sh_far, terrain_grids[16+fe.mask], fe.buf, ground_params)
+                world_draws = _dwt_draws; world_triangles = _dwt_tris
+            else:
+                loop i in 0..16:
+                    if near_batches[i].len() == 0: continue
+                    grid = terrain_grids[16+i]
+                    _world_draw_pooled(if ground_params.meadow_c.w > 0.0: world_study_shader() else: world_ground_near_sh,grid,near_batches[i],ground_params)
+                    world_draws += 1; world_triangles += grid.index_count/3*near_batches[i].len()
+                loop i in 0..16:
+                    if batches[i].len() == 0: continue
+                    grid = terrain_grids[16+i]
+                    _world_draw_pooled(if ground_params.meadow_c.w > 0.0: world_study_shader() else: world_ground_sh,grid,batches[i],ground_params)
+                    world_draws += 1; world_triangles += grid.index_count/3*batches[i].len()
+    if cache_build:
+        _dwt_cam = cam; _dwt_vp = vp; _dwt_origin = origin
+        _dwt_cache_rev = world_cache_rev; _dwt_sel_n = world_selected.len()
+        _dwt_contact_n = world_contact_slots.len(); _dwt_contact_rect = world_contact_rect
+        _dwt_maps_mask = world_maps_mask; _dwt_coast_enabled = coast_enabled
+        _dwt_coast_support = coast_support_epoch; _dwt_coast_evict = coast_eviction_epoch
+        _dwt_coast_store_n = coast_cell_store.len(); _dwt_tweaks_surf = tweaks.surf
+        _dwt_surf_lo = build_surf_lo; _dwt_surf_hi = build_surf_hi; _dwt_ws = ws_on; _dwt_sh = sh_h
+        _dwt_err = render_quality.terrain_error; _dwt_tier = render_quality.tier
+        _dwt_valid = true
     if startup_aegean_lod_stats != none and world_frame%60 == 1:
         with_maps: int[] = [loop k in 0..8: 0]
         morphing = 0

@@ -16,6 +16,7 @@ use 'sky_air.jo'
 use 'coast_field.jo'
 use 'coast_pattern.jo'
 use 'coast_mesh.jo'
+use 'coast_support.jo'
 use 'coast_atlas.jo'
 use 'quality.jo'
 use 'road_material.jo'
@@ -296,9 +297,7 @@ _terrain_draw_pooled = (sh: Shader, grid: Mesh, items: TerrainInstance[], params
     else: set_instances(terrain_buf_pool[slot], items)
     draw_instanced(sh, grid, terrain_buf_pool[slot], params)
 
-draw_coast_batches = (batches: CoastInstance[][],given: GroundParams,large: bool = false):
-    global coast_triangles,coast_instances,coast_draws
-    collect_coast_height(batches,true)
+coast_fill_params = (given: GroundParams) -> GroundParams:
     params = given
     params.surf = surf_uniform()
     params.surf_harbour = surf_harbour_uniform(params.origin)
@@ -311,6 +310,12 @@ draw_coast_batches = (batches: CoastInstance[][],given: GroundParams,large: bool
         params.caustic_a = ca; params.caustic_b = cb; params.caustic_c = cc; params.caustic_d = cd
     else:
         params.cloud_shadow = unread_map()
+    params
+
+draw_coast_batches = (batches: CoastInstance[][],given: GroundParams,large: bool = false):
+    global coast_triangles,coast_instances,coast_draws
+    collect_coast_height(batches,true)
+    params = coast_fill_params(given)
     loop k in 0..COAST_LEVELS:
         level = COAST_LEVELS - 1 - k
         if batches[level].len() == 0: continue
@@ -898,9 +903,95 @@ ground_sh_ws: Shader
 ground_sh: Shader
 ground_near_sh: Shader
 
+struct DgTileEntry:
+    tile: int
+    near: bool
+    c0: int
+    c1: int
+    t0: int
+    t1: int
+
+struct DgTerrainEntry:
+    grid: int
+    count: int
+    buf: InstanceBuffer[TerrainInstance]
+
+struct DgCoastEntry:
+    level: int
+    surf: bool
+    count: int
+    buf: InstanceBuffer[CoastInstance]
+
+_dg_valid = false
+_dg_gen = 0
+_dg_cam = vec3(1e30, 1e30, 1e30)
+_dg_vp = mat4(0.0)
+_dg_origin = vec3(1e30, 1e30, 1e30)
+_dg_tiles_len = -1
+_dg_coast_enabled = false
+_dg_coast_support = -1
+_dg_coast_evict = -1
+_dg_coast_store_n = -1
+_dg_tweaks_surf = false
+_dg_surf_lo: f32 = 1e9
+_dg_surf_hi: f32 = -1e9
+_dg_ws = false
+_dg_sh = -1
+_dg_err = -1.0
+_dg_tier = -1
+_dg_visible = 0
+_dg_draws = 0
+_dg_tris = 0
+_dg_upload = 0
+_dg_coast_draws = 0
+_dg_coast_tris = 0
+_dg_coast_insts = 0
+_dg_tile_list: DgTileEntry[] = []
+_dg_terrain: DgTerrainEntry[] = []
+_dg_terrain_n = 0
+_dg_coast: DgCoastEntry[] = []
+_dg_coast_n = 0
+
+_dg_push_terrain = (grid: int, items: TerrainInstance[]):
+    global _dg_terrain, _dg_terrain_n
+    slot = _dg_terrain_n; _dg_terrain_n += 1
+    if slot >= _dg_terrain.len(): _dg_terrain.push(DgTerrainEntry(grid, items.len(), instance_buffer(items)))
+    else:
+        set_instances(_dg_terrain[slot].buf, items)
+        _dg_terrain[slot].grid = grid; _dg_terrain[slot].count = items.len()
+
+_dg_push_coast = (level: int, surf: bool, items: CoastInstance[]):
+    global _dg_coast, _dg_coast_n
+    slot = _dg_coast_n; _dg_coast_n += 1
+    if slot >= _dg_coast.len(): _dg_coast.push(DgCoastEntry(level, surf, items.len(), instance_buffer(items)))
+    else:
+        set_instances(_dg_coast[slot].buf, items)
+        _dg_coast[slot].level = level; _dg_coast[slot].surf = surf; _dg_coast[slot].count = items.len()
+
+_dg_build_base = (L: Light, t: f64, cam: vec3, origin: vec3) -> GroundParams:
+    p = GroundParams(render_view_proj(origin), render_eye(origin), L.sun_dir, L.sun, L.sky_top, L.shade, air_down(L.haze, f64(cam.y), tweaks.brighter_ocean), f32(L.fog_density), f32(t),
+        meadow_wind(wind_now, origin), meadow_gust_w(origin), origin, unread_map(), unread_map(), scene_flow, vec4(scene_warp_a.x - origin.x, scene_warp_a.y - origin.z, scene_warp_a.z, scene_warp_a.w), scene_warp_b)
+    p.pigment = paint_surface()
+    p.canopy = canopy_sheet()
+    p.field_map = field_map_texture(); p.field_window = field_map_window
+    # (the islands' groves have their own placement: their painted crowns stand among them)
+    p.grove = grove_islands()
+    p.canopy_light = canopy_light(L.sun_dir)
+    p.land_light = land_light(L.sun_dir)
+    p.land_steps = if tweaks.painted_layers: 1.0 else: 0.0
+    p.land_palette = field_palette
+    p.coast_pattern = coast_pattern_texture
+    p = meadow_fill(p, origin)
+    p.river_map = unread_map(); p.lake_map = unread_map()
+    p
+
 draw_ground = (L: Light, t: f64):
     global terrain_draws, terrain_triangles, terrain_visible, terrain_upload, terrain_report, terrain_prepare, terrain_buf_used
     global coast_triangles,coast_instances,coast_draws
+    global _dg_valid,_dg_gen,_dg_cam,_dg_vp,_dg_origin,_dg_tiles_len,_dg_coast_enabled,_dg_coast_support,_dg_coast_evict,_dg_coast_store_n
+    global _dg_tweaks_surf,_dg_surf_lo,_dg_surf_hi,_dg_ws,_dg_sh,_dg_err,_dg_tier
+    global _dg_visible,_dg_draws,_dg_tris,_dg_upload,_dg_coast_draws,_dg_coast_tris,_dg_coast_insts
+    global _dg_tile_list,_dg_terrain_n,_dg_coast_n
     terrain_buf_used = 0
     caustic_set_glare(L.glare)
     begin_coast_frame()
@@ -919,16 +1010,66 @@ draw_ground = (L: Light, t: f64):
     cull(.back)
     # Length of the vertical projection row removes camera rotation, leaving
     # cot(fov/2). Use the full viewport, including zoom/chase FOV changes.
-    focal = f64(length(vec3(vp[0].y, vp[1].y, vp[2].y))) * f64(screen_height()) * 0.5
+    sh_h = screen_height()
+    focal = f64(length(vec3(vp[0].y, vp[1].y, vp[2].y))) * f64(sh_h) * 0.5
     select_terrain(cam, vp, focal, t)
-    planes = land_planes(vp)
     origin = render_origin(cam)
-    relative_vp = render_view_proj(origin)
+    surf_y = surf_uniform().y
+    beach_top_now = mix(0.36, 0.72, surf_y)
+    ws_on = tweaks.wind_study_grass
+    surf_ok = not tweaks.surf or (beach_top_now >= _dg_surf_lo and beach_top_now < _dg_surf_hi)
+    if _dg_valid and terrain_sel_settled and cam == _dg_cam and vp == _dg_vp and origin == _dg_origin and terrain_tiles.len() == _dg_tiles_len and coast_enabled == _dg_coast_enabled and coast_support_epoch == _dg_coast_support and coast_eviction_epoch == _dg_coast_evict and coast_cell_store.len() == _dg_coast_store_n and tweaks.surf == _dg_tweaks_surf and surf_ok and ws_on == _dg_ws and sh_h == _dg_sh and render_quality.terrain_error == _dg_err and render_quality.tier == _dg_tier:
+        terrain_draws = _dg_draws; terrain_triangles = _dg_tris; terrain_visible = _dg_visible; terrain_upload = _dg_upload
+        coast_draws += _dg_coast_draws; coast_triangles += _dg_coast_tris; coast_instances += _dg_coast_insts
+        if _dg_tile_list.len() > 0:
+            base_params = _dg_build_base(L, t, cam, origin)
+            has_ws = base_params.meadow_c.w > 0.0
+            if has_ws: terrain_study_shaders()
+            coast_base = if _dg_coast_n > 0: coast_fill_params(base_params) else: base_params
+            if _dg_coast_n > 0:
+                if tweaks.surf: coast_surf_shaders()
+                coast_height_replay_slot(0, _dg_gen)
+            terrain_prepare = time() - prepare_start
+            loop k in 0.._dg_tile_list.len():
+                te = _dg_tile_list[k]; ti = te.tile
+                if te.c1 > te.c0:
+                    cp = coast_base
+                    cp.heights = terrain_tiles[ti].heights; cp.materials = terrain_tiles[ti].materials
+                    cp.cliff_map = terrain_tiles[ti].cliff_map; cp.working_map = terrain_tiles[ti].working
+                    loop ci in te.c0..te.c1:
+                        ce = _dg_coast[ci]
+                        csh = if ce.surf: coast_surf_sh else: if has_ws: coast_sh_ws else: coast_sh
+                        draw_instanced(csh, coast_grids[ce.level], ce.buf, cp)
+                if te.t1 > te.t0:
+                    tp = base_params
+                    tp.heights = terrain_tiles[ti].heights; tp.materials = terrain_tiles[ti].materials
+                    tp.cliff_map = terrain_tiles[ti].cliff_map; tp.working_map = terrain_tiles[ti].working
+                    tsh = if has_ws: ground_sh_ws else: if te.near: ground_near_sh else: ground_sh
+                    loop bi in te.t0..te.t1:
+                        be = _dg_terrain[bi]
+                        draw_instanced(tsh, terrain_grids[be.grid], be.buf, tp)
+        cull(.none)
+        if startup_aegean_lod_stats != none and (terrain_report < 0.0 or t - terrain_report > 1.0):
+            print("LOD patches={terrain_visible} draws={terrain_draws} triangles={terrain_triangles} coast_triangles={coast_triangles} coast_cells={coast_instances} instance_bytes={terrain_upload} select_us={terrain_selection * 1000000.0:.1} prepare_us={terrain_prepare * 1000000.0:.1}")
+            terrain_report = t
+        zone_end()
+        return
+    planes = land_planes(vp)
     terrain_draws = 0; terrain_triangles = 0; terrain_visible = 0; terrain_upload = 0
     inv_err_focal = focal / render_quality.terrain_error
     base_ready = false
-    base_params = GroundParams(relative_vp, render_eye(origin), L.sun_dir, L.sun, L.sky_top, L.shade, air_down(L.haze, f64(cam.y), tweaks.brighter_ocean), f32(L.fog_density), f32(t),
+    base_params = GroundParams(render_view_proj(origin), render_eye(origin), L.sun_dir, L.sun, L.sky_top, L.shade, air_down(L.haze, f64(cam.y), tweaks.brighter_ocean), f32(L.fog_density), f32(t),
         vec4(0,0,0,0), vec2(0,0), origin, unread_map(), unread_map(), scene_flow, vec4(scene_warp_a.x - origin.x, scene_warp_a.y - origin.z, scene_warp_a.z, scene_warp_a.w), scene_warp_b)
+    cache_build = terrain_sel_settled
+    build_surf_lo: f32 = -1e9
+    build_surf_hi: f32 = 1e9
+    if cache_build:
+        _dg_gen += 1
+        _dg_tile_list = []; _dg_terrain_n = 0; _dg_coast_n = 0
+        _dg_coast_draws = 0; _dg_coast_tris = 0; _dg_coast_insts = 0
+        coast_height_reset_slot(0)
+    else:
+        _dg_valid = false
     order: int[] = [loop k in 0..terrain_tiles.len(): k]
     order.sort((k: int) -> f64:
         tw = f64(terrain_tiles[k].heights.width - 1) * MESH_STEP
@@ -985,42 +1126,93 @@ draw_ground = (L: Light, t: f64):
             terrain_visible += 1; tile_visible += 1
         if tile_visible == 0: continue
         if not base_ready:
-            base_params.wind = meadow_wind(wind_now, origin)
-            base_params.drift = meadow_gust_w(origin)
-            base_params.pigment = paint_surface()
-            base_params.canopy = canopy_sheet()
-            base_params.field_map = field_map_texture(); base_params.field_window = field_map_window
-            # (the islands' groves have their own placement: their painted crowns stand among them)
-            base_params.grove = grove_islands()
-            base_params.canopy_light = canopy_light(L.sun_dir)
-            base_params.land_light = land_light(L.sun_dir)
-            base_params.land_steps = if tweaks.painted_layers: 1.0 else: 0.0
-            base_params.land_palette = field_palette
-            base_params.coast_pattern = coast_pattern_texture
-            base_params = meadow_fill(base_params, origin)
-            base_params.river_map = unread_map(); base_params.lake_map = unread_map()
+            base_params = _dg_build_base(L, t, cam, origin)
             base_ready = true
         params = base_params
         params.heights = terrain_tiles[ti].heights; params.materials = terrain_tiles[ti].materials
         params.cliff_map = terrain_tiles[ti].cliff_map
         params.working_map = terrain_tiles[ti].working
         terrain_prepare += time() - prepare_start
-        if coastal.len() > 0: draw_coast_batches(coastal,params)
+        c0 = _dg_coast_n; t0 = _dg_terrain_n
+        if coastal.len() > 0:
+            if cache_build:
+                collect_coast_height(coastal, true)
+                coast_height_save_slot(0, _dg_gen, coastal, cam)
+                cp = coast_fill_params(params)
+                has_ws = cp.meadow_c.w > 0.0
+                if has_ws: terrain_study_shaders()
+                if tweaks.surf: coast_surf_shaders()
+                beach_top = mix(0.36, 0.72, cp.surf.y)
+                loop k in 0..COAST_LEVELS:
+                    level = COAST_LEVELS - 1 - k
+                    if coastal[level].len() == 0: continue
+                    if tweaks.surf:
+                        plain_cells: CoastInstance[] = []
+                        surf_cells: CoastInstance[] = []
+                        loop inst in coastal[level]:
+                            h = inst.heights
+                            lo = min(min(h.x, h.y), min(h.z, h.w))
+                            hi = max(max(h.x, h.y), max(h.z, h.w))
+                            top_lim = if hi - lo > 2.2: 2.3 else: beach_top
+                            if lo <= top_lim and hi >= -0.35:
+                                surf_cells.push(inst)
+                                if hi - lo <= 2.2 and lo > build_surf_lo: build_surf_lo = lo
+                            else:
+                                plain_cells.push(inst)
+                                if hi - lo <= 2.2 and hi >= -0.35 and lo < build_surf_hi: build_surf_hi = lo
+                        if plain_cells.len() > 0:
+                            _dg_push_coast(level, false, plain_cells)
+                            ce = _dg_coast[_dg_coast_n - 1]
+                            draw_instanced(if has_ws: coast_sh_ws else: coast_sh, coast_grids[level], ce.buf, cp)
+                            dt_tris = coast_grids[level].index_count / 3 * plain_cells.len()
+                            coast_triangles += dt_tris; coast_instances += plain_cells.len(); coast_draws += 1
+                            _dg_coast_tris += dt_tris; _dg_coast_insts += plain_cells.len(); _dg_coast_draws += 1
+                        if surf_cells.len() > 0:
+                            _dg_push_coast(level, true, surf_cells)
+                            ce = _dg_coast[_dg_coast_n - 1]
+                            draw_instanced(coast_surf_sh, coast_grids[level], ce.buf, cp)
+                            dt_tris = coast_grids[level].index_count / 3 * surf_cells.len()
+                            coast_triangles += dt_tris; coast_instances += surf_cells.len(); coast_draws += 1
+                            _dg_coast_tris += dt_tris; _dg_coast_insts += surf_cells.len(); _dg_coast_draws += 1
+                    else:
+                        _dg_push_coast(level, false, coastal[level])
+                        ce = _dg_coast[_dg_coast_n - 1]
+                        draw_instanced(if has_ws: coast_sh_ws else: coast_sh, coast_grids[level], ce.buf, cp)
+                        dt_tris = coast_grids[level].index_count / 3 * coastal[level].len()
+                        coast_triangles += dt_tris; coast_instances += coastal[level].len(); coast_draws += 1
+                        _dg_coast_tris += dt_tris; _dg_coast_insts += coastal[level].len(); _dg_coast_draws += 1
+            else:
+                draw_coast_batches(coastal,params)
         # (the wind study's ground programs are made the first time they are needed: here as well
         # as on the coast, which with Surf on never makes them)
         if params.meadow_c.w > 0.0: terrain_study_shaders()
+        near_tile = false
         if batches.len() > 0:
             fdx = max(abs(f64(cam.x) - tx), abs(f64(cam.x) - (tx + tw)))
             fdz = max(abs(f64(cam.z) - tz), abs(f64(cam.z) - (tz + th)))
             fdy = max(abs(f64(cam.y) - tile_min_y), abs(f64(cam.y) - tile_max_y))
-            sh = if params.meadow_c.w > 0.0: ground_sh_ws else: if fdx * fdx + fdy * fdy + fdz * fdz < 13500.0 * 13500.0: ground_near_sh else: ground_sh
+            near_tile = fdx * fdx + fdy * fdy + fdz * fdz < 13500.0 * 13500.0
+            sh = if params.meadow_c.w > 0.0: ground_sh_ws else: if near_tile: ground_near_sh else: ground_sh
             loop i in 0..96:
                 if batches[i].len() == 0: continue
-                _terrain_draw_pooled(sh, terrain_grids[i], batches[i], params)
+                if cache_build:
+                    _dg_push_terrain(i, batches[i])
+                    draw_instanced(sh, terrain_grids[i], _dg_terrain[_dg_terrain_n - 1].buf, params)
+                else:
+                    _terrain_draw_pooled(sh, terrain_grids[i], batches[i], params)
                 terrain_draws += 1
                 terrain_triangles += terrain_grids[i].index_count / 3 * batches[i].len()
                 terrain_upload += batches[i].len() * 40
+        if cache_build: _dg_tile_list.push(DgTileEntry(ti, near_tile, c0, _dg_coast_n, t0, _dg_terrain_n))
         prepare_start = time()
+    if cache_build:
+        _dg_cam = cam; _dg_vp = vp; _dg_origin = origin; _dg_tiles_len = terrain_tiles.len()
+        _dg_coast_enabled = coast_enabled; _dg_coast_support = coast_support_epoch
+        _dg_coast_evict = coast_eviction_epoch; _dg_coast_store_n = coast_cell_store.len()
+        _dg_tweaks_surf = tweaks.surf; _dg_surf_lo = build_surf_lo; _dg_surf_hi = build_surf_hi; _dg_ws = ws_on
+        _dg_sh = sh_h; _dg_err = render_quality.terrain_error; _dg_tier = render_quality.tier
+        _dg_visible = terrain_visible; _dg_draws = terrain_draws; _dg_tris = terrain_triangles; _dg_upload = terrain_upload
+        _dg_valid = true
     cull(.none)
     if startup_aegean_lod_stats != none and (terrain_report < 0.0 or t - terrain_report > 1.0):
         print("LOD patches={terrain_visible} draws={terrain_draws} triangles={terrain_triangles} coast_triangles={coast_triangles} coast_cells={coast_instances} instance_bytes={terrain_upload} select_us={terrain_selection * 1000000.0:.1} prepare_us={terrain_prepare * 1000000.0:.1}")
