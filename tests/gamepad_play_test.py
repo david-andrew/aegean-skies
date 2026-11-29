@@ -27,6 +27,8 @@ def run(work, name, frames, script, draw=True, **extra):
     # (fixed steps: the same frames on any machine, and no real controller read; the menus drawn
     # over a blank sky, AEGEAN_NO_WORLD, so software rendering keeps up)
     env["SLOPPY_FIXED_STEP"] = "1"
+    # (no physical stick either: one plugged in drives the game even headless)
+    env["SLOPPY_JOYSTICK"] = "0"
     if draw:
         env.update(SLOPPY_SCREENSHOT=str(Path(work) / f"{name}.png"), AEGEAN_NO_WORLD="1")
     else:
@@ -89,8 +91,10 @@ def main():
         assert at(s, 250)["paused"] == "false", at(s, 250)
         print("pause by stick: its pause button, the hat to Gamepad and Invert Y, the trigger ticked it, back carried on")
 
-        # a flight stick: named, its own axes (the lever 3, full forward; the stick's pitch 1, back)
-        script = "1:pad_name=T.16000M 1:pad_axis3=1 40:pad_axis3=-1 930:pad_axis1=0.8 1010:pad_axis1=0.35 1090:pad_axis1=0.12"
+        # a flight stick: named, its own axes (the lever 3, full forward; the stick's pitch 1, back
+        # to rotate, eased as the nose comes up, then let go: held back, the serviced Gull's nose
+        # rises until she stalls)
+        script = "1:pad_name=T.16000M 1:pad_axis3=1 40:pad_axis3=-1 930:pad_axis1=0.5 990:pad_axis1=0.2 1080:pad_axis1=0.1 1180:pad_axis1=0"
         s = run(work, "stick", 1400, script, draw=False, AEGEAN_CAPTURE_TAKEOFF="pad")
         last = s[-1]
         assert last["stick"] == "true" and last["dev"] == "T.16000M", last
