@@ -68,6 +68,11 @@ struct WalkSearch:
     zmin = 0
     zmax = 0
     nx = 1
+    use_flat = false
+    flat_parent: int[]
+    flat_pos: vec3[]
+    flat_cost: f64[]
+    flat_closed: u8[]
     parent: {int: int}
     positions: {int: vec3}
     cost: {int: f64}
@@ -90,17 +95,36 @@ _walk_search_grid = (s: mut WalkSearch):
     s.xmin = int(floor(min(0.0, dx) / cell)) - 24; s.xmax = int(ceil(max(0.0, dx) / cell)) + 24
     s.zmin = int(floor(min(0.0, dz) / cell)) - 24; s.zmax = int(ceil(max(0.0, dz) / cell)) + 24
     s.nx = s.xmax - s.xmin + 1
+    nz = s.zmax - s.zmin + 1
+    total = s.nx * nz
     start = -s.xmin - s.zmin * s.nx
-    s.parent[start] = -1; s.positions[start] = from; s.cost[start] = 0
+    if total > 0 and total <= 20000:
+        s.use_flat = true
+        s.flat_parent = [loop i in 0..total: -2]
+        s.flat_pos = [loop i in 0..total: vec3(0, 0, 0)]
+        s.flat_cost = [loop i in 0..total: 1e30]
+        s.flat_closed = [loop i in 0..total: u8(0)]
+        s.flat_parent[start] = -1; s.flat_pos[start] = from; s.flat_cost[start] = 0.0
+    else:
+        s.use_flat = false
+        s.parent[start] = -1; s.positions[start] = from; s.cost[start] = 0
     s.queue=[WalkFrontier(start,f64(length(target.xz-from.xz)))]
 
 _walk_search_finish = (s: mut WalkSearch):
     s.stage=3
-    if s.goal < 0: s.path=[]; return
+    if s.goal < 0:
+        s.path=[]
+        s.flat_parent=[]; s.flat_pos=[]; s.flat_cost=[]; s.flat_closed=[]
+        s.parent={}; s.positions={}; s.cost={}; s.closed={}; s.queue=[]
+        return
     result = [s.target]
     id = s.goal
-    loop id >= 0:
-        result.push(s.positions[id]); id = s.parent[id]
+    if s.use_flat:
+        loop id >= 0:
+            result.push(s.flat_pos[id]); id = s.flat_parent[id]
+    else:
+        loop id >= 0:
+            result.push(s.positions[id]); id = s.parent[id]
     result.reverse()
     # Keep only real corners; a person follows the same corridor, with fewer saved points.
     compact = [result[0]]
@@ -109,11 +133,13 @@ _walk_search_finish = (s: mut WalkSearch):
         if length(a) > 0.001 and length(b) > 0.001 and dot(normalize(a), normalize(b)) < 0.99: compact.push(result[i])
     compact.push(s.target)
     s.path=compact
+    s.flat_parent=[]; s.flat_pos=[]; s.flat_cost=[]; s.flat_closed=[]
     s.parent={}; s.positions={}; s.cost={}; s.closed={}; s.queue=[]
 
 # Work on the search for about budget_ms (at least one step); true once s.path is final.
 walk_search_step = (towns: Town[], s: mut WalkSearch, budget_ms: f64) -> bool:
-    started=time()
+    budgeted = budget_ms < 1e12
+    started = if budgeted: time() else: 0.0
     if s.stage==0:
         from=s.from; target=s.target
         if not finite_living_point(from) or not finite_living_point(target):
@@ -131,41 +157,56 @@ walk_search_step = (towns: Town[], s: mut WalkSearch, budget_ms: f64) -> bool:
             next = walk_step(towns, s.segment_at, q.xz - s.segment_at.xz)
             if length(next.xz - q.xz) > 0.15: s.segment=s.segment_count+2; break
             s.segment_at = next; s.segment+=1
-            if (time()-started)*1000>=budget_ms: return false
+            if budgeted and (s.segment & 3) == 0 and (time()-started)*1000>=budget_ms: return false
         if s.segment==s.segment_count+1: s.stage=3; s.path=[s.from,s.target]; return true
         _walk_search_grid(s); s.stage=2
     if s.stage==2:
         # One walk step at a time (a node's eight neighbours are visited in order and the
         # search may stop between any two), so a single slice stays near its budget even
         # where every step is costly.
-        target=s.target; cell=s.cell; nx=s.nx
+        target=s.target; cell=s.cell; nx=s.nx; flat=s.use_flat
         loop true:
             if s.node<0:
                 if s.queue.len()==0 or s.at>=40000: break
                 id=_walk_dequeue(s.queue).id
-                if id in s.closed: continue
-                s.closed[id]=true;s.at+=1
-                p = s.positions[id]
+                if flat:
+                    if s.flat_closed[id] != 0: continue
+                    s.flat_closed[id] = 1
+                else:
+                    if id in s.closed: continue
+                    s.closed[id]=true
+                s.at+=1
+                p = if flat: s.flat_pos[id] else: s.positions[id]
                 if length(p.xz - target.xz) < 2.0 and _cargo_segment(towns, p, target): s.goal = id; break
                 s.node=id; s.node_at=p; s.direction=0
             id=s.node; p=s.node_at
+            id_cost = if flat: s.flat_cost[id] else: s.cost[id]
             ix = id % nx + s.xmin; iz = id / nx + s.zmin
             loop s.direction<8:
                 d=_WALK_DIRECTIONS[s.direction]; s.direction+=1
                 x = ix + int(d.x); z = iz + int(d.y)
                 if x < s.xmin or x > s.xmax or z < s.zmin or z > s.zmax: continue
                 next_id = (x - s.xmin) + (z - s.zmin) * nx
-                if next_id in s.closed: continue
+                if flat:
+                    if s.flat_closed[next_id] != 0: continue
+                else:
+                    if next_id in s.closed: continue
                 q = vec3(s.from.x + f32(f64(x) * cell), p.y, s.from.z + f32(f64(z) * cell))
-                next_cost=s.cost[id]+f64(length(q.xz-p.xz))
-                if next_cost>=s.cost.get(next_id,1e30):continue
+                next_cost = id_cost + f64(length(q.xz - p.xz))
+                if flat:
+                    if next_cost >= s.flat_cost[next_id]: continue
+                else:
+                    if next_cost >= s.cost.get(next_id, 1e30): continue
                 moved = walk_step(towns, p, q.xz - p.xz)
                 if length(moved.xz - q.xz) <= 0.15:
-                    s.cost[next_id]=next_cost;s.parent[next_id]=id;s.positions[next_id]=moved
+                    if flat:
+                        s.flat_cost[next_id] = next_cost; s.flat_parent[next_id] = id; s.flat_pos[next_id] = moved
+                    else:
+                        s.cost[next_id] = next_cost; s.parent[next_id] = id; s.positions[next_id] = moved
                     _walk_enqueue(s.queue,WalkFrontier(next_id,next_cost+2.0*max(0.0,f64(length(target.xz-moved.xz))-2.0)))
-                if s.direction<8 and (time()-started)*1000>=budget_ms: return false
+                if budgeted and s.direction == 4 and (time()-started)*1000>=budget_ms: return false
             s.node= -1
-            if (time()-started)*1000>=budget_ms: return false
+            if budgeted and (time()-started)*1000>=budget_ms: return false
         _walk_search_finish(s)
     true
 
@@ -189,6 +230,9 @@ _walk_job: WalkSearch
 walk_paths_frame = (budget_ms: f64):
     global _walk_budget, _walk_frame
     _walk_budget=budget_ms; _walk_frame+=1
+
+scene_walk_owns = (key: str) -> bool:
+    _walk_budget != 0.0 and (not _walk_busy or _walk_key == key or _walk_asked < _walk_frame - 1)
 
 # The finished path for this request, or none while it is still being searched (ask again
 # next frame with the same key). The key names the leg: a new target is a new key.
