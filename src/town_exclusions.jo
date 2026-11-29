@@ -20,6 +20,7 @@ use 'thermal_paths_data.jo'
 use 'airfields.jo'
 use 'settlement_purpose.jo'
 use 'working_land_contact.jo'
+use 'town_region.jo'
 
 struct ExclSeg:
     a: vec2
@@ -168,6 +169,202 @@ _excl_materialize_bin = (c: mut TownExclCache, bkey: int):
         c.lot_done[li] = true
         _excl_add_grounded_lot(c, s, c.lots[li], true)
 
+# An island town's landmarks, seeded per town: its chapels (src/town_details.jo props 8 domed, 23
+# barrel-vaulted, 24 tiny, 25 a church with its own bell tower), placed on the square's side, at the
+# end of the main street, up the hill above the town or on a headland by the harbour, a second in
+# some; and the boats pulled up on its beach (14). Found clear of everything the town has built and
+# kept in its exclusions, so the groves and the other props keep clear of them in turn.
+struct TownLandmark:
+    kind: int
+    at: vec2
+    yaw: f64
+    radius: f64
+
+town_landmark_cache: {int: TownLandmark[]} = {}
+
+const LANDMARK_DOMED = 8
+const LANDMARK_BOAT = 14
+LANDMARK_RADII = {8: 9.5, 23: 6.5, 24: 3.6, 25: 12.5, 14: 6.0}
+
+_landmark_roads: {int: vec2[]} = {}
+_landmark_road_dirs = (s: WorldSettlement) -> vec2[]:
+    global _landmark_roads
+    if let dirs = _landmark_roads.get(s.id): return dirs
+    dirs: vec2[]
+    loop road in settlement_roads:
+        if road.a != s.id and road.b != s.id: continue
+        other = if road.a == s.id: road.b else: road.a
+        if let j = settlement_by_id.get(other):
+            d = world_settlements[j].center.xz - s.center.xz
+            if length(d) > 1.0: dirs.push(normalize(d))
+    _landmark_roads[s.id] = dirs
+    dirs
+
+# (clear of the town's houses, streets, square, quays and moorings, their lots grounded where needed)
+_excl_clear_built = (c: mut TownExclCache, p: vec2, margin: f64) -> bool:
+    if c.settlement_idx >= 0:
+        reach = margin + 20.0
+        x0 = int(floor((f64(p.x) - reach) / EXCL_BIN_SIZE)); x1 = int(floor((f64(p.x) + reach) / EXCL_BIN_SIZE))
+        z0 = int(floor((f64(p.y) - reach) / EXCL_BIN_SIZE)); z1 = int(floor((f64(p.y) + reach) / EXCL_BIN_SIZE))
+        loop bz in z0..z1 + 1:
+            loop bx in x0..x1 + 1: _excl_materialize_bin(c, (bx + 16384) * 32768 + (bz + 16384))
+    # (off the way its country roads leave it: their straight line towards the next town, from the
+    # road plan made at the start; the roads' own bends are found only as one comes near, and a
+    # landmark must stand where it stands whoever looks)
+    if let k = settlement_by_id.get(c.id):
+        s = world_settlements[k]
+        loop dir in _landmark_road_dirs(s):
+            u = clamp(f64(dot(p - s.center.xz, dir)), 0.0, 450.0)
+            if f64(length(p - s.center.xz - dir * f32(u))) < margin + 14.0: return false
+    # (its whole footprint off the houses, doors, streets, quays and moorings; beside a square is fine)
+    if _excl_hits_cache(c, p, 0.5, 1): return false
+    loop k in 0..10:
+        a = f64(k) * TAU / 10.0
+        if _excl_hits_cache(c, p + vec2(f32(cos(a) * margin * 0.75), f32(sin(a) * margin * 0.75)), 0.5, 1): return false
+    true
+
+# (level enough to build on: the ground across its footprint within a couple of metres)
+_landmark_level = (p: vec2, radius: f64) -> bool:
+    h = place_ground(p)
+    if h < 1.0: return false
+    lo = h; hi = h
+    loop k in 0..6:
+        a = f64(k) * TAU / 6.0
+        g = place_ground(p + vec2(f32(cos(a) * radius * 0.7), f32(sin(a) * radius * 0.7)))
+        lo = min(lo, g); hi = max(hi, g)
+    lo > 0.6 and hi - lo < 2.6
+
+_landmark_facing = (from: vec2, to: vec2) -> f64:
+    d = to - from
+    atan2(f64(d.x), f64(d.y))
+
+_landmark_square_side = (c: mut TownExclCache, s: WorldSettlement, kind: int, side: f64) -> TownLandmark?:
+    r = LANDMARK_RADII[kind]
+    tangent = vec2(-s.out.y, s.out.x)
+    plan = place_square(s)
+    loop back in [0.0, 6.0, -6.0]:
+        p = s.center.xz + tangent * f32(side * (plan.half_width + r + 1.5)) - s.out * f32(back)
+        if _landmark_level(p, r) and _excl_clear_built(c, p, r): return TownLandmark(kind, p, _landmark_facing(p, s.center.xz - s.out * f32(back)), r)
+    none
+
+_landmark_hill = (c: mut TownExclCache, s: WorldSettlement, kind: int) -> TownLandmark?:
+    r = LANDMARK_RADII[kind]
+    best: TownLandmark? = none; top = f64(s.center.y) + 10.0
+    loop reach in [s.radius + 12.0, s.radius + 32.0, s.radius + 56.0]:
+        loop k in 0..7:
+            a = (f64(k) - 3.0) * 0.28
+            d = vec2(f32(-f64(s.out.x) * cos(a) + f64(s.out.y) * sin(a)), f32(-f64(s.out.y) * cos(a) - f64(s.out.x) * sin(a)))
+            p = s.center.xz + d * f32(reach)
+            h = place_ground(p)
+            if h <= top or not _landmark_level(p, r) or not _excl_clear_built(c, p, r): continue
+            top = h; best = TownLandmark(kind, p, _landmark_facing(p, s.center.xz), r)
+    best
+
+_landmark_headland = (c: mut TownExclCache, s: WorldSettlement, kind: int, first: f64) -> TownLandmark?:
+    if s.harbor.len() == 0 or s.remote_harbor: return none
+    r = LANDMARK_RADII[kind]
+    root = s.harbor[0].quay_a
+    run = s.harbor[0].quay_b - root
+    if length(run) < 1.0: return none
+    sea = normalize(run); shore = vec2(-sea.y, sea.x)
+    loop side in [first, -first]:
+        loop k in 0..9:
+            along = 45.0 + f64(k) * 18.0
+            # (out along the ground towards the sea, to the last firm footing above the water)
+            p0 = root + shore * f32(side * along)
+            loop step in 0..20:
+                p = p0 + sea * f32(-10.0 + f64(step) * 4.0)
+                h = place_ground(p)
+                if h < 3.0: break
+                if place_ground(p + sea * f32(r + 10.0)) >= 0.0: continue
+                if _landmark_level(p, r) and _excl_clear_built(c, p, r): return TownLandmark(kind, p, _landmark_facing(p, s.center.xz), r)
+                break
+    none
+
+# Boats pulled up on dry beach beside the harbour, bows up the beach, up to four.
+_landmark_boats = (c: mut TownExclCache, s: WorldSettlement, result: mut TownLandmark[]):
+    if s.harbor.len() == 0 or s.remote_harbor: return
+    root = s.harbor[0].quay_a
+    run = s.harbor[0].quay_b - root
+    if length(run) < 1.0: return
+    sea = normalize(run); shore = vec2(-sea.y, sea.x)
+    n = 0
+    loop k in 0..40:
+        if n >= 4: break
+        side = if k % 2 == 0: 1.0 else: -1.0
+        along = 18.0 + f64(k / 2) * 5.0
+        # (down the shore a metre and a half at a time to the first dry ground just above the sea)
+        loop step in 0..48:
+            p = root + shore * f32(side * along) + sea * f32(-12.0 + f64(step) * 1.5)
+            h = place_ground(p)
+            if h > 1.5: continue
+            if h < 0.45 or slope_at(f64(p.x), f64(p.y)) > 0.3: break
+            wet = false
+            loop d in [3.0, 6.0, 9.0, 12.0]:
+                if place_ground(p + sea * f32(d)) < 0.0: wet = true
+            if not wet: break
+            clear = _excl_clear_built(c, p, 3.8)
+            loop q in result:
+                if length(q.at - p) < f32(q.radius + 2.0): clear = false
+            if clear:
+                result.push(TownLandmark(LANDMARK_BOAT, p, atan2(f64(sea.x), f64(sea.y)) + f64((k * 37) % 9 - 4) * 0.06, LANDMARK_RADII[LANDMARK_BOAT]))
+                n += 1
+            break
+
+_town_landmarks_build = (c: mut TownExclCache, s: WorldSettlement) -> TownLandmark[]:
+    result: TownLandmark[]
+    h = place_hash(s.seed, 7001)
+    big = s.size >= 100 or s.kind == .port
+    roll = h % 100
+    kind = if s.kind == .chapel: (if roll < 55: 24 else: 23) else: if big: (if roll < 45: 25 else: if roll < 70: 8 else: 23) else: (if roll < 35: 8 else: if roll < 75: 23 else: if roll < 90: 24 else: 25)
+    side = if (h / 13) % 2 == 0: 1.0 else: -1.0
+    # (where it stands: the square's side, the hill or the headland, tried from the town's own choice
+    # on; the main street's end, where they all stood before, only when none of them will take it)
+    # (a smaller chapel where the town has no room for the larger)
+    start = (h / 7) % 3
+    used = -1
+    kinds = [kind]
+    loop smaller in [23, 24]:
+        if LANDMARK_RADII[smaller] < LANDMARK_RADII[kind]: kinds.push(smaller)
+    loop i in 0..kinds.len() * 3 + 1:
+        place = if i < kinds.len() * 3: (start + i) % 3 else: 3
+        k = if i < kinds.len() * 3: kinds[i / 3] else: kind
+        found: TownLandmark? = none
+        if place == 0: found = _landmark_square_side(c, s, k, side)
+        else if place == 1: found = _landmark_hill(c, s, k)
+        else if place == 2: found = _landmark_headland(c, s, k, side)
+        else:
+            p = s.center.xz - s.out * 26.0
+            found = TownLandmark(k, p, atan2(f64(s.out.x), f64(s.out.y)), LANDMARK_RADII[k])
+        if let l = found:
+            _excl_add_circle(c, l.at, l.radius, 0); _excl_index_circle(c, c.circles.len() - 1)
+            result.push(l); used = place; break
+    # (a second, a little chapel up the hill or out on the headland, in the bigger towns and some others)
+    if big or (s.size >= 16 and (h / 31) % 3 == 0):
+        small = if (h / 17) % 2 == 0: 24 else: 23
+        second: TownLandmark? = none
+        if used != 1: second = _landmark_hill(c, s, small)
+        if second == none and used != 2: second = _landmark_headland(c, s, small, -side)
+        if second == none and used != 0: second = _landmark_square_side(c, s, small, -side)
+        if let l = second:
+            _excl_add_circle(c, l.at, l.radius, 0); _excl_index_circle(c, c.circles.len() - 1)
+            result.push(l)
+    _landmark_boats(c, s, result)
+    loop k in 0..result.len():
+        if result[k].kind == LANDMARK_BOAT:
+            _excl_add_circle(c, result[k].at, result[k].radius, 0); _excl_index_circle(c, c.circles.len() - 1)
+    result
+
+# (the archipelago's towns but the monasteries, lighthouses and farms, which keep their own)
+town_has_landmarks = (s: WorldSettlement) -> bool:
+    s.legacy < 0 and s.id != CANAL_CITY_ID and town_family(s.country, s.region) == FAMILY_ARCHIPELAGO and s.kind != .farm and s.kind != .lighthouse and s.kind != .monastery
+
+town_landmarks = (s: WorldSettlement) -> TownLandmark[]:
+    if not town_has_landmarks(s): return []
+    if let l = town_landmark_cache.get(s.id): return l
+    _ = _town_excl_for(s)
+    town_landmark_cache.get(s.id, [])
+
 # Legacy towns register their built geometry here when build_town runs (no circular import on objects.jo).
 legacy_excl_caches: {str: TownExclCache} = {}
 legacy_excl_list: TownExclCache[] = []
@@ -237,6 +434,7 @@ _build_town_excl = (s: WorldSettlement) -> TownExclCache:
     sq = place_square(s)
     if s.kind != .farm:
         _excl_add_box(c, s.center.xz, tangent, -s.out, sq.half_width, sq.depth * 0.5, 1)
+    if s.kind != .farm and not town_has_landmarks(s):
         landmark = s.center.xz - s.out * 26.0
         scale = if s.kind == .capital: 1.6 else: 1.0
         if s.kind == .lighthouse: _excl_add_site(c, TownSite(place_point(landmark), yaw, 6, 6, 24, 0))
@@ -317,6 +515,7 @@ _build_town_excl = (s: WorldSettlement) -> TownExclCache:
         if s.id in THERMAL_PATHS: _excl_add_poly(c, THERMAL_PATHS[s.id], 2.4, 1)
 
     _excl_index(c)
+    if town_has_landmarks(s): town_landmark_cache[s.id] = _town_landmarks_build(c, s)
     c
 
 _town_excl_for = (s: WorldSettlement) -> TownExclCache:
