@@ -2694,10 +2694,10 @@ On the rivers branch until it lands.
   geometry). Their look and feel do not change without the user's leave.
 - **Houses:** each ordinary house is a site of the archipelago's building family
   (`FAMILY_ARCHIPELAGO`, [Regional character](#regional-character)) and is built whole from it, to
-  its own size, roof kind, door, windows, shutters and sills (`family_house`), by the far towns'
-  district grouping (`family_house_districts`, 160 m): a mesh a district, drawn with the town as
-  its own mesh was, the same geometry as before. The chapel, the landmarks, the quays and the hotel
-  stay in the town's own mesh.
+  its own size, roof kind, door, windows, shutters and sills (`family_house`), into the town's one
+  mesh: the same geometry and the same single draw as before (split into the far towns' 160 m
+  districts it cost the UHD 620 up to half a millisecond in draws for nothing to see). The chapel,
+  the landmarks, the quays and the hotel are built with the town as before.
 - **Their crowd:** the four with a street to them have an [ambient crowd](#ambient-crowd) laid out
   from their own houses and quays (`_amb_legacy_layout`): a few pairs talking in front of the houses
   and along the waterfront, a market stall at the harbour of Porto Vecchio (two) and Kalamos with
