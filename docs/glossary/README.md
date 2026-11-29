@@ -2996,8 +2996,13 @@ On the rivers branch until it lands.
   (`FarTown.landmarks` and `FarTown.boats`, drawn with the far harbours until that district is
   built), from where they first come to a pixel or two (a chapel from 8 km, a boat from 1.5 km:
   `FAR_CHAPELS`, `FAR_BOATS`), so a chapel on its hill or headland is there long before one could
-  make it out and the near one takes over without a pop. The town's far houses are fitted to the
-  slope as the near ones are, for the same reason.
+  make it out and the near one takes over without a pop.
+- **Far houses:** every town's far stand-in houses, whatever its building family, are its near
+  houses: the far town fits each lot to its slope once (`place_ground_lot`, the near fit, kept in
+  `FarTown.parcels`), draws its stand-in to that size, storeys and footing, and its districts build
+  from the same fit. The coarse fit they used before stood houses on hillsides at full lot size and
+  up to 26 m off their footing, and on steep ground some where no house is built near; they swapped
+  visibly as the town's centre built.
 - **Code:** `src/town_region.jo`, `src/town_architecture.jo:150 arch_regional`,
   `src/town_regional_mesh.jo`.
 
