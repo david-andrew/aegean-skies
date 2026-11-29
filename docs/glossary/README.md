@@ -2904,6 +2904,19 @@ On the rivers branch until it lands.
   gables, limestone lower walls, timber balconies, square campaniles, cypresses, green signs and
   bracketed lamps; Orenthia has low white terraces with stair-head rooms, iron balconies, domed
   chapels with twin bells, olives, blue signs and globe lamps.
+- **Building families:** within the countries the houses follow the same places as the people's
+  dress (`town_family` in `src/town_region.jo`): Kalyra's mainland and peninsulas (the Venetian-held
+  Adriatic and Ionian coast), its great southern island (as Crete: warm ochre and stone walls),
+  Orenthia's mainland coast (the Anatolian coast and the Levant), and its isles (as the Italian-held
+  Dodecanese: whitewash with now and then an Italian ochre or pale pink). Each family has its own
+  eight house meshes (`REGION_HOUSE_COUNT` 32), its walls' colours (`town_family_color`) and its
+  own way of weathering, painted as the original towns' houses are ([Town look](#town-look),
+  `house_wall_weather`): the Venetian coast's render above its stone lower wall stained, quoined
+  and come away in patches (no damp plinth over the stone); the great island's more worn, with broad
+  quoins and more bare stone; Orenthia's limewash, renewed each spring, with faint stains, no
+  quoins or bare stone, and a painted band at the foot (warm grey on the coast, blue-grey on the
+  isles). The family travels in `PlaceParcel.family` and `TownSite.family`; the wall tag carries
+  it (uv.y's ten thousands, `region_walls`).
 - **Code:** `src/town_region.jo`, `src/town_architecture.jo:150 arch_regional`,
   `src/town_regional_mesh.jo`.
 
