@@ -275,6 +275,27 @@ terrain_study_shaders = ():
     coast_world_sh_ws = make_shader(if low: world_shader(shader(coast_vs_low, coast_world_fs_low_ws), shader(coast_vs_low, coast_world_fs_low_ws_log)) else: world_shader(shader(coast_vs, coast_world_fs_ws), shader(coast_vs, coast_world_fs_ws_log)),warm)
     terrain_study_ready = true
 
+coast_buf_pool: InstanceBuffer[CoastInstance][] = []
+coast_buf_frame = -1
+coast_buf_used = 0
+_coast_draw_pooled = (sh: Shader, grid: Mesh, items: CoastInstance[], params: GroundParams):
+    global coast_buf_pool, coast_buf_frame, coast_buf_used
+    fn = frame_number()
+    if fn != coast_buf_frame: coast_buf_frame = fn; coast_buf_used = 0
+    slot = coast_buf_used; coast_buf_used += 1
+    if slot >= coast_buf_pool.len(): coast_buf_pool.push(instance_buffer(items))
+    else: set_instances(coast_buf_pool[slot], items)
+    draw_instanced(sh, grid, coast_buf_pool[slot], params)
+
+terrain_buf_pool: InstanceBuffer[TerrainInstance][] = []
+terrain_buf_used = 0
+_terrain_draw_pooled = (sh: Shader, grid: Mesh, items: TerrainInstance[], params: GroundParams):
+    global terrain_buf_pool, terrain_buf_used
+    slot = terrain_buf_used; terrain_buf_used += 1
+    if slot >= terrain_buf_pool.len(): terrain_buf_pool.push(instance_buffer(items))
+    else: set_instances(terrain_buf_pool[slot], items)
+    draw_instanced(sh, grid, terrain_buf_pool[slot], params)
+
 draw_coast_batches = (batches: CoastInstance[][],given: GroundParams,large: bool = false):
     global coast_triangles,coast_instances,coast_draws
     collect_coast_height(batches,true)
@@ -313,14 +334,14 @@ draw_coast_batches = (batches: CoastInstance[][],given: GroundParams,large: bool
                 if params.meadow_c.w > 0.0:
                     terrain_study_shaders()
                     sh_p = if large: coast_world_sh_ws else: coast_sh_ws
-                draw_instanced(sh_p, coast_grids[level], plain_cells, params)
+                _coast_draw_pooled(sh_p, coast_grids[level], plain_cells, params)
                 coast_triangles += coast_grids[level].index_count / 3 * plain_cells.len()
                 coast_instances += plain_cells.len()
                 coast_draws += 1
             if surf_cells.len() > 0:
                 coast_surf_shaders()
                 sh_s = if large: coast_world_surf_sh else: coast_surf_sh
-                draw_instanced(sh_s, coast_grids[level], surf_cells, params)
+                _coast_draw_pooled(sh_s, coast_grids[level], surf_cells, params)
                 coast_triangles += coast_grids[level].index_count / 3 * surf_cells.len()
                 coast_instances += surf_cells.len()
                 coast_draws += 1
@@ -329,7 +350,7 @@ draw_coast_batches = (batches: CoastInstance[][],given: GroundParams,large: bool
             if params.meadow_c.w > 0.0:
                 terrain_study_shaders()
                 sh = if large: coast_world_sh_ws else: coast_sh_ws
-            draw_instanced(sh, coast_grids[level], batches[level], params)
+            _coast_draw_pooled(sh, coast_grids[level], batches[level], params)
             coast_triangles += coast_grids[level].index_count / 3 * batches[level].len()
             coast_instances += batches[level].len()
             coast_draws += 1
@@ -878,8 +899,9 @@ ground_sh: Shader
 ground_near_sh: Shader
 
 draw_ground = (L: Light, t: f64):
-    global terrain_draws, terrain_triangles, terrain_visible, terrain_upload, terrain_report, terrain_prepare
+    global terrain_draws, terrain_triangles, terrain_visible, terrain_upload, terrain_report, terrain_prepare, terrain_buf_used
     global coast_triangles,coast_instances,coast_draws
+    terrain_buf_used = 0
     caustic_set_glare(L.glare)
     begin_coast_frame()
     zone("terrain")
@@ -915,29 +937,42 @@ draw_ground = (L: Light, t: f64):
         dz = max(max(terrain_tiles[k].z - f64(cam.z), f64(cam.z) - (terrain_tiles[k].z + th)), 0.0)
         dx * dx + dz * dz)
     loop ti in order:
-        tile = terrain_tiles[ti]
+        tx = terrain_tiles[ti].x; tz = terrain_tiles[ti].z
+        tw_w = terrain_tiles[ti].heights.width; th_h = terrain_tiles[ti].heights.height
+        tw = f64(tw_w - 1) * MESH_STEP; th = f64(th_h - 1) * MESH_STEP
+        # Coarse whole-tile sphere check avoids per-patch traversal for off-screen/distant islands.
+        tlo = terrain_tile_low[ti]; thi = terrain_tile_high[ti]
+        tcenter = vec3(f32(tx + tw * 0.5), f32((tlo + thi) * 0.5), f32(tz + th * 0.5))
+        tradius = sqrt(tw * tw * 0.25 + th * th * 0.25 + (thi - tlo) * (thi - tlo) * 0.25) + f64(length(tcenter.xz - cam.xz)) * max(tw, th) / EARTH_RADIUS + max(tw, th) * max(tw, th) / EARTH_RADIUS + 64.0
+        tc = render_world(tcenter, cam)
+        tile_in_view = true
+        loop plane in planes:
+            if f64(dot(plane.xyz, tc) + plane.w) < -tradius: tile_in_view = false; break
+        if not tile_in_view: continue
         batches: TerrainInstance[][] = []
         coastal: CoastInstance[][] = []
         tile_visible = 0
         tile_min_y = 1e9; tile_max_y = -1e9
-        loop patch in tile.patches:
-            p = patch.data
-            refined = coast_enabled and patch.lod == 0.0 and p.low < 192.0 and p.high > -10.0 and coast_patch_near(tile.x+f64(p.x)*14.0,tile.z+f64(p.z)*14.0,448.0,cam,inv_err_focal)
-            if not land_visible(tile, p, cam, planes,refined): continue
+        npatches = terrain_tiles[ti].patches.len()
+        loop pi in 0..npatches:
+            p = terrain_tiles[ti].patches[pi].data
+            plod = terrain_tiles[ti].patches[pi].lod
+            refined = coast_enabled and plod == 0.0 and p.low < 192.0 and p.high > -10.0 and coast_patch_near(tx+f64(p.x)*14.0,tz+f64(p.z)*14.0,448.0,cam,inv_err_focal)
+            if not land_visible_at(tx, tz, p, cam, planes, refined): continue
             if refined:
                 if coastal.len() == 0: coastal = [loop i in 0..COAST_LEVELS: []]
-                coast_add_patch(coastal,tile.cpu_heights,tile.heights.width,tile.heights.height,tile.x,tile.z,p.x,p.z,32,vec2(0,0),cam,origin,inv_err_focal,planes,source_id=tile.heights.id)
+                coast_add_patch(coastal,terrain_tiles[ti].cpu_heights,tw_w,th_h,tx,tz,p.x,p.z,32,vec2(0,0),cam,origin,inv_err_focal,planes,source_id=terrain_tiles[ti].heights.id)
                 terrain_visible += 1; tile_visible += 1
                 continue
             tile_min_y = min(tile_min_y, p.low); tile_max_y = max(tile_max_y, p.high)
-            lev = min(int(floor(patch.lod)), 5)
-            edges = vec4(f32(patch.lod), f32(patch.lod), f32(patch.lod), f32(patch.lod))
+            lev = min(int(floor(plod)), 5)
+            edges = vec4(f32(plod), f32(plod), f32(plod), f32(plod))
             mask = 0
             loop side in 0..4:
-                nb = patch.neighbor[side]
+                nb = terrain_tiles[ti].patches[pi].neighbor[side]
                 if nb < 0: continue
-                other = tile.patches[nb].lod
-                e = f32(max(patch.lod, other))
+                other = terrain_tiles[ti].patches[nb].lod
+                e = f32(max(plod, other))
                 match side:
                     0: edges.x = e
                     1: edges.y = e
@@ -945,8 +980,8 @@ draw_ground = (L: Light, t: f64):
                     _: edges.w = e
                 if int(floor(other)) < lev: mask = mask | (1 << side)
             if batches.len() == 0: batches = [loop i in 0..96: []]
-            at = vec2(f32(tile.x + f64(p.x) * MESH_STEP - f64(origin.x)), f32(tile.z + f64(p.z) * MESH_STEP - f64(origin.z)))
-            batches[lev * 16 + mask].push(TerrainInstance(at, vec2(f32(p.x), f32(p.z)), vec2(f32(1 << lev), f32(patch.lod - f64(lev))), edges))
+            at = vec2(f32(tx + f64(p.x) * MESH_STEP - f64(origin.x)), f32(tz + f64(p.z) * MESH_STEP - f64(origin.z)))
+            batches[lev * 16 + mask].push(TerrainInstance(at, vec2(f32(p.x), f32(p.z)), vec2(f32(1 << lev), f32(plod - f64(lev))), edges))
             terrain_visible += 1; tile_visible += 1
         if tile_visible == 0: continue
         if not base_ready:
@@ -966,24 +1001,22 @@ draw_ground = (L: Light, t: f64):
             base_params.river_map = unread_map(); base_params.lake_map = unread_map()
             base_ready = true
         params = base_params
-        params.heights = tile.heights; params.materials = tile.materials
-        params.cliff_map = tile.cliff_map
-        params.working_map = tile.working
+        params.heights = terrain_tiles[ti].heights; params.materials = terrain_tiles[ti].materials
+        params.cliff_map = terrain_tiles[ti].cliff_map
+        params.working_map = terrain_tiles[ti].working
         terrain_prepare += time() - prepare_start
         if coastal.len() > 0: draw_coast_batches(coastal,params)
         # (the wind study's ground programs are made the first time they are needed: here as well
         # as on the coast, which with Surf on never makes them)
         if params.meadow_c.w > 0.0: terrain_study_shaders()
         if batches.len() > 0:
-            tw = f64(tile.heights.width - 1) * MESH_STEP
-            th = f64(tile.heights.height - 1) * MESH_STEP
-            fdx = max(abs(f64(cam.x) - tile.x), abs(f64(cam.x) - (tile.x + tw)))
-            fdz = max(abs(f64(cam.z) - tile.z), abs(f64(cam.z) - (tile.z + th)))
+            fdx = max(abs(f64(cam.x) - tx), abs(f64(cam.x) - (tx + tw)))
+            fdz = max(abs(f64(cam.z) - tz), abs(f64(cam.z) - (tz + th)))
             fdy = max(abs(f64(cam.y) - tile_min_y), abs(f64(cam.y) - tile_max_y))
             sh = if params.meadow_c.w > 0.0: ground_sh_ws else: if fdx * fdx + fdy * fdy + fdz * fdz < 13500.0 * 13500.0: ground_near_sh else: ground_sh
             loop i in 0..96:
                 if batches[i].len() == 0: continue
-                draw_instanced(sh, terrain_grids[i], batches[i], params)
+                _terrain_draw_pooled(sh, terrain_grids[i], batches[i], params)
                 terrain_draws += 1
                 terrain_triangles += terrain_grids[i].index_count / 3 * batches[i].len()
                 terrain_upload += batches[i].len() * 40

@@ -335,13 +335,16 @@ build_terrain_from_source = ():
         upload_terrain_tile(k,tile)
     finish_terrain_upload()
 
-land_distance = (t: TerrainTile, p: LandPatchData, cam: vec3) -> f64:
-    x = t.x + f64(p.x) * MESH_STEP
-    z = t.z + f64(p.z) * MESH_STEP
+_land_distance_at = (tx: f64, tz: f64, p: LandPatchData, cam: vec3) -> f64:
+    x = tx + f64(p.x) * MESH_STEP
+    z = tz + f64(p.z) * MESH_STEP
     dx = max(max(x - f64(cam.x), f64(cam.x) - x - LAND_PATCH), 0.0)
     dz = max(max(z - f64(cam.z), f64(cam.z) - z - LAND_PATCH), 0.0)
     dy = max(max(p.low - f64(cam.y), f64(cam.y) - p.high), 0.0)
     max(sqrt(dx * dx + dy * dy + dz * dz), 1.0)
+
+land_distance = (t: TerrainTile, p: LandPatchData, cam: vec3) -> f64:
+    _land_distance_at(t.x, t.z, p, cam)
 
 # Conservative vertical-displacement projection over the whole patch sphere.
 # Euclidean distance alone understates error at oblique/grazing view angles.
@@ -350,7 +353,7 @@ land_projection_scale = (t: TerrainTile, p: LandPatchData, cam: vec3, vp: mat4, 
     radius = sqrt(LAND_PATCH * LAND_PATCH * 0.5 + (p.high - p.low) ^ 2 * 0.25) + f64(length(center.xz - cam.xz)) * LAND_PATCH / EARTH_RADIUS + 1.0
     c = vp * vec4(render_world(center, cam), 1)
     depth = f64(c.w) - radius
-    if depth < 1.0: return focal / land_distance(t, p, cam) * 3.0
+    if depth < 1.0: return focal / _land_distance_at(t.x, t.z, p, cam) * 3.0
     row_x = length(vec3(vp[0].x, vp[1].x, vp[2].x))
     row_y = length(vec3(vp[0].y, vp[1].y, vp[2].y))
     nx = (abs(f64(c.x)) + radius * f64(row_x)) / depth
@@ -360,8 +363,8 @@ land_projection_scale = (t: TerrainTile, p: LandPatchData, cam: vec3, vp: mat4, 
     # The acceptance bound is a pixel distance, not its largest axis.
     sqrt(sx * sx + sy * sy)
 
-_land_projection_scale_fast = (t: TerrainTile, p: LandPatchData, cam: vec3, vp: mat4, focal: f64, row_x: f64, row_y: f64, half_w: f64, half_h: f64, vp1x: f64, vp1y: f64, vp1w: f64, distance: f64) -> f64:
-    center = vec3(f32(t.x + (f64(p.x) + 16.0) * MESH_STEP), f32((p.low + p.high) * 0.5), f32(t.z + (f64(p.z) + 16.0) * MESH_STEP))
+_land_projection_scale_at = (tx: f64, tz: f64, p: LandPatchData, cam: vec3, vp: mat4, focal: f64, row_x: f64, row_y: f64, half_w: f64, half_h: f64, vp1x: f64, vp1y: f64, vp1w: f64, distance: f64) -> f64:
+    center = vec3(f32(tx + (f64(p.x) + 16.0) * MESH_STEP), f32((p.low + p.high) * 0.5), f32(tz + (f64(p.z) + 16.0) * MESH_STEP))
     radius = sqrt(LAND_PATCH * LAND_PATCH * 0.5 + (p.high - p.low) ^ 2 * 0.25) + f64(length(center.xz - cam.xz)) * LAND_PATCH / EARTH_RADIUS + 1.0
     c = vp * vec4(render_world(center, cam), 1)
     depth = f64(c.w) - radius
@@ -373,9 +376,37 @@ _land_projection_scale_fast = (t: TerrainTile, p: LandPatchData, cam: vec3, vp: 
     sy = half_h * (vp1y + ny * vp1w) * inv_depth
     sqrt(sx * sx + sy * sy)
 
+_land_projection_scale_fast = (t: TerrainTile, p: LandPatchData, cam: vec3, vp: mat4, focal: f64, row_x: f64, row_y: f64, half_w: f64, half_h: f64, vp1x: f64, vp1y: f64, vp1w: f64, distance: f64) -> f64:
+    _land_projection_scale_at(t.x, t.z, p, cam, vp, focal, row_x, row_y, half_w, half_h, vp1x, vp1y, vp1w, distance)
+
+terrain_tile_coarse: bool[] = []
+terrain_tile_err5: f64[] = []
+terrain_tile_low: f64[] = []
+terrain_tile_high: f64[] = []
+
+_ensure_terrain_tile_meta = ():
+    global terrain_tile_coarse, terrain_tile_err5, terrain_tile_low, terrain_tile_high
+    if terrain_tile_coarse.len() == terrain_tiles.len(): return
+    terrain_tile_coarse = []
+    terrain_tile_err5 = []
+    terrain_tile_low = []
+    terrain_tile_high = []
+    loop ti in 0..terrain_tiles.len():
+        me5 = 0.0; lo = 1e9; hi = -1e9
+        loop pi in 0..terrain_tiles[ti].patches.len():
+            d = terrain_tiles[ti].patches[pi].data
+            if d.error[5] > me5: me5 = d.error[5]
+            if d.low < lo: lo = d.low
+            if d.high > hi: hi = d.high
+        terrain_tile_coarse.push(false)
+        terrain_tile_err5.push(me5)
+        terrain_tile_low.push(if lo < hi: lo else: -60.0)
+        terrain_tile_high.push(if lo < hi: hi else: 0.0)
+
 select_terrain = (cam: vec3, vp: mat4, focal: f64, now: f64):
-    global terrain_tiles, terrain_ready, terrain_last, terrain_selection, terrain_camera
+    global terrain_tiles, terrain_ready, terrain_last, terrain_selection, terrain_camera, terrain_tile_coarse
     begin = time()
+    _ensure_terrain_tile_meta()
     if length(cam - terrain_camera) > 500.0: terrain_ready = false
     terrain_camera = cam
     dt = clamp(now - terrain_last, 0.0, 0.05)
@@ -386,84 +417,113 @@ select_terrain = (cam: vec3, vp: mat4, focal: f64, now: f64):
     half_h = f64(screen_height()) * 0.5
     vp1x = abs(f64(vp[1].x)); vp1y = abs(f64(vp[1].y)); vp1w = abs(f64(vp[1].w))
     inv_err = 1.0 / render_quality.terrain_error
+    scales: f64[]
     loop ti in 0..terrain_tiles.len():
-        t = terrain_tiles[ti]
+        tx = terrain_tiles[ti].x; tz = terrain_tiles[ti].z
+        npatches = terrain_tiles[ti].patches.len()
+        if npatches == 0: continue
+        if terrain_ready and terrain_tile_coarse[ti]:
+            tw = f64(terrain_tiles[ti].heights.width - 1) * MESH_STEP
+            th = f64(terrain_tiles[ti].heights.height - 1) * MESH_STEP
+            tdx = max(max(tx - f64(cam.x), f64(cam.x) - (tx + tw)), 0.0)
+            tdz = max(max(tz - f64(cam.z), f64(cam.z) - (tz + th)), 0.0)
+            tdy = max(max(terrain_tile_low[ti] - f64(cam.y), f64(cam.y) - terrain_tile_high[ti]), 0.0)
+            tdist = sqrt(tdx * tdx + tdy * tdy + tdz * tdz)
+            if tdist > 40000.0 or (tdist > 20000.0 and terrain_tile_err5[ti] * (focal / tdist * 1.5) * inv_err < 0.45): continue
         # Moving a shared edge can change either incident patch: use the worst
         # projected bound when limiting the coupled interior/edge morph speed.
         max_pixels = 1.0
-        scales: f64[]
-        loop pi in 0..t.patches.len():
-            p = t.patches[pi]
-            distance = land_distance(t, p.data, cam)
-            scale = _land_projection_scale_fast(t, p.data, cam, vp, focal, row_x, row_y, half_w, half_h, vp1x, vp1y, vp1w, distance) * inv_err
-            goal = p.goal
+        scales.clear()
+        scales.reserve(npatches)
+        loop pi in 0..npatches:
+            pdata = terrain_tiles[ti].patches[pi].data
+            distance = _land_distance_at(tx, tz, pdata, cam)
+            scale = _land_projection_scale_at(tx, tz, pdata, cam, vp, focal, row_x, row_y, half_w, half_h, vp1x, vp1y, vp1w, distance) * inv_err
+            goal = terrain_tiles[ti].patches[pi].goal
             if not terrain_ready:
                 goal = 0
-                loop goal < 5 and p.data.error[goal + 1] * scale < 0.625: goal += 1
+                loop goal < 5 and pdata.error[goal + 1] * scale < 0.625: goal += 1
             else:
-                loop goal > 0 and p.data.error[goal] * scale > 0.75: goal -= 1
-                loop goal < 5 and p.data.error[goal + 1] * scale < 0.5: goal += 1
+                loop goal > 0 and pdata.error[goal] * scale > 0.75: goal -= 1
+                loop goal < 5 and pdata.error[goal + 1] * scale < 0.5: goal += 1
             if distance < 750.0: goal = 0
-            p.goal = goal
+            terrain_tiles[ti].patches[pi].goal = goal
             scales.push(scale)
-            t.patches[pi] = p
         # A coarse shared boundary can add error to the finer patch's own
         # triangulation. Reserve half the pixel budget for each contribution,
         # and check the neighbor's edge level against this patch's bound too.
-        loop pi in 0..t.patches.len():
-            loop nb in t.patches[pi].neighbor:
+        loop pi in 0..npatches:
+            spi = scales[pi]
+            loop side in 0..4:
+                nb = terrain_tiles[ti].patches[pi].neighbor[side]
                 if nb < 0: continue
-                goal = t.patches[nb].goal
-                loop goal > 0 and t.patches[pi].data.error[goal] * scales[pi] > 0.625: goal -= 1
-                t.patches[nb].goal = goal
+                goal = terrain_tiles[ti].patches[nb].goal
+                loop goal > 0 and terrain_tiles[ti].patches[pi].data.error[goal] * spi > 0.625: goal -= 1
+                terrain_tiles[ti].patches[nb].goal = goal
         # Refine coarse goals until every pair is 2:1 balanced. Six passes
         # suffice: there are six levels and relaxation only decreases a goal.
         loop balance_round in 0..6:
             changed = false
-            loop pi in 0..t.patches.len():
-                g = t.patches[pi].goal
-                loop nb in t.patches[pi].neighbor:
+            loop pi in 0..npatches:
+                g = terrain_tiles[ti].patches[pi].goal
+                loop side in 0..4:
+                    nb = terrain_tiles[ti].patches[pi].neighbor[side]
                     if nb >= 0:
-                        ng = t.patches[nb].goal + 1
+                        ng = terrain_tiles[ti].patches[nb].goal + 1
                         if ng < g: g = ng
-                if g != t.patches[pi].goal: t.patches[pi].goal = g; changed = true
+                if g != terrain_tiles[ti].patches[pi].goal: terrain_tiles[ti].patches[pi].goal = g; changed = true
             if not changed: break
-        loop pi in 0..t.patches.len():
-            p = t.patches[pi]
-            if abs(p.lod - f64(p.goal)) > 0.000001:
-                lev = min(if f64(p.goal) < p.lod: int(ceil(p.lod)) else: int(floor(p.lod)) + 1, 5)
-                max_pixels = max(max_pixels, p.data.error[lev] * scales[pi])
-                loop nb in p.neighbor:
-                    if nb >= 0: max_pixels = max(max_pixels, p.data.error[lev] * scales[nb])
+        any_moving = false
+        loop pi in 0..npatches:
+            plod = terrain_tiles[ti].patches[pi].lod
+            pgoal = terrain_tiles[ti].patches[pi].goal
+            if abs(plod - f64(pgoal)) > 0.000001:
+                any_moving = true
+                lev = min(if f64(pgoal) < plod: int(ceil(plod)) else: int(floor(plod)) + 1, 5)
+                err_lev = terrain_tiles[ti].patches[pi].data.error[lev]
+                max_pixels = max(max_pixels, err_lev * scales[pi])
+                loop side in 0..4:
+                    nb = terrain_tiles[ti].patches[pi].neighbor[side]
+                    if nb >= 0: max_pixels = max(max_pixels, err_lev * scales[nb])
         # Interior blending also contains moving edge constraints. Reserve a
         # factor of three for those coupled terms; cap per-frame as well as
         # per-second movement, including low frame rates.
         speed = min(dt * 4.0, min(dt * 12.0, 0.2) / max_pixels)
-        loop pi in 0..t.patches.len():
-            p = t.patches[pi]
-            if not terrain_ready: p.lod = f64(p.goal)
-            else if f64(p.goal) > p.lod:
-                p.lod = min(min(f64(p.goal), p.lod + speed), floor(p.lod) + 1.0)
-            else if f64(p.goal) < p.lod:
-                p.lod = max(max(f64(p.goal), p.lod - speed), ceil(p.lod) - 1.0)
-            t.patches[pi] = p
-        # Preserve continuous as well as discrete balance during reversals.
-        loop balance_round in 0..6:
-            changed = false
-            loop pi in 0..t.patches.len():
-                l = t.patches[pi].lod
-                loop nb in t.patches[pi].neighbor:
-                    if nb >= 0:
-                        nl = t.patches[nb].lod + 1.0
-                        if nl < l: l = nl
-                if l != t.patches[pi].lod: t.patches[pi].lod = l; changed = true
-            if not changed: break
-        terrain_tiles[ti] = t
+        all_coarse = true
+        if not terrain_ready or any_moving:
+            loop pi in 0..npatches:
+                pgoal = terrain_tiles[ti].patches[pi].goal
+                plod = terrain_tiles[ti].patches[pi].lod
+                if not terrain_ready: plod = f64(pgoal)
+                else if f64(pgoal) > plod:
+                    plod = min(min(f64(pgoal), plod + speed), floor(plod) + 1.0)
+                else if f64(pgoal) < plod:
+                    plod = max(max(f64(pgoal), plod - speed), ceil(plod) - 1.0)
+                terrain_tiles[ti].patches[pi].lod = plod
+                if pgoal < 5 or plod < 4.999999: all_coarse = false
+            # Preserve continuous as well as discrete balance during reversals.
+            loop balance_round in 0..6:
+                changed = false
+                loop pi in 0..npatches:
+                    l = terrain_tiles[ti].patches[pi].lod
+                    loop side in 0..4:
+                        nb = terrain_tiles[ti].patches[pi].neighbor[side]
+                        if nb >= 0:
+                            nl = terrain_tiles[ti].patches[nb].lod + 1.0
+                            if nl < l: l = nl
+                    if l != terrain_tiles[ti].patches[pi].lod:
+                        terrain_tiles[ti].patches[pi].lod = l; changed = true
+                        if l < 4.999999: all_coarse = false
+                if not changed: break
+        else:
+            loop pi in 0..npatches:
+                if terrain_tiles[ti].patches[pi].goal < 5 or terrain_tiles[ti].patches[pi].lod < 4.999999: all_coarse = false; break
+        terrain_tile_coarse[ti] = all_coarse
     terrain_ready = true
     terrain_selection = time() - begin
 
-land_visible = (t: TerrainTile, p: LandPatchData, cam: vec3, planes: vec4[],refined: bool = false) -> bool:
-    c = vec3(f32(t.x + (f64(p.x) + 16.0) * MESH_STEP), f32((p.low + p.high) * 0.5), f32(t.z + (f64(p.z) + 16.0) * MESH_STEP))
+land_visible_at = (tx: f64, tz: f64, p: LandPatchData, cam: vec3, planes: vec4[], refined: bool = false) -> bool:
+    c = vec3(f32(tx + (f64(p.x) + 16.0) * MESH_STEP), f32((p.low + p.high) * 0.5), f32(tz + (f64(p.z) + 16.0) * MESH_STEP))
     # Curvature derivative over the patch expands the sphere conservatively.
     radius = sqrt(LAND_PATCH * LAND_PATCH * 0.5 + (p.high - p.low) ^ 2 * 0.25) + f64(length(c.xz - cam.xz)) * LAND_PATCH / EARTH_RADIUS + 1.0
     if refined: radius += 1.01+1.616*(p.high-p.low)/14.0
@@ -471,6 +531,9 @@ land_visible = (t: TerrainTile, p: LandPatchData, cam: vec3, planes: vec4[],refi
     loop plane in planes:
         if f64(dot(plane.xyz, c) + plane.w) < -radius: return false
     true
+
+land_visible = (t: TerrainTile, p: LandPatchData, cam: vec3, planes: vec4[], refined: bool = false) -> bool:
+    land_visible_at(t.x, t.z, p, cam, planes, refined)
 
 land_planes = (m: mat4) -> vec4[]:
     row = (i: int) -> vec4: vec4(m[0][i], m[1][i], m[2][i], m[3][i])
