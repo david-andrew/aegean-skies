@@ -17,6 +17,7 @@ use 'depth_space.jo'
 use 'quality.jo'
 use 'terrain_lod.jo'
 use 'world.jo'
+use 'surface_corners.jo'
 use 'geography.jo'
 use 'world_source.jo'
 use 'settlements.jo'
@@ -892,11 +893,18 @@ struct Town:
     chapels: vec3[]                 # presentation anchors, not new simulation places
     sites: TownSite[]               # exact existing footprints and near architectural anchors
     stairs: vec3[][]                # built stairways (treads are walking contact)
-    site_grid: {int: int[]} = {}    # 16 m spatial index over sites for O(1) walking/collision lookups
+    site_gx0: int = 0               # flat 16 m CSR spatial index over sites for O(1) lookups
+    site_gz0: int = 0
+    site_gnx: int = 0
+    site_gnz: int = 0
+    site_head: int[] = []
+    site_next: int[] = []
+    site_ids: int[] = []
 
-_town_site_key = (x: int, z: int) -> int: (x + 131072) * 262144 + (z + 131072)
-_build_town_site_grid = (sites: TownSite[]) -> {int: int[]}:
-    grid: {int: int[]} = {}
+_build_town_site_grid = (sites: TownSite[]) -> (int, int, int, int, int[], int[], int[]):
+    if sites.len() == 0: return (0, 0, 0, 0, [], [], [])
+    min_gx = 1000000000; max_gx = -1000000000
+    min_gz = 1000000000; max_gz = -1000000000
     loop i in 0..sites.len():
         s = sites[i]
         radius = max(s.width, s.depth) + (if s.rural == 2: 24.0 else: 4.0)
@@ -904,13 +912,32 @@ _build_town_site_grid = (sites: TownSite[]) -> {int: int[]}:
         x1 = int(floor((f64(s.at.x) + radius) / 16.0))
         z0 = int(floor((f64(s.at.z) - radius) / 16.0))
         z1 = int(floor((f64(s.at.z) + radius) / 16.0))
+        if x0 < min_gx: min_gx = x0
+        if x1 > max_gx: max_gx = x1
+        if z0 < min_gz: min_gz = z0
+        if z1 > max_gz: max_gz = z1
+    gnx = max_gx - min_gx + 1
+    gnz = max_gz - min_gz + 1
+    head = fill(-1, gnx * gnz)
+    next: int[] = []
+    ids: int[] = []
+    loop rev in 0..sites.len():
+        i = sites.len() - 1 - rev
+        s = sites[i]
+        radius = max(s.width, s.depth) + (if s.rural == 2: 24.0 else: 4.0)
+        x0 = int(floor((f64(s.at.x) - radius) / 16.0)) - min_gx
+        x1 = int(floor((f64(s.at.x) + radius) / 16.0)) - min_gx
+        z0 = int(floor((f64(s.at.z) - radius) / 16.0)) - min_gz
+        z1 = int(floor((f64(s.at.z) + radius) / 16.0)) - min_gz
         loop gz in z0..z1+1:
+            row = gz * gnx
             loop gx in x0..x1+1:
-                k = _town_site_key(gx, gz)
-                items = grid.get(k, [])
-                items.push(i)
-                grid[k] = items
-    grid
+                cell = row + gx
+                e = ids.len()
+                ids.push(i)
+                next.push(head[cell])
+                head[cell] = e
+    (min_gx, min_gz, gnx, gnz, head, next, ids)
 
 struct Quay:
     a: vec2
@@ -1185,7 +1212,8 @@ build_town = (s: Settlement) -> Town:
     # (its houses, built whole by their building family from their sites, in the town's one mesh:
     # one draw, as it always was)
     loop site in sites: family_house(vs, site)
-    tw = Town(s.name, vec3(coast.x, f32(QUAY_TOP), coast.y), out, docks, houses, quays, blocks, town_mesh(vs), boats, town_mesh(if s.kind == .hotel: vs else: far_vs),chapels,sites,stairs,_build_town_site_grid(sites))
+    sgx0, sgz0, sgnx, sgnz, shead, snext, sids = _build_town_site_grid(sites)
+    tw = Town(s.name, vec3(coast.x, f32(QUAY_TOP), coast.y), out, docks, houses, quays, blocks, town_mesh(vs), boats, town_mesh(if s.kind == .hotel: vs else: far_vs),chapels,sites,stairs,sgx0,sgz0,sgnx,sgnz,shead,snext,sids)
     board_spot = town_board_spot(tw)
     store_spot = town_store_spot(tw, tw.center - vec3(out.x, 0, out.y) * 8.0 + vec3(tangent.x, 0, tangent.y) + vec3(0, f32(QUAY_TOP) - tw.center.y, 0))
     register_legacy_town_excl(s.name, coast, out, [loop q in quays: q.a], [loop q in quays: q.b], [loop q in quays: f64(q.width)], stairs, houses, sites, docks, board_spot.xz, store_spot.xz)
@@ -1241,6 +1269,7 @@ struct Grove:
     shared: InstanceBuffer[Instance3D]? = none
     first: int[] = []
     counts: int[] = []
+    cpu: Instance3D[][] = []        # optional CPU per-kind slices for cross-cell batching
 
 # Shared ecology decisions. The legacy path keeps the exact global RNG draw
 # order; streamed world tiles pass their own deterministic generator.
@@ -1336,7 +1365,7 @@ build_grove = (island: int, towns: Town[]) -> Grove[]:
             cell_first.push(packed.len())
             cell_counts.push(bucket[k].len())
             packed.extend(bucket[k])
-        result.push(Grove(isl.center,ext,[],vec4(center,f32(length(hi-lo)*0.5)),none,cell_first,cell_counts))
+        result.push(Grove(isl.center,ext,[],vec4(center,f32(length(hi-lo)*0.5)),none,cell_first,cell_counts,bucket))
     if packed.len() > 0:
         buf = instance_buffer(packed)
         loop i in 0..result.len(): result[i].shared = buf
@@ -1392,12 +1421,72 @@ thin_grove = (lists: Instance3D[][]) -> Instance3D[][]:
             index += 1
     result
 
+_grove_batch_sig: int[] = []
+_grove_batch_len = -1
+_grove_batch_bufs: InstanceBuffer[Instance3D]?[] = []
+_grove_batch_counts: int[] = []
+_grove_batch_scratch: Instance3D[][] = []
+_grove_sig_scratch: int[] = []
+
 draw_groves = (meshes: Mesh[], groves: Grove[], L: Light, t: f64):
+    global _grove_batch_sig, _grove_batch_len, _grove_batch_bufs, _grove_batch_counts, _grove_batch_scratch, _grove_sig_scratch
     zone("groves")
+    if groves.len() == 0: zone_end(); return
     cam = scene_camera()
     p = obj_params(L, t, sway = 1.0)
     planes = land_planes(scene_view_proj())
     cull(.back)
+    has_far = grove_far_meshes.len() == meshes.len()
+    if groves[0].cpu.len() > 0:
+        _grove_sig_scratch.clear()
+        reach_pad = render_quality.tree_distance
+        loop gi in 0..groves.len():
+            g = groves[gi]
+            if f64(length(cam.xz - g.center)) > g.reach + reach_pad: continue
+            if g.bounds.w > 0:
+                visible = true
+                loop plane in planes:
+                    if dot(plane.xyz,g.bounds.xyz)+plane.w < -g.bounds.w: visible = false; break
+                if not visible: continue
+            dist_edge = if g.bounds.w > 0: f64(length(cam - g.bounds.xyz) - g.bounds.w) else: 0.0
+            bucket = if dist_edge > 900.0 and has_far: 2 else: if dist_edge > 420.0: 1 else: 0
+            _grove_sig_scratch.push(gi * 4 + bucket)
+        nbuckets = 3 * PLANT_KINDS
+        same = _grove_batch_len == groves.len() and _grove_sig_scratch.len() == _grove_batch_sig.len() and _grove_batch_bufs.len() == nbuckets
+        if same:
+            loop i in 0.._grove_sig_scratch.len():
+                if _grove_sig_scratch[i] != _grove_batch_sig[i]: same = false; break
+        if not same:
+            _grove_batch_len = groves.len()
+            _grove_batch_sig.clear()
+            loop v in _grove_sig_scratch: _grove_batch_sig.push(v)
+            loop _grove_batch_bufs.len() < nbuckets:
+                _grove_batch_bufs.push(none); _grove_batch_counts.push(0); _grove_batch_scratch.push([])
+            loop bi in 0..nbuckets: _grove_batch_scratch[bi].clear()
+            loop entry in _grove_sig_scratch:
+                gi = entry / 4; bucket = entry % 4
+                base = bucket * PLANT_KINDS
+                cpu = groves[gi].cpu
+                loop k in 0..cpu.len():
+                    if cpu[k].len() > 0: _grove_batch_scratch[base + k].extend(cpu[k])
+            loop bi in 0..nbuckets:
+                cnt = _grove_batch_scratch[bi].len()
+                _grove_batch_counts[bi] = cnt
+                if cnt > 0:
+                    if let buf = _grove_batch_bufs[bi]:
+                        mb = buf; set_instances(mb, _grove_batch_scratch[bi]); _grove_batch_bufs[bi] = mb
+                    else:
+                        _grove_batch_bufs[bi] = instance_buffer(_grove_batch_scratch[bi])
+        loop bucket in 0..3:
+            sh = if bucket == 0: obj_inst_sh else: obj_far_sh
+            base = bucket * PLANT_KINDS
+            loop k in 0..meshes.len():
+                bi = base + k
+                if _grove_batch_counts[bi] > 0:
+                    if let buf = _grove_batch_bufs[bi]:
+                        draw_instanced(sh, if bucket == 2: grove_far_meshes[k] else: meshes[k], buf, p)
+        zone_end()
+        return
     loop g in groves:
         if f64(length(cam.xz - g.center)) > g.reach + render_quality.tree_distance: continue
         if g.bounds.w > 0:
@@ -1407,7 +1496,7 @@ draw_groves = (meshes: Mesh[], groves: Grove[], L: Light, t: f64):
             if not visible: continue
         # Beyond 900 m a crown spans only a few pixels. Keep every tree and
         # every crown lobe, but use the low-tier rings for distant cells.
-        distant = g.bounds.w > 0 and length(cam-g.bounds.xyz)-g.bounds.w > 900.0 and grove_far_meshes.len() == meshes.len()
+        distant = g.bounds.w > 0 and length(cam-g.bounds.xyz)-g.bounds.w > 900.0 and has_far
         still = g.bounds.w > 0 and length(cam-g.bounds.xyz)-g.bounds.w > 420.0
         if let buf = g.shared:
             loop k in 0..g.counts.len():
@@ -1417,13 +1506,29 @@ draw_groves = (meshes: Mesh[], groves: Grove[], L: Light, t: f64):
                 if g.kinds[k].count > 0: draw_instanced(if still: obj_far_sh else: obj_inst_sh,if distant: grove_far_meshes[k] else: meshes[k],g.kinds[k],p)
     zone_end()
 
+# Frustum planes in render-origin local coordinates (avoids f32 precision loss far from origin).
+local_frustum_planes = (origin: vec3) -> vec4[]:
+    land_planes(render_view_proj(origin))
+
+# Conservative bounding-sphere test against render-local frustum planes (for objects within ~2 km).
+sphere_in_frustum = (pos: vec3, radius: f64, origin: vec3, planes: vec4[]) -> bool:
+    q = vec3(f32(f64(pos.x) - f64(origin.x)), pos.y, f32(f64(pos.z) - f64(origin.z)))
+    r = f32(radius)
+    loop plane in planes:
+        if dot(plane.xyz, q) + plane.w < -r: return false
+    true
+
 # (`part` 1: only the towns near enough for their full mesh; 2: only the far ones; 0: all)
 draw_towns = (towns: Town[], L: Light, t: f64, part: int = 0):
+    cam = scene_camera()
+    origin = render_origin(cam)
+    planes = local_frustum_planes(origin)
     p = obj_params(L, t)
     loop tw in towns:
-        distance = length(scene_camera()-tw.center)
+        distance = length(cam - tw.center)
         if distance > 14000.0: continue
         if (part == 1 and distance > 1800.0) or (part == 2 and distance <= 1800.0): continue
+        if distance > 600.0 and not sphere_in_frustum(render_world(tw.center, cam), 600.0, origin, planes): continue
         draw(if distance > 13000.0: obj_horizon_sh else: obj_sh,if distance > 1800.0 and tw.far_mesh.count > 0: tw.far_mesh else: tw.mesh,p)
 
 # (the GPU programs: made once the window is open)
@@ -1464,43 +1569,59 @@ on_quay_deck = (towns: Town[], x: f64, z: f64) -> bool:
 # The bare ground at a point, before anything built on it (a quay, a stair, a roof).
 walk_surface = (x: f64, z: f64) -> f64:
     # Main-thread walking shares the exact canonical source memo used by towns.
-    if geography_enabled and (abs(x)>=LEGACY_RESERVE or abs(z)>=LEGACY_RESERVE):world_source_surface(x,z) else:surface_height(x,z)
+    if geography_enabled and (abs(x)>=LEGACY_RESERVE or abs(z)>=LEGACY_RESERVE):world_source_surface(x,z) else:cached_legacy_surface(x,z)
+
+_walk_height_town = (tw: Town, p: vec2, x: f64, z: f64, h0: f64) -> f64:
+    h = h0
+    loop q in tw.quays:
+        d = q.b - q.a
+        l2 = dot(d, d)
+        u = dot(p - q.a, d) / l2
+        if u < 0.0 or u > 1.0: continue
+        l = sqrt(l2)
+        off = abs(dot(p - q.a, vec2(-d.y, d.x) / l))
+        if off <= q.width * 0.5: h = max(h, QUAY_TOP)
+    if tw.stairs.len() > 0:
+        loop stair in tw.stairs: h = stair_height(stair, STAIR_WIDTH, p, h)
+    if tw.site_gnx > 0:
+        gx = int(floor(x / 16.0)) - tw.site_gx0
+        if gx >= 0 and gx < tw.site_gnx:
+            gz = int(floor(z / 16.0)) - tw.site_gz0
+            if gz >= 0 and gz < tw.site_gnz:
+                e = tw.site_head[gz * tw.site_gnx + gx]
+                loop e >= 0:
+                    site = tw.sites[tw.site_ids[e]]
+                    q=site_local(site,p)
+                    if site.flat and site.floors<=2:
+                        if abs(q.x)<f32(site.width*0.5) and abs(q.y)<f32(site.depth*0.5): h=max(h,f64(site.at.y)+site.height+0.3)
+                        if abs(q.x-f32(site.width*0.5+0.85))<1.0 and abs(q.y)<f32(site.depth*0.5+0.6):
+                            if let roof=site_roof_entry(site,tw.sites): h=entry_height(roof,p,h)
+                    if abs(q.x+f32(if site.chapel: 0.0 else: site.width*0.2))<1.5 and q.y>f32(site.depth*0.5) and q.y<f32(site.depth*0.5+2.6): h=entry_height(site_entry(site),p,h)
+                    e = tw.site_next[e]
+    else if tw.sites.len() > 0:
+        loop site in tw.sites:
+            q=site_local(site,p)
+            if site.flat and site.floors<=2:
+                if abs(q.x)<f32(site.width*0.5) and abs(q.y)<f32(site.depth*0.5): h=max(h,f64(site.at.y)+site.height+0.3)
+                if abs(q.x-f32(site.width*0.5+0.85))<1.0 and abs(q.y)<f32(site.depth*0.5+0.6):
+                    if let roof=site_roof_entry(site,tw.sites): h=entry_height(roof,p,h)
+            if abs(q.x+f32(if site.chapel: 0.0 else: site.width*0.2))<1.5 and q.y>f32(site.depth*0.5) and q.y<f32(site.depth*0.5+2.6): h=entry_height(site_entry(site),p,h)
+    h
 
 # Callers that already have the canonical surface still need current roofs,
 # stairs, quays and paving. The supplied height never includes those objects.
 walk_height_from_surface = (towns: Town[], x: f64, z: f64, surface: f64) -> f64:
     h = surface
-    if geography_enabled:h=max(h,canal_floor(x,z,1e9,true))
-    p = vec2(f32(x), f32(z))
-    loop tw in towns:
-        if length(vec2(tw.center.x, tw.center.z) - p) > 400.0: continue
-        loop q in tw.quays:
-            d = q.b - q.a
-            l = length(d)
-            u = dot(p - q.a, d) / (l * l)
-            if u < 0.0 or u > 1.0: continue
-            off = abs(dot(p - q.a, vec2(-d.y, d.x) / l))
-            if off <= q.width * 0.5: h = max(h, QUAY_TOP)
-        loop stair in tw.stairs: h = stair_height(stair, STAIR_WIDTH, p, h)
-        if tw.site_grid.len() > 0:
-            skey = _town_site_key(int(floor(x / 16.0)), int(floor(z / 16.0)))
-            loop idx in tw.site_grid.get(skey, []):
-                site = tw.sites[idx]
-                q=site_local(site,p)
-                if site.flat and site.floors<=2:
-                    if abs(q.x)<f32(site.width*0.5) and abs(q.y)<f32(site.depth*0.5): h=max(h,f64(site.at.y)+site.height+0.3)
-                    if abs(q.x-f32(site.width*0.5+0.85))<1.0 and abs(q.y)<f32(site.depth*0.5+0.6):
-                        if let roof=site_roof_entry(site,tw.sites): h=entry_height(roof,p,h)
-                if abs(q.x+f32(if site.chapel: 0.0 else: site.width*0.2))<1.5 and q.y>f32(site.depth*0.5) and q.y<f32(site.depth*0.5+2.6): h=entry_height(site_entry(site),p,h)
-        else:
-            loop site in tw.sites:
-                q=site_local(site,p)
-                if site.flat and site.floors<=2:
-                    if abs(q.x)<f32(site.width*0.5) and abs(q.y)<f32(site.depth*0.5): h=max(h,f64(site.at.y)+site.height+0.3)
-                    if abs(q.x-f32(site.width*0.5+0.85))<1.0 and abs(q.y)<f32(site.depth*0.5+0.6):
-                        if let roof=site_roof_entry(site,tw.sites): h=entry_height(roof,p,h)
-                if abs(q.x+f32(if site.chapel: 0.0 else: site.width*0.2))<1.5 and q.y>f32(site.depth*0.5) and q.y<f32(site.depth*0.5+2.6): h=entry_height(site_entry(site),p,h)
+    outside_legacy = geography_enabled and (abs(x) >= LEGACY_RESERVE or abs(z) >= LEGACY_RESERVE)
+    if outside_legacy: h = max(h, canal_floor(x, z, 1e9, true))
+    px = f32(x); pz = f32(z); p = vec2(px, pz)
+    loop ti in 0..towns.len():
+        c = towns[ti].center
+        dx = c.x - px; dz = c.z - pz
+        if dx * dx + dz * dz > 160000.0: continue
+        h = _walk_height_town(towns[ti], p, x, z, h)
     if walk_floors.len()>0:h=walk_floor_height(p,h)
+    if not outside_legacy: return h
     landing_stair_height(p,access_bridge_height(p,working_contact(p,airfield_contact(x,z,thermal_contact(x,z,settlement_entry_height(p,port_quay_height_at(x,z,h)))))))
 
 # The legacy notice board stands a few metres inland of the waterfront. Where
@@ -1570,16 +1691,21 @@ walk_step_precise = (towns: Town[],p: WorldPoint,move: vec2) -> WorldPoint:
     result=p
     # Subdivide navigation probes as well as frame movement: thin geometry
     # must not be skipped just because the caller has a larger time step.
-    count=max(1,int(ceil(f64(length(move))/0.15)))
+    move_len = f64(length(move))
+    count=max(1,int(ceil(move_len/0.15)))
     delta=move/f32(count)
+    outside_legacy = geography_enabled and (abs(p.x) >= LEGACY_RESERVE - 100.0 or abs(p.z) >= LEGACY_RESERVE - 100.0)
+    has_inland = outside_legacy and inland_water_near(p.x, p.z, move_len + 4.0)
     # Deeper than one may wade (out of a swim in a trough, or put down by a load): a move toward
     # ground that rises further on is let through, so no one is ever left with nowhere to step.
     # (judged 3-9 m ahead: the seabed's hummocks, 10-15 cm a metre apart, would refuse a step of a
     # few centimetres toward the shore)
     shoaling=false
-    if f64(length(move))>0.0001:
-        start_water=water_at(p.x,p.z)
-        start_level=if geography_enabled and start_water.wet:start_water.level else:0.0
+    if move_len>0.0001:
+        start_level = if has_inland:
+            sw = water_at(p.x, p.z)
+            if sw.wet: sw.level else: 0.0
+        else: 0.0
         if p.y<start_level-WALK_WADE_DEPTH:
             # (the ground rising that way: 3-9 m ahead against 3-9 m behind)
             way=normalize(move)
@@ -1590,20 +1716,59 @@ walk_step_precise = (towns: Town[],p: WorldPoint,move: vec2) -> WorldPoint:
             shoaling=rise/3.0>0.1
     # (the ground under the feet, not the height recorded: a seated or lifted one steps off from it)
     here=walk_height(towns,result.x,result.z)
+    near_canal=outside_legacy and canal_near(world_vec(result))
+    near_ti = -1; near_count = 0
+    near_r = 400.0 + move_len + 4.0
+    near_r2 = near_r * near_r
+    loop ti in 0..towns.len():
+        c = towns[ti].center
+        dx = f64(c.x) - p.x; dz = f64(c.z) - p.z
+        if dx * dx + dz * dz <= near_r2:
+            near_ti = ti; near_count += 1
+    check_stairs = outside_legacy or near_count > 1 or (near_count == 1 and towns[near_ti].stairs.len() > 0)
+    if near_count <= 1 and not outside_legacy:
+        # Fast path inside legacy reserve with at most 1 nearby town: avoids scanning all towns per 15cm substep
+        has_town = near_count == 1
+        tw_ref = if has_town: towns[near_ti] else: Town()
+        has_floors = walk_floors.len() > 0
+        loop step in 0..count:
+            x=result.x+f64(delta.x);z=result.z+f64(delta.y)
+            candidate=vec2(f32(x),f32(z))
+            np = candidate
+            if has_town:
+                dx = tw_ref.center.x - np.x; dz = tw_ref.center.z - np.y
+                if dx * dx + dz * dz <= 160000.0: np = _town_avoid_town(tw_ref, np, result.y)
+            np = walk_published_exclude(np, result.y)
+            if np.x!=candidate.x:x=f64(np.x)
+            if np.y!=candidate.y:z=f64(np.y)
+            h = here
+            if x!=result.x or z!=result.z:
+                h = cached_legacy_surface(x, z)
+                pt = vec2(f32(x), f32(z))
+                if has_town:
+                    dx = tw_ref.center.x - pt.x; dz = tw_ref.center.z - pt.y
+                    if dx * dx + dz * dz <= 160000.0: h = _walk_height_town(tw_ref, pt, x, z, h)
+                if has_floors: h = walk_floor_height(pt, h)
+            if (h < -WALK_WADE_DEPTH and not shoaling) or h-result.y > WALK_STEP_HEIGHT or (here-h > WALK_STEP_HEIGHT and on_quay_deck(towns,result.x,result.z)):break
+            if check_stairs and stair_parapet(towns,result,x,z,h):break
+            result=WorldPoint(x,h,z);here=h
+        return result
     loop step in 0..count:
         x=result.x+f64(delta.x);z=result.z+f64(delta.y)
         candidate=vec2(f32(x),f32(z))
         np=town_avoid_buildings(towns,candidate,result.y)
         if np.x!=candidate.x:x=f64(np.x)
         if np.y!=candidate.y:z=f64(np.y)
-        h=walk_height(towns,x,z)
-        if geography_enabled and canal_near(world_vec(result)):
+        h=if x==result.x and z==result.z: here else: walk_height(towns,x,z)
+        if near_canal:
             h=max(h,canal_floor(x,z,result.y+0.8))
             if canal_sweep(world_vec(result)+vec3(0,1,0),vec3(f32(x),f32(result.y+1),f32(z))).w>0:break
-        water=water_at(x,z)
-        level=if geography_enabled and water.wet:water.level else:0.0
+        level = if has_inland:
+            w_s = water_at(x, z)
+            if w_s.wet: w_s.level else: 0.0
+        else: 0.0
         if (h < level-WALK_WADE_DEPTH and not shoaling) or h-result.y > WALK_STEP_HEIGHT or (here-h > WALK_STEP_HEIGHT and on_quay_deck(towns,result.x,result.z)):break
-        if stair_parapet(towns,result,x,z,h):break
+        if check_stairs and stair_parapet(towns,result,x,z,h):break
         result=WorldPoint(x,h,z);here=h
     result
 
@@ -1621,29 +1786,46 @@ on_any_stair = (towns: Town[], p: vec3) -> bool:
 # A stair's parapet: no stepping off its open side onto the cliff face below
 stair_parapet = (towns: Town[], from: WorldPoint, x: f64, z: f64, h: f64) -> bool:
     a = vec2(f32(from.x), f32(from.z)); b = vec2(f32(x), f32(z))
-    loop tw in towns:
-        if length(vec2(tw.center.x, tw.center.z) - a) > 600.0: continue
-        loop stair in tw.stairs:
+    loop ti in 0..towns.len():
+        if towns[ti].stairs.len() == 0: continue
+        c = towns[ti].center
+        dx = c.x - a.x; dz = c.z - a.y
+        if dx * dx + dz * dz > 360000.0: continue
+        loop stair in towns[ti].stairs:
             if stair_parapet_blocks(stair, STAIR_WIDTH, a, from.y, b, h): return true
+    if not geography_enabled or (abs(from.x) < LEGACY_RESERVE and abs(from.z) < LEGACY_RESERVE): return false
     landing_stair_parapet(a, from.y, b, h)
+
+_town_avoid_town = (tw: Town, np0: vec2, height: f64) -> vec2:
+    np = np0
+    if tw.sites.len() > 0:
+        if tw.site_gnx > 0:
+            gx = int(floor(f64(np.x) / 16.0)) - tw.site_gx0
+            if gx >= 0 and gx < tw.site_gnx:
+                gz = int(floor(f64(np.y) / 16.0)) - tw.site_gz0
+                if gz >= 0 and gz < tw.site_gnz:
+                    e = tw.site_head[gz * tw.site_gnx + gx]
+                    loop e >= 0:
+                        s = tw.sites[tw.site_ids[e]]
+                        if length(np-s.at.xz)<f32(max(s.width,s.depth)+1) and not (s.flat and s.floors<=2 and height>=f64(s.at.y)+s.height+0.05): np=walk_site_exclude(s,np,height)
+                        e = tw.site_next[e]
+        else:
+            loop s in tw.sites:
+                if length(np-s.at.xz)<f32(max(s.width,s.depth)+1) and not (s.flat and s.floors<=2 and height>=f64(s.at.y)+s.height+0.05): np=walk_site_exclude(s,np,height)
+    else:
+        loop b in tw.blocks:
+            d = np - vec2(b.x, b.y)
+            l = length(d)
+            if l < b.z + 0.35 and l > 0.001: np = vec2(b.x, b.y) + d / l * (b.z + 0.35)
+    np
 
 town_avoid_buildings = (towns: Town[],at: vec2,height: f64) -> vec2:
     np=at
-    loop tw in towns:
-        if length(vec2(tw.center.x, tw.center.z) - np) > 400.0: continue
-        if tw.sites.len()>0:
-            if tw.site_grid.len() > 0:
-                skey = _town_site_key(int(floor(f64(np.x) / 16.0)), int(floor(f64(np.y) / 16.0)))
-                loop idx in tw.site_grid.get(skey, []):
-                    s = tw.sites[idx]
-                    if length(np-s.at.xz)<f32(max(s.width,s.depth)+1) and not (s.flat and s.floors<=2 and height>=f64(s.at.y)+s.height+0.05): np=walk_site_exclude(s,np,height)
-            else:
-                loop s in tw.sites:
-                    if length(np-s.at.xz)<f32(max(s.width,s.depth)+1) and not (s.flat and s.floors<=2 and height>=f64(s.at.y)+s.height+0.05): np=walk_site_exclude(s,np,height)
-        else:
-            loop b in tw.blocks:
-                d = np - vec2(b.x, b.y)
-                l = length(d)
-                if l < b.z + 0.35 and l > 0.001: np = vec2(b.x, b.y) + d / l * (b.z + 0.35)
+    loop ti in 0..towns.len():
+        c = towns[ti].center
+        dx = c.x - np.x; dz = c.z - np.y
+        if dx * dx + dz * dz > 160000.0: continue
+        np = _town_avoid_town(towns[ti], np, height)
     np = walk_far_exclude(np,height)
+    if not geography_enabled or (abs(f64(np.x)) < LEGACY_RESERVE and abs(f64(np.y)) < LEGACY_RESERVE): return np
     access_bridge_exclude(working_exclude(airfield_exclude(thermal_exclude(np,height),height),height),height)

@@ -104,6 +104,10 @@ struct VesselModel:
     close: InstanceBuffer[VesselInstance]
     distant: InstanceBuffer[VesselInstance]
     broken_mast = false             # (a dismasted hull of the kind: src/vessel_models.jo vessel_broken_mast)
+    close_first = 0
+    close_count = 0
+    far_first = 0
+    far_count = 0
 
 struct VesselWake:
     id: int
@@ -117,6 +121,7 @@ struct VesselView:
     near_shader: Shader
     smoke_shader: Shader
     models: VesselModel[]
+    hull_buffer: InstanceBuffer[VesselInstance]
     smoke: Mesh
     smoke_buffer: InstanceBuffer[VesselInstance]
     bow: Mesh
@@ -136,10 +141,11 @@ struct VesselView:
 # The view for a new start (New game, a situation): what was drawn, the wakes and the counts let
 # go; the shaders, the hull models made in the title's dusk and their buffers kept.
 vessel_view_fresh = (v: VesselView) -> VesselView:
-    VesselView(ready = v.ready, shader = v.shader, near_shader = v.near_shader, smoke_shader = v.smoke_shader, models = v.models, smoke = v.smoke, smoke_buffer = v.smoke_buffer,
+    VesselView(ready = v.ready, shader = v.shader, near_shader = v.near_shader, smoke_shader = v.smoke_shader, models = v.models, hull_buffer = v.hull_buffer, smoke = v.smoke, smoke_buffer = v.smoke_buffer,
         bow = v.bow, bow_buffer = v.bow_buffer, lifeboat = v.lifeboat, lifeboat_buffer = v.lifeboat_buffer, wake_mesh = v.wake_mesh)
 
 vessel_upload = (buffer: InstanceBuffer[VesselInstance],items: VesselInstance[]) -> InstanceBuffer[VesselInstance]:
+    if items.len() == 0 and buffer.count == 0: return buffer
     result = buffer
     set_instances(result,items)
     result
@@ -152,6 +158,7 @@ vessel_view_init = (v: mut VesselView):
     puff: Vertex3D[]; add_sphere(puff,vec3(0,0,0),1,rgb(0.38,0.39,0.37),6,4)
     v.smoke = custom_mesh(puff)
     empty: VesselInstance[]; vertices: Vertex3D[]
+    v.hull_buffer = instance_buffer(empty)
     v.smoke_buffer = instance_buffer(empty)
     bow: Vertex3D[]
     loop side in [-1.0,1.0]:
@@ -176,8 +183,7 @@ vessel_view_prewarm = (v: mut VesselView, f: VesselFleet) -> bool:
         loop model in v.models:
             if model.kind == s.kind and model.broken_mast == s.broken_mast: found = true
         if not found:
-            empty: VesselInstance[]
-            v.models.push(VesselModel(s.kind,custom_mesh(vessel_vertices(s.kind,false,s.broken_mast)),custom_mesh(vessel_vertices(s.kind,true,s.broken_mast)),instance_buffer(empty),instance_buffer(empty),broken_mast = s.broken_mast))
+            v.models.push(VesselModel(s.kind,custom_mesh(vessel_vertices(s.kind,false,s.broken_mast)),custom_mesh(vessel_vertices(s.kind,true,s.broken_mast)),InstanceBuffer[VesselInstance](),InstanceBuffer[VesselInstance](),broken_mast = s.broken_mast))
             return false
     true
 
@@ -220,7 +226,8 @@ prepare_vessel_view = (v: mut VesselView,f: VesselFleet,observer: vec3,t: f64,wi
         if v.ready:
             empty: VesselInstance[]
             loop k in 0..v.models.len():
-                v.models[k].close = vessel_upload(v.models[k].close,empty); v.models[k].distant = vessel_upload(v.models[k].distant,empty)
+                v.models[k].close_count = 0; v.models[k].far_count = 0
+            v.hull_buffer = vessel_upload(v.hull_buffer,empty)
             v.bow_buffer = vessel_upload(v.bow_buffer,empty)
             v.smoke_buffer = vessel_upload(v.smoke_buffer,empty); v.lifeboat_buffer = vessel_upload(v.lifeboat_buffer,empty)
             v.wakes.clear()
@@ -231,63 +238,71 @@ prepare_vessel_view = (v: mut VesselView,f: VesselFleet,observer: vec3,t: f64,wi
     loop index in visible:
         kind = ships[index].kind; broken = ships[index].broken_mast; found = false
         loop model in v.models:
-            if model.kind == kind and model.broken_mast == broken: found = true
+            if model.kind == kind and model.broken_mast == broken: found = true; break
         if not found:
-            empty: VesselInstance[]
-            v.models.push(VesselModel(kind,custom_mesh(vessel_vertices(kind,false,broken)),custom_mesh(vessel_vertices(kind,true,broken)),instance_buffer(empty),instance_buffer(empty),broken_mast = broken))
+            v.models.push(VesselModel(kind,custom_mesh(vessel_vertices(kind,false,broken)),custom_mesh(vessel_vertices(kind,true,broken)),InstanceBuffer[VesselInstance](),InstanceBuffer[VesselInstance](),broken_mast = broken))
             break
     near_limit = if render_quality.tier == 0: 6 else: 16
+    near_dist = if render_quality.tier == 0: 900.0 else: 2200.0
     wake_limit = if render_quality.tier == 0: 2 else: 6
-    near_ids = [loop k in 0..min(near_limit,visible.len()): visible[k]]
-    wake_ids: int[]
-    loop index in near_ids:
-        if ships[index].status == .underway and ships[index].speed > 1 and wake_ids.len() < wake_limit: wake_ids.push(index)
+    n_models = v.models.len()
+    empty_vi: VesselInstance[]
+    close_buckets: VesselInstance[][] = [loop mi in 0..n_models: empty_vi]
+    far_buckets: VesselInstance[][] = [loop mi in 0..n_models: empty_vi]
     smoke: VesselInstance[]; bows: VesselInstance[]
     spray_ships: Vessel[]; spray_poses: mat4[]
-    loop mi in 0..v.models.len():
-        close: VesselInstance[]; distant: VesselInstance[]
-        loop index in visible:
-            s = ships[index]
-            if s.kind != v.models[mi].kind or s.broken_mast != v.models[mi].broken_mast: continue
-            spec = vessel_spec(s.kind); dist = f64(length(s.position-observer))
-            near = dist < (if render_quality.tier == 0: 900.0 else: 2200.0) and index in near_ids
-            pose = if near: vessel_pose(s,t,wind,v.origin) else: translation(world_local(vessel_point(s),v.origin))*rotation_y(s.yaw)
-            if not near and s.status == .sinking: pose = translation(world_local(vessel_point(s),v.origin)-vec3(0,f32(vessel_sink_depth(s)),0))*rotation_y(s.yaw)
-            v.poses[s.id] = pose
-            spread = if s.status == .underway: clamp(s.speed/max(spec.speed,0.01),0.35,1.0) else: 0.03
-            inst = VesselInstance(pose,rig=vec4(f32(spread),length(wind),0,0))
-            if near: close.push(inst); v.near_count += 1
-            else: distant.push(inst); v.far_count += 1
-            if (spec.steam and s.status == .underway) or s.fire > 0.01:
-                count = if near: (if render_quality.tier == 0: 8 else: 14) else: 5
-                funnels = if spec.steam: vessel_funnels(s.kind) else: 1
-                drift = wind*0.65-s.velocity.xz
-                plume_yaw = atan2(f64(drift.x),f64(drift.y))
-                spacing = 0.45*f64(funnels)
-                loop k in 0..count:
-                    head = transform_point(pose,vessel_funnel(s)-vec3(0,0,f32(spec.length*0.10*f64(k%funnels))))
-                    age = (f64(k/funnels)+0.5)*spacing+(t%0.45)*0.25
-                    at = head-s.velocity*f32(age)+vec3(wind.x*f32(age*0.65),f32(age*1.9),wind.y*f32(age*0.65))
-                    size = (1.2+age*0.55)*max(0.7,spec.beam*0.13)
-                    at += vec3(f32(sin(age*2.8+f64(s.id))*age*0.25),f32(sin(age*1.9)*0.3),f32(cos(age*2.3+f64(s.id))*age*0.20))
-                    shade = f32(1.1+age*0.17)
-                    alpha = f32(0.62*(1.0-f64(k)/f64(count)))
-                    # Elongate along the exhaust's relative drift, so fast ships and
-                    # multi-funnel hulls do not leave separated beads of smoke.
-                    trail = max(size,spacing*f64(length(drift))*0.65)
-                    smoke.push(VesselInstance(translation(at)*rotation_y(plume_yaw)*scaling(vec3(f32(size),f32(size*0.75),f32(trail))),color=vec4(shade,shade,shade,alpha)))
-            if near and tweaks.surf: spray_ships.push(s); spray_poses.push(pose)
-            if near and s.speed > 1.0:
-                at = transform_point(pose,vec3(0,0,f32(spec.length*0.47)))
-                bows.push(VesselInstance(translation(at)*rotation_y(s.yaw)*scaling(vec3(f32(spec.beam*0.30),1,f32(spec.beam*0.40)))))
-            if near and s.fire > 0:
-                fire_at = transform_point(pose,vec3(0,f32(spec.deck+1.0),0))
-                if fire_at.y > 0:
-                    smoke.push(VesselInstance(translation(fire_at)*scaling(vec3(1.2,f32(2.0+s.fire*3.0),1.2)),color=vec4(4.0,1.6,0.3,0.4)))
-            if near and index in wake_ids:
+    wake_used = 0
+    wind_len = length(wind)
+    loop vi in 0..visible.len():
+        index = visible[vi]
+        s = ships[index]
+        mi = -1
+        loop m in 0..n_models:
+            if v.models[m].kind == s.kind and v.models[m].broken_mast == s.broken_mast: mi = m; break
+        if mi < 0: continue
+        spec = vessel_spec(s.kind); dist = f64(length(s.position-observer))
+        near = vi < near_limit and dist < near_dist
+        pose = if near: vessel_pose(s,t,wind,v.origin) else: translation(world_local(vessel_point(s),v.origin))*rotation_y(s.yaw)
+        if not near and s.status == .sinking: pose = translation(world_local(vessel_point(s),v.origin)-vec3(0,f32(vessel_sink_depth(s)),0))*rotation_y(s.yaw)
+        v.poses[s.id] = pose
+        spread = if s.status == .underway: clamp(s.speed/max(spec.speed,0.01),0.35,1.0) else: 0.03
+        inst = VesselInstance(pose,rig=vec4(f32(spread),wind_len,0,0))
+        if near: close_buckets[mi].push(inst); v.near_count += 1
+        else: far_buckets[mi].push(inst); v.far_count += 1
+        if (spec.steam and s.status == .underway) or s.fire > 0.01:
+            count = if near: (if render_quality.tier == 0: 8 else: 14) else: 5
+            funnels = if spec.steam: vessel_funnels(s.kind) else: 1
+            drift = wind*0.65-s.velocity.xz
+            plume_yaw = atan2(f64(drift.x),f64(drift.y))
+            spacing = 0.45*f64(funnels)
+            drift_len = f64(length(drift))
+            funnel_base = vessel_funnel(s)
+            loop k in 0..count:
+                head = transform_point(pose,funnel_base-vec3(0,0,f32(spec.length*0.10*f64(k%funnels))))
+                age = (f64(k/funnels)+0.5)*spacing+(t%0.45)*0.25
+                at = head-s.velocity*f32(age)+vec3(wind.x*f32(age*0.65),f32(age*1.9),wind.y*f32(age*0.65))
+                size = (1.2+age*0.55)*max(0.7,spec.beam*0.13)
+                at += vec3(f32(sin(age*2.8+f64(s.id))*age*0.25),f32(sin(age*1.9)*0.3),f32(cos(age*2.3+f64(s.id))*age*0.20))
+                shade = f32(1.1+age*0.17)
+                alpha = f32(0.62*(1.0-f64(k)/f64(count)))
+                # Elongate along the exhaust's relative drift, so fast ships and
+                # multi-funnel hulls do not leave separated beads of smoke.
+                trail = max(size,spacing*drift_len*0.65)
+                smoke.push(VesselInstance(translation(at)*rotation_y(plume_yaw)*scaling(vec3(f32(size),f32(size*0.75),f32(trail))),color=vec4(shade,shade,shade,alpha)))
+        if near and tweaks.surf: spray_ships.push(s); spray_poses.push(pose)
+        if near and s.speed > 1.0:
+            at = transform_point(pose,vec3(0,0,f32(spec.length*0.47)))
+            bows.push(VesselInstance(translation(at)*rotation_y(s.yaw)*scaling(vec3(f32(spec.beam*0.30),1,f32(spec.beam*0.40)))))
+        if near and s.fire > 0:
+            fire_at = transform_point(pose,vec3(0,f32(spec.deck+1.0),0))
+            if fire_at.y > 0:
+                smoke.push(VesselInstance(translation(fire_at)*scaling(vec3(1.2,f32(2.0+s.fire*3.0),1.2)),color=vec4(4.0,1.6,0.3,0.4)))
+        if vi < near_limit and s.status == .underway and s.speed > 1.0 and wake_used < wake_limit:
+            wake_used += 1
+            if near:
                 wi = -1
                 loop k in 0..v.wakes.len():
-                    if v.wakes[k].id == s.id: wi = k
+                    if v.wakes[k].id == s.id: wi = k; break
                 if wi < 0 and v.wakes.len() < wake_limit:
                     wi = v.wakes.len(); v.wakes.push(VesselWake(s.id,WakeTrail(),v.frame))
                 if wi >= 0:
@@ -295,8 +310,15 @@ prepare_vessel_view = (v: mut VesselView,f: VesselFleet,observer: vec3,t: f64,wi
                     stern = world_offset(vessel_point(s),-vec3(f32(sin(s.yaw)),0,f32(cos(s.yaw)))*f32(spec.length*0.48))
                     if t-v.wakes[wi].trail.last >= 0.5: wake_step(v.wakes[wi].trail,stern,s.velocity,true,spec.beam*0.25,t)
                     loop v.wakes[wi].trail.pts.len() > 24: v.wakes[wi].trail.pts.remove_at(0)
-        v.models[mi].close = vessel_upload(v.models[mi].close,close); v.models[mi].distant = vessel_upload(v.models[mi].distant,distant)
-        v.triangles += (v.models[mi].near.count*close.len()+v.models[mi].far.count*distant.len())/3
+    hull_all: VesselInstance[]
+    loop mi in 0..n_models:
+        c_list = close_buckets[mi]; f_list = far_buckets[mi]
+        v.models[mi].close_first = hull_all.len(); v.models[mi].close_count = c_list.len()
+        if c_list.len() > 0: hull_all.extend(c_list)
+        v.models[mi].far_first = hull_all.len(); v.models[mi].far_count = f_list.len()
+        if f_list.len() > 0: hull_all.extend(f_list)
+        v.triangles += (v.models[mi].near.count*c_list.len()+v.models[mi].far.count*f_list.len())/3
+    v.hull_buffer = vessel_upload(v.hull_buffer, hull_all)
     boats: VesselInstance[]
     loop survivor in f.survivors:
         if survivor.rescued or length(survivor.at-observer) > 2500: continue
@@ -322,14 +344,14 @@ draw_vessels = (v: VesselView,L: Light,t: f64):
         ca, cb, cc, cd = caustic_uniforms(L.sun_dir, t, origin, L.glare)
         pn = VesselNearParams(cloud_veil, light, origin - v.origin, coast_pattern_texture, ca, cb, cc, cd)
         loop model in v.models:
-            if model.close.count > 0: draw_instanced(v.near_shader,model.near,model.close,pn)
-            if model.distant.count > 0: draw_instanced(v.shader,model.far,model.distant,p)
+            if model.close_count > 0: draw_instanced(v.near_shader,model.near,v.hull_buffer,pn,model.close_first,model.close_count)
+            if model.far_count > 0: draw_instanced(v.shader,model.far,v.hull_buffer,p,model.far_first,model.far_count)
         if v.bow_buffer.count > 0: draw_instanced(v.shader,v.bow,v.bow_buffer,p)
         if v.lifeboat_buffer.count > 0: draw_instanced(v.near_shader,v.lifeboat,v.lifeboat_buffer,pn)
     else:
         loop model in v.models:
-            if model.close.count > 0: draw_instanced(v.shader,model.near,model.close,p)
-            if model.distant.count > 0: draw_instanced(v.shader,model.far,model.distant,p)
+            if model.close_count > 0: draw_instanced(v.shader,model.near,v.hull_buffer,p,model.close_first,model.close_count)
+            if model.far_count > 0: draw_instanced(v.shader,model.far,v.hull_buffer,p,model.far_first,model.far_count)
         if v.bow_buffer.count > 0: draw_instanced(v.shader,v.bow,v.bow_buffer,p)
         if v.lifeboat_buffer.count > 0: draw_instanced(v.shader,v.lifeboat,v.lifeboat_buffer,p)
 

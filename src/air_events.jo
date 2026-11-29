@@ -18,10 +18,20 @@ import 'living_scene.jo' as scene
 import 'living_conditions.jo' as conditions
 import 'living_money.jo' as money
 
+_club_spec_cache: {int: CraftSpec} = {}
+_club_spec_models_len = -1
+
 club_spec = (p: AirClubPilot, w: data.World, models: CraftModel[]) -> CraftSpec:
-    kind = Craft(int(w.aircraft[p.craft].kind)); spec = craft_spec(kind, models[p.model].contacts)
-    spec.fuel_capacity = f64(data.AIRFRAMES[int(kind)].tank_ml) / 1000.0
-    spec.fuel_burn = f64(data.AIRFRAMES[int(kind)].burn_ml_sec) / 1000.0
+    global _club_spec_cache, _club_spec_models_len
+    if _club_spec_models_len != models.len():
+        _club_spec_cache = {}; _club_spec_models_len = models.len()
+    kind_i = int(w.aircraft[p.craft].kind)
+    ckey = kind_i * 1024 + p.model
+    if ckey in _club_spec_cache: return _club_spec_cache[ckey]
+    kind = Craft(kind_i); spec = craft_spec(kind, models[p.model].contacts)
+    spec.fuel_capacity = f64(data.AIRFRAMES[kind_i].tank_ml) / 1000.0
+    spec.fuel_burn = f64(data.AIRFRAMES[kind_i].burn_ml_sec) / 1000.0
+    _club_spec_cache[ckey] = spec
     spec
 
 club_index = (events: AirEvents, craft: int) -> int:
@@ -78,6 +88,7 @@ prepare_air_events = (events: mut AirEvents, w: mut data.World, models: CraftMod
             key = _club_key(capital, sl.0, sl.1)
             # Registered ownership is permanent; never recreate a destroyed or sold aircraft.
             existing = w.far.air_registrations.get(key, -1)
+            if existing >= 0 and club_index(events, existing) >= 0: continue
             kind = data.Airframe.swift
             if existing < 0:
                 kind = air_club_pick(sl.2, sl.3, w.accounts[funder].cents) ?? continue
@@ -274,15 +285,19 @@ _club_tick = (events: mut AirEvents, p: mut AirClubPilot, w: data.World, spec: C
 # read; update_air_events commits where they are once the World has caught up. `other_air`
 # carries the player and the scene's traffic where they are now (the World's poses wait).
 step_air_events_held = (events: mut AirEvents, w: data.World, models: CraftModel[], tick: int, other_air: AirContact[] = [], ground: (f64, f64) -> f64 = flight_surface_height):
-    contacts = other_air + [loop p in events.pilots: AirContact(p.craft, p.state.position, p.state.velocity, p.capital, p.state.on_water, p.state.moored)]
-    loop k in 0..events.pilots.len():
-        p = events.pilots[k]
-        if not p.active or p.last_tick >= tick or w.aircraft[p.craft].owner != p.person: continue
-        spec = club_spec(p, w, models)
-        e = FlightEnv(ground = ground, wind = conditions.wind_at(w, p.state.position))
-        loop t in max(p.last_tick + 1, tick - 14)..tick + 1: _club_tick(events, p, w, spec, w.far.harbors[p.capital].out, contacts, e, t)
-        p.last_tick = tick
-        events.pilots[k] = p
+    any_active = false
+    loop p in events.pilots:
+        if p.active and p.last_tick < tick and w.aircraft[p.craft].owner == p.person: any_active = true; break
+    if any_active:
+        contacts = other_air + [loop p in events.pilots: AirContact(p.craft, p.state.position, p.state.velocity, p.capital, p.state.on_water, p.state.moored)]
+        loop k in 0..events.pilots.len():
+            p = events.pilots[k]
+            if not p.active or p.last_tick >= tick or w.aircraft[p.craft].owner != p.person: continue
+            spec = club_spec(p, w, models)
+            e = FlightEnv(ground = ground, wind = conditions.wind_at(w, p.state.position))
+            loop t in max(p.last_tick + 1, tick - 14)..tick + 1: _club_tick(events, p, w, spec, w.far.harbors[p.capital].out, contacts, e, t)
+            p.last_tick = tick
+            events.pilots[k] = p
     step_air_arm_held(events, w, models, tick, (x: f64, z: f64) -> f64: ground(x, z) + airfield_turf(x, z))
 
 # Commit one pose per world tick, after integrating any batched render-frame interval. These
@@ -300,60 +315,68 @@ update_air_events = (events: mut AirEvents, w: mut data.World, models: CraftMode
             if entry.human:
                 c = w.aircraft[entry.craft]
                 sample_air_entry(meet, entry.craft, c.pose.pos, w.tick, c.hull > 0 and (entry.started_tick < 0 or player_aboard))
-    contacts = other_air + [loop p in events.pilots: AirContact(p.craft, p.state.position, p.state.velocity, p.capital, p.state.on_water, p.state.moored)]
-    pc = w.people[w.player].craft
-    if pc >= 0: contacts.push(AirContact(pc, w.aircraft[pc].pose.pos, w.aircraft[pc].pose.vel, parked = w.aircraft[pc].state == .moored))
+    contacts_ready = false
+    contacts: AirContact[]
     launches=0
+    clock = data.local_minute(w.minute); day = data.day_index(w.minute)
     loop k in 0..events.pilots.len():
-        p = events.pilots[k]; c = w.aircraft[p.craft]; h = w.far.harbors[p.capital]
+        p = events.pilots[k]; c = w.aircraft[p.craft]
         if c.owner != p.person or w.people[p.person].craft != p.craft:
             p.active = false; w.far.people[p.person].vehicle = -1; events.pilots[k] = p
             loop mut meet in events.meets:
                 loop mut entry in meet.entries:
                     if entry.craft == p.craft and entry.finished_tick < 0: entry.disqualified = true
             continue
-        spec = club_spec(p, w, models)
         # (a pilot that flew held ticks ahead of the World waits for it)
         if p.last_tick >= w.tick: continue
-        meeting = -1; racing_class = club_class(w, p.craft)
-        loop i in 0..events.meets.len():
-            m = events.meets[i]
-            if m.capital == p.capital and m.race_class == racing_class and m.phase != .finished and m.phase != .cancelled and w.tick >= m.race_tick - 60 * data.TICKS_PER_MINUTE: meeting = i
-        clock = data.local_minute(w.minute); day = data.day_index(w.minute)
-        # (the Schneider racers fly only for their meets: no morning practice circuits)
-        # (and none on a race day: the club flies its races)
-        race_day = false
-        loop m in events.meets: if m.capital == p.capital and m.day == day: race_day = true
-        practice = meeting < 0 and not race_day and racing_class == .club and clock >= 600 and clock < 660 and p.practice_day != day
-        launch_meet = meeting >= 0 and p.meet != events.meets[meeting].id
-        if not p.active and (launch_meet or practice) and not p.state.crashed and c.engine > 700:
-            # Morning practice and meet preparation can make every club ready
-            # on the same minute boundary. Bound cold planning/refill work;
-            # keep it off the economic minute frame. Failed preparations back off
-            # so they cannot starve later pilots.
-            if launches>=1 or w.tick<p.launch_retry_tick or w.tick/data.TICKS_PER_MINUTE!=p.last_tick/data.TICKS_PER_MINUTE:
-                p.last_tick=w.tick;events.pilots[k]=p;continue
-            launches+=1;p.launch_retry_tick=w.tick+60
-            funder = w.far.districts[p.capital].household_account
-            # A finite refill from the market; fuel starvation cancels the sortie.
-            registry.fill_far_tank(w, p.craft, p.capital, 45000 - c.fuel_ml, funder)
-            c = w.aircraft[p.craft]
-            p.state.fuel = f64(c.fuel_ml) / 1000.0
-            if c.fuel_ml < 40000: p.last_tick = w.tick; events.pilots[k] = p; continue
-            dock = registry.reserve_far_berth(w, p.craft, p.capital)
-            if dock < 0: p.last_tick = w.tick; events.pilots[k] = p; continue
-            runway = air_runway(w.place_contexts[p.capital].center, h.out, conditions.wind_at(w, p.state.position), ground, 220)
-            if not runway.valid: p.last_tick = w.tick; events.pilots[k] = p; continue
-            p.plan = FlightPlan(target = runway.touchdown, taxi_target = h.docks[dock], altitude = 220,
-                takeoff_heading = runway.heading, landing_heading = runway.heading, speed = spec.stall_speed * (if racing_class == .schneider: 1.8 else: 1.5))
-            p.departure = runway.start; p.departing = true; p.active = true; p.waypoint = 0
-            p.state.fuel = f64(c.fuel_ml) / 1000.0; unmoor(p.state)
-            p.meet = if meeting >= 0: events.meets[meeting].id else: -1
-            if practice: p.practice_day = day; p.practice_until = w.tick + 60 * 240
-            w.aircraft[p.craft].move_owner = .scene; w.aircraft[p.craft].revision += 1
-            w.far.people[p.person].vehicle = p.craft
+        if not p.active:
+            meeting = -1; racing_class = club_class(w, p.craft)
+            loop i in 0..events.meets.len():
+                m = events.meets[i]
+                if m.capital == p.capital and m.race_class == racing_class and m.phase != .finished and m.phase != .cancelled and w.tick >= m.race_tick - 60 * data.TICKS_PER_MINUTE: meeting = i
+            # (the Schneider racers fly only for their meets: no morning practice circuits)
+            # (and none on a race day: the club flies its races)
+            race_day = false
+            loop m in events.meets: if m.capital == p.capital and m.day == day: race_day = true
+            practice = meeting < 0 and not race_day and racing_class == .club and clock >= 600 and clock < 660 and p.practice_day != day
+            launch_meet = meeting >= 0 and p.meet != events.meets[meeting].id
+            if (launch_meet or practice) and not p.state.crashed and c.engine > 700:
+                # Morning practice and meet preparation can make every club ready
+                # on the same minute boundary. Bound cold planning/refill work;
+                # keep it off the economic minute frame. Failed preparations back off
+                # so they cannot starve later pilots.
+                if launches>=1 or w.tick<p.launch_retry_tick or w.tick/data.TICKS_PER_MINUTE!=p.last_tick/data.TICKS_PER_MINUTE:
+                    p.last_tick=w.tick;events.pilots[k]=p;continue
+                launches+=1;p.launch_retry_tick=w.tick+60
+                funder = w.far.districts[p.capital].household_account
+                # A finite refill from the market; fuel starvation cancels the sortie.
+                registry.fill_far_tank(w, p.craft, p.capital, 45000 - c.fuel_ml, funder)
+                c = w.aircraft[p.craft]
+                p.state.fuel = f64(c.fuel_ml) / 1000.0
+                if c.fuel_ml < 40000: p.last_tick = w.tick; events.pilots[k] = p; continue
+                dock = registry.reserve_far_berth(w, p.craft, p.capital)
+                if dock < 0: p.last_tick = w.tick; events.pilots[k] = p; continue
+                h = w.far.harbors[p.capital]
+                runway = air_runway(w.place_contexts[p.capital].center, h.out, conditions.wind_at(w, p.state.position), ground, 220)
+                if not runway.valid: p.last_tick = w.tick; events.pilots[k] = p; continue
+                spec = club_spec(p, w, models)
+                p.plan = FlightPlan(target = runway.touchdown, taxi_target = h.docks[dock], altitude = 220,
+                    takeoff_heading = runway.heading, landing_heading = runway.heading, speed = spec.stall_speed * (if racing_class == .schneider: 1.8 else: 1.5))
+                p.departure = runway.start; p.departing = true; p.active = true; p.waypoint = 0
+                p.state.fuel = f64(c.fuel_ml) / 1000.0; unmoor(p.state)
+                p.meet = if meeting >= 0: events.meets[meeting].id else: -1
+                if practice: p.practice_day = day; p.practice_until = w.tick + 60 * 240
+                w.aircraft[p.craft].move_owner = .scene; w.aircraft[p.craft].revision += 1
+                w.far.people[p.person].vehicle = p.craft
         elapsed = clamp(w.tick - p.last_tick, 0, 15); p.last_tick = w.tick
         if not p.active: events.pilots[k] = p; continue
+        if not contacts_ready:
+            contacts = other_air + [loop q in events.pilots: AirContact(q.craft, q.state.position, q.state.velocity, q.capital, q.state.on_water, q.state.moored)]
+            pc = w.people[w.player].craft
+            if pc >= 0: contacts.push(AirContact(pc, w.aircraft[pc].pose.pos, w.aircraft[pc].pose.vel, parked = w.aircraft[pc].state == .moored))
+            contacts_ready = true
+        h = w.far.harbors[p.capital]
+        spec = club_spec(p, w, models)
         e = FlightEnv(ground = ground, wind = conditions.wind_at(w, p.state.position))
         loop n in 0..elapsed: _club_tick(events, p, w, spec, h.out, contacts, e, w.tick - elapsed + n + 1)
         phase = if p.state.crashed: data.CraftState.wrecked else: if p.state.moored: data.CraftState.moored else: if p.state.on_water: data.CraftState.taxi else: data.CraftState.airborne

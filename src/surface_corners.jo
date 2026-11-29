@@ -2,28 +2,101 @@
 # own grid origin. Derived data only; geometry, interpolation and saves are unchanged.
 use 'world.jo'
 use 'landforms.jo'
+use 'geography.jo'
+use 'coast_field.jo'
 
-const CANONICAL_CORNER_SLOTS = 2048
-_corner_epoch: (int,int,int)?
-_corner_values: {(int,f64,f64): f64}
+const CANONICAL_CORNER_SLOTS = 16384
+struct CanonicalCornerSlot:
+    isl: int = -1
+    gen: int = -1
+    x: f64 = 0.0
+    z: f64 = 0.0
+    val: f64 = 0.0
 
-surface_corner_count = () -> int: _corner_values.len()
+_corner_bake_hash = -1
+_corner_tile_count = -1
+_corner_tkey = -1
+_corner_gen = 0
+_corner_filled = 0
+_corner_slots: CanonicalCornerSlot[] = [loop i in 0..CANONICAL_CORNER_SLOTS: CanonicalCornerSlot()]
+
+surface_corner_count = () -> int: _corner_filled
 
 prepare_surface_corners = ():
-    global _corner_epoch,_corner_values
-    epoch=(land_bake_hash,land_tiles.len(),terrain_key())
-    if _corner_epoch!=epoch:
-        _corner_values.clear(); _corner_epoch=epoch
+    global _corner_bake_hash,_corner_tile_count,_corner_tkey,_corner_gen,_corner_filled
+    tkey = terrain_key()
+    tiles = land_tiles.len()
+    if _corner_bake_hash != land_bake_hash or _corner_tile_count != tiles or _corner_tkey != tkey:
+        _corner_gen += 1; _corner_filled = 0
+        _corner_bake_hash = land_bake_hash; _corner_tile_count = tiles; _corner_tkey = tkey
 
-cached_corner_height = (isl: Island,x: f64,z: f64) -> f64:
-    global _corner_values
-    key=(isl.index,x,z)
-    if key in _corner_values: return _corner_values[key]
-    value=canonical_height(isl,x,z)
-    if _corner_values.len()>=CANONICAL_CORNER_SLOTS: _corner_values.clear()
-    _corner_values[key]=value
+cached_corner_by_idx = (idx: int,x: f64,z: f64) -> f64:
+    global _corner_slots,_corner_filled
+    ix = int(round(x / MESH_STEP)); iz = int(round(z / MESH_STEP))
+    slot = ((idx * 83492791) xor (ix * 73856093) xor (iz * 19349663)) & (CANONICAL_CORNER_SLOTS - 1)
+    cur = _corner_slots[slot]
+    if cur.gen == _corner_gen and cur.isl == idx and cur.x == x and cur.z == z: return cur.val
+    value=canonical_height(ISLANDS[idx],x,z)
+    if cur.gen != _corner_gen: _corner_filled += 1
+    _corner_slots[slot]=CanonicalCornerSlot(idx,_corner_gen,x,z,value)
     value
 
+cached_corner_height = (isl: Island,x: f64,z: f64) -> f64:
+    cached_corner_by_idx(isl.index, x, z)
+
+_lc_gen = -1
+_lc_idx = -1
+_lc_x0 = 0.0
+_lc_z0 = 0.0
+_lc_span = 0.0
+_lc_i = 0.0
+_lc_j = 0.0
+_lc_ax = 0.0
+_lc_az = 0.0
+_lc_a = 0.0
+_lc_b = 0.0
+_lc_c = 0.0
+_lc_d = 0.0
+_lc_coastal = false
+
 cached_legacy_surface = (x: f64,z: f64) -> f64:
+    global _lc_gen,_lc_idx,_lc_x0,_lc_z0,_lc_span,_lc_i,_lc_j,_lc_ax,_lc_az,_lc_a,_lc_b,_lc_c,_lc_d,_lc_coastal
     prepare_surface_corners()
-    surface_height_from(x,z,cached_corner_height)
+    if abs(x) >= LEGACY_RESERVE or abs(z) >= LEGACY_RESERVE:
+        return if not geography_enabled: -60.0 else: new_land_surface(x, z)
+    if _lc_gen == _corner_gen and _lc_idx >= 0:
+        fx = (x - _lc_x0) / MESH_STEP
+        if fx >= 0.0 and fx <= _lc_span and floor(fx) == _lc_i:
+            fz = (z - _lc_z0) / MESH_STEP
+            if fz >= 0.0 and fz <= _lc_span and floor(fz) == _lc_j:
+                u = fx - _lc_i; v = fz - _lc_j
+                if _lc_coastal: return coast_contact(_lc_a, _lc_b, _lc_c, _lc_d, u, v, _lc_ax, _lc_az)
+                return triangle_height(_lc_a, _lc_b, _lc_c, _lc_d, u, v)
+    hits = 0
+    h = -60.0
+    loop idx in 0..ISLANDS.len():
+        x0 = island_mesh_x0[idx]
+        if x < x0 or x > island_mesh_x1[idx]: continue
+        z0 = island_mesh_z0[idx]
+        if z < z0 or z > island_mesh_z1[idx]: continue
+        fx = (x - x0) / MESH_STEP
+        span = island_mesh_span[idx]
+        if fx < 0.0 or fx > span: continue
+        fz = (z - z0) / MESH_STEP
+        if fz < 0.0 or fz > span: continue
+        hits += 1
+        i = floor(fx); j = floor(fz)
+        u = fx - i; v = fz - j
+        ax = x0 + i * MESH_STEP; az = z0 + j * MESH_STEP
+        a = cached_corner_by_idx(idx, ax, az)
+        b = cached_corner_by_idx(idx, ax + MESH_STEP, az)
+        c = cached_corner_by_idx(idx, ax, az + MESH_STEP)
+        d = cached_corner_by_idx(idx, ax + MESH_STEP, az + MESH_STEP)
+        coastal = min(min(a, b), min(c, d)) < 192.0 and max(max(a, b), max(c, d)) > -10.0
+        hh = if coastal: coast_contact(a, b, c, d, u, v, ax, az) else: triangle_height(a, b, c, d, u, v)
+        if hits == 1:
+            _lc_gen = _corner_gen; _lc_idx = idx; _lc_x0 = x0; _lc_z0 = z0; _lc_span = span
+            _lc_i = i; _lc_j = j; _lc_ax = ax; _lc_az = az; _lc_a = a; _lc_b = b; _lc_c = c; _lc_d = d; _lc_coastal = coastal
+        h = max(h, hh)
+    if hits != 1: _lc_idx = -1
+    h

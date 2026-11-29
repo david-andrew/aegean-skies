@@ -65,6 +65,21 @@ nearest_cargo = (w: World, person: int, reach: f64 = 3.0) -> int:
         if d < distance: distance = d; best = id
     best
 
+_port_stock_y: {int: f32} = {}
+_cargo_buf_pool: InstanceBuffer[Instance3D][] = []
+_cargo_buf_used = 0
+_cargo_leg_crates: Instance3D[] = []
+_cargo_leg_barrels: Instance3D[] = []
+_cargo_far_crates: Instance3D[] = []
+_cargo_far_barrels: Instance3D[] = []
+
+_cargo_buf_take = (items: Instance3D[]) -> InstanceBuffer[Instance3D]:
+    global _cargo_buf_pool, _cargo_buf_used
+    slot = _cargo_buf_used; _cargo_buf_used += 1
+    if slot >= _cargo_buf_pool.len(): _cargo_buf_pool.push(instance_buffer(items))
+    else: set_instances(_cargo_buf_pool[slot], items)
+    _cargo_buf_pool[slot]
+
 draw_cargo_mesh = (mesh: Mesh,L: Light,t: f64,at: mat4,pos: vec3,local: bool = false):
     p=if local:obj_local_params(L,t,at) else:obj_params(L,t,at)
     if abs(pos.x)<LEGACY_RESERVE and abs(pos.z)<LEGACY_RESERVE: draw(obj_sh,mesh,p)
@@ -72,10 +87,19 @@ draw_cargo_mesh = (mesh: Mesh,L: Light,t: f64,at: mat4,pos: vec3,local: bool = f
         origin=render_origin(scene_camera()); p.view_proj=render_view_proj(origin)
         draw(world_town_sh,mesh,TownParams(p,origin))
 
+_cargo_push = (is_barrel: bool, at: mat4, pos: vec3):
+    global _cargo_leg_crates, _cargo_leg_barrels, _cargo_far_crates, _cargo_far_barrels
+    inst = Instance3D(at, vec4(1, 1, 1, 1))
+    if abs(pos.x) < LEGACY_RESERVE and abs(pos.z) < LEGACY_RESERVE:
+        if is_barrel: _cargo_leg_barrels.push(inst) else: _cargo_leg_crates.push(inst)
+    else:
+        if is_barrel: _cargo_far_barrels.push(inst) else: _cargo_far_crates.push(inst)
+
 # This is a view of actual district stock, not decorative crates or a second inventory.
 # Only a purchase promotes those source roots into detailed carryable CargoLots.
-draw_port_stock = (w: World,meshes: CargoMeshes,L: Light,t: f64):
-    loop index in nearby_ports(scene_camera().xz,450.0):
+draw_port_stock = (w: World,meshes: CargoMeshes,L: Light,t: f64,cam: vec3,origin: vec3,planes: vec4[]):
+    global _port_stock_y
+    loop index in nearby_ports(cam.xz,450.0):
         s=world_settlements[index]
         if not (s.id in w.far.districts): continue
         if let spot=port_market_spot(w,s.id):
@@ -84,9 +108,14 @@ draw_port_stock = (w: World,meshes: CargoMeshes,L: Light,t: f64):
                 if qty<=0: continue
                 # Bounded stocks beside the warehouse door, in the reserved service precinct.
                 at=spot+vec3(-s.out.y,0,s.out.x)*f32(2.0+f64(good%3)*0.85)
-                at.y=f32(port_quay_height(at.xz,place_ground(at.xz)))+f32(good/3)*0.62
-                mesh=if good==1 or good==2 or good==4: meshes.barrel else: meshes.crate
-                draw_cargo_mesh(mesh,L,t,translation(at),at)
+                ck = index * 16 + good
+                y = _port_stock_y.get(ck, f32(-1e9))
+                if y < -1e8:
+                    y = f32(port_quay_height(at.xz,place_ground(at.xz)))+f32(good/3)*0.62
+                    _port_stock_y[ck] = y
+                at.y = y
+                if not sphere_in_frustum(at + vec3(0, 0.35, 0), 1.2, origin, planes): continue
+                _cargo_push(good==1 or good==2 or good==4, translation(at), at)
 
 _carry_turn = (w:World,person:int) -> mat4:
     if let shown=walk_presentations.get(person):return rotation_y(shown.yaw+PI+shown.shoulder)
@@ -95,15 +124,21 @@ _carry_turn = (w:World,person:int) -> mat4:
     base
 
 draw_cargo = (w: World, meshes: CargoMeshes, L: Light, t: f64):
-    draw_port_stock(w,meshes,L,t)
-    cam = scene_camera(); shown: {str: bool}
+    global _cargo_buf_used, _cargo_leg_crates, _cargo_leg_barrels, _cargo_far_crates, _cargo_far_barrels
+    _cargo_buf_used = 0
+    _cargo_leg_crates.clear(); _cargo_leg_barrels.clear()
+    _cargo_far_crates.clear(); _cargo_far_barrels.clear()
+    cam = scene_camera(); origin = render_origin(cam); planes = local_frustum_planes(origin)
+    draw_port_stock(w,meshes,L,t,cam,origin,planes)
+    shown: {str: bool}
     loop _, c in w.far.commissions:
         if (c.cargo.roots.len()==0 and c.paper==none) or c.phase==.aboard: continue
         carried=c.phase==.carrying or c.phase==.collecting
         holder=if c.porter>=0: c.porter else: c.carrier
         pos=if carried and holder>=0: w.people[holder].pose.pos else: c.pos
         if length(pos-cam)>600: continue
-        at=translation(pos-render_origin(cam))
+        if not sphere_in_frustum(pos + vec3(0, 0.5, 0), 1.8, origin, planes): continue
+        at=translation(pos-origin)
         if carried and holder>=0:
             at[3]+=vec4(actor_render_offsets.get(holder,vec3(0,0,0)),0)
             at=at*_carry_turn(w,holder)*translation(vec3(0,0.87,-0.52))
@@ -116,8 +151,9 @@ draw_cargo = (w: World, meshes: CargoMeshes, L: Light, t: f64):
         pos = cargo_position(w, c)
         if length(pos - cam) > 600: continue
         if c.place<0 and abs(pos.x)<LEGACY_RESERVE and abs(pos.z)<LEGACY_RESERVE and not (c.where==.boat and c.person>=0): continue
+        if not sphere_in_frustum(pos + vec3(0, 0.5, 0), 1.8, origin, planes): continue
         if c.where == .person:
-            at = translation((pos-render_origin(cam))+actor_render_offsets.get(c.person,vec3(0,0,0))) * _carry_turn(w,c.person) * translation(vec3(0, 0.87, -0.52))
+            at = translation((pos-origin)+actor_render_offsets.get(c.person,vec3(0,0,0))) * _carry_turn(w,c.person) * translation(vec3(0, 0.87, -0.52))
             draw_cargo_mesh(meshes.crate,L,t,at,pos,local=true)
             continue
         if c.where == .warehouse and c.job < 0:
@@ -127,8 +163,17 @@ draw_cargo = (w: World, meshes: CargoMeshes, L: Light, t: f64):
             shown[key] = true
         at = translation(pos)
         if c.where == .boat: at = afloat_transform(at,t)
-        if c.good == 1 or c.good == 2 or c.good == 4: draw_cargo_mesh(meshes.barrel,L,t,at,pos)
-        else: draw_cargo_mesh(meshes.crate,L,t,at,pos)
+        _cargo_push(c.good == 1 or c.good == 2 or c.good == 4, at, pos)
+    if _cargo_leg_crates.len() > 0 or _cargo_leg_barrels.len() > 0:
+        p = obj_params(L, t)
+        if _cargo_leg_crates.len() > 0: draw_instanced(legacy_town_inst_sh, meshes.crate, _cargo_buf_take(_cargo_leg_crates), p)
+        if _cargo_leg_barrels.len() > 0: draw_instanced(legacy_town_inst_sh, meshes.barrel, _cargo_buf_take(_cargo_leg_barrels), p)
+    if _cargo_far_crates.len() > 0 or _cargo_far_barrels.len() > 0:
+        p = obj_params(L, t)
+        p.view_proj = render_view_proj(origin)
+        tp = TownParams(p, origin)
+        if _cargo_far_crates.len() > 0: draw_instanced(world_town_near_inst_sh, meshes.crate, _cargo_buf_take(_cargo_far_crates), tp)
+        if _cargo_far_barrels.len() > 0: draw_instanced(world_town_near_inst_sh, meshes.barrel, _cargo_buf_take(_cargo_far_barrels), tp)
 
 # Existing HUD primitives mark the real pickup/delivery anchors, not decorative goods.
 draw_cargo_targets = (w: World):

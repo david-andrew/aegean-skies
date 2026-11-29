@@ -257,7 +257,13 @@ coast_active_cells: CoastActiveCell[]
 coast_cache_complete = true
 coast_cell_store: CoastCellSelection[] = []
 coast_cell_index: {vec2:int} = {}
+const COAST_DM_SLOTS = 8192
+_coast_dm: int[] = [loop i in 0..COAST_DM_SLOTS: -1]
+_coast_dm_clear = ():
+    global _coast_dm
+    loop i in 0..COAST_DM_SLOTS: _coast_dm[i] = -1
 coast_cached_instances = 0
+coast_eviction_epoch = 0
 coast_motion_cache = true
 coast_selection_reuses = 0
 coast_batch_capacity: int[7] = [0,0,0,0,0,0,0]
@@ -279,12 +285,14 @@ coast_hold = (key: CoastLevelKey,raw: f32) -> f32:
     level
 
 reset_coast_selection = ():
-    global coast_levels,coast_cell_store,coast_cell_index,coast_cached_instances,coast_active_cells,coast_cache_complete
+    global coast_levels,coast_cell_store,coast_cell_index,coast_cached_instances,coast_active_cells,coast_cache_complete,coast_eviction_epoch
     coast_levels = {}; coast_cell_store = []; coast_cell_index = {}; coast_cached_instances = 0
+    coast_eviction_epoch += 1
+    _coast_dm_clear()
     coast_active_cells = []; coast_cache_complete = false
 
 begin_coast_selection = ():
-    global coast_selection_epoch,coast_levels,coast_cell_store,coast_cell_index,coast_cached_instances,coast_batch_capacity,coast_next_capacity,coast_active_cells,coast_cache_complete
+    global coast_selection_epoch,coast_levels,coast_cell_store,coast_cell_index,coast_cached_instances,coast_batch_capacity,coast_next_capacity,coast_active_cells,coast_cache_complete,coast_eviction_epoch
     coast_active_cells = []; coast_cache_complete = true
     loop k in 0..COAST_LEVELS:
         coast_batch_capacity[k] = min(8192,coast_next_capacity[k]+coast_next_capacity[k]/8)
@@ -312,12 +320,14 @@ begin_coast_selection = ():
                 kept_store.push(coast_cell_store[idx])
         coast_cell_store = kept_store
         coast_cell_index = kept_index
+        coast_eviction_epoch += 1
+        _coast_dm_clear()
 
 coast_add_patch = (batches: mut CoastInstance[][],values: f32[],nx: int,nz: int,ox: f64,oz: f64,px: int,pz: int,cells: int,texel: vec2,cam: vec3,origin: vec3,focal: f64,planes: vec4[],limits: vec4 = vec4(6,6,6,6),source_id: int = 0):
     coast_build_patch(batches,values,nx,nz,ox,oz,px,pz,cells,texel,cam,origin,focal,planes,limits,source_id)
 
 coast_build_patch = (batches: mut CoastInstance[][],values: f32[],nx: int,nz: int,ox: f64,oz: f64,px: int,pz: int,cells: int,texel: vec2,cam: vec3,origin: vec3,focal: f64,planes: vec4[],limits: vec4 = vec4(6,6,6,6),source_id: int = 0):
-    global coast_selection_builds,coast_cell_store,coast_cell_index,coast_cached_instances,coast_selection_reuses,coast_next_capacity,coast_active_cells,coast_cache_complete
+    global coast_selection_builds,coast_cell_store,coast_cell_index,coast_cached_instances,coast_selection_reuses,coast_next_capacity,coast_active_cells,coast_cache_complete,_coast_dm
     empty = true
     loop group in batches:
         if group.len() > 0: empty = false
@@ -327,143 +337,201 @@ coast_build_patch = (batches: mut CoastInstance[][],values: f32[],nx: int,nz: in
         loop k in 0..COAST_LEVELS: batches[k].reserve(coast_batch_capacity[k])
     vertical: vec2[]
     horizontal: vec2[]
-    # Cull first. Only visible cells and their shared edges need projected
-    # levels; a shoreline view often sees a small fraction of a 448 m patch.
-    loop j in 0..cells:
-        loop i in 0..cells:
-            x = ox+f64(px+i)*14.0; z = oz+f64(pz+j)*14.0
-            h = coast_corners(values,nx,nz,px+i,pz+j)
-            if not coast_cell_visible(x,z,h,cam,planes): continue
-            low = f64(min(min(h.x,h.y),min(h.z,h.w)))
-            high = f64(max(max(h.x,h.y),max(h.z,h.w)))
-            key = vec2(f32(x),f32(z))
-            cell_limits = vec4(if i == 0: limits.x else: 6.0,if i == cells-1: limits.y else: 6.0,if j == 0: limits.z else: 6.0,if j == cells-1: limits.w else: 6.0)
-            binding = vec2(f32(x-f64(origin.x)),f32(z-f64(origin.z)))
-            slot = texel+vec2(f32(px+i),f32(pz+j))
-            idx = coast_cell_index.get(key,-1)
-            same_source = false
-            if idx >= 0:
-                if coast_cell_store[idx].seen == coast_selection_epoch: coast_cache_complete = false
-                same_source = coast_cell_store[idx].source == source_id and coast_cell_store[idx].shape.heights == h
-                # Focal extraction from a rotated f32 matrix jitters by a few ULPs.
-                # Treat zoom as an equivalent distance change, with a bound covering
-                # every cell/edge/quarter box, instead of exact focal equality.
-                movement = f64(length(cam-coast_cell_store[idx].view_cam))
-                old_focal = coast_cell_store[idx].view_focal
-                ratio = if focal > 0.0 and old_focal > 0.0: min(old_focal,COAST_MAX_FOCAL)/min(focal,COAST_MAX_FOCAL) else: 1e9
-                change = movement*max(1.0,ratio)+coast_cell_store[idx].view_distance*abs(ratio-1.0)
-                if coast_motion_cache and same_source and coast_cell_store[idx].limits == cell_limits and coast_cell_store[idx].support_epoch == coast_support_epoch and change < coast_cell_store[idx].view_radius:
-                    coast_selection_reuses += 1
-                    # Touch only the epoch; retain all geometry/history arrays in place without copying.
-                    coast_cell_store[idx].seen = coast_selection_epoch
-                    coast_active_cells.push(CoastActiveCell(key,h,coast_cell_store[idx].revision,coast_cell_store[idx].count))
-                    coast_bind_cell_slot(batches,idx,binding,slot)
-                    continue
-            old = if idx >= 0: coast_cell_store[idx] else: CoastCellSelection()
-            supports: vec2[] = if old.support_epoch == coast_support_epoch: old.supports else: if high > -10.0 and low < 192.0: coast_support_near(x,z) else: []
-            raw = f32(coast_level(x,z,low,high,cam,focal))
-            projected = coast_hold_value(if same_source: old.projected_level else: -1.0,raw)
-            radius = coast_level_radius(raw,projected,focal)
-            level = projected
-            # Most distant patches need no edge scratch on reused frames.
-            # Store level+1 in the cache so resize can use its zero initialization.
-            if vertical.len()==0:
-                vertical.resize(cells*(cells+1));horizontal.resize(cells*(cells+1))
-            e0 = coast_edge_level(vertical,j*(cells+1)+i,x,z,h.x,h.z,true,cam,focal)
-            e1 = coast_edge_level(vertical,j*(cells+1)+i+1,x+14.0,z,h.y,h.w,true,cam,focal)
-            e2 = coast_edge_level(horizontal,j*cells+i,x,z,h.x,h.y,false,cam,focal)
-            e3 = coast_edge_level(horizontal,(j+1)*cells+i,x,z+14.0,h.z,h.w,false,cam,focal)
-            edges = vec4(e0.x,e1.x,e2.x,e3.x)
-            radius = min(radius,f64(min(min(e0.y,e1.y),min(e2.y,e3.y))))
-            a = key; b = a+vec2(14,14)
-            if supports.len() > 0:
-                level = max(level,coast_support_level(supports,a,b))
-            if i == 0: edges.x = min(edges.x,limits.x)
-            if i == cells-1: edges.y = min(edges.y,limits.y)
-            if j == 0: edges.z = min(edges.z,limits.z)
-            if j == cells-1: edges.w = min(edges.w,limits.w)
-            level = max(level,max(max(edges.x,edges.y),max(edges.z,edges.w)))
-            inst = CoastInstance(binding,key,slot,h,level,edges)
-            # Compare shape only; chart origin and texture residency are bindings.
-            shape = inst; shape.origin = vec2(0,0); shape.texel = vec2(0,0)
-            old_count = old.count
-            children: f32[]
-            support_levels: f32[]
-            quarters: f32[]
-            if supports.len() > 0:
-                support_levels = old.support_levels
-                if supports != old.supports or support_levels.len() != 64:
-                    support_levels = []
-                    loop cj in 0..8:
-                        loop ci in 0..8:
-                            a = vec2(f32(x+f64(ci)*1.75),f32(z+f64(cj)*1.75))
-                            support_levels.push(coast_support_level(supports,a,a+vec2(1.75,1.75)))
-                # Retain the ordinary four-domain projected budget outside the
-                # fixed support footprint; only the small contact domains need
-                # a finer grid. Static support distances are cached per cell.
-                loop cj in 0..2:
-                    loop ci in 0..2:
-                        rx = x+f64(ci)*7.0; rz = z+f64(cj)*7.0
-                        region_raw = coast_region_level(rx,rz,h,vec2(f32(ci),f32(cj))*0.5,cam,focal)
-                        raw = min(level,region_raw)
-                        previous = if same_source and old.view_levels.len() == 4: old.view_levels[cj*2+ci] else: -1.0
-                        held = coast_hold_value(previous,raw)
-                        quarters.push(held)
-                        radius = min(radius,coast_level_radius(region_raw,held,focal,1.0))
-                if old.shape == shape and old.supports == supports and old.view_levels == quarters:
-                    children = old.children
-                else:
-                    loop cj in 0..8:
-                        loop ci in 0..8:
-                            selected = max(quarters[(cj/4)*2+ci/4],support_levels[cj*8+ci])
-                            if ci == 0: selected = max(selected,edges.x)
-                            if ci == 7: selected = max(selected,edges.y)
-                            if cj == 0: selected = max(selected,edges.z)
-                            if cj == 7: selected = max(selected,edges.w)
-                            children.push(selected)
-            else if level > 4.0:
-                loop cj in 0..2:
-                    loop ci in 0..2:
-                        rx = x+f64(ci)*7.0; rz = z+f64(cj)*7.0
-                        region_raw = coast_region_level(rx,rz,h,vec2(f32(ci),f32(cj))*0.5,cam,focal)
-                        raw = min(level,region_raw)
-                        previous = if same_source and old.view_levels.len() == 4: old.view_levels[cj*2+ci] else: -1.0
-                        held = coast_hold_value(previous,raw)
-                        quarters.push(held)
-                        radius = min(radius,coast_level_radius(region_raw,held,focal,1.0))
-                children = quarters
-            if old.revision == 0 or old.source != source_id or old.shape != shape or old.children != children or old.supports != supports or old.limits != cell_limits:
-                selected: CoastInstance[][] = [loop k in 0..COAST_LEVELS: []]
-                coast_emit_cell(selected,shape,x,z,cam,focal,children,supports,cell_limits)
-                coast_selection_builds += 1
-                flat_parts: CoastInstance[] = []
-                flat_levels: int[] = []
-                loop k in 0..COAST_LEVELS:
-                    loop part in selected[k]:
-                        flat_parts.push(part)
-                        flat_levels.push(k)
-                old = CoastCellSelection(shape,children,source_id,flat_parts,flat_levels,coast_selection_epoch,flat_parts.len(),revision=coast_selection_builds)
-            else: old.seen = coast_selection_epoch
-            old.supports = supports; old.support_levels = support_levels; old.view_levels = quarters; old.projected_level = projected; old.support_epoch = coast_support_epoch
-            old.view_cam = cam; old.view_focal = focal; old.view_radius = radius; old.limits = cell_limits
-            old.view_distance = abs(f64(cam.x)-x-7.0)+abs(f64(cam.z)-z-7.0)+max(abs(f64(cam.y)-low),abs(f64(cam.y)-high))+16.0+1.616*(high-low)/14.0
-            if (coast_cell_index.len() < 16384 or idx >= 0) and coast_cached_instances-old_count+old.count <= 65536:
-                if idx >= 0:
-                    coast_cell_store[idx] = old
-                else:
-                    idx = coast_cell_store.len()
-                    coast_cell_store.push(old)
-                    coast_cell_index[key] = idx
-                coast_cached_instances += old.count-old_count
-                coast_active_cells.push(CoastActiveCell(key,h,old.revision,old.count))
-                coast_bind_cell_slot(batches,idx,binding,slot)
-            else:
-                coast_cache_complete = false
-                if idx >= 0:
-                    coast_cell_index.remove(key)
-                    coast_cached_instances -= old_count
-                coast_active_cells.push(CoastActiveCell(key,h,old.revision,old.count))
-                coast_bind_cell(batches,old.parts,old.part_levels,binding,slot)
+    # Precompute plane normals and their abs components once per patch.
+    nplanes = planes.len()
+    p_xyz: vec3[6]; ap_xyz: vec3[6]; p_w: f32[6]
+    pn = min(nplanes, 6)
+    loop k in 0..pn:
+        pl = planes[k]; p_xyz[k] = pl.xyz; ap_xyz[k] = abs(pl.xyz); p_w[k] = pl.w
+    fast_bounds = px >= 0 and pz >= 0 and px + cells < nx and pz + cells < nz
+    # Cull first using 4x4 cell blocks. Only visible cells and their shared edges
+    # need projected levels; a shoreline view often sees a small fraction of a 448 m patch.
+    bj = 0
+    loop bj < cells:
+        bh = min(4, cells - bj)
+        bi = 0
+        loop bi < cells:
+            bw = min(4, cells - bi)
+            block_inside = false
+            if pn == 6 and fast_bounds and bw >= 2 and bh >= 2:
+                blo: f32 = 1e9; bhi: f32 = -1e9
+                loop dj in 0..bh + 1:
+                    row = (pz + bj + dj) * nx + (px + bi)
+                    loop di in 0..bw + 1:
+                        hv = values[row + di]
+                        if hv < blo: blo = hv
+                        if hv > bhi: bhi = hv
+                hx = f32(bw) * 7.0; hz = f32(bh) * 7.0
+                bcx = f32(ox + f64(px + bi) * 14.0) + hx
+                bcz = f32(oz + f64(pz + bj) * 14.0) + hz
+                bdx = bcx - cam.x; bdz = bcz - cam.z
+                curv = f32(sqrt(f64(bdx * bdx + bdz * bdz)) * 56.0 / EARTH_RADIUS) + 0.5
+                hy = (bhi - blo) * 0.5 + 2.0 + 1.616 * (bhi - blo) / 14.0 + curv
+                bc = render_world(vec3(bcx, (blo + bhi) * 0.5, bcz), cam)
+                bhv = vec3(hx, hy, hz)
+                outside = false; all_in = true
+                loop k in 0..6:
+                    dist = dot(p_xyz[k], bc) + p_w[k]
+                    rad = dot(ap_xyz[k], bhv)
+                    if dist + rad < 0.0: outside = true; break
+                    if dist - rad < 0.0: all_in = false
+                if outside: bi += 4; continue
+                block_inside = all_in
+            loop j in bj..bj + bh:
+                z = oz + f64(pz + j) * 14.0
+                row_base = (pz + j) * nx + px
+                loop i in bi..bi + bw:
+                    x = ox + f64(px + i) * 14.0
+                    h = if fast_bounds: vec4(values[row_base + i], values[row_base + i + 1], values[row_base + i + nx], values[row_base + i + nx + 1]) else: coast_corners(values,nx,nz,px+i,pz+j)
+                    low32 = min(min(h.x,h.y),min(h.z,h.w))
+                    high32 = max(max(h.x,h.y),max(h.z,h.w))
+                    if not block_inside:
+                        if pn == 6:
+                            extra = 2.0 + 1.616 * (high32 - low32) / 14.0
+                            cc = render_world(vec3(f32(x + 7.0), (low32 + high32) * 0.5, f32(z + 7.0)), cam)
+                            chv = vec3(7.0, (high32 - low32) * 0.5 + extra, 7.0)
+                            vis = true
+                            loop k in 0..6:
+                                if dot(p_xyz[k], cc) + p_w[k] + dot(ap_xyz[k], chv) < 0.0: vis = false; break
+                            if not vis: continue
+                        else if not coast_cell_visible(x,z,h,cam,planes): continue
+                    low = f64(low32)
+                    high = f64(high32)
+                    key = vec2(f32(x),f32(z))
+                    cell_limits = vec4(if i == 0: limits.x else: 6.0,if i == cells-1: limits.y else: 6.0,if j == 0: limits.z else: 6.0,if j == cells-1: limits.w else: 6.0)
+                    binding = vec2(f32(x-f64(origin.x)),f32(z-f64(origin.z)))
+                    slot = texel+vec2(f32(px+i),f32(pz+j))
+                    dm_slot = (((px + i) * 73856093) xor ((pz + j) * 19349663) xor (source_id * 83492791)) & (COAST_DM_SLOTS - 1)
+                    cand = _coast_dm[dm_slot]
+                    idx = if cand >= 0 and cand < coast_cell_store.len() and coast_cell_store[cand].shape.absolute == key: cand else: coast_cell_index.get(key,-1)
+                    if idx >= 0: _coast_dm[dm_slot] = idx
+                    same_source = false
+                    if idx >= 0:
+                        if coast_cell_store[idx].seen == coast_selection_epoch: coast_cache_complete = false
+                        same_source = coast_cell_store[idx].source == source_id and coast_cell_store[idx].shape.heights == h
+                        # Focal extraction from a rotated f32 matrix jitters by a few ULPs.
+                        # Treat zoom as an equivalent distance change, with a bound covering
+                        # every cell/edge/quarter box, instead of exact focal equality.
+                        movement = f64(length(cam-coast_cell_store[idx].view_cam))
+                        old_focal = coast_cell_store[idx].view_focal
+                        ratio = if focal > 0.0 and old_focal > 0.0: min(old_focal,COAST_MAX_FOCAL)/min(focal,COAST_MAX_FOCAL) else: 1e9
+                        change = movement*max(1.0,ratio)+coast_cell_store[idx].view_distance*abs(ratio-1.0)
+                        if coast_motion_cache and same_source and coast_cell_store[idx].limits == cell_limits and coast_cell_store[idx].support_epoch == coast_support_epoch and change < coast_cell_store[idx].view_radius:
+                            coast_selection_reuses += 1
+                            # Touch only the epoch; retain all geometry/history arrays in place without copying.
+                            coast_cell_store[idx].seen = coast_selection_epoch
+                            coast_active_cells.push(CoastActiveCell(key,h,coast_cell_store[idx].revision,coast_cell_store[idx].count))
+                            coast_bind_cell_slot(batches,idx,binding,slot)
+                            continue
+                    old = if idx >= 0: coast_cell_store[idx] else: CoastCellSelection()
+                    supports: vec2[] = if old.support_epoch == coast_support_epoch: old.supports else: if high > -10.0 and low < 192.0: coast_support_near(x,z) else: []
+                    raw = f32(coast_level(x,z,low,high,cam,focal))
+                    projected = coast_hold_value(if same_source: old.projected_level else: -1.0,raw)
+                    radius = coast_level_radius(raw,projected,focal)
+                    level = projected
+                    # Most distant patches need no edge scratch on reused frames.
+                    # Store level+1 in the cache so resize can use its zero initialization.
+                    if vertical.len()==0:
+                        vertical.resize(cells*(cells+1));horizontal.resize(cells*(cells+1))
+                    e0 = coast_edge_level(vertical,j*(cells+1)+i,x,z,h.x,h.z,true,cam,focal)
+                    e1 = coast_edge_level(vertical,j*(cells+1)+i+1,x+14.0,z,h.y,h.w,true,cam,focal)
+                    e2 = coast_edge_level(horizontal,j*cells+i,x,z,h.x,h.y,false,cam,focal)
+                    e3 = coast_edge_level(horizontal,(j+1)*cells+i,x,z+14.0,h.z,h.w,false,cam,focal)
+                    edges = vec4(e0.x,e1.x,e2.x,e3.x)
+                    radius = min(radius,f64(min(min(e0.y,e1.y),min(e2.y,e3.y))))
+                    a = key; b = a+vec2(14,14)
+                    if supports.len() > 0:
+                        level = max(level,coast_support_level(supports,a,b))
+                    if i == 0: edges.x = min(edges.x,limits.x)
+                    if i == cells-1: edges.y = min(edges.y,limits.y)
+                    if j == 0: edges.z = min(edges.z,limits.z)
+                    if j == cells-1: edges.w = min(edges.w,limits.w)
+                    level = max(level,max(max(edges.x,edges.y),max(edges.z,edges.w)))
+                    inst = CoastInstance(binding,key,slot,h,level,edges)
+                    # Compare shape only; chart origin and texture residency are bindings.
+                    shape = inst; shape.origin = vec2(0,0); shape.texel = vec2(0,0)
+                    old_count = old.count
+                    children: f32[]
+                    support_levels: f32[]
+                    quarters: f32[]
+                    if supports.len() > 0:
+                        support_levels = old.support_levels
+                        if supports != old.supports or support_levels.len() != 64:
+                            support_levels = []
+                            loop cj in 0..8:
+                                loop ci in 0..8:
+                                    a = vec2(f32(x+f64(ci)*1.75),f32(z+f64(cj)*1.75))
+                                    support_levels.push(coast_support_level(supports,a,a+vec2(1.75,1.75)))
+                        # Retain the ordinary four-domain projected budget outside the
+                        # fixed support footprint; only the small contact domains need
+                        # a finer grid. Static support distances are cached per cell.
+                        loop cj in 0..2:
+                            loop ci in 0..2:
+                                rx = x+f64(ci)*7.0; rz = z+f64(cj)*7.0
+                                region_raw = coast_region_level(rx,rz,h,vec2(f32(ci),f32(cj))*0.5,cam,focal)
+                                raw = min(level,region_raw)
+                                previous = if same_source and old.view_levels.len() == 4: old.view_levels[cj*2+ci] else: -1.0
+                                held = coast_hold_value(previous,raw)
+                                quarters.push(held)
+                                radius = min(radius,coast_level_radius(region_raw,held,focal,1.0))
+                        if old.shape == shape and old.supports == supports and old.view_levels == quarters:
+                            children = old.children
+                        else:
+                            loop cj in 0..8:
+                                loop ci in 0..8:
+                                    selected = max(quarters[(cj/4)*2+ci/4],support_levels[cj*8+ci])
+                                    if ci == 0: selected = max(selected,edges.x)
+                                    if ci == 7: selected = max(selected,edges.y)
+                                    if cj == 0: selected = max(selected,edges.z)
+                                    if cj == 7: selected = max(selected,edges.w)
+                                    children.push(selected)
+                    else if level > 4.0:
+                        loop cj in 0..2:
+                            loop ci in 0..2:
+                                rx = x+f64(ci)*7.0; rz = z+f64(cj)*7.0
+                                region_raw = coast_region_level(rx,rz,h,vec2(f32(ci),f32(cj))*0.5,cam,focal)
+                                raw = min(level,region_raw)
+                                previous = if same_source and old.view_levels.len() == 4: old.view_levels[cj*2+ci] else: -1.0
+                                held = coast_hold_value(previous,raw)
+                                quarters.push(held)
+                                radius = min(radius,coast_level_radius(region_raw,held,focal,1.0))
+                        children = quarters
+                    if old.revision == 0 or old.source != source_id or old.shape != shape or old.children != children or old.supports != supports or old.limits != cell_limits:
+                        selected: CoastInstance[][] = [loop k in 0..COAST_LEVELS: []]
+                        coast_emit_cell(selected,shape,x,z,cam,focal,children,supports,cell_limits)
+                        coast_selection_builds += 1
+                        flat_parts: CoastInstance[] = []
+                        flat_levels: int[] = []
+                        loop k in 0..COAST_LEVELS:
+                            loop part in selected[k]:
+                                flat_parts.push(part)
+                                flat_levels.push(k)
+                        old = CoastCellSelection(shape,children,source_id,flat_parts,flat_levels,coast_selection_epoch,flat_parts.len(),revision=coast_selection_builds)
+                    else: old.seen = coast_selection_epoch
+                    old.supports = supports; old.support_levels = support_levels; old.view_levels = quarters; old.projected_level = projected; old.support_epoch = coast_support_epoch
+                    old.view_cam = cam; old.view_focal = focal; old.view_radius = radius; old.limits = cell_limits
+                    old.view_distance = abs(f64(cam.x)-x-7.0)+abs(f64(cam.z)-z-7.0)+max(abs(f64(cam.y)-low),abs(f64(cam.y)-high))+16.0+1.616*(high-low)/14.0
+                    if (coast_cell_index.len() < 16384 or idx >= 0) and coast_cached_instances-old_count+old.count <= 65536:
+                        if idx >= 0:
+                            coast_cell_store[idx] = old
+                        else:
+                            idx = coast_cell_store.len()
+                            coast_cell_store.push(old)
+                            coast_cell_index[key] = idx
+                        _coast_dm[dm_slot] = idx
+                        coast_cached_instances += old.count-old_count
+                        coast_active_cells.push(CoastActiveCell(key,h,old.revision,old.count))
+                        coast_bind_cell_slot(batches,idx,binding,slot)
+                    else:
+                        coast_cache_complete = false
+                        if idx >= 0:
+                            coast_cell_index.remove(key)
+                            coast_cached_instances -= old_count
+                            _coast_dm[dm_slot] = -1
+                        coast_active_cells.push(CoastActiveCell(key,h,old.revision,old.count))
+                        coast_bind_cell(batches,old.parts,old.part_levels,binding,slot)
+            bi += 4
+        bj += 4
 
 coast_bind_cell_slot = (batches: mut CoastInstance[][],idx: int,origin: vec2,texel: vec2):
     global coast_next_capacity

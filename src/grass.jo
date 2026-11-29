@@ -60,6 +60,7 @@ struct GrassField:
     road_stamp: int = 0
     resident_radius: f64 = 0.0
     material_ready: bool = true
+    gen: int = 0
 
 # The drawn region is an egg stretched along the view: it reaches `reach` ahead of the camera, a short way
 # behind and `view.z` to each side. view = (look x, look z, side reach, behind reach). The result is 1.0 on
@@ -515,7 +516,24 @@ grass_build_step = (towns: Town[], b: mut GrassBuild, until: f64) -> bool:
         if slot >= 0: grass_cover_cells[slot].made=true; grass_cover_cells[slot].cell=made
     true
 
+_grass_field_gen = 0
+_grass_sel_valid = false
+_grass_sel_gen = -1
+_grass_sel_tier = -1
+_grass_sel_warped = false
+_grass_sel_origin = vec3(1e30, 1e30, 1e30)
+_grass_sel_cam = vec3(1e30, 1e30, 1e30)
+_grass_sel_vp = mat4(0.0)
+_grass_sel_gv = vec4(0, 0, 0, 0)
+_grass_sel_reach: f32 = -1.0
+_grass_sel_horiz: f32 = -1.0
+_grass_sel_near_n = 0
+_grass_sel_far_n = 0
+_grass_sel_blades = 0
+
 grass_build_finish = (b: GrassBuild, reuse: InstanceBuffer[GrassCell]? = none) -> GrassField:
+    global _grass_field_gen
+    _grass_field_gen += 1
     center=b.center; list=b.list
     # Stable 8 m batches retain all blades but avoid vertex work outside the view.
     list.sort(grass_tile_key)
@@ -531,7 +549,7 @@ grass_build_finish = (b: GrassBuild, reuse: InstanceBuffer[GrassCell]? = none) -
     buf = if let old = reuse: (if old.vbo > 0: old else: instance_buffer(list)) else: instance_buffer(list)
     if let old = reuse:
         if old.vbo > 0: set_instances(buf, list)
-    GrassField(center, buf, list.len(), true,chunks,list,grass_road_stamp(center.xz),b.radius,grass_ground_material(f64(center.x),f64(center.z),center.y).tint.w>=0.0)
+    GrassField(center, buf, list.len(), true,chunks,list,grass_road_stamp(center.xz),b.radius,grass_ground_material(f64(center.x),f64(center.z),center.y).tint.w>=0.0,_grass_field_gen)
 
 build_grass = (towns: Town[], center: vec3) -> GrassField:
     b = grass_build_start(towns,center)
@@ -572,6 +590,15 @@ draw_grass = (tuft: Mesh, f: GrassField, L: Light, t: f64):
     # Root: at most 0.5 + sqrt(2)*0.18 m on either axis. A study tip can bend its full height.
     tip_reach=1.62*(lean_reach.x*1.08+lean_reach.y*1.2)
     horizontal=1.0+max(1.52,tip_reach)+contact_reach
+    global grass_visible_buf,grass_far_buf
+    global _grass_sel_valid,_grass_sel_gen,_grass_sel_tier,_grass_sel_warped,_grass_sel_origin,_grass_sel_cam,_grass_sel_vp,_grass_sel_gv,_grass_sel_reach,_grass_sel_horiz,_grass_sel_near_n,_grass_sel_far_n,_grass_sel_blades
+    warped = gp.warp_b.x > 0.0
+    if _grass_sel_valid and _grass_sel_gen == f.gen and _grass_sel_tier == render_quality.tier and _grass_sel_warped == warped and _grass_sel_origin == gp.origin and _grass_sel_cam == gp.cam and _grass_sel_vp == gp.view_proj and _grass_sel_gv == gp.grass_view and _grass_sel_reach == reach and _grass_sel_horiz == horizontal:
+        grass_visible_blades = _grass_sel_blades
+        sh = if gp.meadow_c.w > 0.0: grass_study_shader() else: grass_sh
+        if _grass_sel_near_n > 0: draw_instanced(sh, tuft, grass_visible_buf, gp)
+        if _grass_sel_far_n > 0: draw_instanced(sh, grass_far_mesh, grass_far_buf, gp)
+        return
     # The egg's normalized distance changes by at most one over the shortest of its half-axes per metre.
     slope=1.0/min(gp.grass_view.z,gp.grass_view.w)
     # Reject coarse tiles first, then upload only visible one-metre cells.
@@ -585,14 +612,16 @@ draw_grass = (tuft: Mesh, f: GrassField, L: Light, t: f64):
     far_count=0
     # a cell's blades reach at most this far (its roots, tips, lean and the tilt of the ground) from its root
     cell_reach=horizontal*1.42+3.0
+    abs_planes: vec3[] = [loop pl in planes: abs(pl.xyz)]
     loop chunk in f.chunks:
         center=chunk.center-gp.origin
         if grass_shape(center.xz-gp.cam.xz,gp.grass_view,reach)-chunk.radius*slope>1.1:continue
         visible=true
         inside=true
-        loop plane in planes:
+        loop pi in 0..planes.len():
+            plane=planes[pi]
             side=dot(plane.xyz,center)+plane.w
-            if side < -(chunk.radius+cell_reach):visible=false
+            if side < -(chunk.radius+cell_reach):visible=false;break
             if side < chunk.radius+cell_reach:inside=false
         if not visible:continue
         loop k in chunk.first..chunk.first+chunk.count:
@@ -604,8 +633,9 @@ draw_grass = (tuft: Mesh, f: GrassField, L: Light, t: f64):
             if not inside:
                 extent=vec3(horizontal,1.35*(abs(cell.model[0].y)+abs(cell.model[2].y))+1.35,horizontal)
                 keep=true
-                loop plane in planes:
-                    if dot(plane.xyz,at)+plane.w < -dot(abs(plane.xyz),extent):keep=false
+                loop pi in 0..planes.len():
+                    plane=planes[pi]
+                    if dot(plane.xyz,at)+plane.w < -dot(abs_planes[pi],extent):keep=false;break
                 if not keep:continue
             bin=clamp(int(shape*15.0),0,15)
             if shape-0.97*slope>=GRASS_FAR_START:
@@ -618,13 +648,17 @@ draw_grass = (tuft: Mesh, f: GrassField, L: Light, t: f64):
         visible_cells.extend(near_bins[bin])
         far_cells.extend(far_bins[bin])
     grass_visible_blades=near_count*grass_blade_count()+far_count*grass_far_blade_count()
-    global grass_visible_buf,grass_far_buf
+    sh = if gp.meadow_c.w > 0.0: grass_study_shader() else: grass_sh
     if visible_cells.len()>0:
         set_instances(grass_visible_buf,visible_cells)
-        draw_instanced(if gp.meadow_c.w > 0.0: grass_study_shader() else: grass_sh,tuft,grass_visible_buf,gp)
+        draw_instanced(sh,tuft,grass_visible_buf,gp)
     if far_cells.len()>0:
         set_instances(grass_far_buf,far_cells)
-        draw_instanced(if gp.meadow_c.w > 0.0: grass_study_shader() else: grass_sh,grass_far_mesh,grass_far_buf,gp)
+        draw_instanced(sh,grass_far_mesh,grass_far_buf,gp)
+    _grass_sel_valid = true; _grass_sel_gen = f.gen; _grass_sel_tier = render_quality.tier
+    _grass_sel_warped = warped; _grass_sel_origin = gp.origin; _grass_sel_cam = gp.cam
+    _grass_sel_vp = gp.view_proj; _grass_sel_gv = gp.grass_view; _grass_sel_reach = reach; _grass_sel_horiz = horizontal
+    _grass_sel_near_n = visible_cells.len(); _grass_sel_far_n = far_cells.len(); _grass_sel_blades = grass_visible_blades
 
 
 grass_visible_buf:InstanceBuffer[GrassCell]
