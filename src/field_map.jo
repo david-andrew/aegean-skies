@@ -16,6 +16,9 @@
 #      dark lane shoulders/verges, sunlit hedgerow/orchard/wall tops, shaded undersides)
 #   A: directional cast shadow along the held-low canopy light (hedgerows, walls, orchard crowns)
 use 'fields.jo'
+use 'road_field_frame.jo'
+use 'road_material.jo'
+use 'settlement_access.jo'
 use 'canopy.jo'
 use 'coast_pattern.jo'
 use 'quality.jo'
@@ -35,6 +38,10 @@ struct FieldMapBlock:
 struct FieldMapParams:
     pattern: Texture                # the coast pattern (the fields' warp noise)
     light: vec4                     # toward the light (x, z, unit), a hedge's shadow length (m)
+    road_corridor: Texture          # 512x1024 road-corridor frame (src/road_field_frame.jo)
+    road_corridor_rect: vec4        # corridor origin xz, cell size, N
+    roads: Texture                  # analytical road field (clips hedges/walls/lanes off real roads)
+    road_rect: vec4                 # road field origin xz, cell size, N
 
 struct FieldMapOut:
     pos: vec4
@@ -65,9 +72,32 @@ _orchard_tree = (cell: FieldCell,light_xz: vec2) -> vec2:
     sun_side = dot(w_off/max(r,0.5),light_xz)
     vec2(cover,clamp(sun_side,-1.0,1.0))
 
+# Trellised vineyard rows inside a vineyard parcel: returns (vine cover, sunlit relief).
+_vineyard_row = (cell: FieldCell,light_xz: vec2) -> vec2:
+    if cell.crop.z < 0.5 or cell.crop.x > 0.65: return vec2(0,0)
+    inset = min(min(cell.edge.x,cell.edge.y),min(cell.edge.z,cell.edge.w))
+    headland = clamp((inset-3.8)/3.0,0.0,1.0)
+    if headland <= 0.0: return vec2(0,0)
+    across = vec2(-cell.along.y,cell.along.x)
+    # Orient vine trellises along the parcel's longer axis (always aligned to roads in road strips)
+    use_across = cell.crop.w > 0.5
+    coord = if use_across: cell.local.x else: cell.local.y
+    row_n = if use_across: cell.along else: across
+    # 10.5 m period (3 field-map texels) stays crisp and shimmer-free in 120 m low flight
+    phase = fract(coord/10.5+cell.crop.w)
+    d = abs(phase-0.5)*10.5
+    cov = (1.0-clamp((d-1.45)/2.15,0.0,1.0))*headland
+    if cov <= 0.0: return vec2(0,0)
+    sun_side = dot(row_n,light_xz)*(if phase >= 0.5: 1.0 else: -1.0)
+    vec2(cov*0.64,clamp(0.24+sun_side*0.28,-0.4,0.6))
+
 # Shadow-caster height mask at a point: x hedgerow/orchard (taller), y dry-stone wall (lower).
-_field_casters = (p: vec2,warp: vec2,light_xz: vec2) -> vec2:
-    cell = field_at(p,warp)
+_field_casters = (p: vec2,warp: vec2,u: FieldMapParams) -> vec2:
+    rf = road_parcel_frame_gpu(u.road_corridor,u.road_corridor_rect,p)
+    cell = field_at_with_road(p,warp,rf)
+    rc = road_coverage(u.roads,u.road_rect,p,3.5)
+    road_clr = 1.0-clamp((rc.x+rc.y*0.85)*1.45,0.0,1.0)
+    if road_clr <= 0.01: return vec2(0,0)
     hedge: f32 = 0.0
     wall: f32 = 0.0
     loop axis in 0..2:
@@ -83,13 +113,18 @@ _field_casters = (p: vec2,warp: vec2,light_xz: vec2) -> vec2:
             wall = max(wall,1.0-clamp((dist-1.35)/2.4,0.0,1.0))
     lane_hedge = (1.0-clamp((abs(cell.lane-6.2)-1.7)/2.4,0.0,1.0))*step(0.5,cell.lane_hedge)
     hedge = max(hedge,lane_hedge)
-    orch = _orchard_tree(cell,light_xz).x
-    hedge = max(hedge,orch*0.85)
-    vec2(hedge,wall*(1.0-hedge))
+    orch = _orchard_tree(cell,u.light.xy).x
+    vine = _vineyard_row(cell,u.light.xy).x
+    hedge = max(hedge,max(orch*0.78,vine*0.52))
+    vec2(hedge*road_clr,wall*(1.0-hedge)*road_clr)
 
 # Full field layout at a point: (R foliage, G pale lane/wall, B signed relief centred at 0.5).
-field_layout = (p: vec2,warp: vec2,light_xz: vec2) -> vec3:
-    cell = field_at(p,warp)
+field_layout = (p: vec2,warp: vec2,u: FieldMapParams) -> vec3:
+    light_xz = u.light.xy
+    rf = road_parcel_frame_gpu(u.road_corridor,u.road_corridor_rect,p)
+    cell = field_at_with_road(p,warp,rf)
+    rc = road_coverage(u.roads,u.road_rect,p,3.5)
+    road_clr = 1.0-clamp((rc.x+rc.y*0.85)*1.45,0.0,1.0)
     across = vec2(-cell.along.y,cell.along.x)
     hedge: f32 = 0.0
     hedge_lit: f32 = 0.0
@@ -123,32 +158,42 @@ field_layout = (p: vec2,warp: vec2,light_xz: vec2) -> vec3:
     if lane_hedge > hedge:
         hedge = lane_hedge
         hedge_lit = 0.08
-    # Crisp anti-aliased white-limestone district lanes (no diagonal staircases or dark border).
-    lane = 1.0-clamp((cell.lane-1.9)/2.5,0.0,1.0)
-    lane_shoulder = clamp((cell.lane-2.2)/1.8,0.0,1.0)*(1.0-clamp((cell.lane-4.2)/2.0,0.0,1.0))
-    # Clear hedges/walls off the smooth lane itself so lanes stay crisp and open
-    hedge *= 1.0-lane*0.95
-    wall *= 1.0-lane*0.95
-    # Ordered orchard rows inside olive/orchard parcels
+    # Crisp anti-aliased white-limestone district/farm lanes (stop cleanly at real roads as T-junctions).
+    lane = (1.0-clamp((cell.lane-1.9)/2.5,0.0,1.0))*road_clr
+    lane_shoulder = clamp((cell.lane-2.2)/1.8,0.0,1.0)*(1.0-clamp((cell.lane-4.2)/2.0,0.0,1.0))*road_clr
+    # Clear hedges/walls off smooth lanes and real overland roads + their verges
+    clear_mask = (1.0-lane*0.95)*road_clr
+    hedge *= clear_mask
+    wall *= clear_mask
+    # Ordered silvery-sage olive grove rows (lighter lit crest blends with pale sage-ochre soil)
     orch = _orchard_tree(cell,light_xz)
-    orch_cov = orch.x*(1.0-lane)*(1.0-wall)
+    orch_cov = orch.x*0.72*(1.0-lane)*(1.0-wall)*road_clr
     if orch_cov > hedge:
         hedge = orch_cov
-        hedge_lit = orch.y*0.46+0.12
+        hedge_lit = orch.y*0.44+0.26
+    # Trellised green vineyard rows over warm terracotta earth
+    vine = _vineyard_row(cell,light_xz)
+    vine_cov = vine.x*(1.0-lane)*(1.0-wall)*road_clr
+    if vine_cov > hedge:
+        hedge = vine_cov
+        hedge_lit = vine.y
     # Crisp parcel-level + district-level lightness contrast so patchwork stays legible out to ~5.9 km
     # even at coarse hardware mip levels (L5..L6 at grazing 300 m flight angles).
     dist_hash = hash21(floor((p+warp*58.0)/FIELD_DISTRICT)+vec2(1721.0,-913.0))
     relief: f32 = (cell.crop.y-0.5)*0.44+(dist_hash-0.5)*0.18
-    # Subtle painterly ploughed furrows on tilled parcels, inset cleanly inside a 5 m headland
+    # Subtle painterly ploughed furrows on tilled arable parcels, inset cleanly inside a 5 m headland
     min_edge = min(min(cell.edge.x,cell.edge.y),min(cell.edge.z,cell.edge.w))
-    headland = clamp((min_edge-4.0)/3.5,0.0,1.0)
-    tilled = if (cell.crop.z > 0.5 and cell.crop.x <= 0.65) or cell.crop.x < 0.24: 1.0 else: 0.0
+    headland = clamp((min_edge-4.0)/3.5,0.0,1.0)*road_clr
+    tilled = if cell.crop.z < 0.5 and cell.crop.x < 0.34: 1.0 else: 0.0
     if tilled > 0.5 and headland > 0.0:
-        cross_lit = 0.55+0.45*abs(dot(across,light_xz))
-        furrow = sin(cell.local.y*(TAU/11.5)+cell.crop.w*TAU)
+        use_across = cell.crop.w > 0.5
+        fur_coord = if use_across: cell.local.x else: cell.local.y
+        fur_n = if use_across: cell.along else: across
+        cross_lit = 0.55+0.45*abs(dot(fur_n,light_xz))
+        furrow = sin(fur_coord*(TAU/11.5)+cell.crop.w*TAU)
         relief += furrow*0.12*headland*cross_lit
     # Plain field-boundary ditch/plough-line where no hedge or wall stands
-    border_ditch = (1.0-clamp((min_edge-0.8)/2.2,0.0,1.0))*(1.0-hedge)*(1.0-wall)*(1.0-lane)
+    border_ditch = (1.0-clamp((min_edge-0.8)/2.2,0.0,1.0))*(1.0-hedge)*(1.0-wall)*(1.0-lane)*road_clr
     relief -= border_ditch*0.18
     # Bright white-stone web of parcel walls and district lanes with soft grass verges (no dark border)
     relief -= lane_shoulder*0.04*(1.0-hedge)*(1.0-lane)
@@ -160,16 +205,16 @@ field_layout = (p: vec2,warp: vec2,light_xz: vec2) -> vec3:
 
 field_map_fs = (i: FieldMapOut,u: FieldMapParams) -> vec4:
     warp = sample(u.pattern,i.world/6000.0).xy*2.0-vec2(1,1)
-    here = field_layout(i.world,warp,u.light.xy)
+    here = field_layout(i.world,warp,u)
     # Crisp directional shadows along the held-low light ray: tighter for walls, longer for hedges/orchards
     h_len = min(u.light.w,8.5)
     w_len = min(u.light.w*0.40,3.6)
     s1 = i.world+u.light.xy*(h_len*0.48)
     s2 = i.world+u.light.xy*h_len
     sw = i.world+u.light.xy*w_len
-    c1 = _field_casters(s1,sample(u.pattern,s1/6000.0).xy*2.0-vec2(1,1),u.light.xy)
-    c2 = _field_casters(s2,sample(u.pattern,s2/6000.0).xy*2.0-vec2(1,1),u.light.xy)
-    cw = _field_casters(sw,sample(u.pattern,sw/6000.0).xy*2.0-vec2(1,1),u.light.xy)
+    c1 = _field_casters(s1,sample(u.pattern,s1/6000.0).xy*2.0-vec2(1,1),u)
+    c2 = _field_casters(s2,sample(u.pattern,s2/6000.0).xy*2.0-vec2(1,1),u)
+    cw = _field_casters(sw,sample(u.pattern,sw/6000.0).xy*2.0-vec2(1,1),u)
     cast_h = max(c1.x,c2.x*0.82)
     cast_w = max(cw.y,c1.y*0.68)*0.68
     cast = max(cast_h,cast_w)
@@ -187,6 +232,7 @@ field_map_frame = -1
 field_map_window = vec4(0,0,0,0)    # world min x, z of the valid window, its size; 0 size: none
 field_map_light = vec4(0,0,0,0)     # the light the map's shadows were drawn under
 field_map_relight = -1               # the next slot to redraw under a turned light (-1: none)
+field_map_road_stamp = -999999       # invalidates cached blocks when the road catalogue publishes
 
 field_map_span = () -> f64: f64(FIELD_MAP_SIZE)*FIELD_MAP_TEXEL
 
@@ -212,11 +258,14 @@ init_field_map = ():
 # the 32 x 32 wrap-around window that the slots don't hold yet are drawn; the rest stay.
 update_field_map = (cam: vec3,canopy: vec4,look: vec3 = vec3(0,0,0)):
     global field_map_target,field_map_sh,field_map_quad,field_map_blocks_buffer,field_map_ready
-    global field_map_slots,field_map_frame,field_map_window,field_map_light,field_map_relight
+    global field_map_slots,field_map_frame,field_map_window,field_map_light,field_map_relight,field_map_road_stamp
     if field_map_frame == frame_number(): return
     field_map_frame = frame_number()
     if __soft: field_map_window = vec4(0,0,0,0); return
     init_field_map()
+    if access_catalog_stamp != field_map_road_stamp:
+        field_map_road_stamp = access_catalog_stamp
+        loop k in 0..field_map_slots.len(): field_map_slots[k] = ivec2(-999999,-999999)
     # (the shadows' light: the canopy light's bearing, held low; a turn of a few degrees and the
     # map is redrawn 96 blocks a frame, its old shadows standing meanwhile)
     h = vec2(canopy.x,canopy.z)
@@ -229,6 +278,7 @@ update_field_map = (cam: vec3,canopy: vec4,look: vec3 = vec3(0,0,0)):
     bias = field_map_span()*0.32
     focus_x = f64(cam.x)+f64(look.x)*bias
     focus_z = f64(cam.z)+f64(look.z)*bias
+    prepare_road_corridor(vec2(f32(focus_x),f32(focus_z)))
     bx = int(floor(focus_x/block_m))-FIELD_MAP_BLOCKS/2
     bz = int(floor(focus_z/block_m))-FIELD_MAP_BLOCKS/2
     blocks: FieldMapBlock[]
@@ -253,7 +303,9 @@ update_field_map = (cam: vec3,canopy: vec4,look: vec3 = vec3(0,0,0)):
     glBindFramebuffer(GL_FRAMEBUFFER,u32(field_map_target.fbo))
     glViewport(0,0,i32(FIELD_MAP_SIZE),i32(FIELD_MAP_SIZE))
     depth_test(.off); depth_write(false); cull(.none); blend(.none)
-    draw_instanced(field_map_sh,field_map_quad,field_map_blocks_buffer,FieldMapParams(coast_pattern_texture,field_map_light))
+    rtex = if road_field.id != 0: road_field else: unread_field_map()
+    rrect = if road_field.id != 0: road_field_rect else: vec4(0,0,0,0)
+    draw_instanced(field_map_sh,field_map_quad,field_map_blocks_buffer,FieldMapParams(coast_pattern_texture,field_map_light,road_corridor_texture(),road_corridor_rect,rtex,rrect))
     # (back to what the frame draws into: the post effects' picture, or the screen without them)
     __bind_current()
     set_mipmaps(field_map_target.texture,true)
