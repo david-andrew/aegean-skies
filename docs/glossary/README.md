@@ -2993,8 +2993,11 @@ On the rivers branch until it lands.
   footprint; on a headland, 5 m up at least), never on a beach or at the water's edge. Each enters
   the town's exclusions with a churchyard (`CHURCHYARD`, 6 m) about it, so no tree or shrub grows
   over it. Far off, the far town carries the same meshes, placed as the centre district places them
-  (`FarTown.landmarks`, drawn with the far harbours until that district is built), so a chapel on
-  its hill or headland is seen from as far as the town and the near one takes over without a pop.
+  (`FarTown.landmarks` and `FarTown.boats`, drawn with the far harbours until that district is
+  built), from where they first come to a pixel or two (a chapel from 8 km, a boat from 1.5 km:
+  `FAR_CHAPELS`, `FAR_BOATS`), so a chapel on its hill or headland is there long before one could
+  make it out and the near one takes over without a pop. The town's far houses are fitted to the
+  slope as the near ones are, for the same reason.
 - **Code:** `src/town_region.jo`, `src/town_architecture.jo:150 arch_regional`,
   `src/town_regional_mesh.jo`.
 
