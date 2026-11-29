@@ -20,7 +20,7 @@ on that unmerged branch so far.
 - **Rivers and canals:** [River ribbon](#river-ribbon) · [Confluence](#confluence) · [Opaque river prepass](#opaque-river-prepass) · [Bank plants](#bank-plants) · [Riparian ground](#riparian-ground) · [Chart rivers](#chart-rivers) · [Canal cut](#canal-cut) · [Canal basin](#canal-basin) · [Canal crossings](#canal-crossings) · [Canal mirror](#canal-mirror) · [Canal blocks](#canal-blocks)
 - **Aircraft:** [Prop disc](#prop-disc) · [Prop arcs](#prop-arcs) · [Arc precession](#arc-precession) · [Idle blades](#idle-blades) · [Vapour wisps](#vapour-wisps) · [Buffet](#buffet) · [Floats, hull and step](#floats-hull-and-step) · [Planing](#planing) · [Hydrofoil take-off](#hydrofoil-take-off) · [Contra-rotating and push-pull props](#contra-rotating-and-push-pull-props) · [Prop torque](#prop-torque) · [Aircraft shadow](#aircraft-shadow) · [Speed scale](#speed-scale) · [Chaotic stalls](#chaotic-stalls) · [Flight model v2](#flight-model-v2) · [Sky Barons port](#sky-barons-port) · [Departure resistance](#departure-resistance) · [Flight trim](#flight-trim) · [Altimeter hands](#altimeter-hands) · [Navigation lights](#navigation-lights) · [Schneider racers](#schneider-racers) · [Race classes](#race-classes) · [Sponsons](#sponsons) · [Push-pull pair](#push-pull-pair) · [Big boats](#big-boats) · [One speed rule](#one-speed-rule) · [Wing-strut streamers](#wing-strut-streamers) · [Paint page](#paint-page) · [Paint by part](#paint-by-part) · [Decals](#decals) · [Paint shop](#paint-shop) · [Pilots' liveries](#pilots-liveries) · [Markings](#markings) · [Velos and Fairey IIIF](#velos-and-fairey-iiif) · [Cockpit arrangements and cabins](#cockpit-arrangements-and-cabins) · [Cockpit lamp and luminous dials](#cockpit-lamp-and-luminous-dials)
 - **Sky:** [Cloud body](#cloud-body) · [Cloud forms](#cloud-forms) · [Cumulus field](#cumulus-field) · [Tower growth](#tower-growth) · [Cloud relief](#cloud-relief) · [Cloud shadows](#cloud-shadows) · [Overcast deck](#overcast-deck) · [Deck climb](#deck-climb) · [Anvil](#anvil) · [Storm system](#storm-system) · [Storm sighting](#storm-sighting) · [Storm sound](#storm-sound) · [Weather fixtures](#weather-fixtures) · [Sunset](#sunset) · [Sunset palettes](#sunset-palettes) · [Sun disc](#sun-disc) · [Horizon flash](#horizon-flash) · [Bishop's ring](#bishops-ring) · [Day's air](#days-air) · [Horizon air](#horizon-air) · [Afterglow](#afterglow) · [Warm bounce](#warm-bounce) · [Moon](#moon) · [Planet lights](#planet-lights) · [Solar eclipse](#solar-eclipse) · [Eclipse corona](#eclipse-corona) · [Umbra](#umbra) · [Lunar eclipse](#lunar-eclipse) · [Painted terminator](#painted-terminator) · [Shadow masses](#shadow-masses) · [Cloud bank and tower](#cloud-bank-and-tower) · [Brushwork](#brushwork) · [Lightning](#lightning) · [Rain shafts](#rain-shafts) · [Storm turbulence](#storm-turbulence) · [Windscreen rain](#windscreen-rain) · [Inside a cloud](#inside-a-cloud)
-- **Ground and vegetation:** [Grass blades](#grass-blades) · [Prop wash on grass](#prop-wash-on-grass) · [Grass frontier](#grass-frontier) · [Ground tint](#ground-tint) · [Wind sheen](#wind-sheen) · [Wind study grass (trial)](#wind-study-grass-trial) · [Terrain stripes (historical bug)](#terrain-stripes-historical-bug) · [Coast refinement](#coast-refinement) · [Vegetation kinds and groves](#vegetation-kinds-and-groves) · [Far canopy](#far-canopy) · [Crowns](#crowns) · [Woods' canopy](#woods-canopy) · [Land's outline](#lands-outline) · [Far land layers](#far-land-layers) · [Farmland](#farmland) · [Grass egg](#grass-egg)
+- **Ground and vegetation:** [Grass blades](#grass-blades) · [Prop wash on grass](#prop-wash-on-grass) · [Grass frontier](#grass-frontier) · [Ground tint](#ground-tint) · [Wind sheen](#wind-sheen) · [Wind study grass (trial)](#wind-study-grass-trial) · [Terrain stripes (historical bug)](#terrain-stripes-historical-bug) · [Coast refinement](#coast-refinement) · [Vegetation kinds and groves](#vegetation-kinds-and-groves) · [Far canopy](#far-canopy) · [Crowns](#crowns) · [Woods' canopy](#woods-canopy) · [Land's outline](#lands-outline) · [Far land layers](#far-land-layers) · [Farmland](#farmland) · [Rural landmarks and goat paths](#rural-landmarks-and-goat-paths) · [Grass egg](#grass-egg)
 - **Towns and people:** [Quay (code) and dock (player)](#quay-code-and-dock-player) · [Offshore mooring](#offshore-mooring) · [Harbour launch](#harbour-launch) · [Fuel lighter](#fuel-lighter) · [Legacy towns](#legacy-towns) · [Close kit](#close-kit) · [Frontage](#frontage) · [Plinth](#plinth) · [Hill house](#hill-house) · [Regional character](#regional-character) · [Farmstead](#farmstead) · [Paving](#paving) · [Townsfolk](#townsfolk) · [Wardrobe](#wardrobe) · [Town look](#town-look) · [Town lights](#town-lights) · [Wildlife](#wildlife) · [Dolphins](#dolphins) · [Pilot's scarf](#pilots-scarf) · [Camera wall check](#camera-wall-check) · [Path desk](#path-desk) · [Ambient crowd](#ambient-crowd) · [Action cards](#action-cards) · [Readable type](#readable-type) · [Wading](#wading) · [Met in the crowd](#met-in-the-crowd) · [Regional dress](#regional-dress)
 - **Night sky:** [Moon](#moon) · [Night's air](#nights-air) · [Stars](#stars) · [Milky Way](#milky-way) · [Planet lights](#planet-lights) · [Lunar eclipse](#lunar-eclipse)
 - **Living world:** [Far people](#far-people) · [Notices](#notices) · [Dock handover](#dock-handover) · [Provenance](#provenance) · [Phoenix (money)](#phoenix-money) · [Standing](#standing) · [The pilot's name](#the-pilots-name) · [Small talk](#small-talk) · [Pilot's wireless](#pilots-wireless) · [Spoken lines](#spoken-lines) · [Talk bubbles](#talk-bubbles) · [Talk hold](#talk-hold) · [Leads](#leads) · [The club's table](#the-clubs-table) · [Errands of the islands](#errands-of-the-islands) · [A boat adrift](#a-boat-adrift) · [Contracts](#contracts) · [Battle cards](#battle-cards) · [Voices](#voices) · [Openers and tiered topics](#openers-and-tiered-topics) · [Rotating far checks](#rotating-far-checks) · [Spread minute](#spread-minute)
@@ -2392,32 +2392,67 @@ On the rivers branch until it lands.
   to prevent 3.5 m/texel diagonal staircases) run along parcel borders, lit on their sun side and
   casting directional shadows onto the field away from the canopy light (held low, so they read at
   noon). Tilled parcels carry subtle painterly ploughed furrows inside clean headlands; olive
-  parcels carry ordered tree rows; anti-aliased pale district lanes run between districts without
-  dark outlines; overland country roads baked in `assets/living-routes.bin` (`src/road_curves.jo`,
-  run by `tools/bake_living_routes.jo`) give long open-country straight runs (`>= 550 m`) gentle
-  terrain-following 1920s curves around hills and along valley floors while keeping town streets,
-  approaches, bridges (`ACCESS_BRIDGES`), lakes and junctions fixed and connected, rendered with a
-  soft, sun-bleached dusty verge (`road_material.jo`, `terrain.jo`) that fades quadratically into
-  the fields instead of a dark border; hillside terraces show crisp limestone retaining risers and
-  shadowed feet out to `footprint < 22 m`; beyond the field map, broad horizon patchwork modulation
-  reuses `canopy.w` at zero extra fetch cost; rough uncultivated ground shows scattered limestone
-  cobbles and scrub tufts. One look on every tier, at low's register budget: each terrain sample's field
-  colour and share are baked on the CPU (preserving parcel/district patchwork through L3/L4 tiles),
-  and the hedgerows, orchard rows, lanes, dry-stone walls, furrows, crisp parcel relief and
+  parcels carry ordered silvery-sage tree rows (`_orchard_tree`); vineyard parcels carry crisp
+  10.5 m trellised green vine rows (`_vineyard_row`) over warm golden-terracotta earth;
+  anti-aliased pale district lanes run between districts without dark outlines; along curved
+  overland roads (`>= 180 m`, `road.a != road.b`), `field_at_with_road` re-lays roadside parcels
+  (staggered 44–94 m frontages, 76–136 m depth, optional two-tier holdings, farm-gate openings and
+  perpendicular T-junction farm lanes) so hedges, dry-stone walls, furrows, vineyards and olive
+  rows front cleanly onto the road instead of being sliced diagonally, agreeing on both CPU
+  (`road_parcel_frame_cpu` in `field_bake`) and GPU (`road_parcel_frame_gpu` via a 512×1024 RGBA8
+  corridor texture `road_corridor_tex` in `field_map_fs`, which also clips all hedges/walls/lanes
+  cleanly off real roads and junctions at zero cost in `world_fragment_low`); overland country roads
+  baked in `assets/living-routes.bin` (`src/road_curves.jo`, run by `tools/bake_living_routes.jo`)
+  give long open-country straight runs (`>= 550 m`) gentle terrain-following 1920s curves around
+  hills and along valley floors while keeping town streets, approaches, bridges (`ACCESS_BRIDGES`),
+  lakes and junctions fixed and connected, rendered with a soft, sun-bleached dusty verge
+  (`road_material.jo`, `terrain.jo`) that fades quadratically into the fields instead of a dark
+  border; hillside terraces show crisp limestone retaining risers and shadowed feet out to
+  `footprint < 22 m`; beyond the field map, broad horizon patchwork modulation reuses `canopy.w` at
+  zero extra fetch cost; rough uncultivated ground shows scattered limestone cobbles and scrub
+  tufts. One look on every tier, at low's register budget: each terrain sample's field colour and
+  share are baked on the CPU (preserving parcel/district patchwork through L3/L4 tiles), and the
+  hedgerows, orchard rows, vineyard rows, lanes, dry-stone walls, furrows, crisp parcel relief and
   shadows come from the field map, a forward-biased wrap-around mipmapped texture (2048×2048 of
   3.5 m texels, ~7.2 km square, biased ~2.3 km ahead along the look direction so detail reaches
   ~5.9 km ahead with a soft window fade) drawn in 64-texel blocks by a small GPU pass as the
   camera moves. The ground reads it with one sample.
-- **Code:** `src/fields.jo` (`field_at`, `field_share`, `field_bake`, `field_crop_low`,
-  `field_colour`, `field_palette`); `src/field_map.jo` (`field_layout`, `update_field_map`);
-  `src/road_material.jo` (`prepare_road_field`, `road_coverage`); `src/road_curves.jo`
-  (`curve_long_road`, invoked by `tools/bake_living_routes.jo`); used by `ground_surface` in
-  `src/terrain.jo`; baked in `world_tile_job_rows` (`src/world_terrain.jo`), `island_working`
-  (`src/terrain_lod.jo`) and `grass_build_step` (`src/grass.jo`).
+- **Code:** `src/fields.jo` (`field_at`, `field_at_with_road`, `field_share`, `field_bake`,
+  `field_crop_low`, `field_colour`, `field_palette`); `src/road_field_frame.jo`
+  (`road_parcel_frame_cpu`, `prepare_road_corridor`, `road_parcel_frame_gpu`); `src/field_map.jo`
+  (`field_layout`, `_vineyard_row`, `_orchard_tree`, `update_field_map`); `src/road_material.jo`
+  (`prepare_road_field`, `road_coverage`); `src/road_curves.jo` (`curve_long_road`, invoked by
+  `tools/bake_living_routes.jo`); used by `ground_surface` in `src/terrain.jo`; baked in
+  `world_tile_job_rows` (`src/world_terrain.jo`), `island_working` (`src/terrain_lod.jo`) and
+  `grass_build_step` (`src/grass.jo`).
 - **Rules:** the palette is a switch until the look is decided: `AEGEAN_FIELD_PALETTE=dry` gives
   the dry straw summer (docs/ART.md); green valleys by default. Low's terrain shader is at a
   register-pressure cliff on redfox: measure any addition to its low path there, alone and
   together. Field detail goes into the bake or the field map, not into per-pixel work.
+
+### Rural landmarks and goat paths
+
+- **Aliases:** countryside farmsteads (*katoikies*), circular stone threshing floors (*alonia*),
+  whitewashed hilltop chapels (*ekklisakia*), goat paths (*monopatia*).
+- **Definition:** grounded human-scale countryside landmarks streamed in deterministic 1024 m cells
+  strictly outside settlements, airfields, roads, water and the legacy archipelago: roadside and
+  valley stone-and-limewash farmsteads (with terracotta roofs, attached barns, dry-stone courtyards,
+  sentinel cypresses, courtyard olives and optional paired threshing floors), standalone circular
+  limestone threshing floors (*alonia*, also placed beside grain mills in `working_land_render.jo`),
+  and gleaming whitewashed hilltop chapels perched on prominent knolls and ridges (`prom >= 3.2 m`).
+  All structures rest on deep stone retaining plinths sunk below the downhill slope so nothing floats,
+  publish walk solids (`walk_publish`), clear wild trees (`rural_landmark_clear`), and render via the
+  existing warmed `obj_sh` after world terrain with backface and horizontal FOV culling (zero new
+  shader variants). Contour-hugging winding goat paths (*monopatia*) descend from hilltop chapels
+  and hillside *alonia* toward nearby roads or valley floors and rasterize into `road_field` using
+  the existing narrow track class (zero extra shader cost in `world_fragment_low`).
+- **Code:** `src/rural_sites.jo` (`rural_cell_sites`, `rural_landmark_clear`,
+  `rural_goat_paths_in_cell`), `src/rural_landmarks.jo` (`add_threshing_floor`,
+  `draw_rural_landmarks`), `src/road_material.jo` (`build_road_field`), `src/working_land_render.jo`,
+  `src/world_groves.jo`, `tests/rural_road_fields_test.jo`.
+- **Rules:** keep all rural placement strictly outside town boundaries (never edit town layouts here),
+  reuse warmed `obj_sh`, draw after world terrain with `cull(.back)` so hills Early-Z reject hidden
+  cells on low-tier GPUs, and never add branches or registers to `road_coverage` in `world_fragment_low`.
 ---
 
 ## Towns and people

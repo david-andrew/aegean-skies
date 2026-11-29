@@ -9,6 +9,7 @@
 use 'look.jo'
 use 'coast_pattern.jo'
 use 'canopy.jo'
+use 'road_field_frame.jo'
 
 const FIELD_DISTRICT = 500.0
 
@@ -68,6 +69,86 @@ field_at = (p: vec2,warp: vec2) -> FieldCell:
     lane = min(min(f.x,1.0-f.x),min(f.y,1.0-f.y))*FIELD_DISTRICT
     FieldCell(vec4(c,t,step(0.68,cb.z),fract(t*3.1+cb.z)),along,vec2(lx,ly),vec2(length,width),e,hedge,wall,lane,d.z)
 
+# Road-fronting parcel layout: when a point lies inside an overland road's frontage corridor,
+# parcels, walls, hedgerows, furrows, vine rows, and olive rows align strictly along the road's
+# curve instead of being sliced diagonally by the hinterland district grid. Identical on CPU
+# (field_bake) and GPU (field_map_fs).
+field_at_with_road = (p: vec2,warp: vec2,rf: RoadFrame) -> FieldCell:
+    if rf.valid > 0.5:
+        side = if rf.s_perp >= 0.0: 1.0 else: -1.0
+        # Start parcel frontage cleanly outside carriageway + dusty verge (2.8+2.2 m wide, 1.45+1.25 m track)
+        front = if rf.wide > 0.5: 6.4 else: 4.4
+        d_front = abs(rf.s_perp)-front
+        # Stagger left and right sides by half a super-block so boundaries never mirror across roads.
+        s_raw = rf.arc_s+(if side > 0.0: 0.0 else: 128.0)
+        s_mod = s_raw-floor(s_raw/ROAD_CORRIDOR_WRAP)*ROAD_CORRIDOR_WRAP
+        sb = floor(s_mod/256.0)
+        u_sb = s_mod-sb*256.0
+        # 4 organically varied parcel widths inside each 256 m super-block (44..94 m, seamless wrap).
+        sbh = grove_bits(hash21(vec2(sb+rf.road_hash*193.0,side*17.0+rf.road_hash*53.0)))
+        c1 = 56.0+sbh.x*26.0
+        c2 = 122.0+sbh.y*28.0
+        c3 = 188.0+sbh.z*26.0
+        col: f32 = 0.0
+        a0: f32 = 0.0
+        a1: f32 = c1
+        if u_sb >= c3: col = 3.0; a0 = c3; a1 = 256.0
+        else if u_sb >= c2: col = 2.0; a0 = c2; a1 = c3
+        else if u_sb >= c1: col = 1.0; a0 = c1; a1 = c2
+        gcol_raw = sb*4.0+col
+        gcol = gcol_raw-floor(gcol_raw/128.0)*128.0
+        gcol_next = (gcol_raw+1.0)-floor((gcol_raw+1.0)/128.0)*128.0
+        pb = grove_bits(hash21(vec2(gcol+rf.road_hash*211.0,side*31.0+7.0)))
+        # Organic depth back from the road (76..136 m).
+        depth = 76.0+pb.y*60.0
+        if d_front < depth:
+            d_use = max(d_front,0.0)
+            # Optional back tier on deep holdings so roadside estates read as two staggered plots.
+            split_deep = depth > 106.0 and pb.w > 0.52
+            mid = depth*(0.45+0.12*pb.z)
+            tier: f32 = if split_deep and d_use >= mid: 1.0 else: 0.0
+            y0 = if tier > 0.5: mid else: 0.0
+            y1 = if split_deep and tier < 0.5: mid else: depth
+            ly = d_use-y0
+            width = max(y1-y0,16.0)
+            lx = u_sb-a0
+            len_m = max(a1-a0,24.0)
+            cb = if tier > 0.5: grove_bits(hash21(vec2(gcol+rf.road_hash*211.0+47.0,side*43.0+19.0))) else: pb
+            # along = tangent * side so across = (-along.y, along.x) ALWAYS points away from the road.
+            along = rf.tangent*side
+            e = vec4(lx,len_m-lx,ly,width-ly)
+            # Shared perpendicular side-border hashes so adjacent roadside parcels agree cleanly.
+            hs = grove_bits(hash21(vec2(gcol+rf.road_hash*173.0,side*23.0+tier*13.0+5.0))).x
+            he = grove_bits(hash21(vec2(gcol_next+rf.road_hash*173.0,side*23.0+tier*13.0+5.0))).x
+            # Front border (roadside): crisp dry-stone wall (~50%) or hedge (~26%) with a farm-gate gap.
+            # Mid split border (between front & back tiers): hedge/wall from shared parcel hash.
+            # Back border (at depth): strong framing hedge/wall separating roadside strip from hinterland.
+            gate_open = tier < 0.5 and lx > 9.0 and lx < 16.5
+            hf = if tier < 0.5: (if gate_open: 0.99 else: pb.z) else: fract(pb.x*3.7+0.21)
+            hb = if split_deep and tier < 0.5: fract(pb.x*3.7+0.21) else: fract(pb.y*4.3+pb.z*0.7)
+            h_s = step(hs,0.34)
+            h_e = step(he,0.34)
+            h_f = if tier < 0.5: step(hf,0.26) else: step(hf,0.40)
+            h_b = if split_deep and tier < 0.5: step(hb,0.40) else: step(hb,0.52)
+            w_s = (1.0-h_s)*step(hs,0.72)
+            w_e = (1.0-h_e)*step(he,0.72)
+            w_f = (1.0-h_f)*(if tier < 0.5: step(hf,0.78) else: step(hf,0.74))
+            w_b = (1.0-h_b)*(if split_deep and tier < 0.5: step(hb,0.74) else: step(hb,0.88))
+            # Occasional perpendicular farm access lane at a super-block seam (clean 90° T-junction).
+            lane: f32 = 1e3
+            lane_h: f32 = 0.0
+            if sbh.w < 0.30 and col < 0.5:
+                lane = lx
+                lane_h = sbh.x
+            else if col > 2.5:
+                sb_next = (sb+1.0)-floor((sb+1.0)/32.0)*32.0
+                sbh_n = grove_bits(hash21(vec2(sb_next+rf.road_hash*193.0,side*17.0+rf.road_hash*53.0)))
+                if sbh_n.w < 0.30:
+                    lane = len_m-lx
+                    lane_h = sbh_n.x
+            return FieldCell(vec4(cb.x,cb.y,step(0.64,cb.z),fract(cb.y*3.1+cb.z)),along,vec2(lx,ly),vec2(len_m,width),e,vec4(h_s,h_e,h_f,h_b),vec4(w_s,w_e,w_f,w_b),lane,lane_h)
+    field_at(p,warp)
+
 # Where the land is farmed: gentle ground, below the hills' scrub, above the shore.
 field_share = (slope: f32,height: f32,woody: f32) -> f32:
     clamp((0.25-slope)*8.5,0.0,1.0)*clamp((850.0-height)/250.0,0.0,1.0)*clamp((height-4.0)*0.5,0.0,1.0)*clamp(1.0-woody*1.3,0.0,1.0)
@@ -89,7 +170,7 @@ field_warp_cpu = (p: vec2) -> vec2:
 
 # One point's baked crop weights (zero where not farmed).
 _field_sample = (p: vec2,share: f32,orchard: f32,warp: vec2) -> vec4:
-    cell = field_at(p,warp)
+    cell = field_at_with_road(p,warp,road_parcel_frame_cpu(p))
     k = cell.crop.x
     tone = (0.55+0.45*cell.crop.y)*share
     if orchard > 0.35 and k < 0.7: return vec4(0,0,tone,0)
@@ -136,8 +217,10 @@ field_crop_low = (w: vec4,green: f32) -> vec3:
     total = max(w.x+w.y+w.z+w.w,0.001)
     tone = clamp((total-0.55)/0.45,0.0,1.0)
     corn = mix(mix(vec3(0.84,0.75,0.45),vec3(0.75,0.66,0.39),tone),mix(vec3(0.80,0.75,0.44),vec3(0.60,0.71,0.39),tone),green*step(0.45,tone))
-    vines = mix(vec3(0.48,0.60,0.34),vec3(0.37,0.52,0.30),tone)
-    olives = mix(vec3(0.58,0.63,0.41),vec3(0.48,0.56,0.37),tone)
+    # Vineyards: warm sunlit golden-terracotta earth under trellised green vine rows.
+    vines = mix(vec3(0.66,0.57,0.37),vec3(0.55,0.48,0.32),tone)
+    # Olive groves: sun-warmed pale golden-sage earth beneath silvery olive crowns.
+    olives = mix(vec3(0.69,0.66,0.46),vec3(0.58,0.57,0.40),tone)
     pasture = mix(mix(vec3(0.72,0.64,0.38),vec3(0.55,0.60,0.36),tone),mix(vec3(0.49,0.67,0.36),vec3(0.37,0.56,0.34),tone),green)
     (corn*w.x+vines*w.y+olives*w.z+pasture*w.w)/total
 
