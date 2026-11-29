@@ -1,0 +1,234 @@
+# Offline gentle terrain-following bends for long straight overland roads.
+# Used during tools/bake_living_routes.jo, never in the frame or minute loop.
+#
+# Short town streets, bridge approaches, lake detours and genuinely short straight
+# stretches stay untouched. Long open-country straight runs (>= 550 m) are given
+# broad, smooth 1920s country-road curves that steer around hills along contour
+# lines and valley floors, validated against canonical terrain, water, buildings
+# and slopes so every town, bridge and junction stays cleanly connected.
+use 'settlements.jo'
+use 'living_feeder_bake.jo'
+use 'access_water_bake.jo'
+use 'access_bridges.jo'
+use 'water_field.jo'
+use 'lake_data.jo'
+
+_near_bridge = (p: vec2, margin: f64) -> bool:
+    loop b in ACCESS_BRIDGES:
+        d = b.b.xz - b.a.xz
+        l2 = f64(dot(d, d))
+        if l2 < 0.01: continue
+        u = clamp(f64(dot(p - b.a.xz, d)) / l2, 0.0, 1.0)
+        q = b.a.xz + d * f32(u)
+        if f64(length(p - q)) < margin: return true
+    false
+
+_near_lake_shore = (p: vec2) -> bool:
+    loop lake in SETTLEMENT_LAKES:
+        if p.x > lake.bounds.x - 140 and p.y > lake.bounds.y - 140 and p.x < lake.bounds.z + 140 and p.y < lake.bounds.w + 140:
+            return true
+    false
+
+# Clearance check for bent interior country-road segments (outside town square aprons).
+# Strict mode (feeder trails) enforces exact feeder_segment_clear + ground match;
+# main overland roads enforce dry, building-free, smooth-grade terrain matching place_route.
+_main_seg_clear = (from: vec3, to: vec3) -> bool:
+    delta = to.xz - from.xz; dist = f64(length(delta))
+    if dist < 0.01: return true
+    side = vec2(-delta.y, delta.x) / f32(dist)
+    count = max(1, int(ceil(dist / 6.0)))
+    last = access_bridge_height(from.xz, place_ground(from.xz))
+    loop i in 0..count+1:
+        p = mix(from.xz, to.xz, f32(f64(i) / f64(count)))
+        h = access_bridge_height(p, place_ground(p))
+        w = water_at(f64(p.x), f64(p.y))
+        if (w.wet and h < w.level + 0.4) or h < 1.0: return false
+        if abs(h - last) > dist / f64(count) * 0.39 + 0.14: return false
+        loop off in [-1.2, 0.0, 1.2]:
+            q = p + side * f32(off)
+            edge = access_bridge_height(q, place_ground(q))
+            wet = water_at(f64(q.x), f64(q.y))
+            if (wet.wet and edge < wet.level + 0.35) or edge < 0.85: return false
+            if length(settlement_avoid_buildings(q) - q) > 0.25: return false
+        last = h
+    true
+
+_road_seg_valid = (a: vec3, b: vec3, strict_ground: bool) -> bool:
+    if strict_ground:
+        if not feeder_segment_clear(a, b) or not feeder_segment_clear(b, a): return false
+        if abs(f64(b.y) - place_ground(b.xz)) >= 0.04: return false
+    else:
+        if not _main_seg_clear(a, b) or not _main_seg_clear(b, a): return false
+    if not access_dry_segment(a, b): return false
+    true
+
+# Smoothly bend one straight open-country chord [a0 -> b0] of length >= 420 m.
+# Endpoints a0 and b0 are held fixed with zero lateral slope at both ends so the
+# curved arc joins the straight end-buffers, town approaches and bridges seamlessly.
+_bend_straight_span = (a0: vec3, b0: vec3, seed: f64, strict_ground: bool) -> vec3[]:
+    delta = b0.xz - a0.xz
+    span = f64(length(delta))
+    if span < 420.0: return [a0, b0]
+    axis = delta / f32(span)
+    side = vec2(-axis.y, axis.x)
+    # Station spacing ~115 m: smooth C2 bends in road_material.jo's 64 m/32 m vector cells
+    # without overflowing the 4-segment-per-cell limit or bloating living-routes.bin.
+    n = clamp(int(round(span / 115.0)), 4, 180)
+    # Corridor half-width scales gently with run length (up to ~340 m on multi-km runs).
+    corridor = clamp(span * 0.10, 55.0, 340.0)
+    ha = f64(a0.y); hb = f64(b0.y)
+    # Broad deterministic landscape sweep so even flat farmed plains wind gracefully
+    # like 1920s Mediterranean country roads instead of 5 km laser lines.
+    sweep_amp = min(210.0, span * 0.062)
+    ph1 = fract(sin(seed * 12.9898 + 1.7) * 43758.5453) * TAU
+    ph2 = fract(sin(seed * 78.233 + 5.3) * 24634.6345) * TAU
+    lat: f64[] = [loop _ in 0..n+1: 0.0]
+    env: f64[] = [loop k in 0..n+1: sin(PI * f64(k) / f64(n))]
+    loop k in 1..n:
+        u = f64(k) / f64(n)
+        p0 = mix(a0.xz, b0.xz, f32(u))
+        h_ideal = mix(ha, hb, u)
+        # Two broad harmonic wavelengths (~1.9 km and ~3.6 km) anchored to arc distance
+        dist_m = u * span
+        sweep = sweep_amp * (0.68 * sin(dist_m * (TAU / 1950.0) + ph1) + 0.32 * sin(dist_m * (TAU / 3550.0) + ph2)) * env[k]
+        max_lat = corridor * env[k]
+        if max_lat < 6.0: continue
+        best_lat = 0.0
+        best_score = 1e30
+        # Probe 15 lateral stations across [-max_lat, +max_lat] to follow contours & valleys
+        loop step in -7..8:
+            cand = max_lat * (f64(step) / 7.0)
+            q = p0 + side * f32(cand)
+            if _near_bridge(q, 160.0): continue
+            w = water_at(f64(q.x), f64(q.y))
+            h = place_ground(q)
+            if (w.wet and h < w.level + 1.0) or h < 2.2: continue
+            if length(settlement_avoid_buildings(q) - q) > 0.25: continue
+            # Cross-slope penalty prefers natural contour benches & valley floors over steep sidehills
+            hl = place_ground(q - side * 18.0)
+            hr = place_ground(q + side * 18.0)
+            cross_slope = abs(hr - hl)
+            # Prefer staying close to ideal contour grade, avoiding climbing over hill crests,
+            # and gently following the broad landscape sweep on flat plains.
+            climb = max(h - h_ideal, 0.0)
+            grade_dev = abs(h - h_ideal)
+            # Quadratic preference toward the broad sweep target (dominant on flat valleys,
+            # yields smoothly to real terrain contours on hills & slopes)
+            pull = (cand - sweep) / max(corridor, 45.0)
+            score = grade_dev * 2.0 + climb * 1.4 + cross_slope * 1.0 + pull * pull * 22.0
+            if score < best_score:
+                best_score = score
+                best_lat = cand
+        lat[k] = best_lat
+    # 5 passes of pure Laplacian smoothing (no per-pass envelope crushing) for sweeping C2 curves
+    loop _ in 0..5:
+        nxt = [loop k in 0..n+1: lat[k]]
+        loop k in 1..n:
+            nxt[k] = lat[k-1] * 0.25 + lat[k] * 0.5 + lat[k+1] * 0.25
+        nxt[0] = 0.0; nxt[n] = 0.0
+        lat = nxt
+    # Smooth C1 tangent taper over the first/last ~250 m so curves join straight approaches gently
+    loop k in 1..n:
+        taper = smoothstep(0.0, min(0.18, 280.0 / span), min(f64(k) / f64(n), f64(n - k) / f64(n)))
+        lat[k] *= taper
+    # Build points and validate every single segment; damp locally wherever terrain/building/water objects
+    loop attempt in 0..7:
+        pts: vec3[] = [a0]
+        loop k in 1..n:
+            u = f64(k) / f64(n)
+            q = mix(a0.xz, b0.xz, f32(u)) + side * f32(lat[k])
+            at = place_point(q)
+            if not strict_ground:
+                at.y = f32(access_bridge_height(q, f64(at.y)))
+            pts.push(at)
+        pts.push(b0)
+        bad: int[] = []
+        loop k in 1..pts.len():
+            if not _road_seg_valid(pts[k-1], pts[k], strict_ground):
+                bad.push(k)
+        if bad.len() == 0:
+            # Verify this bend actually has meaningful curvature (> 8 m lateral excursion)
+            peak = 0.0
+            loop k in 1..n: peak = max(peak, abs(lat[k]))
+            if peak < 8.0: return [a0, b0]
+            return pts
+        if attempt == 6: break
+        # Damp lateral offset around failing segments and re-smooth
+        loop k in bad:
+            lo = max(1, k - 4); hi = min(n - 1, k + 4)
+            loop m in lo..hi+1:
+                w = 1.0 - f64(abs(m - k)) / 5.0
+                lat[m] *= (1.0 - 0.55 * w)
+        nxt = [loop k in 0..n+1: lat[k]]
+        loop k in 1..n: nxt[k] = lat[k-1] * 0.25 + lat[k] * 0.5 + lat[k+1] * 0.25
+        nxt[0] = 0.0; nxt[n] = 0.0
+        lat = nxt
+    [a0, b0]
+
+# Apply gentle terrain-following bends to every long straight open-country run (>= 550 m)
+# in a verified road polyline while preserving endpoints, town approaches, bridges, lake
+# detours, junctions, and short straight stretches untouched.
+curve_long_road = (path: vec3[], seed: u64, strict_ground: bool = false) -> vec3[]:
+    if path.len() < 2: return path
+    # Mark pinned vertices (endpoints, near bridges, near settlement lakes)
+    pinned: bool[] = [loop k in 0..path.len(): k == 0 or k == path.len() - 1 or _near_bridge(path[k].xz, 190.0) or _near_lake_shore(path[k].xz)]
+    result: vec3[] = [path[0]]
+    i = 0
+    run_idx = 0
+    loop i < path.len() - 1:
+        # Advance j across maximal collinear straight run with no interior pins
+        j = i + 1
+        loop j + 1 < path.len():
+            if pinned[j]: break
+            a = path[i].xz; c = path[j + 1].xz
+            chord = c - a
+            clen = f64(length(chord))
+            if clen < 0.1: break
+            # Check all intermediate vertices stay within 10 m of chord [a -> c]
+            collinear = true
+            loop m in i+1..j+1:
+                rel = path[m].xz - a
+                proj = clamp(f64(dot(rel, chord)) / (clen * clen), 0.0, 1.0)
+                perp = f64(length(rel - chord * f32(proj)))
+                if perp > 10.0: collinear = false; break
+            if not collinear: break
+            j += 1
+        p0 = path[i]; p1 = path[j]
+        run_len = f64(length(p1.xz - p0.xz))
+        # Check no bridge lies anywhere along the straight run
+        has_bridge = false
+        if run_len >= 550.0:
+            checks = max(2, int(ceil(run_len / 120.0)))
+            loop s in 0..checks+1:
+                if _near_bridge(mix(p0.xz, p1.xz, f32(s) / f32(checks)), 180.0):
+                    has_bridge = true; break
+        if run_len >= 550.0 and not has_bridge:
+            # Keep straight entry/exit buffers at town centers and pinned junctions/lakes
+            buf0 = if pinned[i]: min(180.0, run_len * 0.16) else: 0.0
+            buf1 = if pinned[j]: min(180.0, run_len * 0.16) else: 0.0
+            if run_len - buf0 - buf1 >= 420.0:
+                u0 = buf0 / run_len
+                u1 = 1.0 - buf1 / run_len
+                a_mid = if buf0 > 1.0: place_point(mix(p0.xz, p1.xz, f32(u0))) else: p0
+                b_mid = if buf1 > 1.0: place_point(mix(p0.xz, p1.xz, f32(u1))) else: p1
+                if not strict_ground:
+                    a_mid.y = f32(access_bridge_height(a_mid.xz, f64(a_mid.y)))
+                    b_mid.y = f32(access_bridge_height(b_mid.xz, f64(b_mid.y)))
+                # End buffers p0->a_mid and b_mid->p1 are exact unmoved sub-segments of the
+                # already-verified original straight road; only check strict feeder rules on trails.
+                buf_ok = true
+                if strict_ground:
+                    if buf0 > 1.0 and not _road_seg_valid(p0, a_mid, true): buf_ok = false
+                    if buf1 > 1.0 and not _road_seg_valid(b_mid, p1, true): buf_ok = false
+                if buf_ok:
+                    bent = _bend_straight_span(a_mid, b_mid, f64(seed % u64(100003)) + f64(run_idx) * 17.3, strict_ground)
+                    if bent.len() > 2:
+                        if buf0 > 1.0: result.push(a_mid)
+                        loop m in 1..bent.len(): result.push(bent[m])
+                        if buf1 > 1.0: result.push(p1)
+                        i = j; run_idx += 1
+                        continue
+        # Fall back to original vertices of this run untouched
+        loop m in i+1..j+1: result.push(path[m])
+        i = j; run_idx += 1
+    result
