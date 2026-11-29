@@ -2388,13 +2388,17 @@ On the rivers branch until it lands.
 - **Definition:** the gentle lowland drawn as a patchwork of straight-edged fields (about 34 to
   115 m), each one flat crop colour (greens, straw, tilled brown, striped vines and olive rows),
   in districts of about 500 m whose direction varies, as the film's farmland is. Hedgerows, tree
-  lines and weathered low dry-stone walls (`0.44` pale, anti-aliased to prevent 3.5 m/texel
-  diagonal staircases) run along parcel borders, lit on their sun side and casting directional
-  shadows onto the field away from the canopy light (held low, so they read at noon). Tilled
-  parcels carry subtle painterly ploughed furrows inside clean headlands; olive parcels carry
-  ordered tree rows; subordinate dusty farm lanes (`0.60` pale) run between districts without
-  competing with the smooth, even, slightly lighter main roads (framed by clean verges that avoid
-  double-darkening at lane junctions); hillside terraces show crisp limestone retaining risers and
+  lines and bright white-limestone dry-stone walls (`0.94` pale, anti-aliased over a ~1-texel ramp
+  to prevent 3.5 m/texel diagonal staircases) run along parcel borders, lit on their sun side and
+  casting directional shadows onto the field away from the canopy light (held low, so they read at
+  noon). Tilled parcels carry subtle painterly ploughed furrows inside clean headlands; olive
+  parcels carry ordered tree rows; anti-aliased pale district lanes run between districts without
+  dark outlines; overland country roads baked in `assets/living-routes.bin` (`src/road_curves.jo`,
+  run by `tools/bake_living_routes.jo`) give long open-country straight runs (`>= 550 m`) gentle
+  terrain-following 1920s curves around hills and along valley floors while keeping town streets,
+  approaches, bridges (`ACCESS_BRIDGES`), lakes and junctions fixed and connected, rendered with a
+  soft, sun-bleached dusty verge (`road_material.jo`, `terrain.jo`) that fades quadratically into
+  the fields instead of a dark border; hillside terraces show crisp limestone retaining risers and
   shadowed feet out to `footprint < 22 m`; beyond the field map, broad horizon patchwork modulation
   reuses `canopy.w` at zero extra fetch cost; rough uncultivated ground shows scattered limestone
   cobbles and scrub tufts. One look on every tier, at low's register budget: each terrain sample's field
@@ -2406,7 +2410,8 @@ On the rivers branch until it lands.
   camera moves. The ground reads it with one sample.
 - **Code:** `src/fields.jo` (`field_at`, `field_share`, `field_bake`, `field_crop_low`,
   `field_colour`, `field_palette`); `src/field_map.jo` (`field_layout`, `update_field_map`);
-  `src/road_material.jo` (`prepare_road_field`, `road_coverage`); used by `ground_surface` in
+  `src/road_material.jo` (`prepare_road_field`, `road_coverage`); `src/road_curves.jo`
+  (`curve_long_road`, invoked by `tools/bake_living_routes.jo`); used by `ground_surface` in
   `src/terrain.jo`; baked in `world_tile_job_rows` (`src/world_terrain.jo`), `island_working`
   (`src/terrain_lod.jo`) and `grass_build_step` (`src/grass.jo`).
 - **Rules:** the palette is a switch until the look is decided: `AEGEAN_FIELD_PALETTE=dry` gives
