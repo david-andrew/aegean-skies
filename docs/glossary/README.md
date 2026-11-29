@@ -2978,7 +2978,8 @@ On the rivers branch until it lands.
   (`archipelago_lot`): pots on the steps, washing across vine-shaded courts, a café table or two and
   a wayside shrine (`TOWN_SHRINE_PROP`, the island stairways' shrine on a post).
 - **Island chapels:** each island town's landmarks are seeded per town (`town_landmarks` in
-  `src/town_exclusions.jo`). Its chapel is domed (8), barrel-vaulted with a bell-cote
+  `src/town_exclusions.jo`). Its chapel is domed (8: the dome on a drum over the flat-roofed nave),
+  barrel-vaulted with a bell-cote
   (`TOWN_BARREL_CHAPEL`), tiny and whitewashed (`TOWN_TINY_CHAPEL`), or, more often in the ports, a
   church with its own bell tower (`TOWN_CHURCH`). It stands on the square's side, up the hill above
   the town or on a headland by the harbour, a smaller kind where the larger has no room, and at the
@@ -2987,8 +2988,13 @@ On the rivers branch until it lands.
   (`src/rural_sites.jo`), and no town chapel stands within 300 m of one. Up to four boats are pulled
   up on the beach beside the harbour. All of them are found clear of the town's houses, streets,
   quays and the straight line of its country roads (the roads' own bends are found only as one comes
-  near, and a landmark must stand where it stands whoever looks), and they enter the town's
-  exclusions, so the groves and the other props keep clear of them.
+  near, and a landmark must stand where it stands whoever looks). A chapel stands on dry ground well
+  up from the sea and back from it (`_landmark_dry`: no shore within a churchyard's width of its
+  footprint; on a headland, 5 m up at least), never on a beach or at the water's edge. Each enters
+  the town's exclusions with a churchyard (`CHURCHYARD`, 6 m) about it, so no tree or shrub grows
+  over it. Far off, the far town carries the same meshes, placed as the centre district places them
+  (`FarTown.landmarks`, drawn with the far harbours until that district is built), so a chapel on
+  its hill or headland is seen from as far as the town and the near one takes over without a pop.
 - **Code:** `src/town_region.jo`, `src/town_architecture.jo:150 arch_regional`,
   `src/town_regional_mesh.jo`.
 
