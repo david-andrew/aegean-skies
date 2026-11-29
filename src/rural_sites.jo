@@ -1,0 +1,290 @@
+# Pure deterministic rural countryside sites (roadside/valley farmsteads, circular stone threshing
+# floors / alonia, whitewashed hilltop chapels / ekklisakia) and winding hillside goat paths
+# (monopatia). Strictly outside legacy reserve, settlements, airfields, water, and roads.
+# Kept render-free so both road_material.jo (goat paths), world_groves.jo (tree clearance),
+# rural_landmarks.jo (3D meshes), and headless tests share one authoritative site layout.
+use 'world.jo'
+use 'geography.jo'
+use 'world_source.jo'
+use 'settlements.jo'
+use 'settlement_access.jo'
+use 'water_field.jo'
+use 'airfields.jo'
+use 'thermal_sites.jo'
+use 'working_land_contact.jo'
+use 'fields.jo'
+use 'road_field_frame.jo'
+use 'canopy.jo'
+
+const RURAL_CELL = 1024.0
+const RURAL_CACHE_LIMIT = 512
+
+enum RuralKind: farmstead, aloni, chapel
+
+struct RuralSite:
+    kind: RuralKind
+    at: vec3                        # world position (y = floor elevation at highest corner + 0.15)
+    base_y: f32                     # lowest ground corner under footprint (for deep stone plinth)
+    yaw: f64
+    seed: int
+    radius: f32                     # clearance radius for wild trees / overlaps
+    has_aloni: bool = false         # farmstead paired with an adjacent circular threshing floor
+
+_rural_cell_cache: {int: RuralSite[]} = {}
+_rural_cell_stamp = -999999
+_rural_goat_cache: {int: vec2[][]} = {}
+
+rural_cell_key = (cx: int,cz: int) -> int: (cx+512)*1024+(cz+512)
+
+_rural_in_world = (p: vec2) -> bool:
+    if abs(p.x) < f32(LEGACY_RESERVE+200.0) and abs(p.y) < f32(LEGACY_RESERVE+200.0): return false
+    abs(p.x) < 245000.0 and abs(p.y) < 245000.0
+
+_rural_clear_settlements = (p: vec2,pad: f64) -> bool:
+    bx = int(floor(f64(p.x)/2048.0)); bz = int(floor(f64(p.y)/2048.0))
+    loop dz in -1..2:
+        loop dx in -1..2:
+            key = (bx+dx+256)*512+(bz+dz+256)
+            loop idx in settlement_bins.get(key,[]):
+                s = world_settlements[idx]
+                if f64(length(p-s.center.xz)) < s.radius+pad: return false
+    true
+
+_rural_footprint_ground = (p: vec2,span: f32) -> (f64,f64,bool):
+    lo = 1e9; hi = -1e9
+    loop dz in [-1.0,0.0,1.0]:
+        loop dx in [-1.0,0.0,1.0]:
+            q = p+vec2(f32(dx)*span,f32(dz)*span)
+            if water_at(f64(q.x),f64(q.y)).wet: return (0.0,0.0,false)
+            h = world_source_surface(f64(q.x),f64(q.y))
+            if h < 6.0 or h > 950.0: return (0.0,0.0,false)
+            lo = min(lo,h); hi = max(hi,h)
+    (lo,hi,true)
+
+_rural_site_clear_common = (p: vec2,settlement_pad: f64,road_min: f32) -> bool:
+    if not _rural_in_world(p): return false
+    if water_at(f64(p.x),f64(p.y)).wet: return false
+    if airfield_clear(p) or thermal_paved(p) or working_paved(p): return false
+    if settlement_on_road(p): return false
+    if road_min > 9.0:
+        rf = road_parcel_frame_cpu(p)
+        if rf.valid > 0.5 and abs(rf.s_perp) < road_min: return false
+    _rural_clear_settlements(p,settlement_pad)
+
+rural_cell_sites = (cx: int,cz: int) -> RuralSite[]:
+    global _rural_cell_cache,_rural_cell_stamp,_rural_goat_cache
+    if not geography_enabled: return []
+    if _rural_cell_stamp != access_catalog_stamp:
+        _rural_cell_cache = {}
+        _rural_goat_cache = {}
+        _rural_cell_stamp = access_catalog_stamp
+    key = rural_cell_key(cx,cz)
+    if key in _rural_cell_cache: return _rural_cell_cache[key]
+    if _rural_cell_cache.len() > RURAL_CACHE_LIMIT:
+        _rural_cell_cache = {}
+        _rural_goat_cache = {}
+    ox = f64(cx)*RURAL_CELL; oz = f64(cz)*RURAL_CELL
+    mid = vec2(f32(ox+RURAL_CELL*0.5),f32(oz+RURAL_CELL*0.5))
+    sites: RuralSite[] = []
+    if not _rural_in_world(mid):
+        _rural_cell_cache[key] = sites
+        return sites
+    seed0 = place_hash(cx*73856093 xor cz*19349663,4129)
+
+    # 1. Whitewashed hilltop chapel (ekklisaki) on prominent grassy/scrub knolls (~78% of qualifying cells).
+    # Fast 4x4 coarse search with 4-point cross prominence, then verify footprint ground only on winner.
+    if seed0%100 < 78:
+        best_score = -1e9
+        best_p = vec2(0,0)
+        best_lo = 0.0; best_hi = 0.0
+        loop j in 0..4:
+            loop i in 0..4:
+                px = ox+144.0+f64(i)*245.0
+                pz = oz+144.0+f64(j)*245.0
+                h = world_source_surface(px,pz)
+                if h < 30.0 or h > 900.0: continue
+                r0 = world_source_surface(px+160.0,pz)
+                r1 = world_source_surface(px-160.0,pz)
+                r2 = world_source_surface(px,pz+160.0)
+                r3 = world_source_surface(px,pz-160.0)
+                prom = h-(r0+r1+r2+r3)*0.25
+                rmax = max(max(r0,r1),max(r2,r3))
+                if prom < 3.2 or h < rmax-4.5: continue
+                p = vec2(f32(px),f32(pz))
+                if not _rural_site_clear_common(p,240.0,16.0): continue
+                lo,hi,ok = _rural_footprint_ground(p,6.5)
+                if not ok or hi-lo > 2.8: continue
+                score = prom*2.2+h*0.03-(hi-lo)*1.4
+                if score > best_score:
+                    best_score = score; best_p = p; best_lo = lo; best_hi = hi
+        if best_score > -1e8:
+            # Face east/south-east (traditional Aegean chapel orientation, with gentle natural angle)
+            yaw = PI*0.5+f64((seed0%17)-8)*0.04
+            sites.push(RuralSite(.chapel,vec3(best_p.x,f32(best_hi+0.15),best_p.y),f32(best_lo),yaw,seed0+11,13.5,false))
+
+    # 2. Roadside & valley farmsteads (katoikies) — up to 2 per farmed 1024 m cell.
+    farms = 0
+    loop attempt in 0..8:
+        if farms >= 2: break
+        s = place_hash(seed0,attempt*37+91)
+        fx = ox+90.0+f64(s%844)
+        fz = oz+90.0+f64((s/844)%844)
+        p = vec2(f32(fx),f32(fz))
+        yaw = f64(s%628)*0.01
+        rf = road_parcel_frame_cpu(p)
+        if rf.valid > 0.5 and abs(rf.s_perp) < 95.0:
+            # Snap cleanly into the roadside holding (22..30 m off centerline, facing the road)
+            side: f32 = if rf.s_perp >= 0.0: 1.0 else: -1.0
+            N = vec2(-rf.tangent.y,rf.tangent.x)
+            target_s = (22.0+f32(s%9))*side
+            p = p+N*(target_s-rf.s_perp)
+            to_road = -N*side
+            yaw = atan2(f64(to_road.x),f64(to_road.y))
+        if not _rural_site_clear_common(p,210.0,15.5): continue
+        too_close = false
+        loop prev in sites:
+            if length(prev.at.xz-p) < 280.0: too_close = true; break
+        if too_close: continue
+        lo,hi,ok = _rural_footprint_ground(p,9.0)
+        if not ok or hi-lo > 2.2 or hi > 440.0: continue
+        sl = world_source_slope(f64(p.x),f64(p.y))
+        stands = clamp(grove_pine_cover(f32(grove_field(f64(p.x),f64(p.y))),f32(sl),f32(hi))*7.0,0.0,1.0)
+        share = field_share(f32(sl),f32(hi),stands)
+        if share < 0.36: continue
+        has_aloni = (s/7)%100 < 52
+        sites.push(RuralSite(.farmstead,vec3(p.x,f32(hi+0.15),p.y),f32(lo),yaw,s,16.5,has_aloni))
+        farms += 1
+
+    # 3. Standalone circular stone threshing floor (aloni) on a breezy farmed shoulder.
+    if (seed0/13)%100 < 68:
+        loop attempt in 0..5:
+            s = place_hash(seed0,attempt*53+317)
+            ax = ox+110.0+f64(s%804)
+            az = oz+110.0+f64((s/804)%804)
+            p = vec2(f32(ax),f32(az))
+            if not _rural_site_clear_common(p,210.0,14.5): continue
+            too_close = false
+            loop prev in sites:
+                if length(prev.at.xz-p) < 220.0: too_close = true; break
+            if too_close: continue
+            lo,hi,ok = _rural_footprint_ground(p,6.5)
+            if not ok or hi-lo > 2.3 or hi < 18.0 or hi > 540.0: continue
+            sl = world_source_slope(f64(p.x),f64(p.y))
+            stands = clamp(grove_pine_cover(f32(grove_field(f64(p.x),f64(p.y))),f32(sl),f32(hi))*7.0,0.0,1.0)
+            share = field_share(f32(sl),f32(hi),stands)
+            if share < 0.22 and hi < 60.0: continue
+            yaw = f64(s%628)*0.01
+            sites.push(RuralSite(.aloni,vec3(p.x,f32(hi+0.12),p.y),f32(lo),yaw,s,10.0,false))
+            break
+
+    _rural_cell_cache[key] = sites
+    sites
+
+# True when p is clear of all rural farmsteads, threshing floors, and hilltop chapels.
+rural_landmark_clear = (p: vec2,pad: f32 = 4.0) -> bool:
+    if not geography_enabled or not _rural_in_world(p): return true
+    cx = int(floor(f64(p.x)/RURAL_CELL)); cz = int(floor(f64(p.y)/RURAL_CELL))
+    loop dz in -1..2:
+        loop dx in -1..2:
+            ox = f64(cx+dx)*RURAL_CELL; oz = f64(cz+dz)*RURAL_CELL
+            if f64(p.x) < ox-40.0 or f64(p.x) > ox+RURAL_CELL+40.0 or f64(p.y) < oz-40.0 or f64(p.y) > oz+RURAL_CELL+40.0: continue
+            loop st in rural_cell_sites(cx+dx,cz+dz):
+                if length(p-st.at.xz) < st.radius+pad: return false
+    true
+
+# Trace a contour-hugging winding hillside goat path (monopati) downhill from a hilltop chapel
+# or hillside aloni toward the nearest road or valley floor.
+_trace_goat_path = (start: vec2,init_dir: vec2,seed: int) -> vec2[]:
+    pts: vec2[] = [start]
+    cur = start
+    cur_h = world_source_surface(f64(cur.x),f64(cur.y))
+    dir = init_dir
+    # Look for a nearby road on a 300..750 m ring so the goat path climbs from a real road up to the chapel.
+    target = start+init_dir*480.0
+    best_road_d: f32 = 1e9
+    loop r_step in [180.0,360.0,560.0]:
+        loop k in 0..12:
+            a = f64(k)*TAU/12.0+f64(seed%19)*0.11
+            q = start+vec2(f32(cos(a)*r_step),f32(sin(a)*r_step))
+            rf = road_parcel_frame_cpu(q)
+            if rf.valid > 0.5:
+                N = vec2(-rf.tangent.y,rf.tangent.x)
+                on_r = q-N*rf.s_perp
+                d = length(on_r-start)
+                if d < best_road_d and d > 40.0:
+                    best_road_d = d; target = on_r
+        if best_road_d < 1e8: break
+    if best_road_d >= 1e8:
+        # Otherwise head gently downhill toward the valley floor
+        gx = world_source_surface(f64(start.x)+40.0,f64(start.y))-world_source_surface(f64(start.x)-40.0,f64(start.y))
+        gz = world_source_surface(f64(start.x),f64(start.y)+40.0)-world_source_surface(f64(start.x),f64(start.y)-40.0)
+        g = vec2(f32(-gx),f32(-gz))
+        if length(g) > 0.2: target = start+normalize(g)*460.0
+    step_m: f32 = 24.0
+    switch_sign: f64 = if seed%2 == 0: 1.0 else: -1.0
+    loop st in 0..24:
+        to_t = target-cur
+        dist_t = length(to_t)
+        if dist_t < 18.0:
+            pts.push(target)
+            break
+        want = to_t/dist_t
+        base_ang = atan2(f64(want.y),f64(want.x))
+        best_cost = 1e9
+        best_next = cur
+        best_h = cur_h
+        best_dir = dir
+        # Sample candidate angles: prefer gentle contour-hugging grades (natural switchbacks on steep hills)
+        loop deg in [-72.0,-48.0,-26.0,-10.0,0.0,10.0,26.0,48.0,72.0]:
+            ang = base_ang+deg*PI/180.0
+            cand_dir = vec2(f32(cos(ang)),f32(sin(ang)))
+            if dot(cand_dir,dir) < 0.25: continue
+            nxt = cur+cand_dir*step_m
+            if not _rural_in_world(nxt) or water_at(f64(nxt.x),f64(nxt.y)).wet or airfield_clear(nxt): continue
+            nh = world_source_surface(f64(nxt.x),f64(nxt.y))
+            if nh < 4.0: continue
+            grade = abs(nh-cur_h)/f64(step_m)
+            if grade > 0.36: continue
+            # Gently prefer walking grades <= 0.14 and smooth organic winding
+            grade_pen = max(grade-0.13,0.0)*22.0
+            turn_pen = (1.0-f64(dot(cand_dir,dir)))*1.8
+            goal_pen = (1.0-f64(dot(cand_dir,want)))*2.4
+            wiggle = sin(f64(st)*0.75+f64(seed%29))*0.35*switch_sign*(deg/72.0)
+            cost = grade_pen+turn_pen+goal_pen+wiggle
+            if cost < best_cost:
+                best_cost = cost; best_next = nxt; best_h = nh; best_dir = cand_dir
+        if best_cost >= 1e8: break
+        cur = best_next; cur_h = best_h; dir = best_dir
+        pts.push(cur)
+        # Stop cleanly once we connect into an existing road
+        rf_now = road_parcel_frame_cpu(cur)
+        if st >= 2 and rf_now.valid > 0.5 and abs(rf_now.s_perp) < 6.5:
+            N = vec2(-rf_now.tangent.y,rf_now.tangent.x)
+            pts.push(cur-N*rf_now.s_perp)
+            break
+    pts
+
+# Deterministic winding goat paths (monopatia) originating in cell (cx, cz).
+rural_goat_paths_in_cell = (cx: int,cz: int) -> vec2[][]:
+    global _rural_goat_cache
+    if not geography_enabled: return []
+    sites = rural_cell_sites(cx,cz)
+    key = rural_cell_key(cx,cz)
+    if key in _rural_goat_cache: return _rural_goat_cache[key]
+    paths: vec2[][] = []
+    loop st in sites:
+        if st.kind == .farmstead:
+            # Short pale farm drive connecting roadside farmstead courtyard out to the road
+            rf = road_parcel_frame_cpu(st.at.xz)
+            if rf.valid > 0.5 and abs(rf.s_perp) < 48.0:
+                N = vec2(-rf.tangent.y,rf.tangent.x)
+                on_road = st.at.xz-N*rf.s_perp
+                dir = normalize(on_road-st.at.xz)
+                paths.push([st.at.xz+dir*8.5,on_road])
+            continue
+        fwd = vec2(f32(sin(st.yaw)),f32(cos(st.yaw)))
+        start = st.at.xz+fwd*(if st.kind == .chapel: 9.0 else: 7.0)
+        p = _trace_goat_path(start,fwd,st.seed)
+        if p.len() >= 3: paths.push(p)
+    _rural_goat_cache[key] = paths
+    paths
