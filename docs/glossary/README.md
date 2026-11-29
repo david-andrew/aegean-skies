@@ -2973,11 +2973,31 @@ On the rivers branch until it lands.
   mesh, so a district costs no extra draw; far off they stand as the archipelago's own proxies (gable,
   hip or flat, `ARCHIPELAGO_PROXY`) in each house's paint. Each town paints its own way
   (`town_palette`, `ARCHIPELAGO_WALLS`): the original towns' mix, whitewashed, bare stone and grey
-  plaster, or the captains' ochres and pinks. Their squares take the original towns' chapel and
-  plane trees, their harbour offices are archipelago houses, and their doorsteps are lived in
-  (`archipelago_lot`): pots on the steps, washing across vine-shaded courts, a café table or two, a
-  wayside shrine (`TOWN_SHRINE_PROP`, the island stairways' shrine on a post) and boats pulled up on
-  the beach beside the harbour (`beached_boats`).
+  plaster, or the captains' ochres and pinks. Their squares take the original towns' plane trees,
+  their harbour offices are archipelago houses, and their doorsteps are lived in
+  (`archipelago_lot`): pots on the steps, washing across vine-shaded courts, a café table or two and
+  a wayside shrine (`TOWN_SHRINE_PROP`, the island stairways' shrine on a post).
+- **Island chapels:** each island town's landmarks are seeded per town (`town_landmarks` in
+  `src/town_exclusions.jo`). Its chapel is domed (8: the dome on a drum over the flat-roofed nave),
+  barrel-vaulted with a bell-cote
+  (`TOWN_BARREL_CHAPEL`), tiny and whitewashed (`TOWN_TINY_CHAPEL`), or, more often in the ports, a
+  church with its own bell tower (`TOWN_CHURCH`). It stands on the square's side, up the hill above
+  the town or on a headland by the harbour, a smaller kind where the larger has no room, and at the
+  main street's end only when nothing else fits. The bigger towns and some others have a second.
+  The hill is left to the countryside's own hilltop chapel where one stands near
+  (`src/rural_sites.jo`), and no town chapel stands within 300 m of one. Up to four boats are pulled
+  up on the beach beside the harbour. All of them are found clear of the town's houses, streets,
+  quays and the straight line of its country roads (the roads' own bends are found only as one comes
+  near, and a landmark must stand where it stands whoever looks). A chapel stands on dry ground well
+  up from the sea and back from it (`_landmark_dry`: no shore within a churchyard's width of its
+  footprint; on a headland, 5 m up at least), never on a beach or at the water's edge. Each enters
+  the town's exclusions with a churchyard (`CHURCHYARD`, 6 m) about it, so no tree or shrub grows
+  over it. Far off, the far town carries the same meshes, placed as the centre district places them
+  (`FarTown.landmarks` and `FarTown.boats`, drawn with the far harbours until that district is
+  built), from where they first come to a pixel or two (a chapel from 8 km, a boat from 1.5 km:
+  `FAR_CHAPELS`, `FAR_BOATS`), so a chapel on its hill or headland is there long before one could
+  make it out and the near one takes over without a pop. The town's far houses are fitted to the
+  slope as the near ones are, for the same reason.
 - **Code:** `src/town_region.jo`, `src/town_architecture.jo:150 arch_regional`,
   `src/town_regional_mesh.jo`.
 
