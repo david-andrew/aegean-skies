@@ -1242,6 +1242,7 @@ struct Grove:
     shared: InstanceBuffer[Instance3D]? = none
     first: int[] = []
     counts: int[] = []
+    cpu: Instance3D[][] = []        # optional CPU per-kind slices for cross-cell batching
 
 # Shared ecology decisions. The legacy path keeps the exact global RNG draw
 # order; streamed world tiles pass their own deterministic generator.
@@ -1337,7 +1338,7 @@ build_grove = (island: int, towns: Town[]) -> Grove[]:
             cell_first.push(packed.len())
             cell_counts.push(bucket[k].len())
             packed.extend(bucket[k])
-        result.push(Grove(isl.center,ext,[],vec4(center,f32(length(hi-lo)*0.5)),none,cell_first,cell_counts))
+        result.push(Grove(isl.center,ext,[],vec4(center,f32(length(hi-lo)*0.5)),none,cell_first,cell_counts,bucket))
     if packed.len() > 0:
         buf = instance_buffer(packed)
         loop i in 0..result.len(): result[i].shared = buf
@@ -1393,12 +1394,72 @@ thin_grove = (lists: Instance3D[][]) -> Instance3D[][]:
             index += 1
     result
 
+_grove_batch_sig: int[] = []
+_grove_batch_len = -1
+_grove_batch_bufs: InstanceBuffer[Instance3D]?[] = []
+_grove_batch_counts: int[] = []
+_grove_batch_scratch: Instance3D[][] = []
+_grove_sig_scratch: int[] = []
+
 draw_groves = (meshes: Mesh[], groves: Grove[], L: Light, t: f64):
+    global _grove_batch_sig, _grove_batch_len, _grove_batch_bufs, _grove_batch_counts, _grove_batch_scratch, _grove_sig_scratch
     zone("groves")
+    if groves.len() == 0: zone_end(); return
     cam = scene_camera()
     p = obj_params(L, t, sway = 1.0)
     planes = land_planes(scene_view_proj())
     cull(.back)
+    has_far = grove_far_meshes.len() == meshes.len()
+    if groves[0].cpu.len() > 0:
+        _grove_sig_scratch.clear()
+        reach_pad = render_quality.tree_distance
+        loop gi in 0..groves.len():
+            g = groves[gi]
+            if f64(length(cam.xz - g.center)) > g.reach + reach_pad: continue
+            if g.bounds.w > 0:
+                visible = true
+                loop plane in planes:
+                    if dot(plane.xyz,g.bounds.xyz)+plane.w < -g.bounds.w: visible = false; break
+                if not visible: continue
+            dist_edge = if g.bounds.w > 0: f64(length(cam - g.bounds.xyz) - g.bounds.w) else: 0.0
+            bucket = if dist_edge > 900.0 and has_far: 2 else: if dist_edge > 420.0: 1 else: 0
+            _grove_sig_scratch.push(gi * 4 + bucket)
+        nbuckets = 3 * PLANT_KINDS
+        same = _grove_batch_len == groves.len() and _grove_sig_scratch.len() == _grove_batch_sig.len() and _grove_batch_bufs.len() == nbuckets
+        if same:
+            loop i in 0.._grove_sig_scratch.len():
+                if _grove_sig_scratch[i] != _grove_batch_sig[i]: same = false; break
+        if not same:
+            _grove_batch_len = groves.len()
+            _grove_batch_sig.clear()
+            loop v in _grove_sig_scratch: _grove_batch_sig.push(v)
+            loop _grove_batch_bufs.len() < nbuckets:
+                _grove_batch_bufs.push(none); _grove_batch_counts.push(0); _grove_batch_scratch.push([])
+            loop bi in 0..nbuckets: _grove_batch_scratch[bi].clear()
+            loop entry in _grove_sig_scratch:
+                gi = entry / 4; bucket = entry % 4
+                base = bucket * PLANT_KINDS
+                cpu = groves[gi].cpu
+                loop k in 0..cpu.len():
+                    if cpu[k].len() > 0: _grove_batch_scratch[base + k].extend(cpu[k])
+            loop bi in 0..nbuckets:
+                cnt = _grove_batch_scratch[bi].len()
+                _grove_batch_counts[bi] = cnt
+                if cnt > 0:
+                    if let buf = _grove_batch_bufs[bi]:
+                        mb = buf; set_instances(mb, _grove_batch_scratch[bi]); _grove_batch_bufs[bi] = mb
+                    else:
+                        _grove_batch_bufs[bi] = instance_buffer(_grove_batch_scratch[bi])
+        loop bucket in 0..3:
+            sh = if bucket == 0: obj_inst_sh else: obj_far_sh
+            base = bucket * PLANT_KINDS
+            loop k in 0..meshes.len():
+                bi = base + k
+                if _grove_batch_counts[bi] > 0:
+                    if let buf = _grove_batch_bufs[bi]:
+                        draw_instanced(sh, if bucket == 2: grove_far_meshes[k] else: meshes[k], buf, p)
+        zone_end()
+        return
     loop g in groves:
         if f64(length(cam.xz - g.center)) > g.reach + render_quality.tree_distance: continue
         if g.bounds.w > 0:
@@ -1408,7 +1469,7 @@ draw_groves = (meshes: Mesh[], groves: Grove[], L: Light, t: f64):
             if not visible: continue
         # Beyond 900 m a crown spans only a few pixels. Keep every tree and
         # every crown lobe, but use the low-tier rings for distant cells.
-        distant = g.bounds.w > 0 and length(cam-g.bounds.xyz)-g.bounds.w > 900.0 and grove_far_meshes.len() == meshes.len()
+        distant = g.bounds.w > 0 and length(cam-g.bounds.xyz)-g.bounds.w > 900.0 and has_far
         still = g.bounds.w > 0 and length(cam-g.bounds.xyz)-g.bounds.w > 420.0
         if let buf = g.shared:
             loop k in 0..g.counts.len():
