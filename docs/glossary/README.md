@@ -2690,8 +2690,14 @@ On the rivers branch until it lands.
 - **Aliases:** the original six towns, the original archipelago.
 - **Definition:** the hand-placed first towns and islands, which predate the generated world.
 - **Rules:** their house, close-kit, prop and paving fingerprints must stay byte-identical through
-  town work (checked by `tools/town_legacy_probe.jo`). Their look and feel do not change without
-  the user's leave.
+  town work (checked by `tools/town_legacy_probe.jo`, which also fingerprints their houses' own
+  geometry). Their look and feel do not change without the user's leave.
+- **Houses:** each ordinary house is a site of the archipelago's building family
+  (`FAMILY_ARCHIPELAGO`, [Regional character](#regional-character)) and is built whole from it, to
+  its own size, roof kind, door, windows, shutters and sills (`family_house`), by the far towns'
+  district grouping (`family_house_districts`, 160 m): a mesh a district, drawn with the town as
+  its own mesh was, the same geometry as before. The chapel, the landmarks, the quays and the hotel
+  stay in the town's own mesh.
 - **Their crowd:** the four with a street to them have an [ambient crowd](#ambient-crowd) laid out
   from their own houses and quays (`_amb_legacy_layout`): a few pairs talking in front of the houses
   and along the waterfront, a market stall at the harbour of Porto Vecchio (two) and Kalamos with
@@ -2916,7 +2922,9 @@ On the rivers branch until it lands.
   quoins and more bare stone; Orenthia's limewash, renewed each spring, with faint stains, no
   quoins or bare stone, and a painted band at the foot (warm grey on the coast, blue-grey on the
   isles). The family travels in `PlaceParcel.family` and `TownSite.family`; the wall tag carries
-  it (uv.y's ten thousands, `region_walls`).
+  it (uv.y's ten thousands, `region_walls`). A fifth, the archipelago's own (`FAMILY_ARCHIPELAGO`),
+  builds the original towns' houses whole, each to its own size and roof, in the islands' palette
+  and weathering ([Legacy towns](#legacy-towns)).
 - **Code:** `src/town_region.jo`, `src/town_architecture.jo:150 arch_regional`,
   `src/town_regional_mesh.jo`.
 
