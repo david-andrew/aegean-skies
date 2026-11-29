@@ -2930,6 +2930,19 @@ On the rivers branch until it lands.
   it (uv.y's ten thousands, `region_walls`). A fifth, the archipelago's own (`FAMILY_ARCHIPELAGO`),
   builds the original towns' houses whole, each to its own size and roof, in the islands' palette
   and weathering ([Legacy towns](#legacy-towns)).
+- **Island towns:** Kalyra's small islands of the seas between (the places whose people dress as
+  the islands', [Regional dress](#regional-dress)) are of the archipelago's family too. A parcel's
+  `country` is the country whose architecture it takes (`town_look_country`: 0 for them), while the
+  settlement keeps its own country for its flag, lamps, notices and people. Their houses are built
+  whole like the original towns' (`family_house`), appended to their 160 m district's one paving
+  mesh, so a district costs no extra draw; far off they stand as the archipelago's own proxies (gable,
+  hip or flat, `ARCHIPELAGO_PROXY`) in each house's paint. Each town paints its own way
+  (`town_palette`, `ARCHIPELAGO_WALLS`): the original towns' mix, whitewashed, bare stone and grey
+  plaster, or the captains' ochres and pinks. Their squares take the original towns' chapel and
+  plane trees, their harbour offices are archipelago houses, and their doorsteps are lived in
+  (`archipelago_lot`): pots on the steps, washing across vine-shaded courts, a café table or two, a
+  wayside shrine (`TOWN_SHRINE_PROP`, the island stairways' shrine on a post) and boats pulled up on
+  the beach beside the harbour (`beached_boats`).
 - **Code:** `src/town_region.jo`, `src/town_architecture.jo:150 arch_regional`,
   `src/town_regional_mesh.jo`.
 
