@@ -19,14 +19,14 @@ def main():
                    SLOPPY_FRAMES="6002", SLOPPY_FIXED_STEP="1", SLOPPY_SEED="5",
                    SLOPPY_SAVE_DIR=str(work / "saves"), AEGEAN_PREP_SCALE="0.02")
         receipts = {}
-        for case in ("trip", "map", "wait", "expire-quay", "expire-seat",
+        for case in ("trip", "map", "wait", "wait-afoot", "expire-quay", "expire-seat",
                      "save-walk", "load-walk", "save-seat", "load-seat"):
             inputs = "40:m+ 42:m- 750:m+ 752:m-" if case == "map" else ""
             settings = dict(env)
             if case.startswith("expire-"):
                 # At the origin this person walks the quay and the whole road home.
                 settings["SLOPPY_FRAMES"] = "15002"
-            if case == "wait":
+            if case in ("wait", "wait-afoot"):
                 inputs = "600:t+ 602:t- 950:n1+ 952:n1- 1250:n1+ 1252:n1-"
                 settings.pop("SLOPPY_NO_DRAW")
                 settings.update(SLOPPY_SOFTWARE="1", SLOPPY_WINDOW="640x360", AEGEAN_NO_WORLD="1")
