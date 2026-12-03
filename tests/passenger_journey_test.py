@@ -23,6 +23,9 @@ def main():
                      "save-walk", "load-walk", "save-seat", "load-seat"):
             inputs = "40:m+ 42:m- 750:m+ 752:m-" if case == "map" else ""
             settings = dict(env)
+            if case.startswith("expire-"):
+                # At the origin this person walks the quay and the whole road home.
+                settings["SLOPPY_FRAMES"] = "15002"
             if case == "wait":
                 inputs = "600:t+ 602:t- 950:n1+ 952:n1- 1250:n1+ 1252:n1-"
                 settings.pop("SLOPPY_NO_DRAW")
