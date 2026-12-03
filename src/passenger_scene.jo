@@ -1,0 +1,200 @@
+# A fare follows the named person from the street to their seat and back to the street.
+use 'living_types.jo'
+use 'harbour_launch_types.jo'
+use 'world_point.jo'
+use 'objects.jo'
+from 'living_claims.jo' import load_job
+from 'living_delivery.jo' import deliver_job, job_terminal
+use 'approach_anchors.jo'
+from 'cargo_scene.jo' import scene_walk_path
+use 'rescued_rider.jo'
+import 'harbour_launch.jo' as boats
+from 'living_far_news.jo' import far_counter_position
+from 'living_life_seed.jo' import choose_life_venue
+
+# Adopt active fares in saves written before journeys were recorded. The manifest is
+# authoritative for passengers already in the seat, including a failed fare in flight.
+restore_fares = (w: mut World):
+    c = w.people[w.player].craft
+    if c < 0: return
+    loop id in w.active_jobs:
+        j = w.jobs[id]; p = j.passenger
+        if j.carrier != w.player or p < 0 or p in w.fares: continue
+        if j.state != .claimed: continue
+        aboard = p in w.aircraft[c].passengers
+        w.fares[p] = FareJourney(id,c,j.origin,pos=if aboard: w.aircraft[c].pose.pos else: w.people[p].pose.pos,stage=if aboard: FareStage.aboard else: FareStage.approaching,waiting_since=w.minute)
+    loop p in w.aircraft[c].passengers:
+        if p in w.fares: continue
+        last = -1
+        loop id,j in w.jobs:
+            if j.passenger == p and j.carrier == w.player and j.loaded and job_terminal(j.state): last = max(last,id)
+        if last >= 0: w.fares[p] = FareJourney(last,c,w.jobs[last].origin,pos=w.aircraft[c].pose.pos,stage=.aboard,waiting_since=w.minute)
+
+fare_wait_job = (w: World, p: int) -> int:
+    f = w.fares.get(p) ?? return -1
+    if f.stage != .aboard or f.extended or w.jobs[f.job].state != .claimed or w.minute >= w.jobs[f.job].expire_minute: return -1
+    if w.aircraft[f.craft].trip >= 0 or w.aircraft[f.craft].place != w.jobs[f.job].origin: return -1
+    f.job
+
+extend_fare_wait = (w: mut World, p: int, job: int) -> bool:
+    if job < 0 or fare_wait_job(w,p) != job: return false
+    w.jobs[job].due_minute += 60; w.jobs[job].expire_minute += 60
+    w.jobs[job].cause.due_minute = w.jobs[job].due_minute
+    o = w.jobs[job].obligation
+    if o >= 0:
+        w.obligations[o].due_minute = w.jobs[job].due_minute
+        w.obligations[o].deadline_minute = w.jobs[job].expire_minute
+        w.obligations[o].reason.due_minute = w.jobs[job].due_minute
+    w.fares[p].extended = true
+    true
+
+fare_ask_wait = (w: mut World, p: int) -> bool:
+    if fare_wait_job(w,p) < 0 or w.fares[p].asked or w.minute-w.fares[p].waiting_since < 30: return false
+    w.fares[p].asked = true
+    true
+
+fare_alight = (w: mut World, person: int, place: int, feet: vec3, quay: vec3, launch: LaunchRide? = none) -> bool:
+    f = w.fares.get(person) ?? return false
+    j = w.jobs[f.job]
+    c = w.aircraft[f.craft]
+    if f.stage != .aboard or place < 0: return false
+    if c.port_place != place and (c.place != place or c.trip >= 0): return false
+    if not job_terminal(j.state) and j.destination != place: return false
+    f.stage = .alighting; f.place = place; f.climb_from = feet; f.pos = feet; f.quay = quay; f.elapsed = 0
+    if launch != none: f.launch = launch; f.stage = .joining_launch
+    w.fares[person] = f
+    true
+
+fare_walk_off = (f: mut FareJourney):
+    f.stage = .walking_off; f.goal = none; f.launch = none; f.route = []; f.waypoint = 0; f.anchor = 0; f.retry = 0; f.elapsed = 0
+
+fare_errand_door = (w: World, f: FareJourney, p: int) -> vec3:
+    j = w.jobs[f.job]
+    if f.job in w.errands and f.place == j.destination:
+        errand = w.errands[f.job]
+        if errand.kind == .nurse:
+            loop child in w.households:
+                if child.home == f.place and child.guardian == errand.recipient and split(child.name," ")[0] == errand.child: return child.pose
+        if errand.recipient >= 0 and w.people[errand.recipient].place == f.place: return w.people[errand.recipient].pose.pos
+    if j.destination == f.place and j.dropoff != vec3(0,0,0): return j.dropoff
+    if f.place == w.people[p].home:
+        if let home = choose_life_venue(w,f.place,.home,p): return home.pos
+    if let square = choose_life_venue(w,f.place,.square,p): return square.pos
+    far_counter_position(w,f.place)
+
+fare_route = (w: World, towns: Town[], p: int, f: mut FareJourney, craft: vec3, mooring: vec3?, dt: f64) -> bool:
+    if f.route.len() == 0:
+        f.retry -= dt
+        if f.retry > 0: return false
+        if f.goal == none:
+            goals = if f.stage == .approaching: approach_craft_anchors(towns,f.pos,craft,mooring) else: approach_anchors(towns,f.pos,fare_errand_door(w,f,p),vec2(0,0),[1.5,3.5,6.0])
+            if goals.len() == 0: f.retry = 2; return false
+            f.goal = goals[f.anchor % goals.len()]
+        goal = f.goal!
+        path = scene_walk_path(towns,"fare:{f.job}:{f.stage}:{goal}",f.pos,goal) ?? return false
+        if path.len() == 0:
+            f.goal = none; f.anchor += 1; f.retry = 0.25
+            return false
+        f.route = path; f.waypoint = 1
+    remaining = RIDER_PACE * dt
+    loop f.waypoint < f.route.len() and remaining > 0:
+        target = f.route[f.waypoint]
+        delta = target.xz - f.pos.xz
+        distance = f64(length(delta))
+        if distance < 0.035: f.waypoint += 1; continue
+        step = min(remaining,distance)
+        pos = walk_step(towns,f.pos,delta*f32(step/distance))
+        if f64(length(pos.xz-f.pos.xz)) < step*0.2:
+            f.route = []; f.goal = none; f.waypoint = 0; f.anchor += 1; f.retry = 0.25
+            return false
+        f.yaw = atan2(f64(delta.x),f64(delta.y)); f.phase += step*6.0
+        f.pos = pos; remaining -= step
+    f.waypoint >= f.route.len()
+
+# Feet are aircraft-local seat feet transformed into the scene. A shore path never
+# completes while the aircraft is away, and the scheduler cannot finish either climb.
+fare_step = (w: mut World, towns: Town[], p: int, craft: vec3, feet: vec3, moored: bool, mooring: vec3?, dt: f64, launch: LaunchRide? = none, now: f64 = 0):
+    f = w.fares.get(p) ?? return
+    j = w.jobs[f.job]; c = w.aircraft[f.craft]
+    alongside = moored and c.trip < 0 and c.place == f.place
+    failed = job_terminal(j.state)
+    if failed and f.stage == .approaching: fare_walk_off(f)
+    if failed and f.stage == .boarding:
+        f.climb_from = f.pos; f.stage = .alighting; f.elapsed = 0
+        if let boat = f.launch:
+            f.launch = boats.launch_ride(f.place,boat.from,boat.to,false); f.stage = .joining_launch
+    match f.stage:
+        .approaching:
+            if alongside:
+                meeting = if let boat = launch: boat.from else: craft
+                if fare_route(w,towns,p,f,meeting,mooring,dt):
+                    if length(f.pos.xz-meeting.xz) < 8.2:
+                        f.stage = .boarding; f.elapsed = 0; f.quay = f.pos; f.climb_from = f.pos
+                        if launch != none: f.stage = .joining_launch; f.launch = launch
+                    f.goal = none; f.route = []; f.waypoint = 0
+        .boarding:
+            if not alongside:
+                f.stage = .approaching; f.pos = f.quay
+            else:
+                f.elapsed += dt
+                f.pos = rider_climb_point(f.climb_from,feet,f.elapsed/RIDER_CLIMB)
+                if f.elapsed >= RIDER_CLIMB:
+                    w.fares[p] = f
+                    if load_job(w,f.job): return
+        .joining_launch, .riding_launch:
+            boat = f.launch!
+            if f.stage == .joining_launch:
+                f.elapsed += dt
+                span = if boat.outward: RIDER_CLIMB else: RIDER_ALIGHT
+                f.pos = rider_climb_point(f.climb_from,boats.launch_seat(boat,now).0,f.elapsed/span)
+                if f.elapsed >= span: f.stage = .riding_launch
+            else:
+                boat.t = min(boat.duration,boat.t+dt)
+                f.pos, f.yaw = boats.launch_seat(boat,now)
+                if boats.launch_done(boat):
+                    if boat.outward and (failed or not alongside):
+                        boat = boats.launch_ride(f.place,boat.from,boat.to,false)
+                    else:
+                        f.climb_from = f.pos; f.elapsed = 0
+                        f.stage = if boat.outward: FareStage.boarding else: FareStage.alighting
+            f.launch = boat
+        .aboard:
+            f.pos = feet; f.launch = none
+        .alighting:
+            f.elapsed += dt
+            f.pos = rider_climb_point(f.climb_from,f.quay,f.elapsed/RIDER_ALIGHT)
+            if f.elapsed >= RIDER_ALIGHT:
+                w.fares[p] = f
+                if not failed and not j.loaded:
+                    # The aircraft cast off while the launch was outward bound.
+                    # The boat has brought the waiting passenger back to the same quay.
+                    f.stage = .approaching; f.launch = none; f.goal = none
+                    f.elapsed = 0
+                    place_pose(w.people[p].pose,world_point(f.pos))
+                    w.fares[p] = f
+                    return
+                if not failed and not deliver_job(w,f.job,w.player): return
+                if failed:
+                    w.aircraft[f.craft].passengers.remove(p)
+                    core = f.place < w.places.len()
+                    w.people[p].place = if core: f.place else: -1
+                    w.people[p].far_visit = if core: -1 else: f.place
+                    w.people[p].trip = -1; w.people[p].state = .idle
+                    w.people[p].return_passage_needed = f.place != w.people[p].home
+                    if core and not (p in w.places[f.place].residents): w.places[f.place].residents.push(p)
+                fare_walk_off(f)
+        .walking_off:
+            if fare_route(w,towns,p,f,craft,mooring,dt):
+                place_pose(w.people[p].pose,world_point(f.pos))
+                w.people[p].next_decision_minute = w.minute
+                w.fares.remove(p)
+                return
+    if f.stage != .aboard: place_pose(w.people[p].pose,world_point(f.pos))
+    w.fares[p] = f
+
+fare_on_step = (w: World) -> bool:
+    loop _,f in w.fares:
+        if f.stage == .boarding or f.stage == .alighting: return true
+        if let boat = f.launch:
+            if not boat.outward and w.jobs[f.job].loaded: return true
+    false
