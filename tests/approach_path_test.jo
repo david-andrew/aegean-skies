@@ -1,0 +1,118 @@
+# Walking to things: collision-tested approach anchors, time-sliced routing through the shared
+# path desk, unreachable detection, and checkpoint-only unstick recovery.
+import '../src/geography.jo' as geography
+import '../src/settlements.jo' as places
+import '../src/objects.jo' as objects
+import '../src/world.jo' as land
+import '../src/cargo_scene.jo' as nav
+use '../src/walk_shapes.jo'
+use '../src/town_sites.jo'
+use '../src/walk_unstick.jo'
+use '../src/world_point.jo'
+use '../src/approach_anchors.jo'
+
+load_world = () -> objects.Town[]:
+    assert(land.load_land(embed('../assets/terrain.bin')))
+    assert(geography.load_geography(embed('../assets/world.bin')))
+    geography.geography_enabled = true
+    places.init_settlements()
+    places.finish_settlement_registry()
+    [loop s in land.SETTLEMENTS: objects.build_town(s)]
+
+test "approach anchors reject solids and water and find dry quay access for a moored aircraft":
+    towns = load_world()
+    porto = towns[0]
+    # Moored aircraft sits on the water off dock 0; approach_craft_anchors returns dry quay points
+    # within boarding reach (< 8.2 m) and unobstructed LOS.
+    craft = porto.docks[0]
+    pilot = vec3(446.76, f32(objects.walk_height(towns, 446.76, -6258.59)), -6258.59)
+    anchors = approach_craft_anchors(towns, pilot, craft, none)
+    assert(anchors.len() > 0)
+    loop a in anchors:
+        assert(f64(length(a.xz - craft.xz)) < 8.2)
+        ok, _ = approach_point_dry(towns, a)
+        assert(ok)
+        assert(approach_craft_los(towns, a, craft))
+    # Far out at sea: no valid boarding anchors.
+    deep_sea = craft + vec3(porto.out.x, 0, porto.out.y) * 120.0
+    assert(approach_craft_anchors(towns, pilot, deep_sea, none).len() == 0)
+
+test "approach anchors route around a solid obstacle box (e.g. a market stall in front of a vendor)":
+    towns = load_world()
+    # Place a temporary stall solid + vendor solid at Porto quay and verify anchors step clear of both.
+    base = vec3(444.0, f32(objects.walk_height(towns, 444.0, -6256.0)), -6256.0)
+    stall = TownSite(base + vec3(0, 0, 1.0), 0.0, 2.1, 1.0, 1.0, 0)
+    vendor = TownSite(base, 0.0, 0.4, 0.4, 1.7, 0)
+    walk_publish("test-approach-stall", [stall, vendor])
+    from = vec3(444.0, base.y, -6252.0)
+    anchors = approach_anchors(towns, from, base, vec2(0, 0), [1.0, 1.38, 1.72], exact_first = false)
+    assert(anchors.len() > 0)
+    loop a in anchors:
+        assert(f64(length(a.xz - base.xz)) < 1.85)
+        ok, _ = approach_point_dry(towns, a)
+        assert(ok)
+    path = nav.approach_walk_path(towns, from, anchors)
+    assert(path.len() >= 2)
+    # Every step along the returned path is collision-free.
+    loop k in 1..path.len():
+        p = path[k - 1]; delta = path[k].xz - p.xz
+        steps = max(1, int(ceil(f64(length(delta)) / 0.1)))
+        loop s in 1..steps + 1:
+            nxt = mix(path[k - 1], path[k], f32(s) / f32(steps))
+            p = objects.walk_step(towns, p, nxt.xz - p.xz)
+            assert(length(p.xz - nxt.xz) < 0.15)
+    walk_publish("test-approach-stall", [])
+
+test "priority player path desk is never blocked by an active NPC search and returns [] when unreachable":
+    towns = load_world()
+    # Kalyrassa obstructed street leg
+    from = vec3(-117987.875, 11.338751, -84833.73)
+    target = vec3(-117951.61, 8.021283, -84956.08)
+    # Start a long NPC search occupying the shared scene desk
+    nav.walk_paths_frame(0.05)
+    assert(nav.scene_walk_path(towns, "npc:busy", from, target) == none)
+    # Player approach around a nearby corner still completes through the shared desk
+    p_target = vec3(-117972.0, f32(objects.walk_height(towns, -117972.0, -84852.0)), -84852.0)
+    anchors = approach_anchors(towns, from, p_target, vec2(0, 0), [0.8, 1.4], exact_first = true)
+    assert(anchors.len() > 0)
+    found: vec3[]? = none
+    frames = 0
+    loop found == none and frames < 500:
+        nav.walk_paths_frame(0.6); frames += 1
+        _ = nav.scene_walk_path(towns, "npc:busy", from, target)
+        found = nav.player_walk_path(towns, "pilot:test", from, anchors)
+    assert(found != none and found!.len() >= 2)
+    # Completely enclosed target: path desk proves it unreachable (returns empty [])
+    base = vec3(444.0, f32(objects.walk_height(towns, 444.0, -6256.0)), -6256.0)
+    box_walls = [
+        TownSite(base + vec3(0, 0, 2.0), 0.0, 5.0, 0.6, 3.0, 0),
+        TownSite(base + vec3(0, 0, -2.0), 0.0, 5.0, 0.6, 3.0, 0),
+        TownSite(base + vec3(2.0, 0, 0), 0.0, 0.6, 5.0, 3.0, 0),
+        TownSite(base + vec3(-2.0, 0, 0), 0.0, 0.6, 5.0, 3.0, 0),
+    ]
+    walk_publish("test-approach-box", box_walls)
+    outside = vec3(444.0, base.y, -6250.0)
+    nav.walk_paths_frame(-1.0)
+    unreachable = nav.player_walk_path(towns, "pilot:walled", outside, [base], max_nodes = 1500)
+    assert(unreachable != none and unreachable!.len() == 0)
+    walk_publish("test-approach-box", [])
+
+test "walk_recover_checkpoint recovers invalid old checkpoints and leaves valid ground untouched":
+    towns = load_world()
+    # Open quay ground: untouched (none)
+    open_p = WorldPoint(446.76, objects.walk_height(towns, 446.76, -6258.59), -6258.59)
+    assert(walk_recover_checkpoint(towns, open_p) == none)
+    # Submerged checkpoint off the quay: stepped back onto dry open ground
+    porto = towns[0]
+    wet = porto.docks[0] + vec3(porto.out.x, 0, porto.out.y) * 6.0
+    wet_p = WorldPoint(f64(wet.x), objects.walk_height(towns, f64(wet.x), f64(wet.z)), f64(wet.z))
+    rec = walk_recover_checkpoint(towns, wet_p)
+    assert(rec != none)
+    assert(walk_open_ground(towns, rec!.x, rec!.z))
+    # Checkpoint placed inside a newly published solid: stepped onto nearby open ground
+    base = vec3(444.0, f32(objects.walk_height(towns, 444.0, -6256.0)), -6256.0)
+    walk_publish("test-checkpoint-solid", [TownSite(base, 0.0, 4.0, 4.0, 3.0, 0)])
+    rec2 = walk_recover_checkpoint(towns, WorldPoint(f64(base.x), f64(base.y), f64(base.z)))
+    assert(rec2 != none)
+    assert(walk_open_ground(towns, rec2!.x, rec2!.z))
+    walk_publish("test-checkpoint-solid", [])
