@@ -237,8 +237,9 @@ struct WorldTileJob:
     z: int = 0
     level: int = 0
     row: int = 0
+    col: int = 0
     asked: int = -100             # (the frame it was last asked for)
-    advanced: int = -100          # (the frame it last took a row)
+    advanced: int = -100          # (the frame it last took a sample)
     h: Image
     m: Image
     cliff_stations: vec3[]
@@ -256,15 +257,16 @@ struct WorldTileJob:
 world_tile_job_start = (x: int,z: int,level: int) -> WorldTileJob:
     WorldTileJob(world_tile_key(x,z,level),x,z,level,h=image(17,17),m=image(17,17),working=image(17,17),working_far=image(17,17),cover=image(17,17))
 
-# Rows until `until` (a time()), at least one; true once all 17 are done.
+# Samples until `until` (a time()), at least one; true once all 17x17 are done.
 world_tile_job_rows = (job: mut WorldTileJob,until: f64) -> bool:
     ox,oz = world_tile_origin(job.x,job.z,job.level)
     cell = 14.0*f64(1<<job.level)
     loop job.row < 17:
-        if job.advanced == world_frame and time() > until: return false
-        job.advanced = world_frame
         j = job.row
-        loop i in 0..17:
+        loop job.col < 17:
+            if job.advanced == world_frame and time() > until: return false
+            job.advanced = world_frame
+            i = job.col
             wx = ox + f64(i)*cell; wz = oz+f64(j)*cell
             sy,ridge = world_source_sample(wx,wz)
             y = round(sy*4096.0)/4096.0
@@ -322,9 +324,11 @@ world_tile_job_rows = (job: mut WorldTileJob,until: f64) -> bool:
                 # canopy's domes over the tile, and whether the canopy covers it at all)
                 covered = wood_cover(normal,hy,f32(ridge),m_fbm,m_noise,wash,work.w,orchard,true)
                 rise_far = if job.level >= 1 and job.level <= 4 and i%2 == 0 and j%2 == 0: wood_cover(normal,hy,f32(ridge),m_fbm,m_noise,wash,work_far.w,orchard,true).y else: covered.y
-                if water_at(wx,wz).wet or ((covered.x > 0.0 or covered.y > 0.0 or rise_far > 0.0) and town_plant_excluded(p2,2.0)):
+                # Coarse tiles (level >= 4, cell >= 224 m) stay far past canopy shell/billow range
+                # and never need per-house settlement exclusion caches built across distant islands.
+                if water_at(wx,wz).wet or (job.level <= 3 and (covered.x > 0.0 or covered.y > 0.0 or rise_far > 0.0) and town_plant_excluded(p2,2.0)):
                     covered = vec2(0,0); rise_far = 0.0
-                else if (covered.y > 0.0 or rise_far > 0.0) and town_plant_excluded(p2,min(max(11.0,cell*0.85),13.5)):
+                else if job.level <= 3 and (covered.y > 0.0 or rise_far > 0.0) and town_plant_excluded(p2,min(max(11.0,cell*0.85),13.5)):
                     covered.y = 0.0; rise_far = 0.0
             job.working.set(i,j,work)
             if i%2 == 0 and j%2 == 0: job.working_far.set(i,j,work_far)
@@ -334,6 +338,8 @@ world_tile_job_rows = (job: mut WorldTileJob,until: f64) -> bool:
             if job.level <= 2: job.stand.push(covered.x); job.rise.push(covered.y)
             job.material_bytes.push(job.h.pixels[a+3])
             loop c in 0..4:job.material_bytes.push(job.m.pixels[a+c])
+            job.col += 1
+        job.col = 0
         job.row += 1
     true
 
@@ -2086,6 +2092,7 @@ init_world_terrain = ():
     _ = world_study_shader()
     init_world_shells()
     init_world_billows()
+    _ = river_material_texture()
 
 world_edge_state = (slot: int) -> (vec4,int):
     node = world_tiles[slot]
@@ -2226,7 +2233,7 @@ world_contact_budget = (cam: vec3) -> int:
 # tree. A newly arrived walker must never stand on a 14 m CPU surface while
 # the renderer morphs a kilometre-sized fallback under their feet.
 world_prepare_contact = (cam: vec3,enabled: bool = true):
-    global world_contact_slots,world_contact_rect,world_generate_budget,world_contact_requesting
+    global world_contact_slots,world_contact_rect,world_generate_budget,world_generate_until,world_contact_requesting
     world_contact_slots=[];world_contact_rect=vec4(0,0,0,0)
     if not enabled:return
     if abs(cam.x)<LEGACY_RESERVE and abs(cam.z)<LEGACY_RESERVE:return
@@ -2234,19 +2241,25 @@ world_prepare_contact = (cam: vec3,enabled: bool = true):
     if ground < -40.0 or f64(cam.y)-ground>80.0:return
     cx=int(floor((f64(cam.x)-WORLD_ROOT_ORIGIN)/WORLD_TILE_SPAN))
     cz=int(floor((f64(cam.z)-WORLD_ROOT_ORIGIN)/WORLD_TILE_SPAN))
-    # Nine uploads only on a cold arrival; walking across an edge adds three.
+    # Build the 3x3 contact ring center-out: up to 2 new tiles per frame during live play so
+    # cold arrival puts the walker's own 224 m tile in place immediately without a 9-tile spike,
+    # while non-interactive tools/tests (build_slice_at < 0) finish all 9 at once.
     ordinary_budget=world_generate_budget
-    world_generate_budget=max(world_generate_budget,WORLD_CONTACT_GENERATE_LIMIT)
-    # All nine are made at once, never a slice at a time: until the nine are there the
-    # contact area is off and a coarser tile still draws under the walker beside the fine
-    # ones. (The ring the camera is heading into is made ahead, in slices: world_prefetch_contact.)
+    contact_cap=if build_slice_at < 0.0: WORLD_CONTACT_GENERATE_LIMIT else: 2
+    world_generate_budget=max(world_generate_budget,contact_cap)
     world_contact_requesting=true
-    loop dz in [-1,0,1]:
-        loop dx in [-1,0,1]:
-            slot=world_request_tile(cx+dx,cz+dz,0)
-            if slot>=0:world_contact_slots.push(slot)
+    contact_order=[ivec2(0,0),ivec2(-1,0),ivec2(1,0),ivec2(0,-1),ivec2(0,1),ivec2(-1,-1),ivec2(1,-1),ivec2(-1,1),ivec2(1,1)]
+    made_contact=0
+    loop off in contact_order:
+        key=world_tile_key(cx+off.x,cz+off.y,0)
+        if not (key in world_cache) and made_contact >= contact_cap: continue
+        before=world_generated
+        slot=world_request_tile(cx+off.x,cz+off.y,0)
+        if world_generated > before: made_contact += 1
+        if slot>=0:world_contact_slots.push(slot)
     world_contact_requesting=false
     world_generate_budget=max(ordinary_budget,world_generated)
+    if made_contact > 0 and build_slice_at >= 0.0: world_generate_until = min(world_generate_until, time())
     if world_contact_slots.len()!=9:return
     x,z=world_tile_origin(cx-1,cz-1,0)
     world_contact_rect=vec4(f32(x),f32(z),f32(x+WORLD_TILE_SPAN*3),f32(z+WORLD_TILE_SPAN*3))
@@ -2298,7 +2311,7 @@ prepare_world_terrain = (cam: vec3,vp: mat4,t: f64,contact_burst: bool = true):
     global world_generate_made
     world_generate_made = 0
     if world_generate_tiles > 0: world_generate_until = 1e30
-    global world_next_level,world_want_key,world_want_level,world_want_cam,world_want_warm,world_view_missing,world_last_fwd
+    global world_next_level,world_want_key,world_want_level,world_want_distance,world_want_cam,world_want_warm,world_view_missing,world_last_fwd
     fwd_raw = vec3(vp[0].w,vp[1].w,vp[2].w)
     fwd = if length(fwd_raw) > 1e-6: normalize(fwd_raw) else: vec3(0,0,0)
     turn = if length(world_last_fwd) > 0.5: fwd-world_last_fwd else: vec3(0,0,0)
@@ -2310,7 +2323,6 @@ prepare_world_terrain = (cam: vec3,vp: mat4,t: f64,contact_burst: bool = true):
     world_next_level = if world_arriving or world_want_warm or (turning and world_want_level >= 4) or world_want_level >= 7: world_want_level else: -1
     world_want_key = -1; world_want_level = -1; world_want_cam = cam; world_want_warm = false; world_view_missing = 0
     world_prepare_contact(cam,contact_burst)
-    if contact_burst: world_prefetch_contact(cam)
     if not foliage_off("prefetch"): world_guard_prebuild(cam,turn,turning)
     planes = land_planes(vp)
     world_selected = []
@@ -2339,6 +2351,11 @@ prepare_world_terrain = (cam: vec3,vp: mat4,t: f64,contact_burst: bool = true):
         world_arriving = hidden > 0
         world_arriving_bare = hidden > shown
     if world_warm_views.len() > 0: world_warm_pass()
+    if contact_burst and world_view_missing == 0 and world_generated < world_generate_budget and not _world_slice_spent():
+        wk = world_want_key; wl = world_want_level; wd = world_want_distance; ww = world_want_warm
+        world_prefetch_contact(cam)
+        world_want_key = wk; world_want_level = wl; world_want_distance = wd; world_want_warm = ww
+        world_view_missing = 0
     if not foliage_off("prefetch"): world_prefetch_tiles()
     # A tile coming into the selection (a split, a merge, a tile made late, balancing) starts
     # from the detail drawn where it is the frame before, and morphs from it to its own over
