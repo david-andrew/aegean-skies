@@ -490,6 +490,10 @@ actual fuel invoice to the original payer. A clerk who receives a shipment for t
 market walks it to the public shelf before the buyer pays its invoice.
 If a buyer fails to pay, goods already put
 ashore stay at their actual position under the sender's title.
+A detailed counter with more than 64 production sources quotes its entire shelf.
+It packs at most 64 real sources on one regional manifest, choosing the fullest
+batches when the oldest lots cannot fill the order within that limit. Each
+remaining batch stays on the shelf for the next customer.
 An expired sealed bag can be lodged with the local office under that same title
 when the sender is away. The original letters and cargo stay at their recorded
 location. The carrier earns no fee for lodging the bag. After a day,
