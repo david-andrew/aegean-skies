@@ -27,20 +27,17 @@ HOTEL_DESK = (375.668, 1.2, -6272.891)
 ROOM_KEY = "0/hotel/sea-room"
 ROOM_PRICE = 600
 
-# Known seams from audit-1202-sol (dee8d063) and newly discovered evening-replay seams.
+# Known seams from audit-1202-sol (dee8d063).
 # Removing an exception turns that continuity seam into an ordinary failure.
 EXPECTED: dict[str, str] = {
     "terrace sit (morning)": "audit-1202-sol finding 11",
-    "post-skip npc snap": "new seam (src/townsfolk.jo:339)",
     "boarding (dusk)": "audit-1202-sol finding 1",
     "mooring (dusk)": "audit-1202-sol finding 1",
     "step ashore (dusk)": "audit-1202-sol finding 1",
-    "npc quay-edge height drop": "new seam (src/townsfolk.jo:335)",
     "terrace sit (dusk)": "audit-1202-sol finding 11",
     "hotel room entry": "audit-1202-sol finding 9",
     "hotel room exit": "audit-1202-sol finding 9",
     "boarding (dawn)": "audit-1202-sol finding 1",
-    "chase camera occlusion snap": "new seam (src/pilot.jo:869)",
 }
 
 PART1_LAST_FRAME = 14450
@@ -161,9 +158,6 @@ def check_part_frames(
     # Track post-TimeSkip catch-up frames (explicit player wait or overnight sleep advances world minutes).
     post_skip = 0
     stuck_frames = 0
-    npc_snaps: list[tuple[Frame, float]] = []
-    npc_drops: list[tuple[Frame, float]] = []
-    cam_snaps: list[tuple[Frame, float]] = []
     for before, now in zip(frames, frames[1:]):
         if before.yes("skip"):
             post_skip = 6
@@ -230,13 +224,7 @@ def check_part_frames(
                 cam_speed = max(dist(f.point("v"), (0, 0, 0)) for f in (before, now))
                 cam_limit = max(0.55, cam_speed / 60 + 0.55)
                 if cs > cam_limit:
-                    if (
-                        now["mode"] == "aboard" and now.yes("water") and ca <= 2.0 and cs <= 1.5
-                        and "chase camera occlusion snap" in EXPECTED
-                    ):
-                        cam_snaps.append((now, cs))
-                    else:
-                        problem = f"camera jumped {cs:.2f} m in one frame"
+                    problem = f"camera jumped {cs:.2f} m in one frame"
                 elif ca > 8.0:
                     problem = f"camera turned {ca:.1f} deg in one frame"
 
@@ -252,12 +240,7 @@ def check_part_frames(
             if npc_max > 0.35:
                 npc_h = float(now.fields.get("npc_hmax", now["npc_max"]))
                 npc_v = float(now.fields.get("npc_vmax", "0"))
-                if npc_h > 10.0 and "post-skip npc snap" in EXPECTED:
-                    npc_snaps.append((now, npc_h))
-                elif npc_h <= 0.25 and npc_v > 0.35 and "npc quay-edge height drop" in EXPECTED:
-                    npc_drops.append((now, npc_v))
-                else:
-                    problem = f"NPC {now['npc_who']} jumped {npc_max:.2f} m (h={npc_h:.2f} v={npc_v:.2f}) at {now['npc_at']}"
+                problem = f"NPC {now['npc_who']} jumped {npc_max:.2f} m (h={npc_h:.2f} v={npc_v:.2f}) at {now['npc_at']}"
 
         # Bounded wait check: no long motionless stall without an explicit visible reason.
         if not problem and not now.yes("title") and not before.yes("title"):
@@ -283,33 +266,6 @@ def check_part_frames(
             receipt.record("FAIL", f"part {part} per-frame continuity", part, now, problem)
             return
 
-    if cam_snaps:
-        first, step_m = cam_snaps[0]
-        extra = f" (+{len(cam_snaps) - 1} more)" if len(cam_snaps) > 1 else ""
-        receipt.seam(
-            part,
-            "chase camera occlusion snap",
-            first,
-            f"chase camera pulled inward {step_m:.2f} m in one frame during harbour taxi turn{extra}",
-        )
-    if npc_snaps:
-        first, dist_m = npc_snaps[0]
-        extra = f" (+{len(npc_snaps) - 1} more)" if len(npc_snaps) > 1 else ""
-        receipt.seam(
-            part,
-            "post-skip npc snap",
-            first,
-            f"person {first['npc_who']} snapped {dist_m:.2f} m to {first['npc_at']} after camera turn{extra}",
-        )
-    if npc_drops:
-        first, drop_m = npc_drops[0]
-        extra = f" (+{len(npc_drops) - 1} more)" if len(npc_drops) > 1 else ""
-        receipt.seam(
-            part,
-            "npc quay-edge height drop",
-            first,
-            f"person {first['npc_who']} stepped {drop_m:.2f} m vertically at {first['npc_at']}{extra}",
-        )
     receipt.record(
         "PASS",
         f"part {part} per-frame continuity",
