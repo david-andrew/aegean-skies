@@ -143,8 +143,11 @@ query names it.
 - Versioned `GameSession`: player mode, precise walking point, yaw/phase, the full Flyer (exact
   physics/damage/fuel fractions/controls/camera), scene clock and fractional fixed-tick accumulator,
   weather drift and calibration, AirEvents/race progress, notebook, mooring/rope and leisure state.
-  Paid table orders, strong-drink times and the current sitting/log remain; an unfinished
-  rest/tinkering time skip must finish before a manual save.
+  Hotel service keeps the table and chair, each paid dish's destination, the remaining preparation
+  time, both servers' trays and routes, the settings at vacated tables and the washing up. A drink
+  in the pilot's hand resumes there with the same amount. Older saves use the pilot's seated
+  position and any paid orders they recorded. An unfinished rest or tinkering time skip must
+  finish before a manual save.
 - The full physical VesselFleet and Battle, through the existing same-tick war checkpoint.
 
 Capture folds a **copy** of traffic, daily life, portage, far transport and player ownership; it
