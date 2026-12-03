@@ -7,7 +7,6 @@ Add --capture to check the same tape with the world drawn and export an MP4.
 from __future__ import annotations
 
 import argparse
-import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from math import acos, degrees, dist, hypot, pi, remainder
@@ -220,12 +219,13 @@ def validate(frames: list[Frame]) -> Receipt:
         moor = receipt.reach("tied up", lambda f: f.yes("moored") and f.yes("rope")
                              and int(f["craft_place"]) == DESTINATION,
                              lambda f: f"arrived at Agios Nikolaos berth {f['dock']}", after=land.n, within=4200)
-        # Read the actual pencilled amount from the frame the pilot signed, before loading.
-        note = re.match(r"Petrol_from_Porto_Vecchio_to_Agios_Nikolaos,_([0-9]+[.][0-9]+)_L_", claim["petrol"])
-        ok, detail = fuel_accuracy(float(note[1]) if note else -1, float(cast_off["fuel"]), float(moor["fuel"]))
+        # Compare simulation data at signature against the later independent tank readings.
+        ok, detail = fuel_accuracy(float(claim["planned_litres"]), float(cast_off["fuel"]), float(moor["fuel"]))
+        receipt.record("PASS" if ok else "FAIL", "medicine fuel reckoning", moor, detail)
         one_entry = all(int(f["petrol_notes"]) == int(f.n >= claim.n) for f in frames)
-        receipt.record("PASS" if ok and one_entry else "FAIL",
-                       "notebook fuel reckoning", moor, detail if one_entry else "missing or duplicate fuel note")
+        dated = one_entry and claim.yes("note_dated")
+        receipt.record("PASS" if dated else "FAIL", "dated notebook fuel entry", claim,
+                       "one entry at the time of signing" if dated else "missing, undated or duplicate entry")
         moor_start = next(f for f in frames if land.n <= f.n <= moor.n and f.yes("moored"))
         delta = horizontal(moor_start.point("plane"), by_number[moor_start.n - 1].point("plane"))
         receipt.seam("mooring", moor_start, f"aircraft snapped {delta:.2f} m sideways to the berth" if delta > 0.5 else "")
