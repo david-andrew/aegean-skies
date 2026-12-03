@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-from math import dist, hypot, pi, remainder
+from math import acos, degrees, dist, hypot, pi, remainder
 import os
 from pathlib import Path
 import shutil
@@ -148,11 +148,24 @@ def check_frames(receipt: Receipt) -> None:
                 problem = f"aircraft moved {travel:.2f} m against {speed:.2f} m/s"
             elif turn > 0.21:
                 problem = f"aircraft heading changed {turn:.2f} radians in one frame"
+        if not problem and before.yes("camready") and now.yes("camready"):
+            c0, c1 = before.point("cam"), now.point("cam")
+            p1 = now.point("pilot")
+            d0, d1 = before.point("camdir"), now.point("camdir")
+            cam_step = dist(c0, c1)
+            cam_ang = degrees(acos(max(-1.0, min(1.0, d0[0] * d1[0] + d0[1] * d1[1] + d0[2] * d1[2]))))
+            cam_speed = max(dist(f.point("v"), (0, 0, 0)) for f in (before, now))
+            if hypot(c1[0], c1[2]) < 50.0 and hypot(p1[0], p1[2]) > 500.0:
+                problem = f"camera flashed to world origin ({c1[0]:.1f},{c1[1]:.1f},{c1[2]:.1f})"
+            elif cam_step > max(0.55, cam_speed / 60 + 0.55):
+                problem = f"camera jumped {cam_step:.2f} m in one frame"
+            elif cam_ang > 8.0:
+                problem = f"camera turned {cam_ang:.1f} deg in one frame"
         if problem:
             receipt.record("FAIL", "per-frame continuity", now, problem)
             return
     receipt.record("PASS", "per-frame continuity", frames[-1],
-                   "walking, aircraft, fuel, cargo identity and ledger across all consecutive frames")
+                   "walking, aircraft, camera, fuel, cargo identity and ledger across all consecutive frames")
 
 
 def validate(frames: list[Frame]) -> Receipt:
