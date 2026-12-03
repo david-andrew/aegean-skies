@@ -426,7 +426,12 @@
     }
     request(r) { return new Promise((resolve,reject)=>{r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);}); }
     key(slot,bank) { if(!Number.isInteger(slot)||slot<0||slot>2||bank<0||bank>1)throw Error("Invalid game slot.");return `${slot}:${bank}`; }
-    header(slot,bank) { return this.headers.get(this.key(slot,bank))?.text || ""; }
+    header(slot,bank) {
+      const key=this.key(slot,bank);
+      if (!this.headers.has(key)) return "";
+      const text=this.headers.get(key)?.text;
+      return typeof text==="string" && text.length && text.length<=8000000 ? text : "?";
+    }
     async read(slot) {
       const tx=this.db.transaction("banks","readonly"), store=tx.objectStore("banks");
       const result=await Promise.all([0,1].map(bank=>this.request(store.get(this.key(slot,bank)))));
