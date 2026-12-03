@@ -21,6 +21,9 @@ def layers_after(folder, pick):
     began = time.time()
     out = subprocess.run(['sloppy', '--release', 'aegean.jo'], cwd=ROOT, env=env, capture_output=True, text=True, timeout=600)
     assert 'TITLE leaving after' in out.stdout and 'TITLE play:' in out.stdout, (pick, out.stdout[-3000:] + out.stderr[-2000:])
+    if pick == 'new' and (ROOT / 'assets/baked/far-opening-v1.bin').exists():
+        assert 'TITLE far economy taken from the bake' in out.stdout, out.stdout[:2000]
+        assert 'bake is for another world' not in out.stdout and 'bake unreadable' not in out.stdout, out.stdout[:2000]
     if pick == 'strait':
         assert 'STRAIT_LOAD peak_ms=' in out.stdout, out.stdout[-3000:]
     rows = [m.groups() for m in re.finditer(r'TITLE_LAYERS play frame (\d+): open (\w+) leaving (\w+) dusk ([\d.]+) panel (\d+)', out.stdout)]

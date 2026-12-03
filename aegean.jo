@@ -1208,7 +1208,21 @@ struct TimeSkip:
     folded = false
     visible = false             # (a stay's: the room seen while time passes, no dark card)
     rate = 15                   # (minutes passed a frame)
+    visual_start = 0.0          # starting world minute of a visible timelapse
+    visual_min = 0.0            # displayed world minute (advances smoothly with sun and room clock)
+    visual_elapsed = 0.0        # wall seconds elapsed in the visible timelapse
+    visual_duration = 0.0       # target wall seconds for the full visible timelapse
+    visual_last_t = 0.0         # wall clock timestamp of previous visible timelapse frame
+    waking = false              # player requested early wake
 skip = TimeSkip()
+skip_run = living.minute_run_empty()
+reset_skip_run = ():
+    global skip_run
+    skip_run = living.minute_run_empty()
+SLEEP_FRAME_MS = 5.0
+SLEEP_FIXED_UNITS = 48
+SLEEP_COARSE_STEP = 30
+SLEEP_CORE_STEP = 5
 
 # (the menu's search line has the keyboard: letters don't also work the game's keys)
 leisure_typing = () -> bool: ui == .leisure and (leisure_ui == 0 or leisure_ui == 15 or leisure_ui == 16 or leisure_ui == 18 or leisure_ui == 19 or leisure_ui == 13 or leisure_ui == 14 or leisure_ui == 1 or leisure_ui == 7 or leisure_ui == 9 or leisure_ui == 10 or leisure_ui == 12)
@@ -1303,8 +1317,9 @@ leisure_open_book = (key: str):
     mouse_lock(false)
 
 leisure_skip = (minutes: int, doing: str, after: int = 0):
-    global skip
+    global skip, skip_run
     skip = TimeSkip(active = true, left = minutes, total = minutes, doing = doing, after = after)
+    reset_skip_run()
 
 # Any table on the terrace (while dining is out there, not in the bar room for the rain): the free
 # chair nearest `p` within `reach`, as (table, chair), or (-1, -1). A chair someone sits on, or
@@ -2045,24 +2060,90 @@ draw_foot_label = ():
 # time passing: the screen darkens, the scene's people and craft are folded back into the world,
 # the world's clock runs on in steps, and the screen comes back
 leisure_time_step = (dt: f64):
-    global skip, hour, me, folk_sync_t, follow
+    global skip, skip_run, hour, me, folk_sync_t, follow
     bar_music_stop(bar_music)
     hush_audio(audio)
     ambience_hush(world_ambience.sound)
     life_audio.hush_life_audio(life_sound)
     radio.radio_silence(cockpit_radio)
-    if skip.left > 0:
+    if skip.left > 0 or (skip.visible and not skip.waking and skip.visual_elapsed < skip.visual_duration):
         if not skip.visible:
             skip.fade = min(1.0, skip.fade + dt * 2.5)
             if skip.fade < 1.0: return
         if not skip.folded:
+            if world_held():
+                # Finish any regular spread minute under budget before folding the scene.
+                living_scene.set_scene_minute_budget(if MINUTE_SPREAD: SLEEP_FRAME_MS else: -1.0)
+                step_held_minute(traffic,living_world,traffic_scene,pc.state,battle,(events:CombatEvent[]): pass)
+                if skip.visible:
+                    update_folk(folks, living_world, towns, stay_eye(), dt, scene_camera(), ear_forward, sight_aware = true, timelapse = true)
+                    room_place_folk(folks, hotel)
+                return
             fold_living_scene_for_save(traffic, pc, living_world, traffic_scene)
             skip.folded = true
-        step = min(skip.left, skip.rate)
-        living.advance_minutes(living_world, step)
-        skip.left -= step
-        hour = f64(lt.local_minute(living_world.minute)) / 60.0
-        if skip.left == 0:
+        if skip.visible:
+            # Decouple the visible timelapse (sun, light, room clock) from the budgeted simulation:
+            # the sky sweeps smoothly over skip.visual_duration (real wall seconds in live play,
+            # deterministic dt under fixed-step tests) while out-of-sight far transport steps
+            # coarsely and catches up on checkpoints and before wake.
+            now_t = time()
+            wall_dt = if MINUTE_SPREAD and skip.visual_last_t > 0.0: clamp(now_t - skip.visual_last_t, 0.001, 0.1) else: min(dt, 0.05)
+            skip.visual_last_t = now_t
+            skip.visual_elapsed += wall_dt
+            end_min = skip.visual_start + f64(skip.total)
+            if not skip.waking:
+                frac = clamp(skip.visual_elapsed / max(0.1, skip.visual_duration), 0.0, 1.0)
+                want_min = skip.visual_start + f64(skip.total) * frac
+                lead_cap = if skip.left == 0: end_min else: f64(living_world.minute) + 24.0
+                skip.visual_min = max(skip.visual_min, min(want_min, lead_cap))
+            began = now_t
+            did_core = false
+            units_left = SLEEP_FIXED_UNITS
+            target_sim_min = if skip.waking or skip.visual_elapsed >= skip.visual_duration: living_world.minute + skip.left else: min(living_world.minute + skip.left, int(ceil(skip.visual_min)))
+            loop skip.left > 0 and (skip_run.active or living_world.minute < target_sim_min):
+                if not skip_run.active:
+                    target = (living_world.tick / lt.TICKS_PER_MINUTE + 1) * lt.TICKS_PER_MINUTE
+                    living_world.tick = target; living_world.minute = target / lt.TICKS_PER_MINUTE
+                    is_checkpoint = (skip.left <= 1) or (living_world.minute % SLEEP_COARSE_STEP == 0)
+                    is_core = is_checkpoint or (living_world.minute % SLEEP_CORE_STEP == 0)
+                    coarse_level = if is_checkpoint: 0 else: (if is_core: 1 else: 2)
+                    econ_on = is_checkpoint or (skip.left <= 60) or ((living_world.minute / 60) % 4 == 0)
+                    skip_run = living.minute_run_begin(living_world, coarse = coarse_level, economy_on = econ_on)
+                finished = false
+                if not skip_run.active:
+                    finished = true
+                else if MINUTE_SPREAD:
+                    left_ms = max(0.0, SLEEP_FRAME_MS - (time() - began) * 1000.0)
+                    finished = living.minute_run_step(living_world, skip_run, left_ms)
+                else:
+                    finished = living.minute_run_step_units(living_world, skip_run, units_left)
+                    units_left = if finished: units_left - 16 else: 0
+                if finished:
+                    if living_world.minute % SLEEP_CORE_STEP == 0 or skip.left <= 1: did_core = true
+                    skip.left -= 1
+                else:
+                    break
+                if MINUTE_SPREAD and (time() - began) * 1000.0 >= SLEEP_FRAME_MS: break
+                if not MINUTE_SPREAD and units_left <= 0: break
+            if did_core:
+                sync_folk(folks, living_world, towns, scene_camera(), ear_forward, sight_aware = true)
+            if skip.waking and skip.left == 0:
+                skip.visual_min = f64(living_world.minute)
+            vm_i = int(floor(skip.visual_min))
+            vm_f = skip.visual_min - f64(vm_i)
+            hour = ((f64(lt.local_minute(vm_i)) + vm_f) % 1440.0) / 60.0
+            # Keep townsfolk walking smoothly outside the window (and bar-room placement consistent).
+            update_folk(folks, living_world, towns, stay_eye(), dt, scene_camera(), ear_forward, sight_aware = true, timelapse = true)
+            room_place_folk(folks, hotel)
+        else:
+            step = min(skip.left, skip.rate)
+            living.advance_minutes(living_world, step)
+            skip.left -= step
+            hour = f64(lt.local_minute(living_world.minute)) / 60.0
+        done_now = skip.left == 0 and (not skip.visible or skip.waking or skip.visual_elapsed >= skip.visual_duration)
+        if done_now:
+            reset_skip_run()
+            hour = f64(lt.local_minute(living_world.minute)) / 60.0
             if skip.after == 2: finish_launch()
             if skip.after == 8: tender_repaired()
             if skip.after == 5: help_after_wait()
@@ -2076,7 +2157,10 @@ leisure_time_step = (dt: f64):
                 me.yaw = atan2(f64(hotel.table_x.x), f64(hotel.table_x.z))
                 follow.yaw = me.yaw + PI
             if skip.after == 12: paint_berth_arrived()
-            sync_folk(folks, living_world, towns)
+            sync_folk(folks, living_world, towns, scene_camera(), ear_forward, sight_aware = skip.visible)
+            if skip.visible:
+                update_folk(folks, living_world, towns, stay_eye(), 0.0, scene_camera(), ear_forward, sight_aware = true, timelapse = true)
+                room_place_folk(folks, hotel)
             publish_leisure_venue(living_world, hotel.venue)
             loop shed in paint_sheds: publish_leisure_venue(living_world, paint_shed_venue(shed))
             folk_sync_t = t
@@ -2161,6 +2245,12 @@ tavli_frame = ():
         if let bank = tavli_sounds: play_tavli_sounds(bank, tavli_view.sounds, frame_number(), 0.7)
     tavli_view.sounds = []
     if act.resign: tavli_resign(tavli_game, 0)
+    if world_held() and act.finished:
+        queue_ui_act(QueuedUiAction(active = true, kind = "leisure_tavli"))
+        act.finished = false
+    else if not world_held() and queued_ui_act.active and queued_ui_act.kind == "leisure_tavli":
+        clear_ui_act()
+        act.finished = true
     if act.finished:
         s = tavli_settle(living_world, tavli_game, leisure.tavli)
         tavli_view.result = s.message
@@ -2736,7 +2826,14 @@ paint_shop_panel_step = ():
     res = paint_shop_panel(fonts, paint_panel, dbg.paint_page, draft, paint_support_for(int(pc.kind)), int(pc.kind), shop, living.place_name(living_world, max(0, paint_shop_place)))
     if draft != paint_shop_draft:
         paint_shop_draft = draft; paint_dirty = true
-    if res.order: paint_shop_order()
+    order_now = res.order
+    if world_held() and order_now:
+        queue_ui_act(QueuedUiAction(active = true, kind = "paint"))
+        order_now = false
+    else if not world_held() and queued_ui_act.active and queued_ui_act.kind == "paint":
+        clear_ui_act()
+        order_now = true
+    if order_now: paint_shop_order()
     else if res.leave: paint_shop_close()
 
 # The view while her paint is chosen: round the aircraft, turned by a drag beside the panel (the
@@ -3435,9 +3532,22 @@ _resident_age = (id: int) -> int:
 
 # Time passes in the room, seen: the light at the window turns as the clock runs on.
 stay_sleep = (minutes: int, doing: str):
-    global skip, stay
+    global skip, skip_run, stay
     stay.stage = .asleep
-    skip = TimeSkip(active = true, left = minutes, total = minutes, doing = doing, after = 3, visible = true, rate = if minutes > 120: 3 else: 1)
+    start_m = f64(living_world.minute)
+    dur = clamp(f64(minutes) / 96.0, 2.0, 5.5)
+    skip = TimeSkip(active = true, left = minutes, total = minutes, doing = doing, after = 3, visible = true, rate = if minutes > 120: 3 else: 1, visual_start = start_m, visual_min = start_m, visual_duration = dur, visual_last_t = time())
+    reset_skip_run()
+
+stay_wake_early = ():
+    global skip
+    if not skip.active or not skip.visible or skip.waking: return
+    skip.waking = true
+    if skip.left > 0:
+        done_min = living_world.minute - (if skip_run.active: 1 else: 0)
+        want = max(done_min + 1, int(ceil(skip.visual_min)))
+        skip.left = clamp(want - done_min, 1, skip.left)
+        skip.visual_min = max(skip.visual_min, f64(done_min + skip.left))
 
 stay_woke = ():
     global stay
@@ -3546,11 +3656,11 @@ stay_frame = ():
         room_hover = -1
         # (a touch tap on a thing wakes him and sends him there once he's up; a key, Back
         # among them, only wakes him)
-        if skip.after == 3 and skip.left > 1:
+        if skip.after == 3 and not skip.waking and (skip.left > 1 or skip.visual_elapsed < skip.visual_duration):
             woke = false
             if pad.tapped: room_after_wake = room_pick_at(pad.tap_at); woke = true
             else if vpressed(.enter) or vpressed(.escape) or vpressed(.space): room_after_wake = -1; woke = true
-            if woke: skip.left = 1; room_escape_quiet = t + 0.6
+            if woke: stay_wake_early(); room_escape_quiet = t + 0.6
         return
     # (woken by a tap on a thing: there he goes)
     if room_after_wake >= 0:
@@ -3711,7 +3821,7 @@ draw_stay_talk = ():
     draw_room_label()
     if stay.stage == .asleep:
         # (a small clock while the time passes: no dark card, the room is there to see)
-        clock = lt.local_minute(living_world.minute)
+        clock = lt.local_minute(if skip.active and skip.visible: int(floor(skip.visual_min)) else: living_world.minute)
         tc = "{clock / 60:02}:{clock % 60:02}"
         set_font(fonts.ui)
         w = ptext_width(tc, 22) + 32.0
@@ -3926,6 +4036,12 @@ tip_frame = ():
         say_toast(leisure_line); leisure_line = ""
     bh = band_head()
     r = bubble_choice("tip", bh.0, "", "", ["A small coin, {phoenix_text(TIP_COIN)}", "A note, {phoenix_text(TIP_NOTE)}", "Not now"])
+    if world_held() and (r.choice == 0 or r.choice == 1):
+        queue_ui_act(QueuedUiAction(active = true, kind = "leisure_tip", i0 = r.choice))
+        r.choice = -1
+    else if not world_held() and queued_ui_act.active and queued_ui_act.kind == "leisure_tip":
+        if r.choice < 0: r.choice = queued_ui_act.i0
+        clear_ui_act()
     if r.choice == 0 or r.choice == 1:
         o = leisure_tip(living_world, hotel_place, if r.choice == 0: TIP_COIN else: TIP_NOTE)
         if o.ok:
@@ -5849,6 +5965,12 @@ leisure_panel = ():
             items = leisure_items(leisure_at)
             prices = [loop d in items: item_cents(w, lp.place, d, lp.keeper)]
             r = menu_panel(fonts, menu_view, lp.name, lp.what, leisure_keeper(leisure_at), items, prices, player_cents())
+            if world_held() and r.order >= 0:
+                queue_ui_act(QueuedUiAction(active = true, kind = "leisure_order", i0 = r.order, i1 = 1, s0 = leisure_at))
+                r.order = -1
+            else if not world_held() and queued_ui_act.active and queued_ui_act.kind == "leisure_order" and queued_ui_act.i1 == 1 and queued_ui_act.s0 == leisure_at:
+                if r.order < 0 and queued_ui_act.i0 < items.len(): r.order = queued_ui_act.i0
+                clear_ui_act()
             if r.order >= 0: _leisure_order(leisure_at, items[r.order])
             if r.closed: _leisure_back()
         14:
@@ -5858,6 +5980,12 @@ leisure_panel = ():
                 return
             # (what they ask is in their speech bubble, draw_company_talk; the answers beside the pilot)
             r = bubble_choice("table", company.pos + vec3(0, 1.7, 0), "", "", ["Please, sit down", "I'd rather sit alone"])
+            if world_held() and (r.choice == 0 or r.choice == 1):
+                queue_ui_act(QueuedUiAction(active = true, kind = "leisure_company", i0 = r.choice))
+                r.choice = -1
+            else if not world_held() and queued_ui_act.active and queued_ui_act.kind == "leisure_company":
+                if r.choice < 0: r.choice = queued_ui_act.i0
+                clear_ui_act()
             if r.choice == 0:
                 rep_act(living_world, .kept_company, company.person)
                 company_answer(company, true, t); leisure_ui = 0
@@ -5880,6 +6008,12 @@ leisure_panel = ():
             # (the keeper's word on it is over whoever serves: draw_keeper_word)
             said = menu_view.line
             r = bill_of_fare(fonts, lp.name, leisure_at == "coffee", secs, lines, prices, player_cents(), said, if leisure_at == "coffee": "and whatever else the house has" else: "Other wines and spirits on request")
+            if world_held() and r.order >= 0:
+                queue_ui_act(QueuedUiAction(active = true, kind = "leisure_order", i0 = r.order, i1 = 13, s0 = leisure_at))
+                r.order = -1
+            else if not world_held() and queued_ui_act.active and queued_ui_act.kind == "leisure_order" and queued_ui_act.i1 == 13 and queued_ui_act.s0 == leisure_at:
+                if r.order < 0 and queued_ui_act.i0 < lines.len(): r.order = queued_ui_act.i0
+                clear_ui_act()
             if r.order >= 0: _leisure_order(leisure_at, lines[r.order])
             if r.secret:
                 leisure_open_book(leisure_at)
@@ -5893,6 +6027,12 @@ leisure_panel = ():
             offer = if leisure_line != "": leisure_line else: "A room on the sea side? {capital(talk_words.say_money(lp.room_cents))} the night."
             at_desk = if leisure.sitting != "": (server_head(), server_name()) else: near_head(lp.keeper, "The desk")
             r = bubble_choice("room", at_desk.0, at_desk.1, offer, ["Take the room", "Not now"])
+            if world_held() and r.choice == 0:
+                queue_ui_act(QueuedUiAction(active = true, kind = "leisure_room", s0 = leisure_at))
+                r.choice = -1
+            else if not world_held() and queued_ui_act.active and queued_ui_act.kind == "leisure_room" and queued_ui_act.s0 == leisure_at:
+                if r.choice < 0: r.choice = 0
+                clear_ui_act()
             if r.choice == 0:
                 o = leisure_take_room(living_world, lp)
                 if o.ok:
@@ -6017,6 +6157,12 @@ leisure_panel = ():
             said = if leisure_line != "": leisure_line else: bath_keeper_ask(paid)
             r = bubble_choice("bath", bath_keeper_at(site) + vec3(0, 1.7, 0), bath_keeper_name(site), said, if paid: ["Go and change", "Not now"] else: ["Pay {phoenix_text(BATH_CENTS)}", "Not now"])
             if bath_auto_pay and leisure_line == "": r.choice = 0
+            if world_held() and r.choice == 0:
+                queue_ui_act(QueuedUiAction(active = true, kind = "leisure_bath"))
+                r.choice = -1
+            else if not world_held() and queued_ui_act.active and queued_ui_act.kind == "leisure_bath":
+                if r.choice < 0: r.choice = 0
+                clear_ui_act()
             if r.choice == 0:
                 global bath
                 ok = paid
@@ -8868,7 +9014,7 @@ load_scenario = (key: str, given: ScenarioState? = none, prepared_folks: Folk[]?
     # (another world: nothing of the last one's purse is held)
     global purse_hold
     purse_hold=PurseHold()
-    leisure=LeisureState();leisure_spent=0;leisure_had=[];skip=TimeSkip();bar_music_stop(bar_music)
+    leisure=LeisureState();leisure_spent=0;leisure_had=[];skip=TimeSkip();reset_skip_run();clear_queued_world_actions();bar_music_stop(bar_music)
     fish=FishHold();fish_throws=[];fish_rings=[]
     talk_at_start=false;pad_talk=false;click_took_mouse=true
     t=0;hour=next.hour;wind_bias=0;wind_now=Wind()
@@ -9110,7 +9256,7 @@ apply_saved_game = (game: lt.SaveGame,session: GameSession) -> bool:
     paint_shop_close()
     global swim
     swim=Swim()
-    leisure_ui=0;leisure_line="";skip=TimeSkip();served_look_until=session.served_look_until;served_pending=false
+    leisure_ui=0;leisure_line="";skip=TimeSkip();reset_skip_run();clear_queued_world_actions();served_look_until=session.served_look_until;served_pending=false
     fish=session.fish;fish_upgrade(fish,living_world.player);fish_throws=[];fish_rings=[];fish_landed_at= -100.0;fish_bucket_beside= -1
     reset_scene_moments()
     global patrol, derrick, homeward, homeward_call_names
@@ -9249,7 +9395,7 @@ title_handover_frame = -1       # (the frame play began from the title)
 # frame of play showed the dusk it fades out of as a dark box over the game, in a browser).
 title_leaving: TitleChoice? = none
 title_leaving_since = 0.0
-const TITLE_LEAVING_MOST = 10.0       # (seconds, at the most: then it is made all the same)
+const TITLE_LEAVING_MOST = 25.0       # (seconds, at the most: then it is made all the same)
 # (tests: AEGEAN_TITLE_PICK=new, continue, slot1, slot2... or a Situation's key, chosen as a click
 # would once the title is ready; each frame's title layers reported for some seconds of play after)
 title_pick_env = env("AEGEAN_TITLE_PICK")
@@ -9613,15 +9759,14 @@ title_update = (dt: f64):
     global title_jobs_now, title_jobs_last
     title_jobs_last = title_jobs_now
     jobs_began = time()
-    # (a choice waiting on it, the hold's dusk: a bigger slice, the propeller turning slower but the
-    # hold over sooner)
-    if not title_preparing_strait(): step_far_opening(if title_leaving != none: 0.15 else: if dusk: 0.06 else: build_slice(0.008), not dusk)
+    # (a choice waiting on it, or a dusk dip: capped so the propeller and camera stay smooth)
+    if not title_preparing_strait(): step_far_opening(if title_leaving != none: 0.012 else: if dusk: 0.012 else: build_slice(0.008), not dusk)
     if dusk or title_preparing_strait(): step_audio_build(false)
     if dusk and not vessels_prewarmed: vessels_prewarmed = vessel_view_prewarm(vessel_view, vessels)
     # (all reachable shaders linked behind the loading card before the first shot shows, spread across
     # frames so the loading propeller stays smooth and KHR_parallel_shader_compile finishes without blocking)
     if (dusk or title_preparing_strait()) and shaders_pending() > 0:
-        _ = warm_up_shaders(max_count = (if title_first_waiting(): 3 else: 1), max_ms = 24.0)
+        _ = warm_up_shaders(max_count = (if title_first_waiting(): 3 else: 1), max_ms = if title_leaving != none: 10.0 else: 24.0)
     title_jobs_now = time() - jobs_began
     if process_game_saves():
         title_begin()
@@ -9732,7 +9877,7 @@ title_begin = (fade: bool = true):
     global title_fade_into_play, title_left_at,game_ui_note,title_start,title_kept,world_grove_anchor,world_grove_next_anchor,title_leaving
     title.open = false
     # (no page of the title's left open for when it next opens; no choice left waiting)
-    title.page = 0; title.pick = -1
+    title.page = 0; title.pick = -1; title.queued_enter = false
     title_leaving = none
     set_far_opening_deferred(false)
     far_opening_drop()
@@ -9849,7 +9994,8 @@ game_page_apply = (r: DebugResult):
 debug_apply = (was: DebugView, v: DebugView, r: DebugResult):
     if v.paint != was.paint and v.paint_shop.mode == .free: set_player_paint(v.paint)
     game_page_apply(r)
-    if r.scenario!="":choose_scenario(r.scenario);return
+    if r.weather >= 0 or (r.scenario != "" and r.scenario != "strait"): finish_held_minute(traffic,living_world,traffic_scene,battle)
+    if r.scenario!="":clear_queued_world_actions();choose_scenario(r.scenario);return
     weather_anchor = if me.mode == .free: free.pos else: if me.mode == .aboard: pc.state.position else: me.pos
     if r.weather >= 0: weather_choose(living_world,r.weather,weather_anchor)
     if r.sunset_changed:
@@ -12249,6 +12395,14 @@ workshop_panel = ():
         return
     res = repair_panel(fonts, d, CRAFT_NAMES[int(pc.kind)], workshop_confirm, workshop_notice)
     if res.refused != "": workshop_notice = res.refused
+    if world_held() and (res.action == .start or res.action == .confirm_stop or res.action == .again):
+        code = if res.action == .start: 1 else: if res.action == .confirm_stop: 2 else: 3
+        queue_ui_act(QueuedUiAction(active = true, kind = "workshop", i0 = code))
+        res.action = .none
+    else if not world_held() and queued_ui_act.active and queued_ui_act.kind == "workshop":
+        if res.action == .none:
+            res.action = if queued_ui_act.i0 == 1: .start else: if queued_ui_act.i0 == 2: .confirm_stop else: .again
+        clear_ui_act()
     match res.action:
         .start:
             why = desk_start(living_world, workshop_id)
@@ -12396,6 +12550,12 @@ fuel_panel = ():
             q = refuel.fuel_quote(w, p, who, most)
             options.push(FuelOption("Fill what {phoenix_text(fill.cash)} buys", q.ml, q.cents, q.reason))
     res = fuel_counter(fonts, p.name, refuel.fuel_price(w, p), fuel_reading(), f64(cap) / 1000.0, fill.stock_ml, player_cents(), options, refueling(), fuel_notice, dues = p.core >= 0 and p.core != 5, lighter = lighter_phase == 2)
+    if world_held() and res.choice >= 0:
+        queue_ui_act(QueuedUiAction(active = true, kind = "fuel", i0 = res.choice))
+        res.choice = -1
+    else if not world_held() and queued_ui_act.active and queued_ui_act.kind == "fuel":
+        if res.choice < 0: res.choice = queued_ui_act.i0
+        clear_ui_act()
     if res.choice >= 0: fuel_take(res.choice)
     if res.refused >= 0: fuel_notice = options[res.refused].reason
     if res.closed: ui = .none
@@ -15371,16 +15531,56 @@ stage_capture_rescue = (stage: str):
         notebook.open = true
         notebook.fresh = true
 
-# A world minute may spread over a few frames (living_scene.scene_clock_end_spread). While it
-# is in progress (world_held) the frame's other World writers wait their turn, and a frame
-# with input, a menu or the pause screen finishes it first (a save or load to apply waits for
-# it instead, process_game_saves): nothing else
-# touches the World between its pieces, so it is the same minute as all at once.
-MINUTE_FRAME_MS = 1.0
-# (not in SLOPPY_FIXED_STEP runs: how many frames a spread minute holds goes by the clock, and those
-# runs are to be the same frames on any machine)
-MINUTE_SPREAD = env("SLOPPY_FIXED_STEP") != "1"
-WORLD_ACTION_KEYS: Key[] = [.f,.t,.r,.m,.g,.x,.b,.v,.p,.j,.c,.e,.h,.q,.enter,.escape,.tab,.comma,.period,.slash,.page_up,.page_down,.up,.down,.space,.f1,.f2,.f9,.n1,.n2]
+# A world minute spreads over frames (living_scene.scene_clock_end_spread). While it is in
+# progress (world_held), background World writers wait their turn and world-mutating player
+# actions queue across the minute boundary instead of flushing the whole minute synchronously.
+# Nothing else touches the World between its pieces, so it is the same minute as all at once.
+MINUTE_FRAME_MS = to_float(env("AEGEAN_MINUTE_BUDGET_MS") ?? "") ?? 1.0
+MINUTE_QUEUED_MS = if MINUTE_FRAME_MS <= 0.0: MINUTE_FRAME_MS else: max(MINUTE_FRAME_MS, 2.5)
+# (not in SLOPPY_FIXED_STEP runs unless explicitly requested: how many frames a spread minute
+# holds goes by the clock, and fixed-step runs are to be the same frames on any machine)
+MINUTE_SPREAD = env("AEGEAN_MINUTE_SPREAD") == "1" or (env("AEGEAN_MINUTE_SPREAD") != "0" and env("SLOPPY_FIXED_STEP") != "1")
+# Only keys that can actually mutate living_world belong here; view/camera keys (Q, E, V, C, Tab,
+# radio, chart, notebook, arrows) never touch the World and never flush or queue.
+WORLD_ACTION_KEYS: Key[] = [.f,.t,.r,.g,.k,.l,.x,.space]
+
+struct QueuedWorldAction:
+    active = false
+    mode: Mode = .walking
+    act = ""
+    pad_talk = false
+    talk_pick = -1
+    wreck_help = false
+    gaze_hour = false
+    race = false
+queued_world_act = QueuedWorldAction()
+queue_world_act = (a: QueuedWorldAction):
+    global queued_world_act
+    queued_world_act = a
+clear_world_act = ():
+    global queued_world_act
+    queued_world_act = QueuedWorldAction()
+
+struct QueuedUiAction:
+    active = false
+    kind = ""
+    i0 = -1
+    i1 = -1
+    i2 = -1
+    i3 = -1
+    s0 = ""
+    s1 = ""
+queued_ui_act = QueuedUiAction()
+queue_ui_act = (a: QueuedUiAction):
+    global queued_ui_act
+    queued_ui_act = a
+clear_ui_act = ():
+    global queued_ui_act
+    queued_ui_act = QueuedUiAction()
+
+clear_queued_world_actions = ():
+    clear_world_act()
+    clear_ui_act()
 # The rain's, the windscreen rain's and the lightning's shaders, left out of the warm-ups (most
 # flights see no weather), queued once a look a second finds rain or a storm within 12 km: they
 # link one a frame in play (update), well before the first drop or strike is drawn.
@@ -15400,7 +15600,7 @@ weather_shaders_near = (p: vec3):
 
 world_held = () -> bool: traffic_scene.holding or traffic_scene.held_ticks > 0
 world_input_this_frame = () -> bool:
-    if pad.pressed.len()>0 or mouse_pressed(.left) or mouse_pressed(.right) or text_input()!="": return true
+    if ui != .none and (pad.pressed.len()>0 or mouse_pressed(.left) or key_pressed(.enter) or key_pressed(.space)): return true
     loop k in WORLD_ACTION_KEYS:
         if key_pressed(k): return true
     false
@@ -15610,6 +15810,7 @@ descent_offers = () -> Offer[]:
     out
 
 offers_now = () -> Offer[]:
+    if title.open: return []
     if me.mode == .aboard: aboard_offers() else: if me.mode == .descent: descent_offers() else: walk_offers()
 
 # Brought home from wherever she is: towed to a free dock, or a landplane carried to its aerodrome,
@@ -15844,9 +16045,12 @@ update = (dt: f64):
     # (walking-path searches for the scenes' people share a few milliseconds each frame)
     cargo_scene.walk_paths_frame(0.6)
     bar_room_warm_step(hotel, scene_camera())
-    calm=ui==.none and not paused and active_scenario=="" and not world_input_this_frame()
-    living_scene.set_scene_minute_budget(if calm and MINUTE_SPREAD: MINUTE_FRAME_MS else: -1.0)
-    if not calm: finish_held_minute(traffic,living_world,traffic_scene,battle)
+    # Keep MINUTE_SPREAD active across UI panels, scenarios, pause, and view-only keys (Q/E).
+    # When a world-mutating action or save is waiting on the boundary, nudge the slice slightly
+    # instead of flushing the entire minute synchronously.
+    if ui == .none and queued_ui_act.active: clear_ui_act()
+    queued = queued_world_act.active or queued_ui_act.active or save_waited > 0 or (world_held() and world_input_this_frame())
+    living_scene.set_scene_minute_budget(if MINUTE_SPREAD: (if queued: MINUTE_QUEUED_MS else: MINUTE_FRAME_MS) else: -1.0)
     shader_tour_step()
     update_frame(dt)
     pilot_reply_frame()
@@ -16178,6 +16382,8 @@ update_frame = (dt: f64, saves: bool = true):
             dbg.picking = false
             dbg.open = true
             show_chart = false
+        if world_held():
+            step_held_minute(traffic,living_world,traffic_scene,pc.state,battle,(events:CombatEvent[]): pass)
         return
     if leisure_capture != "": leisure_capture_step()
     # (time passing at an inn, a table or the aircraft: the world's clock runs on behind a dark card)
@@ -16189,7 +16395,7 @@ update_frame = (dt: f64, saves: bool = true):
         global leisure_ui
         ui = .leisure
         leisure_ui = 0
-    if frame_number() % 60 == 0: leisure_clear_table(living_world, leisure)
+    if frame_number() % 60 == 0 and not world_held(): leisure_clear_table(living_world, leisure)
     let dt = frame_dt(if stress_frame_dt>0:stress_frame_dt else:dt)
     t += dt
     if stay.active and ui == .leisure and leisure_ui == 15 and not skip.active: stay_look_step(dt)
@@ -16338,7 +16544,14 @@ update_frame = (dt: f64, saves: bool = true):
     if capture_after=="orders" and active_scenario=="strait": orders_capture_step()
     if me.mode == .aboard and frame_number() % 30 == 15 and not paused and not show_chart and ui == .none: meet_fuel_step()
     race_k = race_offer_here()
-    if race_k >= 0 and offer_pressed(offers_now()) == "race" and not typing:
+    race_go = race_k >= 0 and offer_pressed(offers_now()) == "race" and not typing
+    if race_go and world_held():
+        queue_world_act(QueuedWorldAction(active = true, mode = me.mode, race = true))
+        race_go = false
+    else if not world_held() and queued_world_act.active and queued_world_act.race:
+        clear_world_act()
+        race_go = race_k >= 0
+    if race_go:
         if player_air_entry(air_events.meets[race_k], living_world.player) != none:
             back = air_withdraw_refund(air_events.meets[race_k], player_air_entry(air_events.meets[race_k], living_world.player)!, living_world.tick)
             out = withdraw_player_air_meet(air_events, living_world, air_events.meets[race_k].id)
@@ -16534,6 +16747,14 @@ update_frame = (dt: f64, saves: bool = true):
               if act != "" or pad_talk:
                   global _walk_offers_valid
                   _walk_offers_valid = false
+              gaze_hour = gaze.active and vpressed(.t)
+              if world_held() and (act != "" or pad_talk or gaze_hour):
+                  queue_world_act(QueuedWorldAction(active = true, mode = .walking, act = act, pad_talk = pad_talk, talk_pick = talk_pick, gaze_hour = gaze_hour))
+                  act = ""; pad_talk = false; talk_pick = -1; gaze_hour = false
+              else if not world_held() and queued_world_act.active and queued_world_act.mode == .walking and not queued_world_act.race:
+                  if act == "" and not pad_talk and not gaze_hour:
+                      act = queued_world_act.act; pad_talk = queued_world_act.pad_talk; talk_pick = queued_world_act.talk_pick; gaze_hour = queued_world_act.gaze_hour
+                  clear_world_act()
               if act == "cargo": _ = cargo_interact()
               if act == "handover": handover_act()
               if act == "rescue": do_rescue()
@@ -16542,7 +16763,7 @@ update_frame = (dt: f64, saves: bool = true):
               if act == "crate-label": crate_label_read()
               if act == "wait-desk":leisure_skip(rest_minutes(living_world,hotel_place.opens),"waiting for the hotel to open")
               if act == "shore-help":help_search(me.pos,.none)
-              if gaze.active and vpressed(.t):
+              if gaze_hour:
                   # (an hour goes by under the stars; the sky has turned when it has)
                   leisure_skip(60, "An hour passes under the stars")
               if act == "talk" or pad_talk:
@@ -16641,9 +16862,15 @@ update_frame = (dt: f64, saves: bool = true):
                     camera_blend_start(cam_blend, from, 0.55)
             if swimmer:
                 act=if typing:"" else:offer_pressed(descent_offers())
+                if world_held() and act != "":
+                    queue_world_act(QueuedWorldAction(active = true, mode = .descent, act = act))
+                    act = ""
+                else if not world_held() and queued_world_act.active and queued_world_act.mode == .descent and not queued_world_act.race:
+                    if act == "": act = queued_world_act.act
+                    clear_world_act()
                 if act=="pickup-flare":help_flare(me.pos)
                 if act=="pickup-wait":help_wait()
-                if sos.stage==.none and (act=="pickup-flare" or due_pickup):
+                if sos.stage==.none and not world_held() and (act=="pickup-flare" or due_pickup):
                     if not pickup_launch(me.pos,false):pickup_retry()
         .aboard:
             if vpressed(.v) and not typing:pc.cockpit_view=not pc.cockpit_view
@@ -16841,6 +17068,14 @@ update_frame = (dt: f64, saves: bool = true):
             sheet_now = if tweaks.wing_vapour and not pc.state.on_water and pc.load > 5.0 and pc.feedback.speed > 38.0: wing_vapour_strength(pc.feedback.speed, pc.load, vapor_damp(pc, hour, t)) else: 0.0
             wing_vapour_step(pc_wing_vapour, sheet_now, t)
             act = if typing: "" else: offer_pressed(aboard_offers())
+            wreck_r = vpressed(.r) and (pc.state.crashed or pc.state.capsized or pc.state.beached)
+            if world_held() and (act != "" or wreck_r):
+                queue_world_act(QueuedWorldAction(active = true, mode = .aboard, act = act, wreck_help = wreck_r))
+                act = ""; wreck_r = false
+            else if not world_held() and queued_world_act.active and queued_world_act.mode == .aboard and not queued_world_act.race:
+                if act == "" and not wreck_r:
+                    act = queued_world_act.act; wreck_r = queued_world_act.wreck_help
+                clear_world_act()
             if act == "rescue": do_rescue()
             if act == "rescue-free": do_rescue(free=true)
             else if act == "adrift-take": adrift_take()
@@ -16877,10 +17112,10 @@ update_frame = (dt: f64, saves: bool = true):
                     th = town_here(d)
                     if th >= 0: deliver_here(th)
                 else if pc.state.moored and vessel_mooring.vessel < 0 and shore_point(towns, pc.state.position) != none: step_ashore(pc.state.position)
-            if vpressed(.r) and (pc.state.crashed or pc.state.capsized or pc.state.beached) and not pc.spec.landplane:
+            if wreck_r and not pc.spec.landplane:
                 # (a seaplane: the R/T's call for help, a boat to tow her in)
                 if sos.stage == .none: help_call(not help_in_reach())
-            else if vpressed(.r) and (pc.state.crashed or pc.state.capsized or pc.state.beached): fetch_home()
+            else if wreck_r: fetch_home()
     if was_moored and not pc.state.moored and rope.tied:
         was_moored = false
         off = vec3(pc.state.position.x - rope.anchor.x, 0, pc.state.position.z - rope.anchor.z)
@@ -16900,7 +17135,7 @@ update_frame = (dt: f64, saves: bool = true):
     if not rope.tied and pc.state.moored and offshore == none: tie_up()
     dust_ps.update(dt)
     # debugging: F1 opens the panel; its standing switches
-    if dbg.infinite_fuel:
+    if dbg.infinite_fuel and not world_held():
         pc.state.fuel = pc.spec.fuel_capacity
         debug_fuel_ml(living_world.people[living_world.player].craft, int(pc.spec.fuel_capacity * 1000.0))
     if no_damage_now() and not pc.state.crashed:
@@ -16952,7 +17187,7 @@ update_frame = (dt: f64, saves: bool = true):
         # found again by who they are, not where they stood in it, or the panel closes)
         global folk_sync_t, ui_folk
         talking = if ui_folk >= 0 and ui_folk < folks.len(): folks[ui_folk].person else: -1
-        sync_folk(folks, living_world, towns)
+        sync_folk(folks, living_world, towns, scene_camera(), ear_forward, sight_aware = frame_number() > 10)
         if talking >= 0:
             ui_folk = -1
             loop k in 0..folks.len():
@@ -17060,7 +17295,7 @@ update_frame = (dt: f64, saves: bool = true):
                 else if homeward.signal.way == .lamp: morse_cue_start(morse_captions, "Lamp", homeward.signal.word, homeward.signal.since, SIGNAL_UNIT, 0.0, signal_period(homeward.signal), homeward.signal.until, false, false)
         situation_arrival(hci)
     if not world_held(): rt_later_step()
-    if not world_held(): update_folk(folks, living_world, towns, if me.mode==.free:free.pos else:if me.mode == .aboard: pc.state.position else: me.pos, dt)
+    if not world_held(): update_folk(folks, living_world, towns, if me.mode==.free:free.pos else:if me.mode == .aboard: pc.state.position else: me.pos, dt, scene_camera(), ear_forward, sight_aware = frame_number() > 10)
     if eye_on_folk_frame > 0 and frame_number() >= eye_on_folk_frame: eye_on_folk()
     # (the hotel's bar room: its places moved in out of sight, and the terrace's people drawn there)
     rain_move_step(dt)
@@ -18035,8 +18270,9 @@ draw = ():
             pc.state=CraftState(position=title_now.pace_at,orientation=title_now.pace_turn,velocity=title_now.velocity*f32(title_now.pace_speed/max(f64(length(title_now.velocity)),1.0)),
                 fuel=pc.spec.fuel_capacity,throttle=1.0)
     # (AEGEAN_NO_WORLD: the interface over a blank sky, no world drawn: tests that work the menus
-    # under software rendering, tests/gamepad_play_test.py)
-    if not world_hidden: draw_world(L)
+    # under software rendering, tests/gamepad_play_test.py; during title_leaving the screen is full
+    # opaque dusk with only the propeller, so skip the occluded 3D pass)
+    if not world_hidden and not (title.open and title_leaving != none and not title_preparing_strait()): draw_world(L)
     if me.mode == .aboard and not world_hidden: draw_flight_lens(pc,if scene_camera().y < weather_here.ceiling+weather_here.storm*5200.0: f64(weather_here.rain) else: 0.0,t)
     # Upscale the finished scene; overlays retain their existing logical coordinates.
     full_resolution()
@@ -18224,7 +18460,9 @@ draw = ():
     if not paused: cat_name_panel()
     hud_nav(false)
     if stay.active: draw_stay_talk()
-    if skip.active: time_card(fonts, skip.doing, "{lt.local_minute(living_world.minute) / 60:02}:{lt.local_minute(living_world.minute) % 60:02}", skip.fade)
+    if skip.active:
+        disp_m = lt.local_minute(if skip.visible: int(floor(skip.visual_min)) else: living_world.minute)
+        time_card(fonts, skip.doing, "{disp_m / 60:02}:{disp_m % 60:02}", skip.fade)
     if paused and not dbg.picking: rect(0, 0, f64(screen_width()), f64(screen_height()), rgba(0.03, 0.05, 0.08, 0.25))
     if strait_pending: strait_loading_cue()
     else if dbg.open:
@@ -18328,7 +18566,9 @@ draw = ():
             if kv.len() != 2 or frame_number() != (to_int(kv[0]) ?? -1): continue
             what = kv[1]
             if what == "wake":
-                if skip.active and skip.left > 1: skip.left = 1
+                if skip.active:
+                    if skip.visible: stay_wake_early()
+                    else if skip.left > 1: skip.left = 1
                 continue
             focus = what.starts_with("focus-")
             name = if focus: what[6..] else: what
@@ -18774,6 +19014,12 @@ draw_ui = ():
             talk_option_labels = says
             c = reply_bubbles(fonts, mine, says, "Goodbye.", said_fade(heard), heard.ready, their_x, keep_off, strength, pin_key = "talk:{f.person}")
             if vpressed(.escape) or ctl_talk(.escape): c = answers.len() - 1
+            if world_held() and c >= 0:
+                queue_ui_act(QueuedUiAction(active = true, kind = "talk", i0 = f.person, i1 = c))
+                c = -1
+            else if not world_held() and queued_ui_act.active and queued_ui_act.kind == "talk" and queued_ui_act.i0 == f.person:
+                if c < 0 and queued_ui_act.i1 >= 0 and queued_ui_act.i1 < answers.len(): c = queued_ui_act.i1
+                clear_ui_act()
             # (what the pilot says, over his head: the answer as worded, the subject as a question,
             # an errand in a few words)
             if c >= 0:
@@ -18950,6 +19196,12 @@ draw_ui = ():
                 answers = contract_answers(living_world, m, living_world.player)
                 c = conversation(fonts, contract_title(living_world, m), "{SETTLEMENTS[ui_place].name} office", ui_line, answers.0, rate = spoken_rate(.formal), key = "office")
                 code = if c >= 0: answers.1[c] else: -1
+                if world_held() and code >= 0 and code != 1 and code != 6:
+                    queue_ui_act(QueuedUiAction(active = true, kind = "contract", i0 = m.id, i1 = code))
+                    code = -1
+                else if not world_held() and queued_ui_act.active and queued_ui_act.kind == "contract" and queued_ui_act.i0 == m.id:
+                    if code < 0: code = queued_ui_act.i1
+                    clear_ui_act()
                 if code == 1:
                     presentation.declined_missions[m.id] = true
                     ui = .board
@@ -18976,6 +19228,12 @@ draw_ui = ():
                         answers.push("I'll fetch and load it myself."); choices.push(.player)
             answers.push("Back to the board.")
             c = conversation(fonts,"{living_world.people[j.poster].name}'s notice",SETTLEMENTS[j.origin].name,ui_line,answers,rate = 0.0,key = "notice")
+            if world_held() and c >= 0 and c < choices.len():
+                queue_ui_act(QueuedUiAction(active = true, kind = "handling", i0 = ui_job, i1 = c))
+                c = -1
+            else if not world_held() and queued_ui_act.active and queued_ui_act.kind == "handling" and queued_ui_act.i0 == ui_job:
+                if c < 0 and queued_ui_act.i1 < choices.len(): c = queued_ui_act.i1
+                clear_ui_act()
             if c >= 0 and c < choices.len(): ui_line = agree_cargo_job(ui_job,choices[c])
             else if c >= 0 or vpressed(.escape): ui = .board
         .trade:
@@ -18996,6 +19254,13 @@ draw_ui = ():
             if c >= 0:
                 loop g in 0..w.goods.len(): used += w.aircraft[c].cargo.qty[g] / 1000
             res = ledger(fonts, w.people[folks[ui_folk].person].name, SETTLEMENTS[ui_place].name, rows, player_cents(), used, 8)
+            if world_held() and res.row >= 0:
+                queue_ui_act(QueuedUiAction(active = true, kind = "trade", i0 = ui_place, i1 = res.row, i2 = res.dir, i3 = res.qty))
+                res.row = -1
+            else if not world_held() and queued_ui_act.active and queued_ui_act.kind == "trade" and queued_ui_act.i0 == ui_place:
+                if res.row < 0 and queued_ui_act.i1 < goods.len():
+                    res.row = queued_ui_act.i1; res.dir = queued_ui_act.i2; res.qty = queued_ui_act.i3
+                clear_ui_act()
             if res.row >= 0:
                 before = player_cents()
                 ok = if res.dir > 0: living.buy(living_world, ui_place, goods[res.row], 1000 * res.qty, living_world.player) else: living.sell(living_world, ui_place, goods[res.row], 1000 * res.qty, living_world.player)
@@ -19011,6 +19276,13 @@ draw_ui = ():
                 return
             shop = near[0]
             res = map_counter(fonts, shop.name, shop.kind, living.place_name(living_world, shop.place), map_counter_rows(living_world, ui_shop, living_world.player), player_cents(), if t < map_card_until: map_card.replace("      M  the chart", "") else: "")
+            if world_held() and (res.buy >= 0 or res.collect >= 0):
+                queue_ui_act(QueuedUiAction(active = true, kind = "maps", i0 = res.buy, i1 = res.collect, s0 = ui_shop))
+                res.buy = -1; res.collect = -1
+            else if not world_held() and queued_ui_act.active and queued_ui_act.kind == "maps" and queued_ui_act.s0 == ui_shop:
+                if res.buy < 0 and res.collect < 0:
+                    res.buy = queued_ui_act.i0; res.collect = queued_ui_act.i1
+                clear_ui_act()
             now = clock_text(living_world, living_world.minute)
             if res.buy >= 0:
                 bought = living.buy_map(living_world, res.buy, living_world.player)
