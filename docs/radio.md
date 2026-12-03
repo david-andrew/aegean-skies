@@ -10,7 +10,9 @@ The receiver starts muted. While aboard, with no panel or text field taking inpu
 * `,` and `.` tune down/up by 5 kHz.
 * Shift with either tuning key seeks the previous/next station currently on air, wrapping the dial.
 * F9 (the touch screen's Wireless button, a tap or click on the radio in the cockpit) steps to the
-  next station on the air, and off after the last.
+  next station on the air, and off after the last. On a touch screen, tapping Wireless also opens
+  `-`, `+` (tap or hold to fine-tune by 5 kHz), and `Off` / `On` directly below the compass strip;
+  in the cockpit, dragging horizontally across the wireless dial also fine-tunes it.
 * **Volume**: the knob in the dial's lower left corner. Drag up or down on the radio (the mouse,
   once it is free of the view, or a finger), turn the wheel over it, or press `[` and `]`. A
   gamepad or flight stick has a Wireless button to bind on the Gamepad page (unbound at first:
