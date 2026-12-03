@@ -1,0 +1,96 @@
+use '../src/living_seed.jo'
+use '../src/living_sim.jo'
+use '../src/living_claims.jo'
+use '../src/living_delivery.jo'
+use '../src/living_travel.jo'
+use '../src/living_refuel.jo'
+use '../src/living_types.jo'
+use '../src/living_money.jo'
+use '../src/aircraft_sales.jo'
+use '../src/living_life.jo'
+use '../src/living_portage.jo'
+use '../src/living_guard.jo'
+
+# Same core seed and minute rules as the audit. Fly at most two funded jobs
+# a day during working hours. No outside grants, synthetic payouts or free fuel.
+days = to_int(env("AIRCRAFT_MARKET_DAYS") ?? "30") ?? 30
+set_living_strict(false)
+w = build_world(u64(42)); who = w.player; wallet = w.people[who].account
+working = -1; done = 0; gross = 0; fuelcost = 0; today = 0
+seen = 0; bought = -1; target = -1; path: vec3[]; waypoint = 0
+loop _ in 0..(days * 1440):
+    place = w.people[who].place
+    if working >= 0:
+        if w.jobs[working].state == .delivered:
+            done += 1; today += 1; gross += w.jobs[working].paid_cents
+            eprint("PAID day={day_index(w.minute)} job={working} reward={w.jobs[working].paid_cents}")
+            working = -1
+        else if w.jobs[working].state != .claimed: working = -1
+        else if w.jobs[working].loaded and w.people[who].trip < 0:
+            if place == w.jobs[working].origin: _ = start_trip(w, who, w.jobs[working].destination, w.jobs[working].cause)
+            else if place == w.jobs[working].destination: _ = deliver_job(w, working, who)
+    if working < 0 and bought < 0 and place >= 0 and local_minute(w.minute) >= 420 and local_minute(w.minute) < 1080:
+        # Follow a classified for a machine that can lift cargo the opening Gull cannot.
+        if target >= 0 and sale_ad_index(w, target) < 0: target = -1; path.clear()
+        if target < 0:
+            loop ad in w.aircraft_sales.listings:
+                if AIRFRAMES[int(w.aircraft[ad.craft].kind)].cargo_grams <= AIRFRAMES[int(Airframe.gull)].cargo_grams: continue
+                if w.accounts[wallet].cents < sale_deposit(ad.price): continue
+                if ad.place != place and not travel_feasible(w, who, ad.place): continue
+                target = ad.id; break
+        index = sale_ad_index(w, target)
+        if index >= 0:
+            ad = w.aircraft_sales.listings[index]
+            if place != ad.place:
+                _ = start_trip(w, who, ad.place, Reason(actor = who, purpose = .visit, origin = place, destination = ad.place))
+            else if sale_berth(w, w.people[who].craft):
+                if w.aircraft_sales.appointment != target:
+                    agent = sale_viewing(w, target)
+                    if agent >= 0:
+                        set_life_destination(w, agent, life_daily_goal(w, agent))
+                        path = cargo_walk_route(w, place, w.people[who].pose.pos, sale_quay(w, place, ad.dock)); waypoint = 1
+                if w.aircraft_sales.appointment == target:
+                    if waypoint < path.len():
+                        delta = path[waypoint] - w.people[who].pose.pos
+                        if length(delta) <= 5.0: w.people[who].pose.pos = path[waypoint]; waypoint += 1
+                        else: w.people[who].pose.pos += normalize(delta) * 5.0
+                    purse = w.accounts[wallet].cents
+                    checkpoint = if env("AIRCRAFT_MARKET_CHECKPOINT") != none: w else: World()
+                    if sale_sign(w, target, w.aircraft_sales.listings[index].agent, w.people[who].pose.pos, true, false):
+                        if env("AIRCRAFT_MARKET_CHECKPOINT") != none: assert(save_data("aircraft-viewing", to_text(checkpoint)))
+                        bought = 1 + day_index(w.minute); target = -1
+                        n = w.aircraft_sales.notes[0]
+                        eprint("BOUGHT day={bought} minute={w.minute} craft={ad.craft} kind={w.aircraft[ad.craft].kind} port={place} price={ad.price} deposit={sale_deposit(ad.price)} cash_before={purse} gross={gross} fuel={fuelcost} jobs={done} weekly={n.instalment} balance={n.principal}")
+            else: target = -1
+    if target < 0 and working < 0 and place >= 0 and today < 2 and local_minute(w.minute) >= 420 and local_minute(w.minute) < 1080:
+        c = w.people[who].craft
+        if w.aircraft[c].fuel_ml < 16000:
+            if let pier = fuel_pier_at(w, w.aircraft[c].pose.pos):
+                before = w.accounts[wallet].cents
+                _ = buy_tank_fuel(w, pier, who, 20000, true)
+                fuelcost += before - w.accounts[wallet].cents
+        best = -1; best_margin = 0
+        loop id in w.active_jobs:
+            j = w.jobs[id]
+            if j.delivery_mode != .aircraft or j.purpose == .passenger or not claim_feasible(w, id, who): continue
+            route = route_geometry(w, place, j.destination, w.aircraft[c].pose.pos)
+            burn = route_fuel(route, w.aircraft[c].kind)
+            margin = j.reward_cents - burn * w.places[place].market.price_cents[4] / 10000
+            if margin > best_margin: best = id; best_margin = margin
+        if best >= 0 and take_job(w, best, who, .sender): working = best
+    loop ad in w.aircraft_sales.listings:
+        if ad.id > seen:
+            eprint("AD {ad.id} day={1+day_index(w.minute)} craft={ad.craft} kind={w.aircraft[ad.craft].kind} port={ad.place} price={ad.price} deposit={sale_deposit(ad.price)}")
+            seen = ad.id
+    step_minute(w)
+    assert(living_faults().len() == 0 and money_balances(w))
+
+    if w.minute % 1440 == 0:
+        eprint("DAY {w.minute/1440} deliveries={done} rewards={gross} fuel={fuelcost} wallet={w.accounts[wallet].cents} place={w.people[who].place} work={working} listed={w.aircraft_sales.placed} withdrawn={w.aircraft_sales.withdrawn} live={w.aircraft_sales.listings.len()}"); today = 0
+if days >= 30:
+    assert(bought >= 7 and bought <= 15, "No affordable cargo upgrade in the initial fortnight: day {bought}")
+    m = w.aircraft_sales
+    assert(m.sold == 1 and m.placed == m.withdrawn + m.sold + m.listings.len())
+    assert(m.placed >= 4 and m.placed <= 30 and m.withdrawn > 0)
+    n = m.notes[0]
+    eprint("MONTH listings={m.placed} withdrawals={m.withdrawn} sales={m.sold} live={m.listings.len()} instalments_paid={n.paid} missed={n.missed} remaining={n.principal+n.fees-n.paid}")

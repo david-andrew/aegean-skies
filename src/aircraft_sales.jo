@@ -1,0 +1,223 @@
+use 'living_availability.jo'
+import 'living_text.jo' as sale_places
+use 'living_types.jo'
+use 'living_money.jo'
+use 'aircraft_sales_types.jo'
+use 'phoenix.jo'
+
+const SALE_WEEK = 7 * 1440
+
+sale_berth = (w: World, craft: int) -> bool:
+    if craft < 0 or craft >= w.aircraft.len(): return false
+    c = w.aircraft[craft]
+    if c.state != .moored or c.trip >= 0 or c.place < 0 or c.place >= w.harbors.len() or c.dock < 0: return false
+    h = w.harbors[c.place]
+    c.dock < h.docks.len() and length(c.pose.pos - h.docks[c.dock]) < 16.0
+
+sale_quay = (w: World, place: int, dock: int) -> vec3:
+    if place < w.cargo_harbors.len():
+        h = w.cargo_harbors[place]
+        if dock < h.loading.len(): return h.loading[dock]
+        if dock < h.quay.len(): return h.quay[dock]
+    w.harbors[place].docks[dock]
+
+sale_unladen = (w: World, craft: int) -> bool:
+    c = w.aircraft[craft]
+    if c.unattended or c.held_by_faction >= 0 or c.passengers.len() > 0 or c.job_manifests.len() > 0 or craft_grams(w, craft) > 0: return false
+    if c.repair_obligation >= 0 and c.repair_obligation in w.obligations:
+        if w.obligations[c.repair_obligation].state in [ObligationState.open, ObligationState.blocked, ObligationState.breached]: return false
+    loop id in w.active_jobs:
+        j = w.jobs[id]
+        if j.state == .claimed and j.carrier >= 0 and w.people[j.carrier].craft == craft: return false
+    true
+
+sale_reason = (w: World, craft: int) -> str:
+    c = w.aircraft[craft]; p = w.people[c.owner]
+    if p.id == w.player or p.far_home >= 0 or p.occupation not in [Occupation.courier, Occupation.racer, Occupation.fisher, Occupation.merchant] or p.state == .departed: return ""
+    if p.craft != craft: return "I have another machine now."
+    if p.age >= 60: return "I'm giving up flying."
+    # Owners set aside a portion of the replacement value for engine and hull work.
+    # The same wear on a large flying boat ties up more money than on a trainer.
+    reserve = AIRFRAMES[int(c.kind)].price_cents * (2 * (1000 - c.engine) + (1000 - c.hull)) / 18000
+    loop id in p.obligations:
+        if id in w.obligations:
+            o = w.obligations[id]
+            if o.debtor == p.id and o.state in [ObligationState.open, ObligationState.blocked, ObligationState.breached] and o.amount_cents > 0: reserve += o.amount_cents
+    if w.accounts[p.account].cents < reserve: return "I need the money for my bills."
+    ""
+
+sale_price = (c: AircraftRecord) -> int:
+    # Working secondhand hull, priced on both the structure and the powerplant.
+    AIRFRAMES[int(c.kind)].price_cents * (c.hull + 2 * c.engine) / 30000
+
+sale_deposit = (price: int) -> int: (price * 15 + 99) / 100
+sale_instalment = (principal: int) -> int: (principal + 103) / 104
+
+sale_ad_index = (w: World, id: int) -> int:
+    loop i in 0..w.aircraft_sales.listings.len():
+        if w.aircraft_sales.listings[i].id == id: return i
+    -1
+
+sale_current = (w: World, ad: AircraftAdvert) -> bool:
+    if w.minute >= ad.expires or not sale_berth(w, ad.craft): return false
+    c = w.aircraft[ad.craft]
+    c.owner == ad.seller and c.place == ad.place and c.dock == ad.dock and sale_unladen(w, c.id)
+
+sale_end = (w: mut World, i: int, sold: bool):
+    ad = w.aircraft_sales.listings[i]
+    w.aircraft_sales.cooldown[ad.craft] = w.minute + 4 * 1440
+    if w.aircraft_sales.appointment == ad.id: w.aircraft_sales.appointment = -1
+    if sold: w.aircraft_sales.sold += 1
+    else: w.aircraft_sales.withdrawn += 1
+    w.aircraft_sales.listings.remove_at(i)
+
+sale_settle = (w: mut World):
+    loop i in 0..w.aircraft_sales.notes.len():
+        note = w.aircraft_sales.notes[i]
+        if note.paid >= note.principal + note.fees: continue
+        # Add only amounts falling due since the last recorded due date.
+        loop note.next_due <= w.minute and note.paid + note.overdue < note.principal + note.fees:
+            note.overdue += min(note.instalment, note.principal + note.fees - note.paid - note.overdue)
+            note.next_due += SALE_WEEK
+            if w.accounts[w.people[w.player].account].cents < note.overdue:
+                note.missed += 1
+                note.fees += 100
+                note.overdue += 100
+        if note.overdue > 0 and transfer(w, w.people[w.player].account, w.people[note.seller].account, note.overdue, .debt, note.craft):
+            note.paid += note.overdue; note.overdue = 0
+        w.aircraft_sales.notes[i] = note
+
+aircraft_sales_minute = (w: mut World):
+    if w.aircraft_sales.last_minute == w.minute: return
+    w.aircraft_sales.last_minute = w.minute
+    sale_settle(w)
+    i = w.aircraft_sales.listings.len()
+    loop i > 0:
+        i -= 1
+        if not sale_current(w, w.aircraft_sales.listings[i]): sale_end(w, i, false)
+    loop c in w.aircraft:
+        if c.state in [CraftState.airborne, CraftState.approach]:
+            w.aircraft[c.id].flight_minutes += 1
+            if c.place >= 0: w.aircraft[c.id].last_flight_place = c.place
+            else if c.trip in w.trips: w.aircraft[c.id].last_flight_place = w.trips[c.trip].origin
+            w.aircraft[c.id].last_flight_minute = w.minute
+    if local_minute(w.minute) % 360 != 0: return
+    loop c in w.aircraft:
+        if w.aircraft_sales.listings.len() >= 2: break
+        _ = sale_list(w, c.id)
+
+sale_list = (w: mut World, craft: int) -> int:
+    if w.aircraft_sales.listings.len() >= 2 or w.aircraft_sales.cooldown.get(craft, 0) > w.minute or not sale_berth(w, craft): return -1
+    c = w.aircraft[craft]
+    if c.owner == w.player: return -1
+    loop ad in w.aircraft_sales.listings:
+        if ad.craft == craft: return -1
+    reason = sale_reason(w, craft)
+    if reason == "" or not sale_unladen(w, craft): return -1
+    id = w.aircraft_sales.next_id
+    w.aircraft_sales.listings.push(AircraftAdvert(id, craft, c.owner, c.place, c.dock, sale_price(c), reason, w.minute, w.minute + 3 * 1440))
+    w.aircraft_sales.placed += 1; w.aircraft_sales.next_id += 1
+    id
+
+sale_agent_available = (w: World, who: int, place: int) -> bool:
+    p = w.people[who]
+    p.place == place and p.far_visit < 0 and p.state != .traveling and free_for_local_visit(w, who)
+
+sale_viewing = (w: mut World, id: int) -> int:
+    i = sale_ad_index(w, id)
+    if i < 0: return -1
+    ad = w.aircraft_sales.listings[i]
+    if not sale_current(w, ad): return -1
+    who = ad.seller
+    if not sale_agent_available(w, who, ad.place):
+        who = -1
+        loop p in w.people:
+            if p.occupation in [Occupation.clerk, Occupation.merchant, Occupation.mechanic, Occupation.innkeeper] and sale_agent_available(w, p.id, ad.place):
+                who = p.id; break
+    if who < 0: return -1
+    w.aircraft_sales.listings[i].agent = who
+    w.aircraft_sales.appointment = id
+    who
+
+sale_meeting = (w: World, person: int) -> int:
+    i = sale_ad_index(w, w.aircraft_sales.appointment)
+    if i >= 0 and w.aircraft_sales.listings[i].agent == person and w.people[person].place == w.aircraft_sales.listings[i].place: return i
+    -1
+
+sale_credit_clear = (w: World) -> bool:
+    loop note in w.aircraft_sales.notes:
+        if note.paid < note.principal + note.fees: return false
+    true
+
+sale_trade_value = (w: World, ad: AircraftAdvert) -> int:
+    old = w.people[w.player].craft
+    if not sale_berth(w, old) or not sale_unladen(w, old): return 0
+    c = w.aircraft[old]
+    if c.owner != w.player or c.place != ad.place or old == ad.craft: return 0
+    loop note in w.aircraft_sales.notes:
+        if note.craft == old and note.paid < note.principal + note.fees: return 0
+    min(ad.price - 1, sale_price(c) * 3 / 4)
+
+sale_title = (w: mut World, craft: int, owner: int):
+    w.aircraft[craft].previous_owner = w.aircraft[craft].owner
+    w.aircraft[craft].transfer_minute = w.minute
+    w.aircraft[craft].owner = owner
+    w.aircraft[craft].operator = -1
+    w.aircraft[craft].revision += 1
+
+sale_sign = (w: mut World, id: int, agent: int, feet: vec3, financed: bool, trading: bool) -> bool:
+    i = sale_meeting(w, agent)
+    if i < 0: return false
+    ad = w.aircraft_sales.listings[i]
+    if ad.id != id or not sale_current(w, ad) or not sale_agent_available(w, agent, ad.place): return false
+    at = sale_quay(w, ad.place, ad.dock)
+    if length(w.people[agent].pose.pos - at) > 4 or length(feet - at) > 5 or length(feet - w.people[agent].pose.pos) > 4: return false
+    old = w.people[w.player].craft
+    if not sale_berth(w, old) or not sale_unladen(w, old): return false
+    credit = if trading: sale_trade_value(w, ad) else: 0
+    if trading and credit <= 0: return false
+    total = ad.price - credit
+    now = if financed: min(total, sale_deposit(ad.price)) else: total
+    if financed and not sale_credit_clear(w): return false
+    if not transfer(w, w.people[w.player].account, w.people[ad.seller].account, now, .trade, ad.craft): return false
+    if now < total:
+        balance = total - now
+        w.aircraft_sales.notes.push(AircraftNote(ad.craft, ad.seller, balance, sale_instalment(balance), w.minute + SALE_WEEK))
+    if trading: sale_title(w, old, ad.seller)
+    if w.people[ad.seller].craft == ad.craft: w.people[ad.seller].craft = if trading: old else: -1
+    sale_title(w, ad.craft, w.player)
+    w.people[w.player].craft = ad.craft
+    sale_end(w, i, true)
+    true
+
+sale_ad_text = (w: World, ad: AircraftAdvert) -> str:
+    c = w.aircraft[ad.craft]; prev = if c.previous_owner >= 0: " Previously owned by {w.people[c.previous_owner].name}." else: ""
+    flown = if c.last_flight_place >= 0: " Last flown from {sale_places.place_name(c.last_flight_place)}." else: ""
+    "{c.kind} No. {c.id}, {sale_places.place_name(ad.place)}, berth {ad.dock+1}. Hull {c.hull/10}%, engine {c.engine/10}%, {c.flight_minutes/60}h {c.flight_minutes%60}m logged.{prev}{flown} {w.people[ad.seller].name} writes: {ad.reason} {phoenix_text(ad.price)} cash or {phoenix_text(sale_deposit(ad.price))} down and two years of weekly payments. Late fee {phoenix_text(100)}."
+
+sale_note_text = (w: World, n: AircraftNote) -> str:
+    if n.paid >= n.principal + n.fees: return "Aircraft No. {n.craft} paid in full to {w.people[n.seller].name}."
+    arrears = if n.overdue > 0: " {phoenix_text(n.overdue)} overdue. Late fees {phoenix_text(n.fees)}." else: ""
+    next = if n.paid + n.overdue < n.principal + n.fees: ", next due day {1+day_index(n.next_due)}" else: ""
+    "Aircraft No. {n.craft}, payable to {w.people[n.seller].name}. Balance {phoenix_text(n.principal+n.fees-n.paid)}. {phoenix_text(n.instalment)} weekly{next}.{arrears}"
+
+# Saved adverts and notes refer to persistent people and hulls. Malformed records
+# must be rejected before a paper, conversation, or scheduled debit indexes them.
+aircraft_sales_error = (w: World) -> str:
+    market = w.aircraft_sales
+    if market.next_id < 1 or market.last_minute > w.minute or market.listings.len() > 2: return "invalid aircraft market"
+    ads: {int: bool}; hulls: {int: bool}
+    loop ad in market.listings:
+        if ad.id <= 0 or ad.id >= market.next_id or ad.id in ads or ad.craft in hulls: return "duplicate aircraft advert"
+        if ad.craft < 0 or ad.craft >= w.aircraft.len() or ad.seller < 0 or ad.seller >= w.people.len() or ad.agent < -1 or ad.agent >= w.people.len(): return "invalid aircraft advert identity"
+        if ad.place < 0 or ad.place >= w.harbors.len() or ad.dock < 0 or ad.dock >= w.harbors[ad.place].docks.len(): return "invalid aircraft sale berth"
+        if ad.price <= 0 or ad.expires <= ad.opened: return "invalid aircraft sale terms"
+        ads[ad.id] = true; hulls[ad.craft] = true
+    if market.appointment >= 0 and not (market.appointment in ads): return "missing aircraft viewing"
+    loop note in market.notes:
+        if note.craft < 0 or note.craft >= w.aircraft.len() or note.seller < 0 or note.seller >= w.people.len() or note.seller == w.player: return "invalid aircraft note identity"
+        if note.principal <= 0 or note.instalment != sale_instalment(note.principal) or note.next_due < 0 or note.missed < 0 or note.fees != 100 * note.missed: return "invalid aircraft note terms"
+        if note.paid < 0 or note.overdue < 0 or note.paid + note.overdue > note.principal + note.fees: return "invalid aircraft note balance"
+    loop c in w.aircraft:
+        if c.previous_owner < -1 or c.previous_owner >= w.people.len() or c.last_flight_place < -1 or c.last_flight_place >= w.places.len() or c.flight_minutes < 0: return "invalid aircraft logbook"
+    ""
