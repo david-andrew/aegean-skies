@@ -3370,7 +3370,7 @@ draw_rider_out = (L: Light):
     if let f = rider_fig:
         if rider.stage == .boarding:
             seat = pc.state.position + quat_rotate(pc.state.orientation, rider_seat(ride_seat(player_model()), rider.on_wing, pc.spec.span) - vec3(0, 1.55, 0))
-            p = rider_climb_point(rider.from, seat, (t - rider.since) / RIDER_CLIMB)
+            p = if rider.deck_path.len()==3: rider_deck_walk(rider, craft_transform(pc), t-rider.since) else: rider_climb_point(rider.from, seat, (t - rider.since) / RIDER_CLIMB)
             draw_figure(f, p, heading(pc.state), t * 3.0, 0.3, L, t, arms = vec2(2.6, 2.6))
         else if rider.stage == .alighting:
             p = rider_climb_point(rider.from - vec3(0, 1.55, 0), rider.pos, (t - rider.since) / RIDER_ALIGHT)
@@ -9064,6 +9064,8 @@ reset_scene_moments = ():
     global room_booking
     global aircraft_abandoned, repair_port
     aircraft_abandoned=false; repair_port= -1
+    global skipper_figures, adrift_help
+    skipper_figures = {}; adrift_help = AdriftHelp()
     room_booking = RoomBooking()
     stay = Stay(); ride = Joyride(); rider = RescuedRider(); waiter = Waiter(); clear_waiter = Waiter()
     house_waiter = Waiter(); barkeep = Waiter(); house_sc = Scullery(); patron_tables = []; spare_tables = []
@@ -13080,6 +13082,9 @@ update_adrift = ():
     st = pc.state
     loop i in 0..living_world.adrift.len():
         a = living_world.adrift[i]
+        if me.mode == .walking and adrift_riding(a) and near_own_craft() and holding_cargo() < 0:
+            here = living_world.people[living_world.player].place
+            if here >= 0 and here < living_world.places.len(): adrift_ashore_k = i
         if a.state == .home: continue
         if me.mode == .aboard:
             d = f64(length(vec2(a.at.x - st.position.x, a.at.z - st.position.z)))
@@ -13092,20 +13097,50 @@ update_adrift = ():
                 if adrift_help.stage == .none and sos.stage == .none and frame_number() % 15 == 0: adrift_ship = help_pick_ship(living_world, a.at, SHIP_REACH)
                 else: adrift_ship = adrift_ship_seen
                 adrift_ship_seen_set(adrift_ship)
-        else if me.mode == .walking and a.state == .aboard and near_own_craft() and holding_cargo() < 0:
-            here = living_world.people[living_world.player].place
-            if here >= 0 and here < living_world.places.len(): adrift_ashore_k = i
+
+skipper_figures: {int: Figure} = {}
+skipper_figure = (person: int) -> Figure:
+    if not (person in skipper_figures): skipper_figures[person] = person_figure(living_world.people[person])
+    skipper_figures[person]
+
+# The skipper waits on the open afterdeck at the stern, clear of the cabin.
+skipper_rail = () -> vec3:
+    spec = vessel_spec(.sail_caique)
+    z = -spec.length*0.46
+    rail = vessel_deck_section(z,spec.length,spec.beam,spec.deck,true)
+    vec3(0,rail.y,f32(z))
+
+skipper_boarding = (a: AdriftBoat) -> (vec3,vec3[])?:
+    if not adrift_crewed(a) or rider.stage != .none or length(pc.state.velocity.xz)>0.8: return none
+    k = vessel_index(vessels,WORKBOAT_ID_BASE+a.trip)
+    if k < 0: return none
+    at = transform_point(vessel_pose(vessels.ships[k],t,_help_wind()),skipper_rail())
+    prof = aircraft_profile(pc.kind)
+    local = transform_point(inverse(craft_transform(pc)), at)
+    seat = rider_seat(ride_seat(player_model()),ride.stage != .none,pc.spec.span)-vec3(0,1.55,0)
+    path = off_aircraft_path(seat,prof.boat,if local.x < 0: -prof.float_x else: prof.float_x,prof.length,-pc.spec.float_height)
+    if not rider_can_step(at,transform_point(craft_transform(pc),path[2])): return none
+    (at,path)
+
+draw_adrift_skippers = (L: Light):
+    loop a in living_world.adrift:
+        if a.state == .home or not adrift_crewed(a) or length(a.at-scene_camera())>350: continue
+        if let hull = vessel_view.poses.get(WORKBOAT_ID_BASE+a.trip):
+            draw_figure_at(skipper_figure(a.person),hull*translation(skipper_rail()),0.0,0.0,L,t,render_local=true)
 
 # Alongside: take the crew aboard (he climbs up into the second seat), or get a line across to a
 # boat out fishing near, which tows her in.
 adrift_take = ():
     if adrift_k < 0: return
     a = living_world.adrift[adrift_k]
+    boarding = skipper_boarding(a) ?? return
     if not adrift_take_aboard(living_world, adrift_k): return
-    global rider_fig
-    rider_takes(a.person, a.at + vec3(0, -1.0, 0))
-    p = living_world.people[a.person]
-    rider_fig = build_figure(dress_of(p.occupation), p.appearance_seed, age = p.age, woman = person_woman(p.name))
+    global rider, rider_fig
+    rider = rider_board(a.person,boarding.0,t,ride.stage!=.none)
+    rider.deck_path = boarding.1
+    rider_fig = skipper_figure(a.person)
+    k = vessel_index(vessels,WORKBOAT_ID_BASE+a.trip)
+    if k >= 0: vessels.ships[k].crew.remove(a.person)
     off = living.place_name(living_world, adrift_near(living_world, a))
     log_note(notebook, "Took {_first_name(a.person)} aboard from the boat off {off}. Set them ashore at any harbour.", clock_text(living_world, living_world.minute))
     pilot_did(living_world.pilot_day, Doing(.rescued, living_world.minute, who = _first_name(a.person), where = off))
@@ -13177,12 +13212,20 @@ adrift_line = ():
     log_note(notebook, "Got a line across from {_first_name(a.person)}'s boat to {_first_name(helper)}'s, to be towed in.", clock_text(living_world, living_world.minute))
     say_toast("{_first_name(helper)}: I have her. We'll be in before long.")
 
+# The skipper can tell the harbour where the empty hull lies. Its launch
+# starts at its own berth and takes its own time to reach the casualty.
+send_for_empty_boat = (i: int):
+    if living_world.adrift[i].state != .adrift: return
+    minutes = adrift_help_start(adrift_help,vessels,living_world,i,-1,_help_wind())
+    _ = adrift_report(living_world,i,minutes)
+
 # At a harbour, the skipper aboard climbs out onto the dock and goes home; the worry's over.
 adrift_ashore = ():
     if adrift_ashore_k < 0: return
     a = living_world.adrift[adrift_ashore_k]
     here = living_world.people[living_world.player].place
-    if not adrift_set_ashore(living_world, adrift_ashore_k, here): return
+    if not adrift_set_ashore(living_world, adrift_ashore_k, here, me.pos): return
+    send_for_empty_boat(adrift_ashore_k)
     if rider.person == a.person and (rider.stage == .aboard or rider.stage == .boarding):
         seat = pc.state.position + quat_rotate(pc.state.orientation, rider_seat(ride_seat(player_model()), rider.on_wing, pc.spec.span))
         inland = me.pos - pc.state.position
@@ -13779,7 +13822,7 @@ tender_rescued_here = () -> (int, int, str)?:
     aboard = rescue_aboard(living_world)
     if aboard.len() > 0: return (1, aboard[0], rescue_aboard_name(living_world, aboard[0]))
     loop i in 0..living_world.adrift.len():
-        if living_world.adrift[i].state == .aboard: return (2, i, _first_name(living_world.adrift[i].person))
+        if adrift_riding(living_world.adrift[i]): return (2, i, _first_name(living_world.adrift[i].person))
     none
 
 tender_offer_words = (name: str) -> str:
@@ -13820,6 +13863,7 @@ tender_let_out = ():
     else:
         person = living_world.adrift[h.1].person
         if not adrift_set_ashore(living_world, h.1, place): return
+        send_for_empty_boat(h.1)
         log_note(notebook, "Put {h.2} aboard {TENDER_NAME}; her boat takes them in to {harbour_name(living_world, place)}.", now)
         say_toast("{h.2}: A warship's ladder. I'll have something to tell them at home. Thank you.")
     if person < 0 or rider.person != person or (rider.stage != .aboard and rider.stage != .boarding): return
@@ -15324,9 +15368,14 @@ stage_capture_adrift = (stage: str):
             pc.state.orientation = quat_euler(0, -h, 0)
             pc.aim_heading = h; pc.placed = false
         else if stage == "alongside":
-            out = normalize(vec3(a.at.x - home.docks[0].x, 0, a.at.z - home.docks[0].z) + vec3(0.0001, 0, 0))
-            p0 = a.at - out * 26.0 + vec3(-out.z, 0, out.x) * 9.0
-            h = atan2(f64(out.x), -f64(out.z))
+            k = vessel_index(vessels,WORKBOAT_ID_BASE+a.trip)
+            yaw = if k>=0: vessels.ships[k].yaw else: 0.0
+            ship = translation(a.at)*rotation_y(yaw)
+            stern = transform_point(ship,skipper_rail())
+            h = PI-yaw
+            prof = aircraft_profile(pc.kind)
+            bow = off_aircraft_path(ride_seat(player_model())-vec3(0,1.55,0),prof.boat,prof.float_x,prof.length,-pc.spec.float_height)[2]
+            p0 = stern - heading_vector(h)*0.60 - quat_rotate(quat_euler(0,-h,0),bow)
             pc.state = CraftState(position = vec3(p0.x, f32(pc.spec.float_height), p0.z), orientation = quat_euler(0, -h, 0), fuel = pc.spec.fuel_capacity, water_age = 1.0, on_water = true)
             pc.throttle = 0.0
             me.mode = .aboard
@@ -15353,7 +15402,9 @@ stage_capture_adrift = (stage: str):
         said = tell_lead(folks[ui_folk].person)
         ui_line = if said != "": said else: turn_text(ui_turn)
         print("ADRIFT told: {ui_line}")
-    if stage == "alongside" and wait == 200 and adrift_k >= 0: adrift_take()
+    if stage == "alongside" and wait == 270 and adrift_k >= 0:
+        adrift_take()
+        print("ADRIFT transfer: {rider.stage}, from {rider.from}, path {rider.deck_path.len()}")
     if stage == "launch": adrift_launch_capture(wait)
     if stage == "home" and wait == 150 and adrift_ashore_k >= 0: adrift_ashore()
 capture_stage_frame = -1
@@ -15604,7 +15655,7 @@ aboard_offers = () -> Offer[]:
     if let h = tender_rescued_here(): offer_add(o, "tender-out", tender_offer_words(h.2))
     if adrift_k >= 0:
         who = _first_name(living_world.adrift[adrift_k].person)
-        offer_add(o, "adrift-take", "take {who} aboard")
+        if skipper_boarding(living_world.adrift[adrift_k]) != none: offer_add(o, "adrift-take", "take {who} aboard")
         if adrift_ship >= 0 and adrift_help.stage == .none: offer_add(o, "adrift-line", "signal the passing caique to take her in tow", .g)
         else if adrift_tow_skipper >= 0: offer_add(o, "adrift-line", "get a line across to {_first_name(adrift_tow_skipper)}'s caique", .g)
     # (lying to an anchor out at sea there is no shore to step to: no offer)
@@ -17641,6 +17692,7 @@ draw_world = (L: Light):
         draw_rider_out(Lw)
         draw_tender_xfer(Lw)
         draw_adrift_line()
+        draw_adrift_skippers(Lw)
         draw_leisure(Lw)
         draw_cats(cat_scene, L, t)
         zone("life");life_view.draw_life(living_world,life_meshes,L,t);zone_end()
