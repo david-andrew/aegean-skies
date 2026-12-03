@@ -5,6 +5,7 @@ use 'living_money.jo'
 use 'living_duties.jo'
 use 'living_travel.jo'
 use 'living_claims.jo'
+use 'living_cargo.jo'
 use 'living_events.jo'
 use 'living_contraband.jo'
 
@@ -92,17 +93,60 @@ believed_price = (w: World, p: int, place: int, good: int) -> int:
         return (b.cents*confidence+w.goods[good].base_cents*(1000-confidence))/1000
     -1
 
+# Only the pilot's own loose lots physically aboard can finance or fuel a departure.
+pilot_loose_stock = (w: World, p: int, craft: int, good: int) -> int:
+    free=available(w.aircraft[craft].cargo,good)
+    if free<=0: return 0
+    loop id in cargo_ids(w,.aircraft,craft,good):
+        lot=w.cargo[id]
+        if lot.job<0 and (lot.owner!=p or lot.where!=.aircraft): return 0
+    free
+
 ensure_fuel = (w: mut World, p: int, destination: int) -> bool:
     c = w.people[p].craft; place = w.people[p].place
-    if c < 0 or place < 0 or destination == place: return false
+    if c < 0 or place < 0 or destination == place or w.aircraft[c].place!=place: return false
     route = route_geometry(w,place,destination,w.aircraft[c].pose.pos)
     fuel = route_fuel(route,w.aircraft[c].kind)
     need = fuel+max(5000,fuel/5)
     milli = max(0,(need-w.aircraft[c].fuel_ml+9)/10)
     if milli == 0: return true
-    if w.accounts[w.people[p].account].cents < milli*w.places[place].market.price_cents[4]/1000+400: return false
+    if w.aircraft[c].fuel_ml+milli*10>AIRFRAMES[int(w.aircraft[c].kind)].tank_ml: return false
+    owned=min(milli,pilot_loose_stock(w,p,c,4))
+    if owned>0:
+        if not fill_from_cargo(w,c,owned): return false
+        milli-=owned
+    if milli==0: return true
+    raw=milli*w.places[place].market.price_cents[4]+w.quote_residual.get("{p}:{place}:4:true",0)
+    bill=raw/1000
+    tax=if place==5 or bill==0: 0 else: max(1,bill*2/100)
+    if w.accounts[w.people[p].account].cents<bill+tax+400: return false
     if trade(w,p,place,4,milli,true,c): return fill_from_cargo(w,c,milli)
     false
+
+# Prepare one otherwise worthwhile tender on a private candidate World. Only the
+# selected pilot commits the purchases/sales, along with the ordinary exclusive claim.
+prepare_air_tender = (w: mut World, job: int, p: int) -> bool:
+    j=w.jobs[job]; c=w.people[p].craft
+    if c<0 or w.aircraft[c].state!=.moored or not travel_ready(w,p,j.destination): return false
+    loop id in w.aircraft[c].job_manifests:
+        if w.jobs[id].state==.claimed: return false
+    mass=if j.cargo_mode==.sealed: j.sealed_grams else: if j.purpose==.passenger: 75000 else: j.quantity*w.goods[j.good].package_grams/1000
+    excess=craft_grams(w,c)+mass-AIRFRAMES[int(w.aircraft[c].kind)].cargo_grams
+    if excess>0:
+        # Move owned drums into the tank before offering other stock to the local counter.
+        room=(AIRFRAMES[int(w.aircraft[c].kind)].tank_ml-w.aircraft[c].fuel_ml)/10
+        drums=min(room,pilot_loose_stock(w,p,c,4))
+        if drums>0 and fill_from_cargo(w,c,drums): excess-=drums*w.goods[4].package_grams/1000
+        loop g in 0..GOOD_COUNT:
+            if excess<=0: break
+            if w.goods[g].illegal and j.origin!=5: continue
+            grams=w.goods[g].package_grams
+            qty=min(10000,min(pilot_loose_stock(w,p,c,g),(excess*1000+grams-1)/grams))
+            cash=w.accounts[w.places[j.origin].market.account].cents
+            qty=min(qty,cash*1000/max(1,w.places[j.origin].market.price_cents[g]))
+            if qty>0 and trade(w,p,j.origin,g,qty,false,c): excess-=qty*grams/1000
+    if not j.wet_charter and not ensure_fuel(w,p,j.destination): return false
+    claim_feasible(w,job,p)
 
 _guarded_gamble = (w: mut World, p: int) -> bool:
     place = w.people[p].place
@@ -131,12 +175,15 @@ candidates = (w: World, p: int) -> Candidate[]:
     loop id in w.active_jobs:
         if count >= 4: break
         if w.jobs[id].delivery_mode == .foot: continue
-        if not claim_feasible(w,id,p): continue
-        c = w.people[p].craft
+        j=w.jobs[id]; c=w.people[p].craft
+        if c<0 or j.state!=.open or j.origin!=place or w.minute<j.npc_claim_after or w.minute>=j.expire_minute: continue
         route = route_geometry(w,place,w.jobs[id].destination,w.aircraft[c].pose.pos)
         fuel_bill = route_fuel(route,w.aircraft[c].kind)*w.places[place].market.price_cents[4]/10000
         net = w.jobs[id].reward_cents-(if w.jobs[id].wet_charter: 0 else: fuel_bill)
         if net <= 0: continue
+        if not claim_feasible(w,id,p):
+            trial=w
+            if not prepare_air_tender(trial,id,p): continue
         bonus = if p == 8 and w.jobs[id].destination == 3: 0.15 else: 0.0
         beneficiary = w.jobs[id].cause.beneficiary
         rel = w.relationship_index.get(RelationshipKey(p,beneficiary),-1)
@@ -285,7 +332,13 @@ _guarded_decide_person = (w: mut World, p: int):
                 assigned = i
         if assigned >= 0: best = assigned
     if best >= 0 and options[best].job >= 0:
-        if take_job(w,options[best].job,p): return
+        job=options[best].job
+        if claim_feasible(w,job,p):
+            if take_job(w,job,p): return
+        else:
+            prepared=w
+            if prepare_air_tender(prepared,job,p) and take_job(prepared,job,p):
+                w=prepared; return
         # A contested/unavailable tender is not an unowned permanent fulfilment action.
         w.people[p].next_decision_minute = w.minute+1
         w.people[p].action = Action(activity=.wait,purpose=.visit,end_minute=w.minute+1,retry_minute=w.minute+1,failure_code="tender became unavailable; rechecking")
