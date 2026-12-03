@@ -256,7 +256,7 @@ def await_receipt(receipt: Receipt, ashore: Frame) -> None:
     receipt.seam("handover", early or picked_up,
                  f"notebook logged the handover before collection; lot {early['cargo']}" if early else "")
     receipt.reach("notebook receipt", lambda f: f["receipts"] == "1", "one entry for Maria's medicine",
-                  after=paid.n, within=2)
+                  after=paid.n, within=0)
     if duplicate_note := next((f for f in receipt.frames if int(f["receipts"]) > 1), None):
         receipt.record("FAIL", "notebook receipt", duplicate_note, "duplicate entry for the same cargo")
     before_unload = next(f for f in receipt.frames if f.n == accepted.n - 1)
