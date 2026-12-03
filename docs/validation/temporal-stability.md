@@ -6,7 +6,7 @@ It runs in CI (`.github/workflows/tests.yml` via `tools/ci_test_shard.py`, under
 
 ## Camera scripts
 
-All eleven scripts render fixed-step camera sequences at `384x216` through the game's real terrain, canopy, crown, aircraft, sea, caustic, town-light and screen-space outline shaders:
+All fifteen scripts render fixed-step camera sequences at `384x216` through the game's real terrain, canopy, crown, aircraft, sea, caustic, town, interior, crowd, vessel, town-light and screen-space outline shaders:
 
 | Clip | Frames | What it tests |
 | --- | ---: | --- |
@@ -21,6 +21,10 @@ All eleven scripts render fixed-step camera sequences at `384x216` through the g
 | `caustics_beach` | 14 | 20 m hover over sunlit Leuke Beach (6 frames) + 30 m slow flyover along the shallows with 3D depth reprojection (8 frames) |
 | `beach_surf` | 16 | 14 m hover over breaking waves & swash at Leuke Beach in 8 m/s breeze (8 frames) + 25 m slow flyover along the surf zone with 3D depth reprojection (8 frames) |
 | `pan_4000` | 24 | Slow 360° pan at 4 km over a mainland coast near Kalyrassa (6 sectors × 4 steps of 1.2°) with the far sea and the sea drawn: the near sea's hand-over to the far sea, the horizon's edge and its air, and the far land |
+| `porto_quay` | 12 | On-foot walk along Porto Vecchio's waterfront quay at midday (12:30) with strolling townsfolk, moored boats on the swell, underway harbour vessels and 3D depth reprojection |
+| `ancora_bar` | 12 | Slow pan inside the Hotel Ancora evening bar room (20:30) across the band playing on stage, patrons at tables, waiter, barkeep, hanging lamps and ceiling fans |
+| `kalyrassa_dusk` | 12 | On-foot walk across Kalyrassa's waterfront square/streets through dusk (17:43 → 18:11) as lamps and house windows light up, with ambient townsfolk and 3D depth reprojection |
+| `terrace_night` | 12 | Slow pan across the Hotel Ancora terrace at night (21:00) with glowing overhead string lights, band, staff, diners and dark harbour sea |
 
 ## Metrics
 

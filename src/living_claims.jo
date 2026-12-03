@@ -2,6 +2,7 @@ use 'living_guard.jo'
 use 'living_transaction.jo'
 # Exclusive claim/load core. Public postings and expiry policy live in living_jobs.
 use 'living_types.jo'
+from 'rescued_rider.jo' import RIDER_CLIMB
 use 'living_portage.jo'
 use 'living_cargo.jo'
 use 'living_money.jo'
@@ -10,6 +11,12 @@ use 'living_seed.jo'
 use 'living_delivery.jo'
 use 'living_charters.jo'
 use 'living_conditions.jo'
+
+passenger_ready = (w: World, j: Job) -> bool:
+    p = j.passenger
+    if p < 0 or p >= w.people.len() or p in w.fares: return false
+    who = w.people[p]
+    who.place == j.origin and who.trip < 0 and who.carriage < 0 and not person_has_load(w,p) and passenger_craft(w,p) < 0
 
 claim_feasible = (w: World, job: int, actor: int, include_tender: bool = true) -> bool:
     if not (job in w.jobs) or actor < 0 or actor >= w.people.len() or w.jobs[job].state != .open: return false
@@ -21,6 +28,7 @@ claim_feasible = (w: World, job: int, actor: int, include_tender: bool = true) -
     if c < 0 or w.aircraft[c].trip >= 0 or w.people[actor].fatigue > 850: return false
     mass = if w.jobs[job].cargo_mode == .sealed: w.jobs[job].sealed_grams else: if w.jobs[job].purpose == .passenger: 75000 else: w.jobs[job].quantity*w.goods[w.jobs[job].good].package_grams/1000
     if craft_grams(w,c)+mass > AIRFRAMES[int(w.aircraft[c].kind)].cargo_grams: return false
+    if w.jobs[job].purpose == .passenger and not passenger_ready(w,w.jobs[job]): return false
     if w.jobs[job].purpose == .passenger and w.aircraft[c].passengers.len() >= AIRFRAMES[int(w.aircraft[c].kind)].seats: return false
     if w.jobs[job].wet_charter:
         if not charter_feasible(w,job,actor): return false
@@ -49,6 +57,7 @@ claim_refusal = (w: World, job: int, actor: int) -> str:
         if w.jobs[id].state == .claimed: return "hold"
     mass = if j.cargo_mode == .sealed: j.sealed_grams else: if j.purpose == .passenger: 75000 else: j.quantity*w.goods[j.good].package_grams/1000
     if craft_grams(w,c)+mass > AIRFRAMES[int(w.aircraft[c].kind)].cargo_grams: return "weight"
+    if j.purpose == .passenger and not passenger_ready(w,j): return "passenger-away"
     if j.purpose == .passenger and w.aircraft[c].passengers.len() >= AIRFRAMES[int(w.aircraft[c].kind)].seats: return "seats"
     if j.wet_charter:
         if not charter_feasible(w,job,actor): return if travel_ready(w,actor,j.destination): "charter" else: "grounded"
@@ -61,7 +70,7 @@ claim_refusal = (w: World, job: int, actor: int) -> str:
     if not claim_feasible(w,job,actor): return "late"
     ""
 
-_guarded_take_job = (w: mut World, job: int, actor: int, choice: CarriageChoice = .automatic) -> bool:
+_guarded_take_job = (w: mut World, job: int, actor: int, choice: CarriageChoice = .automatic, passenger_at: vec3? = none) -> bool:
     if not claim_feasible(w,job,actor): return false
     # A loaded/preparing promise holds craft, passenger seats and capacity exclusively.
     c = w.people[actor].craft
@@ -89,6 +98,12 @@ _guarded_take_job = (w: mut World, job: int, actor: int, choice: CarriageChoice 
             w.jobs[job].reward_cents += bonus; w.jobs[job].handling_bonus = bonus
     w.people[actor].action = Action(activity=.fulfill,purpose=w.jobs[job].purpose,reason=w.jobs[job].cause,end_minute=w.minute+5)
     w.people[actor].next_decision_minute = w.minute+5
+    if w.jobs[job].purpose == .passenger and (player_flies_passengers(w,actor,c) or (actor == w.player and passenger_at != none)):
+        p = w.jobs[job].passenger
+        pos = passenger_at ?? w.people[p].pose.pos
+        w.fares[p] = FareJourney(job,c,w.jobs[job].origin,pos=pos,waiting_since=w.minute)
+        w.people[p].action = Action(activity=.wait,purpose=.passenger,reason=w.jobs[job].cause,end_minute=w.jobs[job].expire_minute)
+        w.jobs[job].load_until_minute = w.minute
     cargo_plan_carriage(w,job,false)
     true
 
@@ -101,7 +116,13 @@ _guarded_load_job = (w: mut World, job: int) -> bool:
     if w.jobs[job].purpose == .passenger:
         p = w.jobs[job].passenger
         if p < 0 or w.people[p].place != w.jobs[job].origin or w.people[p].trip >= 0 or passenger_craft(w,p) >= 0 or w.aircraft[c].passengers.len() >= AIRFRAMES[int(w.aircraft[c].kind)].seats: return false
+        if p in w.fares and (w.fares[p].job != job or w.fares[p].stage != .boarding or w.fares[p].elapsed < RIDER_CLIMB): return false
         w.aircraft[c].passengers.push(p)
+        if p in w.fares:
+            w.fares[p].stage = .aboard
+            w.fares[p].waiting_place = w.aircraft[c].place
+            w.fares[p].waiting_since = w.minute
+            w.fares[p].launch = none
     else if w.jobs[job].cargo_mode == .commodity:
         g = w.jobs[job].good; qty = w.jobs[job].quantity-w.jobs[job].lost_quantity
         if w.jobs[job].source_inventory_kind != 0: return false
@@ -162,10 +183,10 @@ advance_loads = (w: mut World):
 
 
 # Recovery boundaries share one checkpoint when nested; strict mode retains loud failures.
-take_job = (w: mut World, job: int, actor: int, choice: CarriageChoice = .automatic) -> bool:
+take_job = (w: mut World, job: int, actor: int, choice: CarriageChoice = .automatic, passenger_at: vec3? = none) -> bool:
     if guard_blocked(): return false
     scope = guard_begin(w)
-    result = _guarded_take_job(w,job,actor,choice)
+    result = _guarded_take_job(w,job,actor,choice,passenger_at)
     failed = guard_failed(scope)
     guard_finish(w,scope)
     if failed: false else: result
