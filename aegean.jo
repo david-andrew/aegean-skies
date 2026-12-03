@@ -1259,9 +1259,11 @@ struct TimeSkip:
     waking = false              # player requested early wake
 skip = TimeSkip()
 skip_run = living.minute_run_empty()
+patrol_wait_ticks = 0
 reset_skip_run = ():
-    global skip_run
+    global skip_run, patrol_wait_ticks
     skip_run = living.minute_run_empty()
+    patrol_wait_ticks = 0
 SLEEP_FRAME_MS = 5.0
 SLEEP_FIXED_UNITS = 48
 SLEEP_COARSE_STEP = 30
@@ -2330,7 +2332,7 @@ leisure_time_step = (dt: f64):
     ambience_hush(world_ambience.sound)
     life_audio.hush_life_audio(life_sound)
     radio.radio_silence(cockpit_radio)
-    if skip.left > 0 or (skip.visible and not skip.waking and skip.visual_elapsed < skip.visual_duration):
+    if skip.left > 0 or patrol_wait_ticks > 0 or (skip.visible and not skip.waking and skip.visual_elapsed < skip.visual_duration):
         if not skip.visible:
             skip.fade = min(1.0, skip.fade + dt * 2.5)
             if skip.fade < 1.0: return
@@ -2397,6 +2399,34 @@ leisure_time_step = (dt: f64):
             # Keep townsfolk walking smoothly outside the window (and bar-room placement consistent).
             update_folk(folks, living_world, towns, stay_eye(), dt, scene_camera(), ear_forward, sight_aware = true, timelapse = true)
             room_place_folk(folks, hotel)
+        else if MINUTE_SPREAD:
+            began = time()
+            max_steps = min(skip.left, skip.rate)
+            step = 0
+            if patrol_wait_ticks > 0:
+                patrol_wait_step(began)
+            loop patrol_wait_ticks == 0 and skip.left > 0 and step < max_steps:
+                if not skip_run.active:
+                    target = (living_world.tick / lt.TICKS_PER_MINUTE + 1) * lt.TICKS_PER_MINUTE
+                    living_world.tick = target; living_world.minute = target / lt.TICKS_PER_MINUTE
+                    is_checkpoint = (skip.left <= 1) or (living_world.minute % SLEEP_COARSE_STEP == 0)
+                    coarse_level = if is_checkpoint: 0 else: 1
+                    skip_run = living.minute_run_begin(living_world, coarse = coarse_level, economy_on = true)
+                finished = if not skip_run.active: true else: living.minute_run_step(living_world, skip_run, max(0.0, SLEEP_FRAME_MS - (time() - began) * 1000.0))
+                if finished:
+                    patrol_wait_minute(budgeted = true)
+                    step += 1
+                    skip.left -= 1
+                    if patrol_wait_ticks > 0: patrol_wait_step(began)
+                else:
+                    break
+                if (time() - began) * 1000.0 >= SLEEP_FRAME_MS: break
+            if skip.after == 5 and step > 0: advance_help_passage(step)
+            if skip.after == 13 and step > 0 and pc.state.moored and salvage_draft() < pc.spec.float_height:
+                # The fitters rig replacement floats during the paid work.
+                water = water_level_at(f64(pc.state.position.x),f64(pc.state.position.z))
+                pc.state.mooring_point.y += f32((water + pc.spec.float_height - pc.state.mooring_point.y)*f64(step)/f64(skip.left + step))
+                publish_moored_pose()
         else:
             step = min(skip.left, skip.rate)
             loop _ in 0..step:
@@ -2409,7 +2439,7 @@ leisure_time_step = (dt: f64):
                 pc.state.mooring_point.y += f32((water + pc.spec.float_height - pc.state.mooring_point.y)*f64(step)/f64(skip.left))
                 publish_moored_pose()
             skip.left -= step
-        done_now = skip.left == 0 and (not skip.visible or skip.waking or skip.visual_elapsed >= skip.visual_duration)
+        done_now = skip.left == 0 and patrol_wait_ticks == 0 and (not skip.visible or skip.waking or skip.visual_elapsed >= skip.visual_duration)
         if done_now:
             reset_skip_run()
             if skip.after == 2: finish_launch()
@@ -8511,7 +8541,11 @@ landplane_parked = () -> bool: pc.spec.landplane and pc.state.on_ground and not 
 
 near_own_craft = () -> bool:
     d = f64(length(vec2(pc.state.position.x - me.pos.x, pc.state.position.z - me.pos.z)))
-    d < 8.5 and (pc.state.moored or length(pc.state.velocity) < 1.0) and craft_in_reach()
+    if d < 8.5 and (pc.state.moored or length(pc.state.velocity) < 1.0) and craft_in_reach(): return true
+    if pc.state.moored and f64(length(pc.state.position - canal_launch)) <= 25.0:
+        if let land = port_landing(pc.state.position):
+            if f64(length(vec2(land.x - me.pos.x, land.z - me.pos.z))) < 4.5 and craft_in_reach(): return true
+    false
 
 _craft_reach_me = vec3(1e9, 1e9, 1e9)
 _craft_reach_pc = vec3(1e9, 1e9, 1e9)
@@ -14058,9 +14092,36 @@ patrol_available = () -> bool:
     patrol.station>=0
 
 # The ordinary frame and time spent ashore share the same dispatch and physical bodies.
-patrol_wait_minute = ():
+patrol_wait_step = (began: f64):
+    global patrol_wait_ticks
+    if patrol_wait_ticks <= 0: return
+    if not patrol_available() or not patrol_active():
+        patrol_wait_ticks = 0
+        patrol_schedule(living_world,battle,patrol)
+        return
+    if MINUTE_SPREAD:
+        loop patrol_wait_ticks > 0:
+            chunk = min(patrol_wait_ticks, 180)
+            patrol_elapsed(battle,patrol,flight_env(t,TENDER_AT),me.pos,chunk)
+            patrol_wait_ticks -= chunk
+            if not patrol_active(): patrol_wait_ticks = 0; break
+            if (time() - began) * 1000.0 >= SLEEP_FRAME_MS: break
+    else:
+        chunk = min(patrol_wait_ticks, 360)
+        patrol_elapsed(battle,patrol,flight_env(t,TENDER_AT),me.pos,chunk)
+        patrol_wait_ticks -= chunk
+        if not patrol_active(): patrol_wait_ticks = 0
+    if patrol_wait_ticks == 0:
+        commit_scenario_aircraft(living_world,battle,SORTIE_ENGAGEMENT)
+        patrol_schedule(living_world,battle,patrol)
+
+patrol_wait_minute = (budgeted: bool = false):
+    global patrol_wait_ticks
     if not patrol_available(): return
     if patrol_active():
+        if budgeted:
+            patrol_wait_ticks += lt.TICKS_PER_MINUTE
+            return
         patrol_elapsed(battle,patrol,flight_env(t,TENDER_AT),me.pos,lt.TICKS_PER_MINUTE)
         commit_scenario_aircraft(living_world,battle,SORTIE_ENGAGEMENT)
     patrol_schedule(living_world,battle,patrol)
@@ -14720,10 +14781,15 @@ sos_tried: int[]                      # passing ships that could not get through
 help_tow_at = vec3(0, 0, 0)           # the towed aircraft, following the line
 help_tow_h = 0.0
 
+beached_still = 0.0
+player_beached_stuck = () -> bool: craft_beached_stuck(pc.state) and beached_still >= 1.0
+
 help_need_now = () -> HelpNeed:
     if me.mode != .aboard or pc.spec.landplane: return .none
-    need=help_need(pc.state,pc.spec.fuel_capacity)
-    if need==.fuel and pc.state.moored and (offshore!=none or fuel_pier_near()!=none):return .none
+    st = pc.state
+    need=help_need(st,pc.spec.fuel_capacity)
+    if need==.tow and not (st.crashed or st.capsized or st.engine_damage > 0.7 or st.hull_damage > 0.75) and not player_beached_stuck(): return .none
+    if need==.fuel and st.moored and (offshore!=none or fuel_pier_near()!=none):return .none
     need
 
 keep_help = () -> HelpCheckpoint:
@@ -14731,14 +14797,14 @@ keep_help = () -> HelpCheckpoint:
         from=help_from, in_water=help_in_water, swim_to=help_swim_to, swim_seconds=help_swim_s, tried=sos_tried)
 
 restore_help = (kept: HelpCheckpoint):
-    global sos, sos_tried, sos_serial, sos_wreck_tilt, help_tow_at, help_tow_h, help_from, help_in_water, help_swim_to, help_swim_s, help_still
+    global sos, sos_tried, sos_serial, sos_wreck_tilt, help_tow_at, help_tow_h, help_from, help_in_water, help_swim_to, help_swim_s, help_still, beached_still
     global vessel_mooring
     global repair_port, yard_observer
     yard_observer = vec2(1e9,1e9)
     repair_port=kept.repair_port
     sos=kept.call; sos_tried=kept.tried; sos_wreck_tilt=kept.wreck_tilt
     help_tow_at=kept.tow_at; help_tow_h=kept.tow_heading; help_from=kept.from
-    help_in_water=kept.in_water; help_swim_to=kept.swim_to; help_swim_s=kept.swim_seconds; help_still=0.0
+    help_in_water=kept.in_water; help_swim_to=kept.swim_to; help_swim_s=kept.swim_seconds; help_still=0.0; beached_still=0.0
     if sos.vessel>=HELP_VESSEL and sos.vessel<YARD_LAUNCH: sos_serial=max(sos_serial,sos.vessel-HELP_VESSEL)
     # Old checkpoints kept the launch and its line but dropped the call. Release the old tow and
     # put its pilot back at the wreck with an active search, including saves taken aboard the launch.
@@ -15129,7 +15195,8 @@ help_replot_tow = (v: Vessel):
 # Each frame aboard: the wingman down and alongside, the cans; the boat routed, coming, alongside,
 # the tow under way, in at the harbour.
 help_step = (dt: f64):
-    global sos, sos_wreck_tilt, sos_tried, help_tow_at, help_tow_h
+    global sos, sos_wreck_tilt, sos_tried, help_tow_at, help_tow_h, beached_still
+    beached_still = if me.mode == .aboard and craft_beached_stuck(pc.state): beached_still + dt else: 0.0
     if sos.stage == .none: return
     sos.since += dt
     if sos.by==.search:
@@ -15436,6 +15503,7 @@ help_board = (to: vec3):
     help_swim_to = vec3(to.x, help_in_water.y, to.z) - way * f32(if sos.by == .wingman: 1.2 else: vessel_spec(sos.kind).beam * 0.5 + 0.4)
     help_swim_s = f64(length(help_swim_to - help_in_water)) / SWIM_PACE
     me.mode = .free
+    help_camera()
     mouse_lock(false)
 
 # All the way across and up into the seat.
@@ -16418,7 +16486,7 @@ aboard_offers = () -> Offer[]:
     if fitters_here():
         offer_add(o,"yard-repair","ask the fitters for running repairs ({phoenix_text(recovery_repair_cost(st))})",.r)
         return o
-    if st.crashed or st.capsized or st.beached:
+    if st.crashed or st.capsized or player_beached_stuck():
         if sos.stage == .none:
             if pc.spec.landplane: offer_add(o,"fetch","send for the aerodrome lorry",.r)
             else: offer_add(o,"wreck-call","call for help",.r)
@@ -19206,7 +19274,7 @@ draw = ():
                 draw_offers(walk_offers(), 90.0, hide_visible = not ctl.used)
         .aboard:
             if sos.stage != .none and sos.stage != .done and sos.by != .wingman: prompt_card(fonts, help_card(), 180.0)
-            else if fitters_here() or pc.state.crashed or pc.state.capsized or pc.state.beached: draw_offers(aboard_offers(),180.0)
+            else if fitters_here() or pc.state.crashed or pc.state.capsized or player_beached_stuck(): draw_offers(aboard_offers(),180.0)
             else if t < meet_fuel_until: prompt_card(fonts, meet_fuel_card, 180.0)
             else: draw_offers(aboard_offers(), 196.0)
         .descent:
