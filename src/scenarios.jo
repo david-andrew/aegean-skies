@@ -22,6 +22,8 @@ import 'living_types.jo' as data
 import 'living_far_aircraft.jo' as registry
 import 'living_far_stock.jo' as stock
 import 'living_scene.jo' as scene
+use 'baked_assets.jo'
+import 'far_scene.jo' as far
 import 'life_scene.jo' as venues
 import 'cargo_scene.jo' as cargo
 
@@ -29,6 +31,7 @@ import 'cargo_scene.jo' as cargo
 const STRAIT_BLUE_MODEL = 7
 const STRAIT_RED_MODEL = 5
 const STRAIT_ENGAGEMENT = 1000000
+const CANAL_ENGAGEMENT = STRAIT_ENGAGEMENT+1
 const STRAIT_CENTER = vec3(138000,440,-73000)
 
 # The strait's pilots by formation slot: skill, aggression, caution, and the slot whose wing it
@@ -169,12 +172,64 @@ _scenario_body = (w: mut data.World, craft: int, model: int, models: CraftModel[
     Combatant(craft,person,if model==STRAIT_BLUE_MODEL:1 else:2,k,s,model=model,
         pilot=CombatPilot(skill=0.78,nerve=0.85,formation=true,formation_heading=h,formation_speed=k.cruise_speed*0.86))
 
+# The seed-1934 world before either flight is registered. The shipping bake is independent
+# of formation size. An unbaked checkout uses the same sliced far-economy opening as the title.
+const STRAIT_BAKE = "strait-opening-v1"
+strait_opening_key = (seed: data.World) -> u64:
+    hash((far.far_opening_key(seed),data.AIRFRAMES,hash(embed('life_scene.jo')),hash(embed('cargo_scene.jo')),hash(embed('town_life_scene.jo')),hash(embed('../assets/living-routes.bin'))))
+
+enum StraitBuildStage: seed, inflate_bake, read_bake, cargo, venues, economy, ready
+struct StraitOpening:
+    stage: StraitBuildStage = .seed
+    world: data.World
+    economy: far.FarOpeningJob
+    unpack: Inflater
+    read: ByteReader[data.World]
+
+step_strait_opening = (j: mut StraitOpening, towns: Town[], budget: f64) -> bool:
+    match j.stage:
+        .seed:
+            if not settlement_registry_ready:
+                _ = prepare_settlement_registry()
+                return false
+            j.world=life.build_world(u64(1934),harbors_from_towns(towns))
+            j.stage=.cargo
+            if let key=baked_asset(STRAIT_BAKE+".key"):
+                if let packed=baked_asset(STRAIT_BAKE+".bin"):
+                    if str_from_bytes(key)=="{strait_opening_key(j.world)}":
+                        j.unpack=inflater(packed); j.stage=.inflate_bake
+        .inflate_bake:
+            if j.unpack.step(budget):
+                bytes=j.unpack.result()
+                j.unpack=Inflater(); j.stage=.cargo
+                if let raw=bytes:
+                    j.read=byte_reader[data.World](raw); j.stage=.read_bake
+        .read_bake:
+            if j.read.step(budget):
+                loaded=j.read.result()
+                j.read=ByteReader[data.World](); j.stage=.cargo
+                if loaded is data.World and far.publish_baked_opening(loaded):
+                    j.world=loaded; j.stage=.ready
+        .cargo:
+            cargo.configure_cargo_scene(j.world,towns); j.stage=.venues
+        .venues:
+            deferred=venues.far_opening_deferred
+            venues.far_opening_deferred=true
+            venues.configure_life_scene(j.world,towns)
+            venues.far_opening_deferred=deferred
+            j.stage=.economy
+        .economy:
+            if far.far_opening_step(j.world,j.economy,budget): j.stage=.ready
+        .ready: pass
+    j.stage==.ready
+
 build_strait = (towns: Town[], models: CraftModel[], per_side:int = 8) -> ScenarioState:
+    opening=StraitOpening()
+    loop not step_strait_opening(opening,towns,1e30): pass
+    strait_departure(opening.world,models,per_side)
+
+strait_departure = (w: mut data.World, models: CraftModel[], per_side: int) -> ScenarioState:
     assert(per_side>=2 and per_side<=64)
-    finish_settlement_registry()
-    w=life.build_world(u64(1934),harbors_from_towns(towns))
-    cargo.configure_cargo_scene(w,towns)
-    venues.configure_life_scene(w,towns)
     # War is a saved diplomatic condition; this is an authored starting state, not a random raid.
     w.diplomacy=[DiplomaticRelation(1,2,tension=1000,stage=.war,last_incident_minute=0)]
     w.people[w.player].citizenship=1
@@ -277,7 +332,7 @@ build_canal_takeoff=(towns:Town[],models:CraftModel[])->ScenarioState:
             actor.pilot.target=combat_index(s.battle,mine)
         actor.engagement=s.battle.engagement
         s.battle.actors[k]=actor
-    s.battle=start_engagement(STRAIT_ENGAGEMENT+1,1935,canal_launch,s.battle.actors)
+    s.battle=start_engagement(CANAL_ENGAGEMENT,1935,canal_launch,s.battle.actors)
     # (the way out: once the pursuers are beaten or lost, each side goes home to its harbour nearest
     # the city (never the occupied city itself), the courier leading the player's side in over the
     # radio, as after the strait)
@@ -307,17 +362,29 @@ build_scenario = (key: str, towns: Town[], models: CraftModel[], per_side:int = 
     venues.far_opening_deferred = deferred
     built
 
+# The physical checkpoint identifies the engagement even after the player can save.
+scenario_engagement = (b: Battle) -> bool:
+    b.enabled and (b.engagement == STRAIT_ENGAGEMENT or b.engagement == CANAL_ENGAGEMENT)
+
+scenario_flight_out = (b: Battle) -> bool:
+    if not scenario_engagement(b): return false
+    loop a in b.actors:
+        if a.engagement == b.engagement and a.present and not a.human and not a.external and a.status == .flying and not a.pilot.home_done: return true
+    false
+
 # Combat owns these sparse bodies (no Traffic/Trip integrator). Commit once after its tick.
 # The scene adapter calls this for all internally-owned bodies outside the traffic registry.
 # (`engagement`: the battle's own, or a sortie's within the free-play battle)
 commit_scenario_aircraft = (w: mut data.World, b: Battle, engagement: int = -2):
     e = if engagement == -2: b.engagement else: engagement
     loop a in b.actors:
-        if e<0 or a.engagement!=e or a.human or not a.present: continue
+        if e<0 or a.engagement!=e or a.human or a.external or not a.present: continue
         c=w.aircraft[a.craft]
-        phase=if a.status==.wreck or a.state.crashed:data.CraftState.wrecked else:if a.state.on_water:data.CraftState.taxi else:data.CraftState.airborne
-        scene.scene_motion(w,a.craft,c.revision,data.Pose(pos=a.state.position,vel=a.state.velocity,rot=a.state.orientation,throttle=int(clamp(a.state.throttle,0.0,1.0)*1000)),
+        if c.move_owner != .scene or a.status == .escaped: continue
+        phase=if a.status==.wreck or a.state.crashed:data.CraftState.wrecked else:if a.state.moored:data.CraftState.moored else:if a.state.on_water:data.CraftState.taxi else:data.CraftState.airborne
+        revision=scene.scene_motion(w,a.craft,c.revision,data.Pose(pos=a.state.position,vel=a.state.velocity,rot=a.state.orientation,throttle=int(clamp(a.state.throttle,0.0,1.0)*1000)),
             min(c.fuel_ml,max(0,int(a.state.fuel*1000))),min(c.hull,max(0,int((1-a.state.hull_damage)*1000))),min(c.engine,max(0,int((1-a.state.engine_damage)*1000))),phase,false,false)
+        if revision < 0: continue
         w.aircraft[a.craft].state=phase
         if not a.bailed:w.people[a.person].pose=w.aircraft[a.craft].pose
     loop descent in b.descents:
@@ -333,7 +400,7 @@ scenario_air_traffic = (w: data.World, b: Battle, engagement: int = -2) -> Traff
     e = if engagement == -2: b.engagement else: engagement
     result:Traffic[]
     loop a in b.actors:
-        if e<0 or a.engagement!=e or a.human or not a.present or a.status==.escaped:continue
+        if e<0 or a.engagement!=e or a.human or a.external or not a.present or a.status==.escaped:continue
         result.push(Traffic(craft=a.craft,person=a.person,name=w.people[a.person].name,why="Flying in the engagement",reason=data.Reason(purpose=.patrol,actor=a.person),
             kind=a.spec.kind,model=a.model,spec=a.spec,state=combat_render_state(a,b.render_alpha),plan=FlightPlan(phase=.cruise),town=-1,dock=-1,flying=a.status==.flying,materialized=true,prop_angle=a.prop))
     result
