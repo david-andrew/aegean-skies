@@ -20,6 +20,8 @@ use 'src/working_land_render.jo'
 use 'src/rural_landmarks.jo'
 import 'src/living_thermal.jo' as thermal_life
 use 'src/settlement_ports.jo'
+from 'src/port_mesh.jo' import port_notice_mesh
+from 'src/access_notices.jo' import access_notice_lines
 from 'src/ports_scene.jo' import NoticeBoardSite, port_boards_in_reach, near_port_board, prepare_port_venues, board_approach
 use 'src/water_field.jo'
 use 'src/spindrift.jo'
@@ -305,6 +307,7 @@ use 'src/build_label.jo'
 use 'src/town_sites.jo'
 use 'src/wayfinding.jo'
 import 'src/cargo_scene.jo' as cargo_scene
+from 'src/living_cargo.jo' import cargo_position
 import 'src/cargo_view.jo' as cargo_view
 import 'src/life_view.jo' as life_view
 import 'src/life_audio.jo' as life_audio
@@ -1257,7 +1260,13 @@ room_hour = () -> f64: f64(lt.local_minute(living_world.minute)) / 60.0
 
 # where one sits (or, at the bar, stands) and which way one faces
 # (at the bar: the second stool, the figure raised to its seat)
-leisure_seat = (key: str) -> vec3: if key == "coffee": coffee.seat else: if key == "bar": hotel.stools[1] else: if key == "guest": guest_seat else: hotel.seat
+leisure_seat = (key: str) -> vec3:
+    if key == "coffee": return coffee.seat
+    if key == "guest": return guest_seat
+    if key == "bar":
+        if leisure.sitting == "bar" and house_seat.table >= 0: return hotel_seat_point(hotel, house_seat)
+        return hotel.stools[1]
+    hotel.seat
 leisure_seat_yaw = (key: str) -> f64: if key == "coffee": coffee.seat_yaw else: if key == "bar": hotel.bar_yaw else: if key == "guest": guest_yaw else: hotel.seat_yaw
 
 # The chair across someone else's table on the hotel's terrace, sat at as their guest ("Mind if I
@@ -1348,7 +1357,10 @@ leisure_skip = (minutes: int, doing: str, after: int = 0):
 # Any table on the terrace (while dining is out there, not in the bar room for the rain): the free
 # chair nearest `p` within `reach`, as (table, chair), or (-1, -1). A chair someone sits on, or
 # just stands at, is not free.
-hotel_sit_target: vec3? = none       # (the chair a tap on a table walked him to)
+seat_empty = (at: vec3) -> bool:
+    loop f in folks:
+        if f.shown and f.person != living_world.player and length(f.pos.xz - at.xz) < 0.55: return false
+    true
 hotel_free_chair = (p: vec3, reach: f64) -> (int, int):
     if not hotel.ok: return (-1, -1)
     inside = room_point_inside(hotel, p)
@@ -1360,21 +1372,23 @@ hotel_free_chair = (p: vec3, reach: f64) -> (int, int):
             at = hotel_seat_point(hotel, HouseSeat(id, c))
             d = f64(length(vec3(at.x - p.x, 0, at.z - p.z)))
             if d >= bd: continue
-            taken = false
-            loop f in folks:
-                if f.shown and f64(length(vec3(f.pos.x - at.x, 0, f.pos.z - at.z))) < 0.55: taken = true
-            if not taken: best = (id, c); bd = d
+            if seat_empty(at): best = (id, c); bd = d
     best
 
 # Even when service moves inside, a setting left on the terrace is still reachable.
 table_available = (id: int) -> bool:
     if id < house_tables.len() and house_tables[id].left_at >= 0.0: return true
-    if bar_room.level == 2: return id == house_table_id(HOTEL_SMALL_TABLE, true)
-    id < HOTEL_SIDE_PLACES
+    inside = if id % HOTEL_SIDE_PLACES == HOTEL_COUNTER: bar_room.level >= 1 else: bar_room.level == 2
+    (id >= HOTEL_SIDE_PLACES) == inside
 
 # what one can do here, on foot (the card says it; F does it)
 leisure_prompt = () -> str:
-    if me.mode != .walking or holding_cargo() >= 0: return ""
+    if me.mode != .walking: return ""
+    if holding_cargo() >= 0:
+        if family_invite_valid() and length(me.pos - family_invite.door) < 4.5: return "F  go in to the spare room"
+        if hotel.ok and length(me.pos - hotel.desk) < 2.8:
+            return if hotel_room_paid(): "F  go up to your room" else: "F  ask at the desk for a room"
+        return ""
     # When walking to a chosen leisure spot, honour that target's own reach first so a nearby
     # terrace table cannot shadow the bar, desk, barber or tip jar.
     if foot_goal >= 0 and foot_goal_act == "leisure" and foot_goal_sub != "":
@@ -1441,21 +1455,14 @@ restore_hotel_visit = (visit: HotelVisit):
             break
     room_eye = stay_eye_local(); room_aim = stay_look_local()
 
-leisure_act = ():
+leisure_act = (selected: str = ""):
     global ui, leisure_ui, leisure_at, leisure_line
-    said = leisure_prompt()
+    said = if selected != "": selected else: leisure_prompt()
     if said.contains("tip the band"):
         ui = .leisure; leisure_ui = 20; leisure_line = ""
         mouse_lock(false)
     else if said.contains("sit at a table"):
-        # (at whichever table he is by: the nearest free chair there is his)
-        # (walked over to a table: its chair; else the nearest free one)
-        global hotel_sit_target
         ch = hotel_free_chair(me.pos, 2.4)
-        if let at = hotel_sit_target:
-            exact = hotel_free_chair(at, 0.3)
-            if exact.0 >= 0: ch = exact
-        hotel_sit_target = none
         leisure_sit("hotel", if ch.0 >= 0: HouseSeat(ch.0, ch.1) else: none)
         if foot_go_script != "": print("FOOT table {ch.0} chair {ch.1} seat {hotel.seat.x:.1} {hotel.seat.z:.1}")
         # (his chair is his: the evening's patrons are sent to the others)
@@ -1498,6 +1505,10 @@ struct FootThing:
     crowd = -1                      # (someone of the town's crowd, src/ambient_crowd.jo: crowd_meet)
     walker = -1                     # (one of an original town's walkers: walker_meet)
     board_place = -1
+    host = -1
+    seat: HouseSeat = HouseSeat()
+    lot = -1
+    handover: portage.CargoHandover = portage.CargoHandover()
 
 _box_at = (c: vec3, half: vec3, up: f64) -> (vec3, vec3): (vec3(c.x - half.x, c.y, c.z - half.z), vec3(c.x + half.x, f32(f64(c.y) + up), c.z + half.z))
 
@@ -1521,6 +1532,11 @@ coffee_paper_at = () -> vec3: coffee.table - coffee.table_x * 0.24 + coffee.tabl
 way_clear = (a: vec3, b: vec3) -> bool: room_point_inside(hotel, a) == room_point_inside(hotel, b)
 
 # (made once a frame: the hover, the cards, the gleam and the tap all ask)
+look_lot = -1
+look_board = -1
+board_outline_place = -1
+board_outline_mesh: Mesh? = none
+look_seat = HouseSeat()
 foot_things_frame = -1
 foot_things_kept: FootThing[] = []
 foot_things = () -> FootThing[]:
@@ -1530,15 +1546,83 @@ foot_things = () -> FootThing[]:
         foot_things_frame = frame_number()
     foot_things_kept
 
+cargo_foot_things = (out: mut FootThing[], held: int):
+    w = living_world
+    if held < 0:
+        if fish_in_hand(fish): return
+        loop id, c in w.cargo:
+            if c.where == .aircraft or c.where == .person or length(cargo_position(w, c) - me.pos) > 45: continue
+            if let at = cargo_view.pickup_point(w, w.player, c):
+                if handover_waited(c.job): continue
+                barrel = c.good == 1 or c.good == 2 or c.good == 4
+                half = if barrel: vec3(0.335, 0, 0.335) else: vec3(0.365, 0, 0.31)
+                th = _thing("pick-lot", "", "", "Pick up {cargo_view.cargo_label(w, c)}", at, half, if barrel: 0.7 else: 0.61, at)
+                th.lot = id
+                out.push(th)
+        return
+    c = w.cargo[held]
+    place = w.people[w.player].place
+    spot: vec3? = none
+    label = "Set down the crate"
+    if c.job in w.jobs:
+        j = w.jobs[c.job]
+        if place == j.destination and (j.loaded or j.delivery_mode == .foot) and length(j.dropoff - me.pos) < 45 and way_clear(me.pos, j.dropoff):
+            spot = j.dropoff
+            label = "Set down for {w.people[portage.cargo_receiver(w, c.job)].name}"
+    if spot == none and place >= 0 and place < w.cargo_harbors.len():
+        warehouse = w.cargo_harbors[place].warehouse
+        if length(warehouse - me.pos) < 45 and way_clear(me.pos, warehouse): spot = warehouse
+    if spot == none:
+        ahead = me.pos + vec3(f32(sin(me.yaw)), 0, f32(cos(me.yaw))) * 1.5
+        clear, ground = approach_point_dry(towns, ahead)
+        spot = if clear and way_clear(me.pos, ground): ground else: me.pos
+    th = _thing("set-lot", "", "", label, spot!, vec3(0.55, 0, 0.55), 0.12, spot!)
+    th.lot = held
+    out.push(th)
+
+receiver_target = (person: int, held: int) -> portage.CargoHandover:
+    if held < 0: return portage.dock_handover_target(living_world, person)
+    j = living_world.cargo[held].job
+    target = portage.handover_target(living_world, j, person)
+    if target.lot == held: return target
+    portage.CargoHandover()
+
 _foot_things_now = () -> FootThing[]:
     out: FootThing[]
-    if me.mode != .walking or holding_cargo() >= 0 or swim.active or gaze.active or leisure.sitting != "" or stay.active: return out
+    if me.mode != .walking or swim.active or gaze.active or leisure.sitting != "" or stay.active: return out
+    held = holding_cargo()
+    cargo_foot_things(out, held)
+    if hotel.ok and length(me.pos - hotel.desk) < 45:
+        out.push(_thing("leisure", if hotel_room_paid(): "your room" else: "desk", "", if hotel_room_paid(): "Your room" else: "Ask for a room", hotel.desk, vec3(0.6, 0, 0.6), 2.2, _step_out(hotel.desk, 0.8)))
+    # (an accepted family spare-room invitation: walk up to their door and use it)
+    if family_invite_valid() and f64(length(me.pos - family_invite.door)) < 45.0:
+        first = split(living_world.people[family_invite.host].name, " ")[0]
+        door = _thing("leisure", "spare room", "", "{first}'s door", family_invite.door, vec3(0.85, 0, 0.85), 2.4, _step_out(family_invite.door, 1.0))
+        door.host = family_invite.host
+        out.push(door)
+    # A receiver uses the same figure as a conversation, with their own lot bound.
+    awaiting = held >= 0 or portage.has_awaited_cargo(living_world)
+    loop k in 0..folks.len():
+        f = folks[k]
+        if not f.shown or f.person == living_world.player: continue
+        distance = length(f.pos - me.pos)
+        if distance > (if awaiting: 45.0 else: 18.0): continue
+        target = if awaiting: receiver_target(f.person, held) else: portage.CargoHandover()
+        if target.lot < 0 and (held >= 0 or f.performing or distance > 18): continue
+        name = living_world.people[f.person].name
+        th = _thing("talk", "", "", split(name, " ")[0], f.pos, vec3(0.32, 0, 0.32), if f.posture == 1: 1.35 else: 1.85, f.pos)
+        if target.lot >= 0:
+            th.act = "receiver"; th.handover = target
+            th.label = "Speak to {name} about the crate"
+        th.folk = k
+        out.push(th)
+    if held >= 0: return out
     boards = port_boards_in_reach(me.pos, 45.0)
     loop place in 0..board_spots.len():
         if length(me.pos - board_spots[place]) < 45.0: boards.push(NoticeBoardSite(place, board_spots[place], towns[place].out))
     loop b in boards:
         rot = quat_axis_angle(vec3(0, 1, 0), atan2(f64(b.out.x), f64(b.out.y)))
-        out.push(FootThing("notices", "", "", "Read the notices", vec3(-1.1, 0.9, -0.12), vec3(1.1, 2.2, 0.12), b.at, origin = b.at, rot = rot, board_place = b.place))
+        out.push(FootThing("notices", "", "", "Read the notices", vec3(-1.1, 0, -0.25), vec3(1.1, 2.3, 0.25), b.at, origin = b.at, rot = rot, board_place = b.place))
     # (one's own aircraft at her mooring)
     if pc.state.moored and f64(length(pc.state.position - me.pos)) < 45.0:
         m = player_model()
@@ -1548,22 +1632,21 @@ _foot_things_now = () -> FootThing[]:
         e = m.prop_at; r = f32(min(m.prop_radius, 1.1))
         out.push(FootThing("tinker", "", "", "Work on her", e - vec3(r, r, 0.7), e + vec3(r, r, 0.7), p, origin = p, rot = q))
     if hotel.ok and (f64(length(me.pos - hotel.counter)) < 45.0 or f64(length(me.pos - hotel.desk)) < 45.0):
-        # (any table on the terrace: a tap on it walks him to its nearest free chair; inside for the
-        # rain, his own table there)
         inside = room_point_inside(hotel, me.pos)
-        loop k in 0..hotel_table_count():
+        forward = (hotel.frame * vec4(0, 0, 1, 0)).xz
+        rot = quat_axis_angle(vec3(0, 1, 0), atan2(f64(forward.x), f64(forward.y)))
+        loop k in 0..HOTEL_SIDE_PLACES:
             id = house_table_id(k, inside)
             if not table_available(id): continue
-            top = hotel_table_top(hotel, k) + hotel_table_shift(hotel, id)
-            ch = hotel_free_chair(top, 2.0)
-            if ch.0 != id: continue
-            # The chair on the aisle's side, when free, is reached first.
-            chair = ch.1
-            if k < HOTEL_SMALL_TABLE and hotel_free_chair(hotel_seat_point(hotel, HouseSeat(id, AISLE_CHAIR)), 0.3).1 == AISLE_CHAIR: chair = AISLE_CHAIR
-            out.push(_thing("leisure", "sit at a table", "", "Sit", top - vec3(0, 0.8, 0), vec3(0.6, 0, 0.6), 0.95, hotel_seat_point(hotel, HouseSeat(id, chair))))
-        if hotel.stools.len() > 1:
-            out.push(_thing("leisure", "order at the bar", "", "Sit at the bar", hotel.stools[1], vec3(0.3, 0, 0.3), 0.85, hotel.counter))
-        out.push(_thing("leisure", if hotel_room_paid(): "your room" else: "desk", "", if hotel_room_paid(): "Your room" else: "Ask for a room", hotel.desk, vec3(0.6, 0, 0.6), 2.2, _step_out(hotel.desk, 0.8)))
+            bar = k == HOTEL_COUNTER
+            loop chair in 0..(if bar: BAR_STOOLS_X.len() else: hotel_chair_count(k)):
+                seat = HouseSeat(id, chair)
+                at = hotel_seat_point(hotel, seat)
+                if not seat_empty(at): continue
+                r = if bar: 0.2 else: 0.22
+                h = if bar: 0.78 else: if inside: 1.01 else: 1.11
+                out.push(FootThing("leisure", if bar: "order at the bar" else: "sit at a table", "",
+                    if bar: "Sit at the bar" else: "Sit", vec3(-r, 0, -r), vec3(r, h, r), at, origin = at, rot = rot, seat = seat))
         out.push(_thing("leisure", "barber", "", "A shave", hotel.barber_seat, vec3(0.4, 0, 0.4), 1.3, _step_out(hotel.barber_seat, 0.8)))
         if band_evening(living_world) or living_world.band.index >= 0:
             jar = band_jar_at(hotel)
@@ -1587,18 +1670,6 @@ _foot_things_now = () -> FootThing[]:
     loop shed in paint_sheds:
         if f64(length(shed.stand - me.pos)) < 45.0:
             out.push(_thing("", "", "paint-shop", "The paint shop", shed.bench - vec3(0, 0.9, 0), vec3(2.5, 0, 0.55), 2.3, shed.stand))
-    # (an accepted family spare-room invitation: walk up to their door and use it)
-    if family_invite_valid() and f64(length(me.pos - family_invite.door)) < 45.0:
-        first = split(living_world.people[family_invite.host].name, " ")[0]
-        out.push(_thing("leisure", "spare room", "", "{first}'s door", family_invite.door, vec3(0.85, 0, 0.85), 2.4, _step_out(family_invite.door, 1.0)))
-    # (the people about: over to them, and talk)
-    loop k in 0..folks.len():
-        f = folks[k]
-        if not f.shown or f.performing or f.person == living_world.player: continue
-        if f64(length(f.pos - me.pos)) > 18.0: continue
-        th = _thing("talk", "", "", split(living_world.people[f.person].name, " ")[0], f.pos, vec3(0.32, 0, 0.32), 1.85, f.pos)
-        th.folk = k
-        out.push(th)
     # (and the town's crowd, each by the name they will give: over to them, and they become one of
     # the world's people where they stand, crowd_meet)
     loop k in ambient_near(me.pos, 18.0, t, hour):
@@ -1841,7 +1912,10 @@ LOOK_CONE = 0.06                    # (radians: about three and a half degrees r
 LOOK_SWEEP = 3.2                    # (seconds for the band of light to cross the thing, and again)
 
 foot_look = (things: FootThing[]) -> int:
-    o, d = screen_ray(vec2(f32(f64(screen_width()) * 0.5), f32(f64(screen_height()) * 0.5)))
+    eye, direction = screen_ray(vec2(f32(f64(screen_width()) * 0.5), f32(f64(screen_height()) * 0.5)))
+    foot_look_along(things, eye, direction)
+
+foot_look_along = (things: FootThing[], o: vec3, d: vec3) -> int:
     best = -1; ba = LOOK_CONE; bt = 60.0
     loop k in 0..things.len():
         th = things[k]
@@ -1981,6 +2055,7 @@ foot_goal_then = ""
 foot_goal_folk = -1
 foot_goal_crowd = -1
 foot_goal_walker = -1
+foot_selected: FootThing? = none
 foot_goal_board = -1
 crowd_trace = env("AEGEAN_CROWD_TRACE") != none
 foot_goal_at = vec3(0, 0, 0)
@@ -2003,6 +2078,8 @@ talk_pick = -1                      # (the person Space or a tap chose to talk t
 
 foot_cancel = (refuse: bool = false):
     global foot_goal, foot_route, foot_goal_anchors, foot_goal_plan_key, foot_goal_replans, pilot_word, pilot_word_until, me
+    global foot_selected
+    foot_selected = none
     foot_goal = -1
     foot_route = []
     foot_goal_anchors = []
@@ -2028,6 +2105,24 @@ foot_request_path = (anchors: vec3[], target_ref: vec3):
 _foot_person_anchors = (at: vec3) -> vec3[]:
     approach_anchors(towns, me.pos, at, vec2(0, 0), [1.0, 1.38, 1.72], exact_first = false)
 
+use_foot_target = (th: FootThing):
+    if th.seat.table >= 0:
+        at = hotel_seat_point(hotel, th.seat)
+        if holding_cargo() >= 0 or not table_available(th.seat.table) or not way_clear(me.pos, at) or length(me.pos.xz - at.xz) > 1.8: return
+        if not seat_empty(at):
+            say_toast("That seat is taken.")
+            return
+        bar = th.seat.table % HOTEL_SIDE_PLACES == HOTEL_COUNTER
+        leisure_sit(if bar: "bar" else: "hotel", th.seat)
+        set_life_reserved_seat(at)
+        if bar: leisure_open_menu("bar")
+    else if th.act == "receiver":
+        _ = handover_act(th.handover)
+    else if th.act == "set-lot":
+        if length(me.pos - th.stand) <= 2: _ = cargo_interact(th.lot, set_down = true)
+    else if th.act == "pick-lot" and holding_cargo() < 0 and not fish_in_hand(fish):
+        _ = cargo_interact(th.lot)
+
 foot_goal_build_anchors = (th: FootThing) -> vec3[]:
     if th.board_place >= 0: return board_approach(towns, me.pos, th.stand, quat_rotate(th.rot, vec3(0, 0, 1)).xz)
     if th.act == "aboard" or th.act == "tinker":
@@ -2042,9 +2137,8 @@ foot_goal_build_anchors = (th: FootThing) -> vec3[]:
         pref = if hotel.ok: vec2(-hotel.table_z.x, -hotel.table_z.z) else: vec2(0, 0)
         return approach_anchors(towns, me.pos, hotel.barber_seat, pref, [0.75, 1.1, 1.38], exact_first = false)
     if th.sub == "order at the bar":
-        pref = if hotel.ok: vec2(hotel.table_z.x, hotel.table_z.z) else: vec2(0, 0)
-        spot = if hotel.stools.len() > 1: hotel.stools[1] else: hotel.counter
-        return approach_anchors(towns, me.pos, spot, pref, [0.45, 0.95, 1.45, 1.85], exact_first = true)
+        front = (hotel.frame * vec4(0, 0, 1, 0)).xz
+        return approach_anchors(towns, me.pos, th.stand, front, [0.45, 0.95, 1.35], exact_first = true)
     if th.sub == "sit at a table":
         return approach_anchors(towns, me.pos, th.stand, vec2(0, 0), [0.35, 0.7], exact_first = true)
     if th.sub == "tip the band":
@@ -2068,7 +2162,8 @@ foot_go = (things: FootThing[], k: int):
     global foot_route, foot_goal_plan_key, foot_goal_anchors, foot_goal_replans, foot_goal_raw_target, foot_goal_best, foot_goal_best_t
     if k < 0 or k >= things.len(): return
     th = things[k]
-    global foot_goal_board
+    global foot_goal_board, foot_selected
+    foot_selected = th
     foot_goal_board = th.board_place
     foot_goal = k; foot_goal_act = th.act; foot_goal_sub = th.sub; foot_goal_then = th.then; foot_goal_folk = th.folk; foot_goal_crowd = th.crowd; foot_goal_walker = th.walker
     foot_goal_at = th.stand; foot_goal_since = t; foot_goal_raw_target = th.stand
@@ -2083,8 +2178,6 @@ foot_go = (things: FootThing[], k: int):
     # let the offers step fire immediately without a detour.
     if (th.act == "aboard" or th.act == "tinker") and near_own_craft():
         foot_goal_at = me.pos
-        return
-    if th.sub == "sit at a table" and f64(length(vec2(me.pos.x - th.stand.x, me.pos.z - th.stand.z))) < 1.6:
         return
     anchors = foot_goal_build_anchors(th)
     if anchors.len() == 0:
@@ -8683,12 +8776,13 @@ can_stow_cargo = (c: lt.CargoLot) -> bool:
     c.job in w.jobs and w.jobs[c.job].delivery_mode == .aircraft and not w.jobs[c.job].loaded and w.jobs[c.job].origin == w.people[w.player].place
 
 # F has one meaning per press: pick up, set down/load, or (with empty hands) board.
-cargo_interact = () -> bool:
+cargo_interact = (selected: int = -1, set_down: bool = false) -> bool:
     actor = living_world.player
     held = holding_cargo()
+    if selected >= 0 and (if set_down: held != selected else: held >= 0): return false
     if held >= 0:
         c = living_world.cargo[held]
-        aboard = can_stow_cargo(c)
+        aboard = not set_down and can_stow_cargo(c)
         if portage.cargo_put_down(living_world,actor,aboard):
             if c.job >= 0:
                 if aboard: claims.load_job(living_world,c.job)
@@ -8696,10 +8790,10 @@ cargo_interact = () -> bool:
             say_toast(if aboard: "Put {cargo_view.cargo_label(living_world,c)} into the hold" else: "Set down {cargo_view.cargo_label(living_world,c)}")
             log_note(notebook,if aboard: "Loaded {cargo_view.cargo_label(living_world,c)} into the aircraft." else: "Set down {cargo_view.cargo_label(living_world,c)} at {me.pos.x:.0}, {me.pos.z:.0}.",clock_text(living_world,living_world.minute))
         return true
-    id = near_job_cargo()
-    if id >= 0:
+    id = if selected >= 0: selected else: near_job_cargo()
+    if id >= 0 and id in living_world.cargo and cargo_view.pickup_point(living_world, actor, living_world.cargo[id]) != none:
         fish_before_cargo()
-        if portage.cargo_pick_up(living_world,actor,id): say_toast("Carrying {cargo_view.cargo_label(living_world,living_world.cargo[living_world.people[actor].carrying])}; F to put it down")
+        if portage.cargo_pick_up(living_world,actor,id): say_toast("Carrying {cargo_view.cargo_label(living_world,living_world.cargo[living_world.people[actor].carrying])}")
         else: say_toast("It cannot be picked up now: it is too heavy or someone is handling it")
         return true
     false
@@ -10987,6 +11081,8 @@ pet_cap_keeper = -1
 pet_cap_walk = (p: vec3):
     global foot_goal, foot_goal_act, foot_goal_sub, foot_goal_then, foot_goal_folk, foot_goal_at, foot_goal_since, foot_route, foot_goal_plan_key, foot_goal_anchors, foot_goal_raw_target, foot_goal_best, foot_goal_best_t
     cargo_scene.player_walk_cancel()
+    global foot_selected
+    foot_selected = none
     foot_goal = 0; foot_goal_act = ""; foot_goal_sub = ""; foot_goal_then = ""; foot_goal_folk = -1
     foot_goal_at = vec3(p.x, f32(walk_height(towns, f64(p.x), f64(p.z))), p.z); foot_goal_raw_target = foot_goal_at; foot_goal_since = t; foot_route = []; foot_goal_plan_key = ""; foot_goal_anchors = []; foot_goal_best = 1e9; foot_goal_best_t = t
 
@@ -11396,6 +11492,8 @@ bath_fig = (person: int, bathing: bool) -> Figure:
 bath_walk_to = (at: vec3, then: str):
     global foot_goal, foot_goal_act, foot_goal_sub, foot_goal_then, foot_goal_folk, foot_goal_at, foot_goal_since, foot_goal_crowd, foot_goal_walker, foot_goal_plan_key, foot_goal_anchors, foot_goal_raw_target, foot_goal_best, foot_goal_best_t
     cargo_scene.player_walk_cancel()
+    global foot_selected
+    foot_selected = none
     foot_goal = 0; foot_goal_act = ""; foot_goal_sub = ""; foot_goal_then = then; foot_goal_folk = -1; foot_goal_crowd = -1; foot_goal_walker = -1
     foot_goal_at = at; foot_goal_raw_target = at; foot_goal_since = t; foot_goal_plan_key = ""; foot_goal_anchors = []; foot_goal_best = 1e9; foot_goal_best_t = t
     bath_route_to(at)
@@ -15963,6 +16061,7 @@ struct QueuedWorldAction:
     gaze_hour = false
     race = false
     target: portage.CargoHandover = portage.CargoHandover()
+    selected: FootThing? = none
 queued_world_act = QueuedWorldAction()
 queue_world_act = (a: QueuedWorldAction):
     global queued_world_act
@@ -16019,8 +16118,8 @@ world_input_this_frame = () -> bool:
 # A frame's update, then (after everything that frame did) a slice of any save in progress.
 # ---------------- what can be done here, and with which key ----------------
 # Every action open to the pilot at once is offered, each on a card of its own, stacked: the
-# first that wants F has it, one more that wants F takes R; T talks and G works on the aircraft
-# as ever. The cards and the keys come from the same list, so what a card says is what its key
+# requested shortcuts are reserved on each page. The cards and the keys come from
+# the same list, so what a card says is what its key
 # (or, on a touch screen, a finger on the card) does.
 
 struct Offer:
@@ -16040,6 +16139,7 @@ offer_key_name = (k: Key) -> str:
         .l: "L"
         .x: "X"
         .b: "B"
+        .page_down: "PgDn"
         _: "?"
 
 offer_card = (o: Offer) -> str: (if o.hold: "hold " else: "") + "{offer_key_name(o.key)}  {o.words}"
@@ -16051,23 +16151,33 @@ offer_words = (s: str) -> str:
         if t.starts_with(prefix): t = t[prefix.len()..t.len()]
     t
 
-# Every offer stays reachable: its own key if it is free, else the next free one of the offer
-# keys (F, R, G, T, K, L, X; its card names the key it got). None is dropped (a third offer on F,
-# or a second on G, once was). On a touch screen each card is its own button and a controller
-# chooses them in order, whatever their keys.
+# Keep the complete list, including the requested shortcut. Only the current page
+# assigns spare keys. Reserve the named shortcuts before assigning any duplicates.
 OFFER_KEYS: Key[] = [.f, .r, .g, .t, .k, .l, .x]
+offer_page = 0
+offer_page_frame = -1
 offer_add = (o: mut Offer[], act: str, words: str, key: Key = .f, hold: bool = false, target: portage.CargoHandover = portage.CargoHandover()):
-    if words == "": return
-    used = [loop e in o: e.key]
-    taken = (k: Key) -> bool: used.contains(k)
-    k = key
-    if taken(k):
-        loop c in OFFER_KEYS:
-            if not taken(c):
-                k = c
-                break
-    if taken(k): return                 # (seven at once: there is no key left)
-    o.push(Offer(k, words, act, hold, target))
+    if words != "": o.push(Offer(key, words, act, hold, target))
+
+offer_page_items = (all: Offer[], page: int, controller: bool) -> Offer[]:
+    if all.len() < 2: return all
+    size = if controller and all.len() > 3: 2 else: OFFER_KEYS.len()
+    pages = max(1, (all.len() + size - 1) / size)
+    first = (page % pages) * size
+    out: Offer[]; reserved: Key[]; used: Key[]
+    loop k in first..min(first + size, all.len()): reserved.push(all[k].key)
+    loop k in first..min(first + size, all.len()):
+        e = all[k]
+        if used.contains(e.key):
+            loop spare in OFFER_KEYS:
+                if not reserved.contains(spare) and not used.contains(spare):
+                    e.key = spare
+                    break
+        used.push(e.key); out.push(e)
+    if pages > 1: out.push(Offer(.page_down, "more actions ({page % pages + 1}/{pages})", "offers-more"))
+    out
+
+current_offer_page = (all: Offer[]) -> Offer[]: offer_page_items(all, offer_page, ctl.used and me.mode == .walking)
 
 # Services are offered by an actual quay. The settlement bins bound the
 # lookup even on a long coastline with a port on the other side of the island.
@@ -16102,7 +16212,7 @@ walk_offers = () -> Offer[]:
 
 # The replay observer reads the offers the game built, without generating new offers.
 observed_walk_offers = () -> Offer[]:
-    if _walk_offers_valid and _walk_offers_frame == frame_number(): _walk_offers_kept else: []
+    if _walk_offers_valid and _walk_offers_frame == frame_number(): current_offer_page(_walk_offers_kept) else: []
 
 _walk_offers_now = () -> Offer[]:
     o: Offer[]
@@ -16140,9 +16250,11 @@ _walk_offers_now = () -> Offer[]:
     if hotel_desk_shut():offer_add(o,"wait-desk","wait here until the hotel opens")
     else:offer_add(o, "leisure", offer_words(leisure_prompt()))
     # (the pilot's cargo, to the receiver waiting on the dock)
-    if not held:
-        ho = handover_here()
-        if ho.lot >= 0: offer_add(o, "handover", "ask {split(living_world.people[ho.receiver].name, " ")[0]} to collect {job_cargo(ho.job)}", target = ho)
+    ho = handover_here()
+    if ho.lot >= 0:
+        name = split(living_world.people[ho.receiver].name, " ")[0]
+        words = if held: "ask {name} where to put the crate" else: "ask {name} to collect {job_cargo(ho.job)}"
+        offer_add(o, "handover", words, target = ho)
     k = nearest_folk(folks, me.pos, 3.5)
     if k >= 0: offer_add(o, "talk", "talk to {living_world.people[folks[k].person].name}", .t)
     if map_shop_here() != "": offer_add(o, "map-shop", offer_words(map_shop_prompt(map_shop_here())))
@@ -16223,9 +16335,11 @@ descent_offers = () -> Offer[]:
         break
     out
 
-offers_now = () -> Offer[]:
+all_offers_now = () -> Offer[]:
     if title.open: return []
     if me.mode == .aboard: aboard_offers() else: if me.mode == .descent: descent_offers() else: walk_offers()
+
+offers_now = () -> Offer[]: current_offer_page(all_offers_now())
 
 # Hand the same aircraft back to the pilot after the tow or the repair.
 rebind_player_combatant = ():
@@ -16312,15 +16426,27 @@ stranded_on_land = () -> bool:
     if pc.spec.landplane: return airfield_at(st.position.xz) < 0 or st.fuel <= 0.0
     st.gear > 0.95
 
+# Y continues to turn the page even when the last page has just one action.
+offer_slot = (e: Offer, k: int) -> int: if e.act == "offers-more" and ctl.used and me.mode == .walking: 2 else: k
+
 # the offer whose key went down this frame ("" for none); a controller's A (X, Y) chooses the first
 # (second, third) whatever its key
-offer_pressed = (o: Offer[]) -> str:
-    if ctl.choice >= 0 and ctl.choice < o.len() and not o[ctl.choice].hold: return o[ctl.choice].act
-    loop e in o:
-        if not e.hold and vpressed(e.key): return e.act
+offer_pressed = (all: Offer[]) -> str:
+    global offer_page, offer_page_frame
+    if offer_page_frame == frame_number(): return ""
+    o = current_offer_page(all)
+    loop k in 0..o.len():
+        e = o[k]
+        if e.hold or (ctl.choice != offer_slot(e, k) and not vpressed(e.key)): continue
+        if e.act != "offers-more": return e.act
+        offer_page += 1
+        offer_page_frame = frame_number()
+        break
     ""
 # (a held one, hauling in the line, while its key is down)
-offer_held = (o: Offer[], act: str) -> bool:
+offer_held = (all: Offer[], act: str) -> bool:
+    if offer_page_frame == frame_number(): return false
+    o = current_offer_page(all)
     loop k in 0..o.len():
         e = o[k]
         if e.act == act and e.hold and (vdown(e.key) or ctl.choice_held == k): return true
@@ -16350,9 +16476,14 @@ shown_offers = (o: Offer[]) -> Offer[]:
     out
 
 # the cards, stacked up from where the single card stood (the first nearest the bottom)
-draw_offers = (o: Offer[], bottom: f64):
-    controller_offers(o.len())
-    loop k in 0..o.len(): prompt_card(fonts, offer_card_at(o[k], k), bottom + 52.0 * f64(k))
+draw_offers = (all: Offer[], bottom: f64, hide_visible: bool = false):
+    page = current_offer_page(all)
+    o = if hide_visible: shown_offers(page) else: page
+    controller_offers(if o.len() == 0: 0 else: offer_slot(o[o.len() - 1], o.len() - 1) + 1)
+    loop k in 0..o.len():
+        e = o[k]
+        label = if pad.on: e.words else: offer_card_at(e, offer_slot(e, k))
+        prompt_card(fonts, label, bottom + 52.0 * f64(k), shortcut = e.key)
 
 # AEGEAN_FRAME_STATS=1: the frame statistics every 120 frames (FRAME_STATS lines), the same for
 # the title and for play, for timing runs on redfox
@@ -16939,10 +17070,13 @@ update_frame = (dt: f64, saves: bool = true):
     # locked to the view or not, and walks him over; on touch input, a tap uses it)
     global foot_hover, foot_hover_since
     looked = if me.mode == .walking and ui == .none and not notebook.open and not show_chart and not launch.active: foot_look(foot_things()) else: -1
-    global look_folk, look_craft, look_keeper, look_coffee, ambient_look, look_walker
+    global look_folk, look_craft, look_keeper, look_coffee, ambient_look, look_walker, look_lot, look_seat, look_board
+    look_lot = -1; look_seat = HouseSeat(); look_board = -1
     look_folk = -1; look_craft = false; look_keeper = false; look_coffee = ""; ambient_look = -1; look_walker = -1
     if looked >= 0:
         lt_ = foot_things()[looked]
+        look_seat = lt_.seat; look_board = lt_.board_place
+        if lt_.act == "pick-lot": look_lot = lt_.lot
         look_folk = lt_.folk
         ambient_look = lt_.crowd
         look_walker = lt_.walker
@@ -17004,7 +17138,7 @@ update_frame = (dt: f64, saves: bool = true):
     if capture_after=="orders" and active_scenario=="strait": orders_capture_step()
     if me.mode == .aboard and frame_number() % 30 == 15 and not paused and not show_chart and ui == .none: meet_fuel_step()
     race_k = race_offer_here()
-    race_go = race_k >= 0 and offer_pressed(offers_now()) == "race" and not typing
+    race_go = race_k >= 0 and offer_pressed(all_offers_now()) == "race" and not typing
     if race_go and world_held():
         queue_world_act(QueuedWorldAction(active = true, mode = me.mode, race = true))
         race_go = false
@@ -17100,6 +17234,10 @@ update_frame = (dt: f64, saves: bool = true):
               global foot_goal, talk_pick, foot_goal_at, foot_then, foot_goal_best, foot_goal_best_t, foot_route, foot_goal_plan_key, foot_goal_replans, foot_goal_raw_target, foot_goal_since
               foot_goal_arrived = false
               if foot_goal >= 0 and (length(move) > 0.1 or ui != .none): foot_cancel(false)
+              if foot_goal >= 0 and foot_goal_act == "receiver" and foot_selected != none:
+                  global foot_goal_folk
+                  foot_goal_folk = folk_of(foot_selected!.handover.receiver)
+                  if foot_goal_folk < 0 or not folks[foot_goal_folk].shown: foot_cancel(true)
               if foot_goal >= 0:
                   is_person = foot_goal_folk >= 0 or foot_goal_crowd >= 0 or foot_goal_walker >= 0
                   if foot_goal_folk >= 0 and foot_goal_folk < folks.len(): foot_goal_raw_target = folks[foot_goal_folk].pos
@@ -17133,7 +17271,9 @@ update_frame = (dt: f64, saves: bool = true):
                           close = false
                           to = vec3(foot_goal_at.x - me.pos.x, 0, foot_goal_at.z - me.pos.z)
                       if close:
-                          if foot_goal_folk >= 0:
+                          if foot_goal_act == "receiver" and person_near:
+                              foot_goal_arrived = true
+                          else if foot_goal_folk >= 0:
                               if person_near: talk_pick = foot_goal_folk; pad_talk = true; foot_cancel(false)
                               else:
                                   pa = _foot_person_anchors(foot_goal_raw_target)
@@ -17239,17 +17379,20 @@ update_frame = (dt: f64, saves: bool = true):
               # what can be done here: one action per key press (walk_offers)
               offers = if talk_afoot: [] else: walk_offers()
               act = if typing: "" else: offer_pressed(offers)
+              selected: FootThing? = none
+              if act == "" and foot_goal_arrived:
+                  if let th = foot_selected:
+                      if th.seat.table >= 0 or th.lot >= 0 or th.handover.lot >= 0:
+                          selected = th
+                          act = "use-selected"
+                          foot_cancel(false)
               # (walking over to a thing: there when its card would be offered, and done as its key does)
-              if act == "" and foot_goal >= 0 and foot_goal_act != "" and foot_goal_folk < 0 and foot_goal_crowd < 0 and foot_goal_walker < 0:
-                  # (a table on the terrace: there at the chair chosen, not at the first one passed)
-                  at_chair = foot_goal_plan_key == "" and foot_route.len() == 0 and f64(length(vec3(me.pos.x - foot_goal_raw_target.x, 0, me.pos.z - foot_goal_raw_target.z))) < 1.8
+              if act == "" and foot_goal >= 0 and foot_goal_act != "" and (foot_selected == none or foot_selected!.seat.table < 0) and foot_goal_folk < 0 and foot_goal_crowd < 0 and foot_goal_walker < 0:
                   loop e in offers:
                       if e.act == "notices" and foot_goal_board != near_board(): continue
-                      if e.act == foot_goal_act and (foot_goal_sub == "" or e.words.contains(foot_goal_sub)) and (foot_goal_sub != "sit at a table" or at_chair):
+                      if e.act == foot_goal_act and (foot_goal_sub == "" or e.words.contains(foot_goal_sub)):
+                          selected = foot_selected
                           act = e.act; foot_then = foot_goal_then
-                          if foot_goal_sub == "sit at a table":
-                              global hotel_sit_target
-                              hotel_sit_target = foot_goal_raw_target
                           foot_cancel(false)
                           break
               if foot_goal_arrived and foot_goal >= 0:
@@ -17267,12 +17410,13 @@ update_frame = (dt: f64, saves: bool = true):
                       if offer.act == act: target = offer.target
               gaze_hour = gaze.active and vpressed(.t)
               if world_held() and (act != "" or pad_talk or gaze_hour):
-                  queue_world_act(QueuedWorldAction(active = true, mode = .walking, act = act, pad_talk = pad_talk, talk_pick = talk_pick, gaze_hour = gaze_hour, target = target))
+                  queue_world_act(QueuedWorldAction(active = true, mode = .walking, act = act, pad_talk = pad_talk, talk_pick = talk_pick, gaze_hour = gaze_hour, target = target, selected = selected))
                   act = ""; pad_talk = false; talk_pick = -1; gaze_hour = false
               else if not world_held() and queued_world_act.active and queued_world_act.mode == .walking and not queued_world_act.race:
                   if act == "" and not pad_talk and not gaze_hour:
-                      act = queued_world_act.act; pad_talk = queued_world_act.pad_talk; talk_pick = queued_world_act.talk_pick; gaze_hour = queued_world_act.gaze_hour; target = queued_world_act.target
+                      act = queued_world_act.act; pad_talk = queued_world_act.pad_talk; talk_pick = queued_world_act.talk_pick; gaze_hour = queued_world_act.gaze_hour; target = queued_world_act.target; selected = queued_world_act.selected
                   clear_world_act()
+              if act == "use-selected" and selected != none: use_foot_target(selected!)
               if act == "cargo": _ = cargo_interact()
               if act == "handover": _ = handover_act(target)
               if act == "rescue": do_rescue()
@@ -17315,8 +17459,12 @@ update_frame = (dt: f64, saves: bool = true):
               if act == "map-find":
                   found = living.find_map(living_world,near_map_find(),living_world.player)
                   if not found.ok: say_toast(found.message)
-              if act == "notices": open_notice_board(near_board())
-              if act == "leisure": leisure_act()
+              if act == "notices":
+                  if selected == none: open_notice_board(near_board())
+                  else if length(me.pos - selected!.stand) < social.NOTICE_BOARD_REACH: open_notice_board(selected!.board_place)
+              if act == "leisure":
+                  if selected == none: leisure_act()
+                  else if selected!.host < 0 or (family_invite_valid() and family_invite.host == selected!.host): leisure_act(selected!.sub)
               if act == "picnic": picnic_begin()
               # (sat down at the coffee house to the board, or the paper: those next)
               if foot_then != "" and act != "":
@@ -18306,6 +18454,10 @@ draw_world = (L: Light):
         cull(.back)
         if not (stay.active and stay.kind == .hotel):
             draw_bar_room(hotel, L, t)
+            if look_seat.table >= 0:
+                look_capture(true)
+                look_take(hotel_seat_mesh(look_seat), obj_params(L, t, hotel.frame).model)
+                look_capture(false)
         draw_towns(towns, L, t, 1)
         draw_world_towns(towns, L, t, 1)
         if geography_enabled:
@@ -18386,11 +18538,28 @@ draw_world = (L: Light):
         draw_leisure(Lw)
         draw_cats(cat_scene, L, t)
         zone("life");life_view.draw_life(living_world,life_meshes,L,t);zone_end()
-        zone("cargo");cargo_view.draw_cargo(living_world,cargo_meshes,L,t);zone_end()
+        zone("cargo");cargo_view.draw_cargo(living_world,cargo_meshes,L,t,look_lot);zone_end()
         loop k in 0..board_spots.len():
             if f64(length(board_spots[k] - d_cam)) > 400.0 or not sphere_in_frustum(board_spots[k] + vec3(0, 1.2, 0), 2.5, d_origin, d_planes): continue
             tout = towns[k].out
-            draw(obj_sh, board_mesh, obj_params(L, t, translation(board_spots[k]) * rotation_y(atan2(f64(tout.x), f64(tout.y)))))
+            p = obj_params(L, t, translation(board_spots[k]) * rotation_y(atan2(f64(tout.x), f64(tout.y))))
+            draw(obj_sh, board_mesh, p)
+            if look_board == k:
+                look_capture(true)
+                look_take(board_mesh, p.model)
+                look_capture(false)
+        if look_board >= board_spots.len() and look_board in settlement_registry.settlement_by_id:
+            global board_outline_mesh, board_outline_place
+            if board_outline_mesh == none or board_outline_place != look_board:
+                site = settlement_registry.world_settlements[settlement_registry.settlement_by_id[look_board]]
+                vs: Vertex3D[]
+                port_notice_mesh(vs, vec3(0, 0, 0), 0.0, site.country, site.remote_harbor, access_notice_lines(site))
+                board_outline_mesh = custom_mesh(vs); board_outline_place = look_board
+            board = foot_things_kept[foot_hover]
+            model = translation(board.origin) * quat_to_mat4(board.rot)
+            look_capture(true)
+            look_take(board_outline_mesh!, obj_params(L, t, model).model)
+            look_capture(false)
         loop k in 0..walkers.len():
             if walkers[k].met or walkers[k].indoors: continue
             wp = walkers[k].pos
@@ -18941,7 +19110,7 @@ draw = ():
             else if gaze.active: draw_gaze_sky()
             else if swim.active and swim_prompt() != "" and not swim_prompt().starts_with("F "): prompt_card(fonts, swim_prompt())
             # (a capture's judging camera isn't the pilot's view: the pilot's cards aren't shown)
-            else if judge_camera == none: draw_offers(if ctl.used: walk_offers() else: shown_offers(walk_offers()), 90.0)
+            else if judge_camera == none: draw_offers(walk_offers(), 90.0, hide_visible = not ctl.used)
         .aboard:
             if sos.stage != .none and sos.stage != .done and sos.by != .wingman: prompt_card(fonts, help_card(), 180.0)
             else if fitters_here() or pc.state.crashed or pc.state.capsized or pc.state.beached: draw_offers(aboard_offers(),180.0)
@@ -19240,10 +19409,11 @@ craft_picker_list = craft_entries()
 # The lot and the person selected on the dock stay bound even across a queued input.
 handover_here = () -> portage.CargoHandover:
     w = living_world
-    if me.mode == .walking and portage.has_awaited_cargo(w):
+    held = holding_cargo()
+    if me.mode == .walking and (held >= 0 or portage.has_awaited_cargo(w)):
         loop f in folks:
             if not f.shown or length(f.pos - me.pos) > 3.5: continue
-            target = portage.dock_handover_target(w, f.person)
+            target = receiver_target(f.person, held)
             if target.lot >= 0: return target
     portage.CargoHandover()
 
