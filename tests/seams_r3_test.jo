@@ -1,0 +1,118 @@
+# Regression tests for Round 3 water & camera seams (#1, #2, #3, #5, #6, #9).
+use '../src/world.jo'
+use '../src/geography.jo'
+use '../src/sea.jo'
+use '../src/water_field.jo'
+use '../src/canal_geometry.jo'
+use '../src/settlements.jo'
+use '../src/settlement_ports.jo'
+use '../src/shore.jo'
+use '../src/lake_data.jo'
+use '../src/lake_access_data.jo'
+use '../src/objects.jo'
+use '../src/world_point.jo'
+use '../src/flight.jo'
+use '../src/pilot.jo'
+use '../src/chase_collision.jo'
+use '../src/radio_help.jo'
+use '../src/planes.jo'
+
+_seams_r3_world = ():
+    global geography_enabled
+    assert(load_land(embed('../assets/terrain.bin')))
+    assert(load_geography(embed('../assets/world.bin')))
+    geography_enabled = true
+    init_settlements()
+
+test "#1 afloat and afloat_transform do not double-add elevated water datum on canal or lakes":
+    _seams_r3_world()
+    # Neravessa canal (+3.8 m)
+    canal_p = vec3(canal_launch.x, canal_launch.y + 1.5, canal_launch.z)
+    m_canal = afloat_transform(translation(canal_p), 12.0)
+    assert(abs(f64(m_canal[3].y) - f64(canal_p.y)) < 0.02, "canal afloat_transform lifted to {m_canal[3].y} vs {canal_p.y}")
+    old_canal = afloat(canal_p, 12.0) * translation(canal_p)
+    assert(abs(f64(old_canal[3].y) - f64(canal_p.y)) < 0.02, "canal afloat lifted to {old_canal[3].y} vs {canal_p.y}")
+    # Elevated lakes: Olythoria (+112.3 m) and Thalvoneli (+111.4 m)
+    loop lake in SETTLEMENT_LAKES:
+        s = world_settlements[settlement_by_id[lake.id]]
+        loop d in s.harbor:
+            p = vec3(d.at.x, d.at.y + 1.5, d.at.z)
+            m = afloat_transform(translation(p), 12.0)
+            assert(abs(f64(m[3].y) - f64(p.y)) < 0.02, "lake {s.name} afloat_transform lifted to {m[3].y} vs {p.y}")
+            m2 = afloat(p, 12.0) * translation(p)
+            assert(abs(f64(m2[3].y) - f64(p.y)) < 0.02, "lake {s.name} afloat lifted to {m2[3].y} vs {p.y}")
+    # Open sea (datum 0) still applies non-zero swell heave when waves are present
+    sea_p = vec3(0.0, 1.5, 0.0)
+    m_sea = afloat_transform(translation(sea_p), 1.0)
+    s_sea = swell_at(0.0, 0.0, 1.0)
+    assert(abs(f64(m_sea[3].y) - (1.5 + f64(s_sea.x))) < 0.01, "sea swell heave broken: {m_sea[3].y} vs {1.5 + f64(s_sea.x)}")
+
+test "#2 Neravessa canal works mooring provides dry walkable quay landing and bollard":
+    _seams_r3_world()
+    land = shore_point([], canal_launch)
+    assert(land != none, "no shore_point at canal_launch")
+    lp = land!
+    wh = walk_height([], f64(lp.x), f64(lp.z))
+    assert(wh > f64(canal_launch.y) + 1.0, "canal landing not dry above canal water: wh={wh:.2} water={canal_launch.y:.2}")
+    assert(abs(wh - f64(lp.y)) < 0.05, "canal landing height mismatch: lp.y={lp.y:.2} wh={wh:.2}")
+    assert(not canal_on_ways(lp.xz), "canal landing stands on the slipway ways")
+    bol = port_bollard(canal_launch)
+    assert(bol != none and f64(length(bol!.xz - lp.xz)) < 2.0, "canal bollard missing or far from landing")
+    # Walk continuously from the quay landing into the canal workshop (canal_yard)
+    point = world_point(lp); point.y = wh
+    goal = canal_yard
+    steps = max(1, int(ceil(f64(length(goal.xz - lp.xz)) / 0.25)))
+    loop k in 0..steps:
+        delta = vec2(f32(f64(goal.x) - point.x), f32(f64(goal.z) - point.z)) / f32(steps - k)
+        old = point
+        point = walk_step_precise([], point, delta)
+        assert(abs(point.x - old.x - f64(delta.x)) < 0.05 and abs(point.z - old.z - f64(delta.y)) < 0.05, "blocked walk from canal quay to workshop at step {k}: {old} -> {point}")
+    assert(f64(length(vec2(f32(point.x), f32(point.z)) - goal.xz)) < 0.5, "did not reach canal_yard")
+
+test "#3 lake port moorings sit within 8.5 m boarding reach of pier loading points":
+    _seams_r3_world()
+    loop lake in SETTLEMENT_LAKES:
+        s = world_settlements[settlement_by_id[lake.id]]
+        p = settlement_port(s)
+        assert(s.harbor.len() == 2 and p.loading.len() == 2)
+        loop k in 0..2:
+            d = f64(length(s.harbor[k].at.xz - p.loading[k].xz))
+            assert(d < 8.5, "lake {s.name} berth {k} is {d:.2} m from loading point (>= 8.5 m boarding reach)")
+            assert(d > 5.5, "lake {s.name} berth {k} is too close to pier: {d:.2} m")
+
+test "#6 chase camera hard-clearance pull-in is bounded at 55 m waterfront reach and dive crash does not drop 8 m":
+    # Part A: 55 m chase boom grazing a building corner near the aircraft cannot teleport 55 m
+    reach = 55.0
+    dt = 1.0 / 60.0
+    next = camera_clearance_step(1.0, 0.01, 0.01, dt, reach)
+    moved_m = (1.0 - next) * reach
+    assert(moved_m <= 0.65, "hard clearance snapped {moved_m:.2} m in one frame at 55 m reach")
+    # Part B: diving aircraft touching ground (st.beached) must not snap chase camera vertically
+    model = build_craft(Craft.gull, LIVERIES[0])
+    f = make_flyer(.gull, 0, model.contacts, vec3(0, 80, 0), 0.0)
+    f.state.moored = false
+    f.state.on_water = false
+    f.state.velocity = vec3(155.0, -48.0, 0.0)
+    loop i in 0..20:
+        chase(f, dt)
+    before = f.cam_point
+    # Simulate ground graze / beaching right before crash while still diving fast
+    f.state.beached = true
+    f.state.velocity = vec3(120.0, -30.0, 0.0)
+    chase(f, dt)
+    after = f.cam_point
+    dy = abs(after.y - before.y)
+    assert(dy < 2.0, "beaching in a dive dropped chase camera vertically by {dy:.2} m in one frame")
+
+test "#9 planing bank graze does not trigger beached tow need":
+    s = CraftState(on_water = true, planing = true, beached = true, velocity = vec3(41.7, 0.0, 0.0), fuel = 50.0)
+    assert(not craft_beached_stuck(s))
+    assert(help_need(s, 80.0) == .none)
+    # Slow graze without planing still needs to be below 2.5 m/s
+    s2 = CraftState(on_water = false, planing = false, beached = true, velocity = vec3(6.0, 0.0, 0.0), fuel = 50.0)
+    assert(not craft_beached_stuck(s2))
+    assert(help_need(s2, 80.0) == .none)
+    # Actually stopped on land triggers .tow
+    s3 = CraftState(on_water = false, planing = false, beached = true, velocity = vec3(0.0, 0.0, 0.0), fuel = 50.0)
+    assert(craft_beached_stuck(s3))
+    assert(help_need(s3, 80.0) == .tow)
