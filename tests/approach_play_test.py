@@ -23,6 +23,7 @@ CASES = [
     ("porto-desk", 70, 1800, "REACHED"),
     ("porto-table", 70, 1500, "REACHED"),
     ("kalyrassa-vendor", 110, 1400, "REACHED"),
+    ("port-board", 360, 1020, "SIGNED"),
     ("unreachable-refusal", 70, 450, "REFUSED"),
 ]
 
@@ -78,6 +79,9 @@ def main() -> None:
                 SLOPPY_FRAMES=str(frames),
                 SLOPPY_SAVE_DIR=str(save_dir),
             )
+            if case == "port-board":
+                run_env["SLOPPY_WINDOW"] = "960x540"
+                run_env["SLOPPY_INPUT"] += " 680:n1+ 682:n1- 780:n1+ 782:n1- 850:escape+ 852:escape- 880:escape+ 882:escape- 910:j+ 912:j-"
             proc = subprocess.run(
                 [str(binary)],
                 cwd=ROOT,
