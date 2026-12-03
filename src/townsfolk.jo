@@ -152,8 +152,40 @@ set_far_opening_deferred = (on: bool):
     daily_scene.far_opening_deferred = on
 daily_far_deferred = () -> bool: daily_scene.far_opening_deferred
 
+# Whether a world position is within sight of the camera (with margin over frustum/distance).
+_folk_in_sight = (pos: vec3, cam: vec3, dir: vec3) -> bool:
+    d = pos - cam
+    dist = f64(length(d))
+    if dist > 140.0: return false
+    if dist < 2.0: return true
+    dl = f64(length(dir))
+    if dl < 0.001: return true
+    f64(dot(d / f32(dist), dir / f32(dl))) > 0.10
+
+# An out-of-sight walkable point near `goal` so someone arriving from abroad or emerging while the
+# player is looking walks into view along the street/quay instead of popping or warping in.
+_entry_out_of_sight = (towns: Town[], place: int, goal: vec3, cam: vec3, dir: vec3) -> vec3:
+    f = vec3(dir.x, 0, dir.z)
+    fl = f64(length(f))
+    fwd = if fl > 0.01: f / f32(fl) else: vec3(0, 0, -1)
+    side = vec3(-fwd.z, 0, fwd.x)
+    dirs = [-fwd, side, -side, normalize(-fwd + side), normalize(-fwd - side)]
+    loop dist in [18.0, 28.0, 42.0]:
+        loop dv in dirs:
+            cand = goal + dv * f32(dist)
+            h = walk_height(towns, f64(cand.x), f64(cand.z))
+            if h < 0.2: continue
+            p = vec3(cand.x, f32(h), cand.z)
+            if not _folk_in_sight(p, cam, dir): return p
+    if place >= 0 and place < towns.len():
+        loop hp in towns[place].houses:
+            p = _ground(towns, hp)
+            if not _folk_in_sight(p, cam, dir): return p
+    fb = goal - fwd * 30.0
+    vec3(fb.x, f32(walk_height(towns, f64(fb.x), f64(fb.z))), fb.z)
+
 # keep one Folk for each person who is in a town now; drop those who left
-sync_folk = (folks: mut Folk[], w: mut World, towns: Town[]):
+sync_folk = (folks: mut Folk[], w: mut World, towns: Town[], cam: vec3 = vec3(0,0,0), dir: vec3 = vec3(0,0,-1), sight_aware: bool = false):
     daily_scene.configure_life_scene(w,towns)
     seen: {int: bool} = {}
     loop k in 0..w.people.len():
@@ -170,16 +202,18 @@ sync_folk = (folks: mut Folk[], w: mut World, towns: Town[]):
                 found = true
                 if f.place != actual_place:
                     f.place = actual_place
-                    f.pos = p.pose.pos
-                    f.target = f.pos
-                f.shown = true
+                    start = if sight_aware and _folk_in_sight(p.pose.pos, cam, dir): _entry_out_of_sight(towns, actual_place, p.pose.pos, cam, dir) else: p.pose.pos
+                    f.pos = start
+                    f.target = p.pose.pos
+                    f.precise = world_point(start); f.precise_ready = true; f.published = start
+                if not sight_aware: f.shown = true
         if not found:
-            start = p.pose.pos
+            start = if sight_aware and _folk_in_sight(p.pose.pos, cam, dir): _entry_out_of_sight(towns, actual_place, p.pose.pos, cam, dir) else: p.pose.pos
             # (dressed by their trade and standing, the woman's version of it for a woman: src/wardrobe.jo)
             cents = if p.account >= 0 and p.account < w.accounts.len(): w.accounts[p.account].cents else: 0
             fig = if let given = handed_figures.get(p.id): given else: person_figure(p, cents, _take_folk_figure())
             handed_figures.remove(p.id)
-            folks.push(Folk(p.id, fig, actual_place, start, start, wait = f64(p.id % 5)))
+            folks.push(Folk(p.id, fig, actual_place, start, p.pose.pos, wait = f64(p.id % 5)))
             folks[folks.len() - 1].day = fig
             if band_role(p.id) >= 0:
                 woman = person_woman(p.name)
@@ -209,7 +243,7 @@ add_folk_now = (folks: mut Folk[], w: World, person: int) -> int:
     folks.len() - 1
 
 # a few steps about their spot, a pause, a few more
-update_folk = (folks: mut Folk[], w: mut World, towns: Town[], near: vec3, dt: f64):
+update_folk = (folks: mut Folk[], w: mut World, towns: Town[], near: vec3, dt: f64, cam: vec3 = vec3(0,0,0), dir: vec3 = vec3(0,0,-1), sight_aware: bool = false, timelapse: bool = false):
     global actor_render_offsets
     loop mut f in folks:
         p = w.people[f.person]
@@ -221,40 +255,102 @@ update_folk = (folks: mut Folk[], w: mut World, towns: Town[], near: vec3, dt: f
         # were and where the world has them, and keep walking between its steps, instead of
         # standing still on the frames it doesn't step, which flickers walking and standing)
         goal = canal_off_ways(p.pose.pos)
-        jump = f64(length(goal - f.pos))
         if not f.precise_ready or f.pos != f.published:
             f.precise=world_point(f.pos);f.precise_ready=true
         old=f.precise
         shown=if goal==p.pose.pos:lt.pose_point(p.pose) else:world_point(goal)
-        f.precise=if jump>4.0:shown else:world_lerp(f.precise,shown,min(1.0,dt*10.0))
-        # Interpolate the horizontal route, then query contact at that point;
-        # interpolating endpoint heights can float across a triangulated slope.
-        if jump<=4.0 and length(goal-near)<650.0 and (f.precise.x!=old.x or f.precise.z!=old.z): f.precise.y=walk_height(towns,f.precise.x,f.precise.z)
-        f.pos=world_vec(f.precise);f.published=f.pos
-        actor_render_offsets[f.person]=world_local(f.precise,p.pose.pos)
         if lt.person_place(w,p.id)>=0: f.place = lt.person_place(w,p.id)
         f.carrying = lt.person_has_load(w,p.id)
-        f.cycling = false; f.performing = false; f.activity = .wait; f.shown = lt.person_place(w,p.id)>=0 and p.trip < 0
+        f.cycling = false; f.performing = false; f.activity = .wait
+        want_shown = lt.person_place(w,p.id)>=0 and p.trip < 0
         if p.far_home>=0 and p.id in w.far.people:
             a=w.far.people[p.id]; clock=lt.local_minute(w.minute)
-            if (clock<360 or clock>=1320) and length(p.pose.pos-a.home_pos)<2.0: f.shown=false
+            if (clock<360 or clock>=1320) and length(p.pose.pos-a.home_pos)<2.0: want_shown=false
         if p.id in w.daily_life:
             intent = w.daily_life[p.id]
             f.activity = intent.activity
             f.performing = intent.activity == .play and intent.arrived
             f.cycling = intent.mobility == .bicycle and not intent.arrived and p.carriage < 0
-            if intent.arrived and intent.anchor != "" and (intent.venue == .home or intent.venue == .shelter) and (intent.activity == .sleep or intent.activity == .rest): f.shown = false
+            if intent.arrived and intent.anchor != "" and (intent.venue == .home or intent.venue == .shelter) and (intent.activity == .sleep or intent.activity == .rest): want_shown = false
+        # (up on the hotel's stand, the band draws them: src/band_stage.jo)
+        if band_on_stage(w,p.id): want_shown = false
+        was_shown = f.shown
+        jump = f64(length(goal - f.pos))
+        cur_seen = sight_aware and was_shown and _folk_in_sight(f.pos, cam, dir)
+        goal_seen = sight_aware and want_shown and _folk_in_sight(goal, cam, dir)
+        walking_catchup = false
+        walk_yaw = f.yaw
+        if jump <= 4.0:
+            if sight_aware and not was_shown and want_shown and _folk_in_sight(goal, cam, dir):
+                # Emerging into direct sight: enter from an out-of-sight street point and walk in.
+                entry = _entry_out_of_sight(towns, f.place, goal, cam, dir)
+                f.precise = world_point(entry)
+            else:
+                f.precise = world_lerp(f.precise, shown, min(1.0, dt * 10.0))
+                if length(goal - near) < 650.0 and (f.precise.x != old.x or f.precise.z != old.z):
+                    f.precise.y = walk_height(towns, f.precise.x, f.precise.z)
+        else:
+            if not sight_aware or (not cur_seen and not goal_seen):
+                # Out of sight (or behind dark skip card): catch up cleanly with no visible warp.
+                f.precise = shown
+            else if not cur_seen and goal_seen:
+                # Out of sight moving into sight: stage just out of sight if hidden or far, then walk in.
+                if not was_shown or jump > 55.0:
+                    entry = _entry_out_of_sight(towns, f.place, goal, cam, dir)
+                    f.precise = world_point(entry)
+                else:
+                    dx = f64(goal.x) - f.precise.x; dz = f64(goal.z) - f.precise.z
+                    hd = sqrt(dx * dx + dz * dz)
+                    if hd > 0.01:
+                        walk_spd = if timelapse: clamp(hd * 1.5, 2.2, 12.0) else: 1.65
+                        step_d = min(hd, min(0.25, walk_spd * max(dt, 0.001)))
+                        f.precise.x += dx / hd * step_d; f.precise.z += dz / hd * step_d
+                        f.precise.y = walk_height(towns, f.precise.x, f.precise.z)
+                        walking_catchup = true; walk_yaw = atan2(dx, dz)
+            else:
+                # Currently in sight: walk smoothly toward goal (never teleport).
+                walk_to = if want_shown: goal else: (if _folk_in_sight(goal, cam, dir): _entry_out_of_sight(towns, f.place, f.pos, cam, dir) else: goal)
+                dx = f64(walk_to.x) - f.precise.x; dz = f64(walk_to.z) - f.precise.z
+                hd = sqrt(dx * dx + dz * dz)
+                if hd > 0.05:
+                    walk_spd = if timelapse: clamp(hd * 1.5, 2.2, 12.0) else: 1.65
+                    step_d = min(hd, min(0.25, walk_spd * max(dt, 0.001)))
+                    f.precise.x += dx / hd * step_d; f.precise.z += dz / hd * step_d
+                    f.precise.y = walk_height(towns, f.precise.x, f.precise.z)
+                    walking_catchup = true; walk_yaw = atan2(dx, dz)
+        f.pos=world_vec(f.precise);f.published=f.pos
+        actor_render_offsets[f.person]=world_local(f.precise,p.pose.pos)
+        if not sight_aware:
+            f.shown = want_shown
+        else if want_shown:
+            f.shown = true
+        else:
+            # Don't pop out of existence in front of the camera: walk out of sight before hiding.
+            if cur_seen and _folk_in_sight(f.pos, cam, dir):
+                if not walking_catchup:
+                    away = _entry_out_of_sight(towns, f.place, f.pos, cam, dir)
+                    dx = f64(away.x) - f.precise.x; dz = f64(away.z) - f.precise.z
+                    hd = sqrt(dx * dx + dz * dz)
+                    if hd > 0.05:
+                        walk_spd = if timelapse: 6.0 else: 1.65
+                        step_d = min(hd, min(0.25, walk_spd * max(dt, 0.001)))
+                        f.precise.x += dx / hd * step_d; f.precise.z += dz / hd * step_d
+                        f.precise.y = walk_height(towns, f.precise.x, f.precise.z)
+                        f.pos = world_vec(f.precise); f.published = f.pos
+                        actor_render_offsets[f.person] = world_local(f.precise, p.pose.pos)
+                        walking_catchup = true; walk_yaw = atan2(dx, dz)
+                f.shown = _folk_in_sight(f.pos, cam, dir)
+            else:
+                f.shown = false
         # (the band's players in their evening clothes while the band wants them; they change out
         # of sight: away from the camera, at home, or across a jump in time)
         if f.evening != none and f.day != none:
             want = band_wanted(w,p.id) > 0
             # (or when the world moved them on in a jump: a rest, a time skip)
-            unseen = not f.shown or f64(length(f.pos - near)) > 80.0 or jump > 4.0
+            unseen = not f.shown or f64(length(f.pos - near)) > 80.0 or (jump > 4.0 and not cur_seen)
             if unseen: f.fig = if want: f.evening! else: f.day!
-        # (up on the hotel's stand, the band draws them: src/band_stage.jo)
-        if band_on_stage(w,p.id): f.shown = false
         nose = quat_rotate(p.pose.rot,vec3(0,0,-1))
-        f.yaw = atan2(f64(nose.x),f64(nose.z))
+        f.yaw = if walking_catchup: walk_yaw else: atan2(f64(nose.x),f64(nose.z))
         f.posture=0; f.fixture_height=0
         if let fixture=active_domestic(w,p.id):
             if length(f.pos-fixture.pos)<0.4:
@@ -278,13 +374,14 @@ update_folk = (folks: mut Folk[], w: mut World, towns: Town[], near: vec3, dt: f
                     f.posture = 1; f.fixture_height = 0
                     f.yaw = atan2(f64(to.x),f64(to.z))
         distance = sqrt((f.precise.x-old.x)*(f.precise.x-old.x)+(f.precise.z-old.z)*(f.precise.z-old.z))
-        if jump > 0.02 and jump <= 4.0:
+        if walking_catchup or (jump > 0.02 and jump <= 4.0):
             f.speed = f.speed + (distance / max(dt, 0.001) - f.speed) * min(1.0, dt * 6.0)
             f.moving = 0.35
         else:
             f.moving = max(f.moving - dt, 0.0)
             if f.moving <= 0.0: f.speed = f.speed * max(0.0, 1.0 - dt * 6.0)
-        f.phase += f.speed * dt * (if f.cycling: 3.0 else: 5.0)
+        leg_speed = if timelapse: min(f.speed, 3.0) else: f.speed
+        f.phase += leg_speed * dt * (if f.cycling: 3.0 else: 5.0)
         f.rising = max(0.0, f.rising - dt)
         want = if f.moving > 0.0: 0.7 else: 0.0
         f.stride = f.stride + (want - f.stride) * min(1.0, dt * 6.0)

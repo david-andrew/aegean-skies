@@ -1208,6 +1208,12 @@ struct TimeSkip:
     visible = false             # (a stay's: the room seen while time passes, no dark card)
     rate = 15                   # (minutes passed a frame)
 skip = TimeSkip()
+skip_run = living.minute_run_empty()
+reset_skip_run = ():
+    global skip_run
+    skip_run = living.minute_run_empty()
+SLEEP_FRAME_MS = 5.0
+SLEEP_FIXED_UNITS = 18
 
 # (the menu's search line has the keyboard: letters don't also work the game's keys)
 leisure_typing = () -> bool: ui == .leisure and (leisure_ui == 0 or leisure_ui == 15 or leisure_ui == 16 or leisure_ui == 18 or leisure_ui == 19 or leisure_ui == 13 or leisure_ui == 14 or leisure_ui == 1 or leisure_ui == 7 or leisure_ui == 9 or leisure_ui == 10 or leisure_ui == 12)
@@ -1302,8 +1308,9 @@ leisure_open_book = (key: str):
     mouse_lock(false)
 
 leisure_skip = (minutes: int, doing: str, after: int = 0):
-    global skip
+    global skip, skip_run
     skip = TimeSkip(active = true, left = minutes, total = minutes, doing = doing, after = after)
+    reset_skip_run()
 
 # Any table on the terrace (while dining is out there, not in the bar room for the rain): the free
 # chair nearest `p` within `reach`, as (table, chair), or (-1, -1). A chair someone sits on, or
@@ -2044,7 +2051,7 @@ draw_foot_label = ():
 # time passing: the screen darkens, the scene's people and craft are folded back into the world,
 # the world's clock runs on in steps, and the screen comes back
 leisure_time_step = (dt: f64):
-    global skip, hour, me, folk_sync_t, follow
+    global skip, skip_run, hour, me, folk_sync_t, follow
     bar_music_stop(bar_music)
     hush_audio(audio)
     ambience_hush(world_ambience.sound)
@@ -2055,13 +2062,53 @@ leisure_time_step = (dt: f64):
             skip.fade = min(1.0, skip.fade + dt * 2.5)
             if skip.fade < 1.0: return
         if not skip.folded:
+            if world_held():
+                # Finish any regular spread minute under budget before folding the scene.
+                living_scene.set_scene_minute_budget(if MINUTE_SPREAD: SLEEP_FRAME_MS else: -1.0)
+                step_held_minute(traffic,living_world,traffic_scene,pc.state,battle,(events:CombatEvent[]): pass)
+                if skip.visible:
+                    update_folk(folks, living_world, towns, stay_eye(), dt, scene_camera(), ear_forward, sight_aware = true, timelapse = true)
+                return
             fold_living_scene_for_save(traffic, pc, living_world, traffic_scene)
             skip.folded = true
-        step = min(skip.left, skip.rate)
-        living.advance_minutes(living_world, step)
-        skip.left -= step
-        hour = f64(lt.local_minute(living_world.minute)) / 60.0
+        if skip.visible:
+            # Step the world under a per-frame budget so the visible sleep timelapse stays smooth.
+            began = time()
+            minutes_done = 0
+            units_left = SLEEP_FIXED_UNITS
+            loop skip.left > 0 and minutes_done < skip.rate:
+                if not skip_run.active:
+                    target = (living_world.tick / lt.TICKS_PER_MINUTE + 1) * lt.TICKS_PER_MINUTE
+                    living_world.tick = target; living_world.minute = target / lt.TICKS_PER_MINUTE
+                    skip_run = living.minute_run_begin(living_world)
+                finished = false
+                if MINUTE_SPREAD:
+                    left_ms = max(0.0, SLEEP_FRAME_MS - (time() - began) * 1000.0)
+                    finished = living.minute_run_step(living_world, skip_run, left_ms)
+                else:
+                    finished = living.minute_run_step_units(living_world, skip_run, units_left)
+                    units_left = 0
+                if finished:
+                    skip.left -= 1
+                    minutes_done += 1
+                    hour = f64(lt.local_minute(living_world.minute)) / 60.0
+                    sync_folk(folks, living_world, towns, scene_camera(), ear_forward, sight_aware = true)
+                else:
+                    frac = clamp(f64(skip_run.unit) / 35.0, 0.0, 0.99)
+                    prev_m = f64(lt.local_minute(max(0, living_world.minute - 1)))
+                    hour = ((prev_m + frac) % 1440.0) / 60.0
+                    break
+                if MINUTE_SPREAD and (time() - began) * 1000.0 >= SLEEP_FRAME_MS: break
+                if not MINUTE_SPREAD and units_left <= 0: break
+            # Keep townsfolk walking smoothly outside the window during the timelapse (never teleport).
+            update_folk(folks, living_world, towns, stay_eye(), dt, scene_camera(), ear_forward, sight_aware = true, timelapse = true)
+        else:
+            step = min(skip.left, skip.rate)
+            living.advance_minutes(living_world, step)
+            skip.left -= step
+            hour = f64(lt.local_minute(living_world.minute)) / 60.0
         if skip.left == 0:
+            reset_skip_run()
             if skip.after == 2: finish_launch()
             if skip.after == 8: tender_repaired()
             if skip.after == 5: help_after_wait()
@@ -2075,7 +2122,7 @@ leisure_time_step = (dt: f64):
                 me.yaw = atan2(f64(hotel.table_x.x), f64(hotel.table_x.z))
                 follow.yaw = me.yaw + PI
             if skip.after == 12: paint_berth_arrived()
-            sync_folk(folks, living_world, towns)
+            sync_folk(folks, living_world, towns, scene_camera(), ear_forward, sight_aware = skip.visible)
             publish_leisure_venue(living_world, hotel.venue)
             loop shed in paint_sheds: publish_leisure_venue(living_world, paint_shed_venue(shed))
             folk_sync_t = t
@@ -3438,9 +3485,10 @@ _resident_age = (id: int) -> int:
 
 # Time passes in the room, seen: the light at the window turns as the clock runs on.
 stay_sleep = (minutes: int, doing: str):
-    global skip, stay
+    global skip, skip_run, stay
     stay.stage = .asleep
     skip = TimeSkip(active = true, left = minutes, total = minutes, doing = doing, after = 3, visible = true, rate = if minutes > 120: 3 else: 1)
+    reset_skip_run()
 
 stay_woke = ():
     global stay
@@ -8825,7 +8873,7 @@ load_scenario = (key: str, given: ScenarioState? = none) -> bool:
     # (another world: nothing of the last one's purse is held)
     global purse_hold
     purse_hold=PurseHold()
-    leisure=LeisureState();leisure_spent=0;leisure_had=[];skip=TimeSkip();bar_music_stop(bar_music)
+    leisure=LeisureState();leisure_spent=0;leisure_had=[];skip=TimeSkip();reset_skip_run();clear_queued_world_actions();bar_music_stop(bar_music)
     fish=FishHold();fish_throws=[];fish_rings=[]
     talk_at_start=false;pad_talk=false;click_took_mouse=true
     t=0;hour=next.hour;wind_bias=0;wind_now=Wind()
@@ -9062,7 +9110,7 @@ apply_saved_game = (game: lt.SaveGame,session: GameSession) -> bool:
     paint_shop_close()
     global swim
     swim=Swim()
-    leisure_ui=0;leisure_line="";skip=TimeSkip();served_look_until=session.served_look_until;served_pending=false
+    leisure_ui=0;leisure_line="";skip=TimeSkip();reset_skip_run();clear_queued_world_actions();served_look_until=session.served_look_until;served_pending=false
     fish=session.fish;fish_upgrade(fish,living_world.player);fish_throws=[];fish_rings=[];fish_landed_at= -100.0;fish_bucket_beside= -1
     reset_scene_moments()
     if leisure.sitting!="":ui=.leisure
@@ -16963,7 +17011,7 @@ update_frame = (dt: f64, saves: bool = true):
         # found again by who they are, not where they stood in it, or the panel closes)
         global folk_sync_t, ui_folk
         talking = if ui_folk >= 0 and ui_folk < folks.len(): folks[ui_folk].person else: -1
-        sync_folk(folks, living_world, towns)
+        sync_folk(folks, living_world, towns, scene_camera(), ear_forward, sight_aware = frame_number() > 10)
         if talking >= 0:
             ui_folk = -1
             loop k in 0..folks.len():
@@ -17069,7 +17117,7 @@ update_frame = (dt: f64, saves: bool = true):
                 else if homeward.signal.way == .lamp: morse_cue_start(morse_captions, "Lamp", homeward.signal.word, homeward.signal.since, SIGNAL_UNIT, 0.0, signal_period(homeward.signal), homeward.signal.until, false, false)
         situation_arrival(hci)
     if not world_held(): rt_later_step()
-    if not world_held(): update_folk(folks, living_world, towns, if me.mode==.free:free.pos else:if me.mode == .aboard: pc.state.position else: me.pos, dt)
+    if not world_held(): update_folk(folks, living_world, towns, if me.mode==.free:free.pos else:if me.mode == .aboard: pc.state.position else: me.pos, dt, scene_camera(), ear_forward, sight_aware = frame_number() > 10)
     if eye_on_folk_frame > 0 and frame_number() >= eye_on_folk_frame: eye_on_folk()
     # (the hotel's bar room: its places moved in out of sight, and the terrace's people drawn there)
     rain_move_step(dt)
