@@ -45,7 +45,10 @@ struct Sortie:
     launched = 0.0                      # when the take-offs began (s)
     contact = false
     quiet = 0.0                         # seconds with the enemy out of touch, after contact
-    foe_home = false
+    foe_home = true
+    foe_day = -1
+    foe_launching = false
+    foe_launched = 0.0
     joined = -1                         # the consenting player's craft, until they leave
     previous_side = 0
     previous_service = -1
@@ -331,38 +334,51 @@ patrol_can_receive = (b: Battle, ids: int[], at: vec3) -> bool:
         if i>=0 and b.actors[i].present and length(b.actors[i].state.position.xz-at.xz)<40000.0: return true
     false
 
-patrol_schedule = (w: mut data.World, b: mut Battle, p: mut Sortie, models: CraftModel[], force: bool=false, exercise: bool=false):
+patrol_open_watch = (b: mut Battle, side: int):
+    b.managed[side]=true; b.orders[side]=FlightOrder()
+    b.home_since[side]= -1; b.formed[side]= -1
+
+patrol_schedule = (w: mut data.World, b: mut Battle, p: mut Sortie, force: bool=false, exercise: bool=false):
     if p.station<0: return
     p.checked_minute=w.minute
+    day=data.day_index(w.minute); local=data.local_minute(w.minute)
+    # Neither station waits for the other country's orders, stores, or aircraft.
     ierax=patrol_base(b,IERAX_SIDE) ?? return
-    port=patrol_base(b,ORENTHIA_SIDE) ?? return
     patrol_service(w,b,p,ierax,p.flight_roster)
-    patrol_service(w,b,p,port,p.foe_roster)
     if patrol_can_receive(b,p.flight,ierax.centre): patrol_receive(w,p.station,p.orders)
-    if patrol_can_receive(b,p.foes,port.centre): patrol_receive(w,port.place,p.opposing_orders)
-    if p.stage!=.ready and p.stage!=.done:
-        if not exercise:
-            if p.orders.report>=0 and not p.orders.hostile and p.stage!=.home:
-                patrol_silence(b,p.flight)
-                send_home(b,IERAX_SIDE,false,false,SORTIE_ENGAGEMENT); p.stage=.home
-            if p.opposing_orders.report>=0 and not p.opposing_orders.hostile and not p.foe_home:
-                patrol_silence(b,p.foes)
-                patrol_foe_go(p,b,false)
+    if let port=patrol_base(b,ORENTHIA_SIDE):
+        patrol_service(w,b,p,port,p.foe_roster)
+        if patrol_can_receive(b,p.foes,port.centre): patrol_receive(w,port.place,p.opposing_orders)
+        if not exercise and p.opposing_orders.report>=0 and not p.opposing_orders.hostile and not p.foe_home:
+            patrol_silence(b,p.foes); patrol_foe_go(p,b,false)
+        if (force or patrol_due(p.opposing_orders.hostile or exercise,local,day,p.foe_day)) and p.foe_home and patrol_at_berth(b,p.foes):
+            p.foe_day=day; p.foes=patrol_provision(w,b,port,p.foe_roster,port.place)
+            if p.foes.len()>0:
+                p.foe_leg=0; p.foe_home=false; p.foe_launching=true; p.foe_launched=f64(b.tick)*COMBAT_DT
+                patrol_open_watch(b,ORENTHIA_SIDE)
+                if p.stage==.ready or p.stage==.done:
+                    p.flight=[]; p.stage=.home; p.contact=false; p.quiet=0.0
+    if p.stage==.launching or p.stage==.out or p.stage==.fighting:
+        if not exercise and p.orders.report>=0 and not p.orders.hostile:
+            patrol_silence(b,p.flight)
+            send_home(b,IERAX_SIDE,false,false,SORTIE_ENGAGEMENT); p.stage=.home
         return
-    day=data.day_index(w.minute)
-    if not force and not patrol_due(p.orders.hostile or exercise,data.local_minute(w.minute),day,p.day): return
-    p.day=day
-    p.flight=patrol_provision(w,b,ierax,p.flight_roster,p.station)
+    if not force and not patrol_due(p.orders.hostile or exercise,local,day,p.day): return
+    if not patrol_at_berth(b,p.flight): return
+    p.day=day; p.flight=patrol_provision(w,b,ierax,p.flight_roster,p.station)
     if p.flight.len()==0: return
-    p.foes=[]
-    if p.opposing_orders.hostile or exercise: p.foes=patrol_provision(w,b,port,p.foe_roster,port.place)
-    p.leg=0; p.foe_leg=0; p.contact=false; p.quiet=0.0; p.foe_home=p.foes.len()==0
+    p.leg=0; p.contact=false; p.quiet=0.0
     p.stage=.launching; p.launched=f64(b.tick)*COMBAT_DT
-    loop side in [IERAX_SIDE,ORENTHIA_SIDE]:
-        b.managed[side]=true; b.orders[side]=FlightOrder()
-        b.home_since[side]= -1; b.formed[side]= -1
+    patrol_open_watch(b,IERAX_SIDE)
     lead=combat_index(b,p.flight[0])
     news.far_local_news(w,p.station,"ierax_patrol","The Ierax sent her dawn patrol up the coast. Passing pilots can call her on the wireless.",actor=b.actors[lead].person,country=IERAX_SIDE,severity=430)
+
+# Has every surviving member of this flight finished its own return?
+patrol_at_berth = (b: Battle, ids: int[]) -> bool:
+    loop craft in ids:
+        i=combat_index(b,craft)
+        if i>=0 and b.actors[i].present and b.actors[i].status==.flying and not b.actors[i].pilot.home_done: return false
+    true
 
 patrol_has_aircraft = (b: Battle, ids: int[]) -> bool:
     loop id in ids:
@@ -380,29 +396,30 @@ patrol_silence = (b: mut Battle, ids: int[]):
 patrol_up = (b: Battle,i: int) -> bool:
     i>=0 and b.actors[i].present and b.actors[i].status==.flying and not b.actors[i].state.on_water
 
+# Release each mooring at its allotted interval. The pilot flies the water
+# run and climb before taking a formation slot. The two bases have separate clocks.
+patrol_launch_flight = (b: mut Battle, ids: int[], to: vec3, e: FlightEnv, elapsed: f64) -> bool:
+    ready=true
+    loop k in 0..ids.len():
+        i=combat_index(b,ids[k])
+        if i<0 or not b.actors[i].present or b.actors[i].status!=.flying: continue
+        a=b.actors[i]
+        if a.pilot.home_done and elapsed>=f64(k)*PATROL_LAUNCH_GAP:
+            way=atan2(f64(to.x-a.state.position.x),-f64(to.z-a.state.position.z))
+            patrol_launch(a,patrol_takeoff_heading(a.state.position,e.wind,way,e.ground),way)
+            b.actors[i]=a
+        if a.pilot.home_done or a.pilot.launching: ready=false
+    ready
+
 patrol_fly = (battle: mut Battle, patrol: mut Sortie, e: FlightEnv, dt: f64) -> str:
     t=f64(battle.tick)*COMBAT_DT
     words=""
-    if patrol.stage == .launching:
-        wind = e.wind
-        launch_ground = e.ground
-        loop k in 0..patrol.flight.len():
-            i = combat_index(battle,patrol.flight[k])
-            if i < 0: continue
-            if battle.actors[i].present and battle.actors[i].status==.flying and battle.actors[i].pilot.home_done and t - patrol.launched >= f64(k) * PATROL_LAUNCH_GAP:
-                a = battle.actors[i]; way = atan2(f64(IERAX_BEAT[0].x - a.state.position.x), -f64(IERAX_BEAT[0].z - a.state.position.z)); patrol_launch(a, patrol_takeoff_heading(a.state.position, wind, way, launch_ground), way); battle.actors[i] = a
-        loop k in 0..patrol.foes.len():
-            i = combat_index(battle,patrol.foes[k])
-            if not patrol.foe_home and i >= 0 and battle.actors[i].status==.flying and battle.actors[i].pilot.home_done and t - patrol.launched >= f64(k) * PATROL_LAUNCH_GAP:
-                a = battle.actors[i]; way = atan2(f64(ORENTHIA_BEAT[0].x - a.state.position.x), -f64(ORENTHIA_BEAT[0].z - a.state.position.z)); take = patrol_takeoff_heading(a.state.position, wind, way, launch_ground); patrol_launch(a, take, way); battle.actors[i] = a
-        waiting=false
-        loop c in patrol.flight+patrol.foes:
-            i=combat_index(battle,c)
-            if i>=0 and battle.actors[i].present and battle.actors[i].status==.flying and (battle.actors[i].pilot.launching or battle.actors[i].pilot.home_done) and not (patrol.foe_home and c in patrol.foes): waiting=true
-        if not waiting:
-            patrol.stage = .out
-            words = "Ierax patrol airborne. Up the coast and down the strait."
-        return words
+    if patrol.foe_launching and patrol_launch_flight(battle,patrol.foes,ORENTHIA_BEAT[0],e,t-patrol.foe_launched):
+        patrol.foe_launching=false
+    if patrol.stage==.launching:
+        if patrol_launch_flight(battle,patrol.flight,IERAX_BEAT[0],e,t-patrol.launched):
+            patrol.stage=.out
+            words="Ierax patrol airborne. Up the coast and down the strait."
     # (the leaders on their beats: the formations' heading eased onto the next leg)
     if patrol.stage == .out:
         if not patrol_has_aircraft(battle,patrol.flight):
@@ -414,7 +431,8 @@ patrol_fly = (battle: mut Battle, patrol: mut Sortie, e: FlightEnv, dt: f64) -> 
             words = "That's the beat. Home to the Ierax."
             send_home(battle, IERAX_SIDE, false, false, SORTIE_ENGAGEMENT); patrol.stage = .home
     if patrol.stage==.home and patrol.contact and not patrol.foe_home: patrol_foe_go(patrol,battle,false)
-    if not patrol.foe_home and not patrol.contact:
+    if not patrol.foe_home and not patrol_has_aircraft(battle,patrol.foes): patrol_foe_go(patrol,battle,false)
+    if not patrol.foe_home and not patrol.foe_launching and not patrol.contact:
         patrol.foe_leg = patrol_beat(battle,patrol.foes, ORENTHIA_BEAT, patrol.foe_leg, dt)
         if patrol.foe_leg >= ORENTHIA_BEAT.len(): patrol_foe_go(patrol,battle,false)
     # (seen: both break and go for each other)
@@ -458,18 +476,9 @@ patrol_fly = (battle: mut Battle, patrol: mut Sortie, e: FlightEnv, dt: f64) -> 
             send_home(battle, IERAX_SIDE, false, false, SORTIE_ENGAGEMENT); patrol.stage = .home
             patrol_foe_go(patrol,battle,false)
     if patrol.stage == .home:
-        flying = 0; moored = 0
-        loop c in patrol.flight:
-            i = combat_index(battle,c)
-            if i >= 0 and battle.actors[i].status == .flying:
-                flying += 1
-                if battle.actors[i].pilot.home_done: moored += 1
-        opposition_down = true
-        loop id in patrol.foes:
-            i=combat_index(battle,id)
-            if i>=0 and battle.actors[i].present and battle.actors[i].status==.flying and not battle.actors[i].pilot.home_done: opposition_down=false
-        if moored >= flying and opposition_down:
-            patrol.stage = .done
+        if patrol.foe_home and patrol_at_berth(battle,patrol.flight) and patrol_at_berth(battle,patrol.foes):
+            patrol.stage=.done
+            battle.managed[IERAX_SIDE]=false; battle.managed[ORENTHIA_SIDE]=false
             patrol_leave(patrol,battle)
 
     words
@@ -477,7 +486,7 @@ patrol_fly = (battle: mut Battle, patrol: mut Sortie, e: FlightEnv, dt: f64) -> 
 # Orenthia's patrol turns for its harbour (beaten: its losses).
 patrol_foe_go = (patrol: mut Sortie, battle: mut Battle, beaten: bool):
     if patrol.foe_home: return
-    patrol.foe_home = true
+    patrol.foe_home = true; patrol.foe_launching=false
     send_home(battle, ORENTHIA_SIDE, beaten, false, SORTIE_ENGAGEMENT)
 
 # A formation on its beat: its pilots' heading eased toward the leg's end; the leg done within
@@ -530,6 +539,6 @@ patrol_elapsed = (b: mut Battle, p: mut Sortie, e: FlightEnv, observer: vec3, ti
     b.descents=[loop d in b.descents: if not (d.craft in owned): d]+flight.descents
     b.outcomes.extend(flight.outcomes)
     loop side in [IERAX_SIDE,ORENTHIA_SIDE]:
-        b.home_since[side]=flight.home_since[side]; b.formed[side]=flight.formed[side]
+        b.managed[side]=flight.managed[side]; b.home_since[side]=flight.home_since[side]; b.formed[side]=flight.formed[side]
         b.rally[side]=flight.rally[side]; b.home_leg[side]=flight.home_leg[side]; b.home_from[side]=flight.home_from[side]
         b.orders[side]=flight.orders[side]
