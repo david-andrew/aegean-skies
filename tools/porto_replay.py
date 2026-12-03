@@ -264,7 +264,7 @@ def headless_env() -> dict[str, str]:
 
 def run(probe: Path, out: Path, trace: Path, *, shots: Path | None = None, footage=()) -> list[Frame]:
     env = headless_env()
-    env.update(SLOPPY_FIXED_STEP="1", SLOPPY_WINDOW="640x360", AEGEAN_QUALITY="low",
+    env.update(SLOPPY_FIXED_STEP="1", SLOPPY_SEED="5", SLOPPY_WINDOW="640x360", AEGEAN_QUALITY="low",
                SLOPPY_INPUT=input_tape(), SLOPPY_FRAMES=str(LAST_FRAME))
     with tempfile.TemporaryDirectory(prefix="save-", dir=out) as save_dir, trace.open("w") as log:
         env["SLOPPY_SAVE_DIR"] = save_dir
