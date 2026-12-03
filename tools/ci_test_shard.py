@@ -15,6 +15,7 @@ import argparse
 import concurrent.futures as cf
 import json
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -25,8 +26,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WEIGHTS = ROOT / "tools" / "ci_test_weights.json"
 # files run with --release (their loops are too slow in a debug build; the same ones pages.yml
-# runs with --release)
-RELEASE = {"tests/sky_test.jo", "tests/nature_test.jo", "tests/town_plants_test.jo"}
+# runs with --release, plus living_far_delivery_month verified identical in release and debug)
+RELEASE = {"tests/sky_test.jo", "tests/nature_test.jo", "tests/town_plants_test.jo", "tests/living_far_delivery_month.jo"}
+# multi-test .jo files split into one shard item per test case so heavy seeds run in parallel
+SPLIT_FILES = {"tests/living_world_test.jo"}
+TEST_DECL_RE = re.compile(r'^test\s+"([^"]+)"\s*:', re.M)
 # never run in CI: they need a real GPU (the depth prepass differs under software rendering: the
 # test passes on the desktop, and gives 0 hidden-bed pixels under SLOPPY_SOFTWARE=1)
 GPU_ONLY = {"tests/river_depth_render_test.py": "needs a real GPU (software rendering has no hidden-bed pixels)",
@@ -50,11 +54,30 @@ def skipped():
     return out
 
 
+def split_items(rel_path):
+    names = TEST_DECL_RE.findall((ROOT / rel_path).read_text("utf-8"))
+    if not names:
+        return [rel_path]
+    tokens = [name.split()[-1] for name in names]
+    # Every filter token must match exactly one test name in this file.
+    for tok in tokens:
+        matches = [n for n in names if tok in n]
+        if len(matches) != 1:
+            raise ValueError(f"{rel_path}: split token {tok!r} matched {matches}")
+    return [f"{rel_path}::{tok}" for tok in tokens]
+
+
 def items():
-    found = sorted(str(p.relative_to(ROOT)) for p in (ROOT / "tests").glob("*.jo"))
+    found = []
+    for p in sorted((ROOT / "tests").glob("*.jo")):
+        rel = str(p.relative_to(ROOT))
+        if rel in SPLIT_FILES:
+            found.extend(split_items(rel))
+        else:
+            found.append(rel)
     found += sorted(str(p.relative_to(ROOT)) for p in (ROOT / "tests").glob("*_test.py"))
     skip = skipped()
-    return [i for i in found if i not in skip]
+    return [i for i in found if i.split("::", 1)[0] not in skip]
 
 
 def deal(all_items, n):
@@ -72,11 +95,17 @@ def deal(all_items, n):
 
 
 def run_item(item, env, savedir):
-    if item.endswith(".py"):
+    if "::" in item:
+        path, word = item.split("::", 1)
+        cmd = ["sloppy", "test", path, word] + (["--release"] if path in RELEASE else [])
+        save_name = f"{Path(path).stem}__{word}"
+    elif item.endswith(".py"):
         cmd = [sys.executable, item]
+        save_name = Path(item).stem
     else:
         cmd = ["sloppy", "test", item] + (["--release"] if item in RELEASE else [])
-    e = dict(env, SLOPPY_SAVE_DIR=str(savedir / Path(item).stem))
+        save_name = Path(item).stem
+    e = dict(env, SLOPPY_SAVE_DIR=str(savedir / save_name))
     os.makedirs(e["SLOPPY_SAVE_DIR"], exist_ok=True)
     t0 = time.time()
     try:
@@ -106,7 +135,7 @@ def main():
         print("# %d items, about %.0f s of work, %d workers" % (len(mine), load[a.shard], a.workers))
         return
     env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
-    env.update(SLOPPY_NO_AUDIO="1", SLOPPY_SOFTWARE="1", SLOPPY_THREADS="1", PYTHONDONTWRITEBYTECODE="1")
+    env.update(SLOPPY_NO_AUDIO="1", SLOPPY_JOYSTICK="0", SLOPPY_SOFTWARE="1", SLOPPY_THREADS="1", PYTHONDONTWRITEBYTECODE="1")
     savedir = Path(tempfile.mkdtemp(prefix="aegean-saves-"))
     t0 = time.time()
     with cf.ThreadPoolExecutor(max_workers=a.workers) as ex:

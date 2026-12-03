@@ -78,21 +78,15 @@ def run_bin(binary, extra_env, frames=200, timeout=600):
     return out
 
 
+from _prebuilt import prebuilt_or_build
+
 def main():
     t0 = time.time()
     check_static_warm_false()
     print("ok  static warm=false guard", flush=True)
 
     with tempfile.TemporaryDirectory(prefix="aegean-shader-bin-") as tmpdir:
-        binary = Path(tmpdir) / "aegean-audit"
-        build = subprocess.run(
-            ["sloppy", "build", "--release", "aegean.jo", "-o", str(binary)],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
-        assert build.returncode == 0, build.stdout + "\n" + build.stderr
+        binary = prebuilt_or_build("AEGEAN_GAME_BIN", "aegean.jo", tmpdir, "aegean-audit")
 
         out = run_bin(binary, {"AEGEAN_TITLE": "0", "AEGEAN_SHADER_TOUR": "1"}, frames=120)
         assert "SHADER_AUDIT_MARK" in out, out[-2000:]

@@ -12,16 +12,19 @@ import re
 import subprocess
 import tempfile
 
+from _prebuilt import prebuilt_or_build
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def run(work, name, frames, **extra):
     env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY") and not k.startswith("AEGEAN_")}
-    env.update(SLOPPY_NO_AUDIO="1", SLOPPY_THREADS=env.get("SLOPPY_THREADS", "1"), SLOPPY_FRAMES=str(frames),
+    env.update(SLOPPY_NO_AUDIO="1", SLOPPY_JOYSTICK="0", SLOPPY_THREADS=env.get("SLOPPY_THREADS", "1"), SLOPPY_FRAMES=str(frames),
                SLOPPY_SAVE_DIR=str(Path(work) / name), SLOPPY_WINDOW="1280x720", SLOPPY_FIXED_STEP="1",
                AEGEAN_NO_WORLD="1", AEGEAN_SEAT_TRACE="1", AEGEAN_CAPTURE_MINUTES="600",
                SLOPPY_SCREENSHOT=str(Path(work) / f"{name}.png"), **extra)
-    out = subprocess.run(["sloppy", "--release", "aegean.jo"], cwd=ROOT, env=env, capture_output=True, text=True, timeout=1500)
+    binary = prebuilt_or_build("AEGEAN_GAME_BIN", "aegean.jo", work, "aegean")
+    out = subprocess.run([str(binary)], cwd=ROOT, env=env, capture_output=True, text=True, timeout=1500)
     assert out.returncode == 0, f"{name}: exit {out.returncode}\n{out.stderr[-3000:]}"
     lines = out.stdout.splitlines()
 
