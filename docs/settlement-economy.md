@@ -495,7 +495,9 @@ one seed and `ECONOMY_DAYS` sets the duration. `ECONOMY_SITE=porto` or
 `ECONOMY_SITE=capital` runs a working player from the local board. The manual
 Tests workflow with `economy=true` runs all three scenarios and uploads their
 logs. Adding `economy_extended=true` runs unattended seed 7 through day 180.
-Normal CI uses the compact registry for the unattended world and both players.
+Supply a full commit SHA in `economy_reference` to measure that simulation’s
+weekly accounts on the same geography. Normal CI uses the compact registry for
+the unattended world and both players.
 
 The daily lines record each capital's minimum stock and grain eaten or missed,
 core air postings, claims, departures and deliveries, and the worker's actual
