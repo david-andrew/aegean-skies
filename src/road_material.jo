@@ -6,8 +6,10 @@ use 'settlements.jo'
 use 'settlement_access.jo'
 use 'quality.jo'
 use 'rural_sites.jo'
+use 'build_slice.jo'
 
 const ROAD_FIELD_SPAN = 16384.0
+const ROAD_BUILD_BUDGET = 0.003
 road_field:Texture
 road_field_rect=vec4(0,0,0,0)
 road_field_stamp = -1
@@ -94,34 +96,110 @@ build_road_field = (origin:vec2,n:int)->Image:
 
 _road_access_trace = env("AEGEAN_ACCESS_TRACE") != none
 
-prepare_road_field = (cam:vec3,look:vec3 = vec3(0,0,0)):
+struct RoadFieldJob:
+    active:bool = false
+    origin:vec2 = vec2(0,0)
+    n:int = 256
+    stamp:int = -1
+    tier:int = -1
+    stage:int = 0
+    img:Image
+    cell:f32 = 64.0
+    ordered:int[]
+    road_i:int = 0
+    cx0:int = 0
+    cx1:int = -1
+    cz0:int = 0
+    cz1:int = -1
+    cx:int = 0
+    cz:int = 0
+
+road_field_job = RoadFieldJob()
+
+_road_field_publish = (origin:vec2,n:int,stamp:int,tier:int,img:Image):
     global road_field,road_field_rect,road_field_stamp,road_field_tier
-    if road_field.id==0:road_field=texture(image(1,4),false)
-    if not road_material_enabled:return
-    if access_catalog_stamp!=settlement_generation:
-        if _road_access_trace and frame_number()%60==1:print("ROAD waiting stamp={access_catalog_stamp} generation={settlement_generation}")
-        return
-    # Bias road window ~2 km ahead along the flight/view direction (snapped to 1024 m grid)
-    # so main roads reach ~10 km ahead while still keeping ~6 km behind.
-    focus_x=f64(cam.x)+f64(look.x)*2048.0
-    focus_z=f64(cam.z)+f64(look.z)*2048.0
-    center=vec2(f32(floor(focus_x/1024.0)*1024.0),f32(floor(focus_z/1024.0)*1024.0))
-    origin=center-vec2(f32(ROAD_FIELD_SPAN*0.5),f32(ROAD_FIELD_SPAN*0.5))
-    if road_field_rect.xy==origin and road_field_stamp==access_catalog_stamp and road_field_tier==render_quality.tier:return
-    n=if render_quality.tier==0:256 else:512
-    img=build_road_field(origin,n)
-    if road_field_tier!=render_quality.tier:
+    if road_field_tier!=tier or road_field.width!=n or road_field.height!=n*4:
         free_texture(road_field)
         road_field=texture(img,false)
     else:update_texture(road_field,img)
     road_field_rect=vec4(origin.x,origin.y,f32(ROAD_FIELD_SPAN/f64(n)),f32(n))
-    road_field_stamp=access_catalog_stamp;road_field_tier=render_quality.tier
+    road_field_stamp=stamp;road_field_tier=tier
     if _road_access_trace:
         occupied=0
         loop z in 0..n:
             loop x in 0..n:
                 if img.get(x,z)!=vec4(0,0,0,0):occupied+=1
         print("ROAD field={road_field_rect} cells={occupied}")
+
+_road_field_job_start = (origin:vec2,n:int,stamp:int,tier:int)->RoadFieldJob:
+    img=image(n,n*4)
+    loop i in 0..img.pixels.len():img.pixels[i]=u8(0)
+    cell=f32(ROAD_FIELD_SPAN/f64(n))
+    ids:{int:bool}
+    loop z in int(floor(f64(origin.y)/2048.0))..int(floor((f64(origin.y)+ROAD_FIELD_SPAN)/2048.0))+1:
+        loop x in int(floor(f64(origin.x)/2048.0))..int(floor((f64(origin.x)+ROAD_FIELD_SPAN)/2048.0))+1:
+            loop id in settlement_road_bins.get((x+256)*512+z+256,[]):ids[id]=true
+    ordered=ids.keys();ordered.sort()
+    mid=origin+vec2(f32(ROAD_FIELD_SPAN*0.5),f32(ROAD_FIELD_SPAN*0.5))
+    cz0=int(floor((f64(mid.y)-4600.0)/RURAL_CELL));cz1=int(floor((f64(mid.y)+4600.0)/RURAL_CELL))
+    cx0=int(floor((f64(mid.x)-4600.0)/RURAL_CELL));cx1=int(floor((f64(mid.x)+4600.0)/RURAL_CELL))
+    RoadFieldJob(true,origin,n,stamp,tier,1,img,cell,ordered,0,cx0,cx1,cz0,cz1,cx0,cz0)
+
+_road_field_job_step = (job:mut RoadFieldJob,until:f64)->bool:
+    if job.stage==1:
+        loop job.road_i<job.ordered.len():
+            road=settlement_roads[job.ordered[job.road_i]]
+            loop k in 1..road.points.len():road_raster_segment(job.img,job.origin,job.cell,road.points[k-1].xz,road.points[k].xz,road.width>2.5)
+            job.road_i+=1
+            if time()>=until and job.road_i<job.ordered.len():return false
+        # Publish main roads immediately so arriving at a coast shows carriageways on the next frame,
+        # while hillside goat paths rasterize incrementally in stage 2.
+        _road_field_publish(job.origin,job.n,job.stamp,job.tier,job.img)
+        if not geography_enabled:
+            job.stage=3
+            return true
+        job.stage=2
+        if time()>=until:return false
+    if job.stage==2:
+        loop job.cz<=job.cz1:
+            loop job.cx<=job.cx1:
+                loop path in rural_goat_paths_in_cell(job.cx,job.cz):
+                    loop k in 1..path.len():road_raster_segment(job.img,job.origin,job.cell,path[k-1],path[k],false)
+                job.cx+=1
+                if time()>=until and (job.cx<=job.cx1 or job.cz<job.cz1):return false
+            job.cx=job.cx0
+            job.cz+=1
+        _road_field_publish(job.origin,job.n,job.stamp,job.tier,job.img)
+        job.stage=3
+        return true
+    true
+
+prepare_road_field = (cam:vec3,look:vec3 = vec3(0,0,0)):
+    global road_field,road_field_rect,road_field_stamp,road_field_tier,road_field_job
+    if road_field.id==0:road_field=texture(image(1,4),false)
+    if not road_material_enabled:return
+    if access_catalog_stamp!=settlement_generation:
+        if _road_access_trace and frame_number()%60==1:print("ROAD waiting stamp={access_catalog_stamp} generation={settlement_generation}")
+        return
+    # Near ground level (walking/moored) center the 16 km field on the camera so turning around
+    # never crosses a rebuild boundary; aloft, bias 2 km ahead along the flight/view direction.
+    bias=if cam.y<120.0:0.0 else:2048.0
+    focus_x=f64(cam.x)+f64(look.x)*bias
+    focus_z=f64(cam.z)+f64(look.z)*bias
+    center=vec2(f32(floor(focus_x/1024.0)*1024.0),f32(floor(focus_z/1024.0)*1024.0))
+    origin=center-vec2(f32(ROAD_FIELD_SPAN*0.5),f32(ROAD_FIELD_SPAN*0.5))
+    n=if render_quality.tier==0:256 else:512
+    stale_meta=road_field_rect.z<=0.0 or road_field_stamp!=access_catalog_stamp or road_field_tier!=render_quality.tier
+    need_move=abs(origin.x-road_field_rect.x)>=2048.0 or abs(origin.y-road_field_rect.y)>=2048.0
+    if not road_field_job.active:
+        if not stale_meta and not need_move:return
+        road_field_job=_road_field_job_start(origin,n,access_catalog_stamp,render_quality.tier)
+    else if road_field_job.stamp!=access_catalog_stamp or road_field_job.tier!=render_quality.tier or length(origin-road_field_job.origin)>4096.0:
+        road_field_job=_road_field_job_start(origin,n,access_catalog_stamp,render_quality.tier)
+    # Synchronous only for non-interactive tools/tests that never run build_slice_tick.
+    until=if build_slice_at<0.0:1e30 else:time()+build_slice(ROAD_BUILD_BUDGET)
+    if _road_field_job_step(road_field_job,until):
+        road_field_job=RoadFieldJob()
 
 # Shader-only lookup. Returns (smooth carriageway coverage, darker shoulder/verge coverage).
 # Exact 1D box-filtered strip coverage preserves clean edges up close and linear sub-pixel
