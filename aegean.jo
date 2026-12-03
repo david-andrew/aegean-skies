@@ -14871,7 +14871,7 @@ help_call = (flare: bool, surface_only: bool = false, salvage: int = -1):
         help_search(at,need,salvage)
         return
     # (the flight: cans for a dry tank; for a wreck, to take the pilot off and fly them back to base)
-    if not flare and not surface_only and (need == .fuel or (help_wreck() and battle.homes.len() > 0)):
+    if salvage < 0 and not flare and not surface_only and (need == .fuel or (help_wreck() and battle.homes.len() > 0)):
         wi = help_wingman(at)
         if wi >= 0:
             a = battle.actors[wi]
@@ -14885,16 +14885,19 @@ help_call = (flare: bool, surface_only: bool = false, salvage: int = -1):
             return
     # (another pilot of the world flying near, outside a fight: cans for a dry tank, or for a wreck
     # the pilot taken along to wherever they are bound)
-    if not flare and not surface_only and (need == .fuel or help_wreck()):
+    if salvage < 0 and not flare and not surface_only and (need == .fuel or help_wreck()):
         k = help_traffic_pick(at, need == .fuel)
         if k >= 0:
             tr = traffic[k]
             along = help_alongside(at, tr.state.position, pc.spec.span)
-            traffic_send_assist(tr, vec3(along.x, at.y, along.z), wind_now_vec())
+            clear = traffic_send_assist(tr, vec3(along.x, at.y, along.z), wind_now_vec(), flight_env(t,at))
             traffic[k] = tr
             eta = max(2, int(ceil(f64(length(tr.state.position - at)) / max(tr.spec.cruise_speed * 0.8, 20.0) / 60.0)) + 2)
             who = if tr.person >= 0 and tr.person < living_world.people.len(): living_world.people[tr.person].name else: "A pilot"
-            sos = HelpCall(stage = .coming, by = .pilot, need = need, who = tr.craft, name = who, eta = eta, alongside = along)
+            sos = HelpCall(stage = .coming, by = .pilot, need = need, who = tr.craft, name = who, eta = eta, alongside = along, float_offset = along-at)
+            if not clear:
+                relay_pilot_help("No clear water for a landing.")
+                return
             help_say(who, if need == .fuel: "I hear you. I'm not far off; I'll come down with a couple of cans, {help_eta_words(eta)}." else: "I hear you. I'm not far off; I'll come down and take you along, {help_eta_words(eta)}.")
             return
     dest = if salvage >= 0: salvage else: help_harbour(at, 90000.0)
@@ -15071,11 +15074,15 @@ help_step = (dt: f64):
         if sos.salvage_port<0 and sos.need!=.pickup and length(at.xz-sos.alongside.xz)>150.0:help_drop();return
         if me.mode!=.descent and sos.stage==.coming and vpressed(.f):help_wait()
         return
-    if sos.need == .pickup:
+    if sos.by == .pilot and me.mode == .descent and sos.need == .tow:
+        # The aircraft confirmed the distress call. Leaving the wreck changes
+        # the rendezvous to the survivor; the radio pilot keeps looking.
+        sos.need = .pickup
+    if sos.need == .pickup and sos.by != .pilot:
         if me.mode != .descent and not sos.aboard: help_drop()
         else: pickup_step()
         return
-    if me.mode != .aboard and not sos.aboard and sos.salvage_port < 0:
+    if me.mode != .aboard and not sos.aboard and sos.salvage_port < 0 and not (sos.by == .pilot and sos.need == .pickup and me.mode == .descent):
         help_drop()
         return
     # (taken off: the camera rides with them; F skips ahead, once under way)
@@ -15416,23 +15423,48 @@ help_pilot_bound = () -> int:
     d = living_world.trips[traffic[k].trip].destination
     if d >= 0 and d < towns.len(): d else: -1
 
+relay_pilot_help = (reason: str):
+    who = sos.name
+    help_drop()
+    if me.mode == .descent:
+        if not pickup_launch(me.pos,false): pickup_retry()
+    else: help_call(false,surface_only=true)
+    help_say(who,"{reason} I've passed your position to {sos.name}.")
+
 help_pilot_step = ():
     global sos
     k = help_traffic_index()
     if k < 0:
         if sos.stage==.done:help_drop()
-        else:help_route_failed()
+        else:relay_pilot_help("Contact lost.")
         return
     tr = traffic[k]
     first = split(sos.name, " ")[0]
-    if sos.stage==.coming and sos.since>max(180.0,f64(sos.eta)*60.0):
-        help_route_failed()
-    else if sos.stage == .coming and tr.assist_stage == 1 and tr.assist_plan.phase == .done:
+    if sos.stage == .coming:
+        if sea_state_of_now().storm > 0.85 or light_at(hour).sun_dir.y < -0.06:
+            relay_pilot_help(if sea_state_of_now().storm > 0.85: "It's too rough to put down." else: "It's too dark to see the water.")
+            return
+        if tr.assist_plan.phase == .failed or sos.since > max(180.0,f64(sos.eta)*60.0):
+            relay_pilot_help("I can't put down safely.")
+            return
+        if tr.assist_plan.phase == .taxi or tr.assist_plan.phase == .done:
+            at = if sos.need == .pickup: me.pos else: pc.state.position
+            if length(sos.float_offset.xz) < 1.0:
+                sos.float_offset = help_alongside(at,tr.state.position,pc.spec.span) - at
+            # Follow a drifting swimmer on the agreed side, even when they
+            # have separated from the wreck. Hold the approach clear of both hulls.
+            offset = if sos.need == .pickup: normalize(sos.float_offset)*f32(tr.spec.span*0.5+2.0) else: sos.float_offset
+            sos.alongside = at+offset
+            traffic[k].assist_plan.taxi_target = sos.alongside
+            if tr.assist_plan.phase == .done and length(tr.state.position.xz-sos.alongside.xz) > 6:
+                traffic[k].assist_plan.phase = .taxi
+    alongside = tr.state.on_water and length(tr.state.velocity.xz) < 1.5 and length(tr.state.position.xz-sos.alongside.xz) < 6
+    if sos.stage == .coming and tr.assist_stage == 1 and alongside:
         traffic[k].assist_stage = 2; sos.stage = .alongside; sos.since = 0.0
         help_say(sos.name, if sos.need == .fuel: "Here. Two cans for you." else: "Here. Swim across to the float; I'll give you a hand up.")
-    else if sos.stage == .alongside and sos.since > 4.0 and sos.need == .tow and not sos.aboard:
+    else if sos.stage == .alongside and sos.since > 4.0 and sos.need != .fuel and not sos.aboard:
         help_board(help_carrier_seat().0)
-    else if sos.stage == .alongside and sos.need == .tow and help_aboard_done():
+    else if sos.stage == .alongside and sos.need != .fuel and help_aboard_done():
         traffic_release_assist(tr, wind_now_vec()); traffic[k] = tr
         d = help_pilot_bound()
         sos.harbour_name = if d >= 0: SETTLEMENTS[d].name else: "the nearest harbour"
@@ -15505,7 +15537,7 @@ help_wait = ():
         sos.stage=.done
         leisure_skip(sos.eta,"waiting for a search boat to {sos.harbour_name}",after=6)
         return
-    if sos.need == .pickup and sos.stage == .carrying:
+    if sos.need == .pickup and sos.by != .pilot and sos.stage == .carrying:
         k = vessel_index(vessels, sos.vessel)
         if k < 0: return
         v = vessels.ships[k]
@@ -16335,6 +16367,7 @@ descent_offers = () -> Offer[]:
     loop d in battle.descents:
         if d.person != living_world.player or d.released or d.phase != .swimming: continue
         if sos.stage == .none: offer_add(out, "pickup-flare", "fire a flare", .t)
+        else if sos.by == .pilot and sos.stage == .coming: offer_add(out,"pickup-boat","signal a boat with a flare",.t)
         else if sos.stage == .coming:
             words=if sos.by==.search:"wait for a search boat ({help_eta_words(sos.eta)})" else:"wait for the boat"
             offer_add(out, "pickup-wait", words, .f)
@@ -17540,6 +17573,9 @@ update_frame = (dt: f64, saves: bool = true):
                 else if not world_held() and queued_world_act.active and queued_world_act.mode == .descent and not queued_world_act.race:
                     if act == "": act = queued_world_act.act
                     clear_world_act()
+                if act=="pickup-boat":
+                    help_drop()
+                    act="pickup-flare"
                 if act=="pickup-flare":help_flare(me.pos)
                 if act=="pickup-wait":help_wait()
                 if sos.stage==.none and not world_held() and (act=="pickup-flare" or due_pickup):
