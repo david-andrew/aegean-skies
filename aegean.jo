@@ -15098,6 +15098,32 @@ pickup_step = ():
         if sos.since > 4.0 or vpressed(.f):
             help_wait()
 
+# The boat reached a reported fix that the wreck has drifted away from.
+# Plot a fresh, surveyed leg from the boat's actual position.
+help_replot_tow = (v: Vessel):
+    spec = vessel_spec(v.kind)
+    at = pc.state.position
+    if sos.salvage_port < 0:
+        if sos.nearby_pickup:
+            help_say(sos.name, "Can't get a line to you in this drift. Calling for help.")
+            help_route_failed()
+            return
+        sos.nearby_pickup = true
+        help_say(sos.name, "I see you drifting. Coming round.")
+        # Lead the drifting hull through the last visible stretch, including
+        # the time needed to slow to a stop at the end of the lane.
+        approach_s = max(SEEN_COMING / help_boat_speed(v.id), sqrt(2.0 * SEEN_COMING / VESSEL_BERTH_DECEL))
+        at += vec3(pc.state.velocity.x, 0, pc.state.velocity.z) * f32(approach_s)
+    along = help_alongside(at, v.position, pc.spec.span, spec.length)
+    if v.status == .underway: _ = stop_vessel(vessels, v.id)
+    lane = request_sea_lane(vessels, -1, -1, v.position.xz, along.xz, spec.draft, spec.beam * 0.5 + 2.0, true)
+    if lane < 0 or not set_vessel_route(vessels, v.id, lane):
+        if lane >= 0: retire_sea_lane(vessels, lane)
+        help_route_failed()
+        return
+    retire_sea_lane(vessels, sos.lane)
+    sos.lane = lane; sos.alongside = along; sos.stage = .routing; sos.since = 0.0
+
 # Each frame aboard: the wingman down and alongside, the cans; the boat routed, coming, alongside,
 # the tow under way, in at the harbour.
 help_step = (dt: f64):
@@ -15212,26 +15238,39 @@ help_step = (dt: f64):
             help_say("", "{capital(sos.name)} can't find a way through to you.")
             help_route_failed()
         return
+    arrived = v.status == .docked or v.status == .anchored
+    boarding = sos.salvage_port < 0 and help_wreck() and not sos.aboard
+    in_reach = false
+    if boarding and (sos.stage == .coming or sos.stage == .alongside):
+        # Judge the crossing from the live wreck to the boarding deck, also
+        # when resuming a save made just before the pilot entered the water.
+        in_reach = length(boat_deck_seat(v).0.xz - pc.state.position.xz) <= SWIM_PACE * 40.0
+        vessels.ships[k].desired_speed = if in_reach: 0.0 else: 1.0
+        if not in_reach and (arrived or sos.stage == .alongside):
+            help_replot_tow(v)
+            return
+        if sos.stage == .alongside and v.status == .underway:
+            if v.speed >= 0.2: return
+            _ = stop_vessel(vessels, v.id)
     if sos.stage == .coming:
         if v.status == .stopped:
             help_say("", "{capital(sos.name)} has had to stop short.")
             help_route_failed()
         else if sos.since>max(180.0,f64(sos.eta)*60.0):
             help_route_failed()
-        # (in, or as near as it will come: stopped close by for a while)
-        else if sos.salvage_port >= 0 and (v.status == .docked or v.status == .anchored) and length(v.position.xz - pc.state.position.xz) > TOW_LINE + pc.spec.span:
-            # Tide can carry an unattended hull away from its reported position.
-            spec = vessel_spec(v.kind)
-            along = help_alongside(pc.state.position, v.position, pc.spec.span, spec.length)
-            lane = request_sea_lane(vessels, -1, -1, v.position.xz, along.xz, spec.draft, spec.beam * 0.5 + 2.0, true)
-            if lane < 0 or not set_vessel_route(vessels, v.id, lane):
-                help_route_failed()
-            else:
-                retire_sea_lane(vessels,sos.lane)
-                sos.lane=lane; sos.alongside=along; sos.stage=.routing; sos.since=0.0
-        else if v.status == .docked or v.status == .anchored or (v.speed < 0.2 and sos.since > 20.0 and f64(length(v.position.xz - pc.state.position.xz)) < vessel_spec(v.kind).length * 0.5 + pc.spec.span * 0.5 + 40.0 and help_slow(v)):
-            sos.stage = .alongside; sos.since = 0.0
-            help_say(sos.name, "Alongside. Throw us your line.")
+        else if arrived and sos.salvage_port >= 0 and length(v.position.xz - pc.state.position.xz) > TOW_LINE + pc.spec.span:
+            help_replot_tow(v)
+        else:
+            holding = false
+            if not arrived and v.speed < 0.2:
+                if boarding: holding = in_reach
+                else if sos.since > 20.0:
+                    reach = vessel_spec(v.kind).length * 0.5 + pc.spec.span * 0.5 + 40.0
+                    holding = length(v.position.xz - pc.state.position.xz) < reach and help_slow(v)
+            if arrived or holding:
+                if boarding and v.status == .underway: _ = stop_vessel(vessels, v.id)
+                sos.stage = .alongside; sos.since = 0.0
+                help_say(sos.name, "Alongside. Throw us your line.")
         return
     if sos.stage == .alongside:
         # (a wreck's pilot swims across and climbs aboard first; then the line)
@@ -15266,9 +15305,9 @@ help_step = (dt: f64):
         sos.eta = help_minutes(f64(length(to!.0 - v.position.xz)) * 1.25, help_boat_speed(sos.vessel))
         sos.stage = .towing; sos.since = 0.0
         # (the aircraft on the line: moored to the boat's stern, nosed after it; a wreck keeps its list)
+        vessels.ships[k].desired_speed = if sos.salvage_port >= 0: 0.75 else: 1.0
         if sos.salvage_port >= 0:
             rebind_player_combatant()
-            vessels.ships[k].desired_speed = 0.75
             sos.fee = 0  # set from the verified return route when it is ready
         level = quat_euler(0, -heading(pc.state), 0)
         sos_wreck_tilt = if pc.state.crashed or pc.state.capsized: quat_mul(quat_inverse(level), pc.state.orientation) else: quat_euler(0, 0, 0)
