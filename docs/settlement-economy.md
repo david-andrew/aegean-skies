@@ -482,7 +482,11 @@ the latest signed terms for that good, leaving room for other buyers and goods.
 A profitable signed air freight bid can include an allowance of outward fuel
 from the sending counter's stock. The board shows the cash fee and the fuel
 terms. A pilot at a berth can sell their own loose cargo to the local shop to
-cover fuel for a paying tender. A clerk who receives a shipment for the
+cover fuel for a paying tender. A sealed parcel can buy its missing outward
+fuel at the origin pier from its existing fee. The carrier keeps at least four
+phoenixes for on-time delivery. The counter pays postage on its scheduled mail
+bag when the postmaster encloses fresh business notices. A no-show owes the
+actual fuel invoice to the original payer. A clerk who receives a shipment for the
 market walks it to the public shelf before the buyer pays its invoice.
 If a buyer fails to pay, goods already put
 ashore stay at their actual position under the sender's title. After a day,
@@ -510,4 +514,6 @@ regional freight, capital prices, cash and external flows, crude and pier fuel,
 crewed ships, serviceable aircraft in the full and core fleets, and named
 people in the idle state.
 Districts track labor in cohorts. The replay estimates idle worker equivalents
-from their last hour of actual output and paid fieldwork.
+from their last hour of actual output and paid fieldwork. The weekly labor line
+records which production constraint binds at the closing stock and payroll
+levels for those idle hours. Ties use the first constraint in production order.
