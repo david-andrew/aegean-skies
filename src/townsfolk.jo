@@ -162,6 +162,37 @@ _folk_in_sight = (pos: vec3, cam: vec3, dir: vec3) -> bool:
     if dl < 0.001: return true
     f64(dot(d / f32(dist), dir / f32(dl))) > 0.10
 
+# Ground height for a walking townsfolk: stays on street/quay/stairs instead of popping onto flat roofs or underwater.
+_folk_ground = (towns: Town[], x: f64, z: f64, ref_y: f64) -> f64:
+    h = walk_height(towns, x, z)
+    if h >= 0.25 and abs(h - ref_y) <= 1.2: return h
+    surf = walk_surface(x, z)
+    if on_quay_deck(towns, x, z): surf = max(surf, QUAY_TOP)
+    best = if surf >= 0.25 and (h < 0.25 or abs(surf - ref_y) < abs(h - ref_y)): surf else: h
+    if best < 0.25 and ref_y >= 0.25: return ref_y
+    best
+
+# One dry-land step from `from` toward `to` of at most `step_d` metres, steering around water/roofs.
+_folk_walk_step = (towns: Town[], from: WorldPoint, to: vec3, step_d: f64) -> (WorldPoint, f64):
+    dx = f64(to.x) - from.x; dz = f64(to.z) - from.z
+    ang0 = atan2(dx, dz)
+    loop da in [0.0, 0.55, -0.55, 1.15, -1.15, 1.75, -1.75]:
+        a = ang0 + da
+        nx = from.x + sin(a) * step_d
+        nz = from.z + cos(a) * step_d
+        h = walk_height(towns, nx, nz)
+        if h >= 0.25 and abs(h - from.y) <= 1.2:
+            return (WorldPoint(nx, h, nz), a)
+        surf = walk_surface(nx, nz)
+        if on_quay_deck(towns, nx, nz): surf = max(surf, QUAY_TOP)
+        if surf >= 0.25 and abs(surf - from.y) <= 1.2:
+            return (WorldPoint(nx, surf, nz), a)
+    nx = from.x + sin(ang0) * step_d
+    nz = from.z + cos(ang0) * step_d
+    raw_h = _folk_ground(towns, nx, nz, from.y)
+    ny = from.y + clamp(raw_h - from.y, -0.25, 0.25)
+    (WorldPoint(nx, ny, nz), ang0)
+
 # An out-of-sight walkable point near `goal` so someone arriving from abroad or emerging while the
 # player is looking walks into view along the street/quay instead of popping or warping in.
 _entry_out_of_sight = (towns: Town[], place: int, goal: vec3, cam: vec3, dir: vec3) -> vec3:
@@ -174,15 +205,16 @@ _entry_out_of_sight = (towns: Town[], place: int, goal: vec3, cam: vec3, dir: ve
         loop dv in dirs:
             cand = goal + dv * f32(dist)
             h = walk_height(towns, f64(cand.x), f64(cand.z))
-            if h < 0.2: continue
+            surf = walk_surface(f64(cand.x), f64(cand.z))
+            if h < 0.2 or h - surf > 1.8: continue
             p = vec3(cand.x, f32(h), cand.z)
             if not _folk_in_sight(p, cam, dir): return p
     if place >= 0 and place < towns.len():
         loop hp in towns[place].houses:
-            p = _ground(towns, hp)
+            p = vec3(hp.x, f32(_folk_ground(towns, f64(hp.x), f64(hp.z), f64(goal.y))), hp.z)
             if not _folk_in_sight(p, cam, dir): return p
     fb = goal - fwd * 30.0
-    vec3(fb.x, f32(walk_height(towns, f64(fb.x), f64(fb.z))), fb.z)
+    vec3(fb.x, f32(_folk_ground(towns, f64(fb.x), f64(fb.z), f64(goal.y))), fb.z)
 
 # keep one Folk for each person who is in a town now; drop those who left
 sync_folk = (folks: mut Folk[], w: mut World, towns: Town[], cam: vec3 = vec3(0,0,0), dir: vec3 = vec3(0,0,-1), sight_aware: bool = false):
@@ -286,9 +318,17 @@ update_folk = (folks: mut Folk[], w: mut World, towns: Town[], near: vec3, dt: f
                 entry = _entry_out_of_sight(towns, f.place, goal, cam, dir)
                 f.precise = world_point(entry)
             else:
-                f.precise = world_lerp(f.precise, shown, min(1.0, dt * 10.0))
+                next_p = world_lerp(f.precise, shown, min(1.0, dt * 10.0))
+                if sight_aware and (cur_seen or goal_seen):
+                    dx = next_p.x - old.x; dz = next_p.z - old.z
+                    hd = sqrt(dx * dx + dz * dz)
+                    cap = if timelapse: 0.25 else: 0.20
+                    if hd > cap:
+                        next_p.x = old.x + dx / hd * cap
+                        next_p.z = old.z + dz / hd * cap
+                f.precise = next_p
                 if length(goal - near) < 650.0 and (f.precise.x != old.x or f.precise.z != old.z):
-                    f.precise.y = walk_height(towns, f.precise.x, f.precise.z)
+                    f.precise.y = _folk_ground(towns, f.precise.x, f.precise.z, old.y)
         else:
             if not sight_aware or (not cur_seen and not goal_seen):
                 # Out of sight (or behind dark skip card): catch up cleanly with no visible warp.
@@ -304,9 +344,9 @@ update_folk = (folks: mut Folk[], w: mut World, towns: Town[], near: vec3, dt: f
                     if hd > 0.01:
                         walk_spd = if timelapse: clamp(hd * 1.5, 2.2, 12.0) else: 1.65
                         step_d = min(hd, min(0.25, walk_spd * max(dt, 0.001)))
-                        f.precise.x += dx / hd * step_d; f.precise.z += dz / hd * step_d
-                        f.precise.y = walk_height(towns, f.precise.x, f.precise.z)
-                        walking_catchup = true; walk_yaw = atan2(dx, dz)
+                        (next_pt, next_yaw) = _folk_walk_step(towns, f.precise, goal, step_d)
+                        f.precise = next_pt
+                        walking_catchup = true; walk_yaw = next_yaw
             else:
                 # Currently in sight: walk smoothly toward goal (never teleport).
                 walk_to = if want_shown: goal else: (if _folk_in_sight(goal, cam, dir): _entry_out_of_sight(towns, f.place, f.pos, cam, dir) else: goal)
@@ -315,9 +355,9 @@ update_folk = (folks: mut Folk[], w: mut World, towns: Town[], near: vec3, dt: f
                 if hd > 0.05:
                     walk_spd = if timelapse: clamp(hd * 1.5, 2.2, 12.0) else: 1.65
                     step_d = min(hd, min(0.25, walk_spd * max(dt, 0.001)))
-                    f.precise.x += dx / hd * step_d; f.precise.z += dz / hd * step_d
-                    f.precise.y = walk_height(towns, f.precise.x, f.precise.z)
-                    walking_catchup = true; walk_yaw = atan2(dx, dz)
+                    (next_pt, next_yaw) = _folk_walk_step(towns, f.precise, walk_to, step_d)
+                    f.precise = next_pt
+                    walking_catchup = true; walk_yaw = next_yaw
         f.pos=world_vec(f.precise);f.published=f.pos
         actor_render_offsets[f.person]=world_local(f.precise,p.pose.pos)
         if not sight_aware:
@@ -334,11 +374,11 @@ update_folk = (folks: mut Folk[], w: mut World, towns: Town[], near: vec3, dt: f
                     if hd > 0.05:
                         walk_spd = if timelapse: 6.0 else: 1.65
                         step_d = min(hd, min(0.25, walk_spd * max(dt, 0.001)))
-                        f.precise.x += dx / hd * step_d; f.precise.z += dz / hd * step_d
-                        f.precise.y = walk_height(towns, f.precise.x, f.precise.z)
+                        (next_pt, next_yaw) = _folk_walk_step(towns, f.precise, away, step_d)
+                        f.precise = next_pt
                         f.pos = world_vec(f.precise); f.published = f.pos
                         actor_render_offsets[f.person] = world_local(f.precise, p.pose.pos)
-                        walking_catchup = true; walk_yaw = atan2(dx, dz)
+                        walking_catchup = true; walk_yaw = next_yaw
                 f.shown = _folk_in_sight(f.pos, cam, dir)
             else:
                 f.shown = false
