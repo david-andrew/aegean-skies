@@ -7,7 +7,7 @@ from pathlib import Path
 
 from porto_replay import Frame
 
-LAST = {"sea": 9570, "shore": 3350, "radio": 13700, "late": 10160}
+LAST = {"sea": 17100, "shore": 3350, "radio": 13800, "late": 10450}
 ZERO = (0.0, 0.0, 0.0)
 HZ = 60
 
@@ -123,50 +123,38 @@ def check_stages(r):
                   and f["stage"] == "coming" and f["air"] and f["name"] in f["toast"],
                   lambda f: f"{f['name'].replace('_',' ')} answered by radio")
     if r.branch == "radio":
-        eta = int(reply["eta"])
-        fallback = stage("radio wait reaches its deadline", reply.n, (eta * 60 + 2) * HZ,
-                         lambda f: f["by"] == "search" and f["stage"] == "coming" and f["card"]
-                         and f["mode"] == "aboard" and f.yes("crashed") and not f.yes("abandoned"),
-                         "the control stays with the aircraft throughout the answering pilot's ETA")
         identifier = next(iter(vehicles(reply["air"])))
-        closest = float("inf")
-        near_frame = reply.n
-        for f in r.frames[reply.n:fallback.n]:
-            responders = vehicles(f["air"])
-            r.require(f, identifier in responders and f["name"] == reply["name"] and f["card"],
-                      "the named radio responder disappeared before the promised wait ended")
-            gap = dist(responders[identifier][0], f.point("plane"))
-            if gap < closest:
-                closest, near_frame = gap, f.n
-        elapsed = float(fallback["time"]) - float(reply["time"])
-        r.require(fallback, abs(elapsed - eta * 60) < 1 and closest < 250,
-                  f"response did not approach the wreck within its stated ETA ({closest:.1f} m)")
-        r.seam(fallback, "radio responder times out without pickup",
-               all(f["stage"] == "coming" and not f.yes("rider") for f in r.frames[reply.n:fallback.n]),
-               f"closest pass {closest:.1f} m at f={near_frame}. After {elapsed:.0f} s the call switches to search without a boarding or handoff")
+
+        def responding(f):
+            return f["by"] == "pilot" and f["name"] == reply["name"] and identifier in vehicles(f["air"])
+
+        swimmer = stage("leave the wreck", reply.n, 120, lambda f: f["mode"] == "descent" and f.yes("abandoned"))
+        stage("swimming", swimmer.n, 60, lambda f: f["phase"] == "swimming" and responding(f))
+        wet = stage("radio pilot lands on the sea", reply.n, int(reply["eta"]) * 3600,
+                    lambda f: responding(f) and f.yes("air_wet"))
+        near = stage("radio pilot taxis alongside", wet.n, 8200,
+                     lambda f: responding(f) and f.yes("air_wet") and f["stage"] == "alongside"
+                     and horizontal(vehicles(f["air"])[identifier][0], f.point("pilot")) < 42)
+        aboard = stage("radio pilot takes survivor aboard", near.n, 2600,
+                       lambda f: responding(f) and f.yes("rider") and f["transfer"] == "seated"
+                       and f["stage"] == "carrying"
+                       and dist(vehicles(f["air"])[identifier][0], f.point("pilot")) < 10)
+        stage("rescue aircraft flies away with survivor", aboard.n, 3200,
+              lambda f: responding(f) and f.yes("rider") and not f.yes("air_wet")
+              and vehicles(f["air"])[identifier][0][1] > 20)
+        for f in r.frames[reply.n:aboard.n + 1]:
+            r.require(f, responding(f), "the radio responder lost the survivor before boarding")
         return
     signal = reply
     if r.branch == "late":
-        signal = stage("radio pilot makes a low pass", reply.n, 4500,
-                       lambda f: f["air"] and dist(next(iter(vehicles(f["air"]).values()))[0], f.point("plane")) < 160
-                       and next(iter(vehicles(f["air"]).values()))[0][1] < 55,
-                       "stayed aboard until the responding aircraft came within sight")
-    swimmer = stage("leave the wreck", signal.n, 120, lambda f: f["mode"] == "descent" and f.yes("abandoned"))
+        signal = stage("wait aboard drifting wreck", reply.n, 3650, lambda f: f["air"] and f["mode"] == "aboard"
+                       and float(f["time"]) - float(reply["time"]) >= 60,
+                       "the original responder is still on the call after a minute")
+    swimmer = stage("leave the wreck", signal.n, 1800 if r.branch == "late" else 120, lambda f: f["mode"] == "descent" and f.yes("abandoned"))
     wet = stage("swimming", swimmer.n, 60, lambda f: f["phase"] == "swimming")
     launch = stage("fishing boat puts out", wet.n, 330, lambda f: f["stage"] == "routing" and f["need"] == "pickup"
                    and f["vessel"] in vehicles(f["boats"]) and f["toast"], "a hull in the fleet answers the swimmer")
     underway = stage("boat approaching", launch.n, 120, lambda f: f["stage"] == "coming" and f["vessel"] == launch["vessel"])
-    if r.branch == "late":
-        end = stage("stalled boat replaced by search", underway.n, 2800, lambda f: f["by"] == "search" and f["need"] == "pickup"
-                    and f["stage"] == "coming" and f["phase"] == "swimming" and f["card"],
-                    "the swimmer can now elect a search wait")
-        before = r.frames[end.n - 1]
-        distance = dist(vehicles(before["boats"])[launch["vessel"]][0], before.point("pilot"))
-        elapsed = float(end["time"]) - float(underway["time"])
-        r.require(end, 44 < elapsed < 46 and distance < 40 and not before.yes("rider"), "unexpected stopped-boat boundary")
-        r.seam(end, "nearby pickup hull disappears", launch["vessel"] not in vehicles(end["boats"]),
-               f"boat retired {distance:.1f} m from swimmer after {elapsed:.0f} s. Search replaces it without boarding")
-        return
     beside = stage("boat alongside", underway.n, 2700, lambda f: f["stage"] == "alongside" and f["vessel"] == launch["vessel"]
                    and dist(vehicles(f["boats"])[f["vessel"]][0], f.point("pilot")) < 22
                    and dist(vehicles(f["boats"])[f["vessel"]][0], vehicles(launch["boats"])[launch["vessel"]][0]) > 35,
@@ -175,21 +163,40 @@ def check_stages(r):
                    and f["vessel"] == launch["vessel"] and f["transfer"] == "seated"
                    and dist(vehicles(f["boats"])[f["vessel"]][0], f.point("pilot")) < 8,
                    "swim and climb completed, wreck still at sea")
+    if r.branch == "late":
+        r.require(beside, float(beside["time"]) - float(underway["time"]) < 46,
+                  "the stopped fishing boat missed its pickup window")
     passage = stage("passage to Porto", aboard.n, 330, lambda f: f.yes("skip") and "taken_to_" in f["reason"])
     home = stage("pilot ashore, wreck at sea", passage.n, 120, lambda f: f["mode"] == "walking" and f["quay"] == "0"
                  and f.yes("abandoned") and f.yes("crashed") and f["money"] == opening["money"]
                  and horizontal(f.point("plane"), f.point("pilot")) > 3000
                  and int(f["minute"]) >= int(passage["minute"]) + int(passage["total"]),
                  "free pickup, clock advanced through the passage")
-    order = stage("ask the harbour crew", home.n, 240, lambda f: f["salvage"] == "0" and f["need"] == "tow"
+    if r.branch == "late":
+        return
+    order = stage("ask the harbour crew", home.n, 520, lambda f: f["salvage"] == "0" and f["need"] == "tow"
                   and f["vessel"] in vehicles(f["boats"]) and f["stage"] == "routing")
-    fallback = stage("launch cannot reach wreck", order.n, 300, lambda f: f["by"] == "search" and f["stage"] == "coming"
-                     and f["salvage"] == "0" and int(f["eta"]) > 0 and "way_through" in f["toast"],
-                     lambda f: f"harbour reports blocked route, {f['eta']} minute search offered")
-    wait = stage("wait for aircraft search", fallback.n, 300, lambda f: f.yes("skip") and "search_boat" in f["reason"])
-    yard = stage("wreck received by yard", wait.n, 120, lambda f: f["yard"] == "0" and f.yes("moored") and f.yes("crashed")
+    tug = order["vessel"]
+    r.require(order, tug in vehicles(opening["boats"]) and order["name"] and order["by"] == "launch",
+              "the commissioned launch did not already exist in the harbour")
+    harbour = vehicles(opening["boats"])[tug][0]
+    clear = stage("launch clears its berth", order.n, 800,
+                  lambda f: f["stage"] == "coming" and f["vessel"] == tug
+                  and horizontal(vehicles(f["boats"])[tug][0], harbour) > 1)
+    stage("wait for outward voyage", clear.n, 600, lambda f: f.yes("skip") and "waiting_for_" in f["reason"])
+    meet = stage("launch reaches wreck", clear.n, 3000, lambda f: f["stage"] == "alongside" and f["vessel"] == tug
+                 and horizontal(f.point("plane"), vehicles(f["boats"])[tug][0]) < 42)
+    line = stage("launch takes wreck in tow", meet.n, 450, lambda f: f["stage"] == "towing" and f.yes("rope")
+                 and f.yes("moored") and f.yes("abandoned") and f["vessel"] == tug)
+    motion = stage("tow under way", line.n, 850, lambda f: f["stage"] == "towing" and not f.yes("skip")
+                   and horizontal(vehicles(f["boats"])[tug][0], vehicles(line["boats"])[tug][0]) > 2
+                   and horizontal(f.point("plane"), line.point("plane")) > 2)
+    wait = stage("wait for tow home", motion.n, 1100, lambda f: f.yes("skip") and "towing_the_aircraft" in f["reason"])
+    quay = stage("tow arrives at yard", wait.n, 3500, lambda f: f["stage"] == "warping" and f["vessel"] == tug
+                 and horizontal(vehicles(f["boats"])[tug][0], harbour) < 1 and f.yes("rope") and f.yes("abandoned"))
+    yard = stage("wreck received by yard", quay.n, 3600, lambda f: f["yard"] == "0" and f.yes("moored") and f.yes("crashed")
                  and not f.yes("abandoned") and f["quay"] == "0" and dist(f.point("plane"), opening.point("plane")) < 1
-                 and int(f["minute"]) >= int(wait["minute"]) + int(wait["eta"]), "salvage completed with original damage")
+                 and tug in vehicles(f["boats"]), "yard lines made fast, original damage and launch still present")
     offered = stage("fitters quote", yard.n, 190, lambda f: "r:yard-repair" in f["offers"] and int(f["quote"]) > 0)
     repair = stage("pay fitters", offered.n, 250, lambda f: f.yes("skip") and "fitters" in f["reason"] and f["total"] == "45",
                    lambda f: f"45 minute running repair, quoted {offered['quote']} cents")
@@ -212,19 +219,25 @@ def check_money(r, charges):
     ev = r.events
     if r.branch in ("radio", "late"):
         r.require(r.frames[-1], not charges and all(f["money"] == r.frames[0]["money"] for f in r.frames),
-                  "charged for a radio call without receiving a rescue")
+                  "unexpected charge for a pilot pickup")
         return
     if r.branch == "sea":
         arrival = ev["wreck received by yard"]
-        request = ev["wait for aircraft search"]
+        request = ev["launch takes wreck in tow"]
         expected = {ev["pay fitters"].n: int(ev["fitters quote"]["quote"])}
     else:
         arrival = ev["shore pilot back at Porto"]
         request = ev["wait for shore search"]
         expected = {}
-    # Both tapes return to the ordinary opening Porto berth. Search has a ¤7
-    # callout/base plus 40 cents per km from the search origin to that berth.
-    km = horizontal(request.point("target"), r.frames[0].point("plane")) / 1000
+    if r.branch == "sea":
+        tug = ev["ask the harbour crew"]["vessel"]
+        berth = vehicles(r.frames[0]["boats"])[tug][0]
+        route = float(ev["tow under way"]["lane_m"])
+        r.require(request, route >= horizontal(vehicles(request["boats"])[tug][0], berth) - 1,
+                  "verified return route is shorter than its endpoints")
+        km = route / 1000
+    else:
+        km = horizontal(request.point("target"), r.frames[0].point("plane")) / 1000
     expected[arrival.n] = 700 + int(40 * km)
     remaining = expected.copy()
     net = {}
@@ -275,7 +288,7 @@ def check_condition(r, prev, f):
         r.require(f, f["parts"] == prev["parts"] and f["ml"] == prev["ml"], "salvage changed the wreck's condition")
         r.require(f, r.branch == "sea" and f.n == r.events["wreck received by yard"].n,
                   "aircraft left unattended custody before salvage")
-    if f.yes("abandoned") and f["stage"] != "towing":
+    if f.yes("abandoned") and f["stage"] not in ("towing", "warping"):
         r.require(f, not f.yes("moored") and f["yard"] == "-1", "untowed wreck was claimed or moored offshore")
 
 
@@ -284,6 +297,8 @@ def pilot_speed(f):
         return dist(f.point("v"), ZERO)
     if f["mode"] == "descent":
         return max(2, dist(f.point("fall"), ZERO))
+    if f.yes("rider") and f["transfer"] == "seated" and f["air"]:
+        return dist(next(iter(vehicles(f["air"]).values()))[1], ZERO) + 1
     return 4.5  # running, climbing or swimming at the boat
 
 
@@ -300,13 +315,14 @@ def check_rescuers(r):
                 p0, v0 = before[who]
                 p1, v1 = current[who]
                 speed = max(dist(v0, ZERO), dist(v1, ZERO))
-                r.require(f, dist(p0, p1) <= speed / HZ + .18, f"rescue {key} {who} jumped {dist(p0,p1):.2f} m")
+                elapsed = passage_seconds(prev, f)
+                # Minutes passing behind the wait card advance only the working launch.
+                metres = (2.4 if f["stage"] == "coming" else 1.8) * elapsed if key == "boats" and who == f["vessel"] else 0
+                r.require(f, dist(p0, p1) <= metres + speed / HZ + .18, f"rescue {key} {who} jumped {dist(p0,p1):.2f} m")
         added = boats.keys() - old_boats.keys()
         if added and not (spawned and f.n == spawned.n):
-            order = ev.get("ask the harbour crew")
-            r.require(f, order and f.n == order.n and added == {f["vessel"]}
-                      and horizontal(boats[f["vessel"]][0], opening.point("plane")) < 250,
-                      "unannounced rescue hull appeared away from its berth")
+            r.require(f, all(horizontal(boats[key][0], f.point("pilot")) > 24000 for key in added),
+                      "unannounced rescue hull appeared within sight")
         if spawned and f.n == spawned.n:
             distance = dist(boats[f["vessel"]][0], f.point("pilot"))
             r.require(f, 35 < distance < 90 and added <= {f["vessel"]}, "unexpected pickup launch origin")
@@ -321,30 +337,39 @@ def check_rescuers(r):
                 r.require(f, removed == {prev["vessel"]} and prev.yes("skip"), "unexpected vessel loss during passage")
                 r.seam(f, "rescue boat never reaches quay", horizontal(at, opening.point("plane")) > 100,
                        f"hull is removed {horizontal(at,opening.point('plane')):.0f} m from Porto on arrival")
-            elif "stalled boat replaced by search" in ev and f.n == ev["stalled boat replaced by search"].n:
-                r.require(f, removed == {prev["vessel"]}, "an unrelated rescue hull disappeared with the stopped launch")
             else:
-                fallback = ev.get("launch cannot reach wreck")
-                r.require(f, fallback and f.n == fallback.n and removed == {prev["vessel"]}
-                          and horizontal(old_boats[prev["vessel"]][0], opening.point("plane")) < 250,
-                          "rescue vessel disappeared away from its berth")
+                r.require(f, all(horizontal(old_boats[key][0], prev.point("pilot")) > 24000 for key in removed),
+                          "rescue hull disappeared within sight")
+
+
+def passage_seconds(prev, f):
+    if f.yes("skip") and f["salvage"] == "0" and f["stage"] in ("coming", "towing"):
+        return max(0, int(f["minute"]) - int(prev["minute"])) * 60
+    return 0
 
 
 def check_aircraft_motion(r):
     yard = r.events.get("wreck received by yard")
     tie = r.events.get("make fast and step ashore")
-    lag = 0
-    published = False
     drift = None
     for prev, f in zip(r.frames, r.frames[1:]):
         step = dist(f.point("plane"), prev.point("plane"))
         speed = max(dist(f.point("v"), ZERO), dist(prev.point("v"), ZERO))
         plane_limit = speed / HZ + .20
-        if yard and f.n == yard.n:
-            r.require(f, prev.yes("skip") and prev["by"] == "search" and not prev["boats"]
-                      and prev.yes("abandoned") and not f.yes("abandoned"), "unexpected salvage transfer")
-            r.seam(f, "wreck recovered without a visible tow", step > plane_limit,
-                   f"unattended aircraft moved {step:.1f} m to the yard with no tug or tow line")
+        if prev["stage"] in ("towing", "warping") or f["stage"] == "towing":
+            tug = r.events["ask the harbour crew"]["vessel"]
+            pos = vehicles(f["boats"])[tug][0]
+            elapsed = passage_seconds(prev, f)
+            if f["stage"] == "towing":
+                r.require(f, horizontal(f.point("line_anchor"), pos) < 6,
+                          "aircraft tow line is detached from the moving launch")
+            if f["stage"] == "warping":
+                r.require(f, horizontal(f.point("line_anchor"), yard.point("plane")) < 18,
+                          "the yard line is not secured to the quay")
+            r.require(f, prev.yes("rope") and (f.yes("rope") or yard and f.n == yard.n)
+                      and horizontal(pos, f.point("plane")) < 65, "wreck separated from its tow")
+            r.require(f, step <= (1.8 + 1.2) * (elapsed + 1/HZ) + .03,
+                      f"wreck moved {step:.2f} m faster than its tow")
         elif tie and f.n == tie.n:
             r.require(f, step < 22 and f.yes("moored") and not prev.yes("moored"), "mooring outside dock reach")
             r.seam(f, "mooring (audit 1)", step > plane_limit, f"aircraft snapped {step:.2f} m to berth")
@@ -369,18 +394,8 @@ def check_aircraft_motion(r):
             elif hypot(*f.point("v")[::2]) < 1.5:
                 drift = f.point("plane")[::2]
         gap = dist(f.point("plane"), f.point("worldplane"))
-        if gap > .50:
-            r.require(f, yard and yard.n <= f.n <= yard.n + 75 and (f.yes("skip") or prev.yes("skip"))
-                      and dist(f.point("worldplane"), r.frames[yard.n - 1].point("worldplane")) < .05
-                      and dist(f.point("plane"), yard.point("plane")) < .05, "world and scene put the aircraft in different places")
-            lag += 1
-        elif lag and prev.point("worldplane") != f.point("worldplane") and yard and f.n == yard.n + lag:
-            published = True
-            r.log("XFAIL", f, "yard location published late",
-                  f"world aircraft record stayed offshore {lag} frames after the yard received it")
+        r.require(f, gap <= .50, "world and scene put the aircraft in different places")
     r.require(r.frames[-1], drift is not None, "wreck never settled into measurable tidal drift")
-    if yard:
-        r.require(yard, published and 0 < lag <= 75, "review the exception for the delayed yard position")
 
 
 def check_pilot_motion(r):
@@ -405,10 +420,9 @@ def check_pilot_motion(r):
                    step > limit, f"pilot moved {step:.2f} m in one frame")
         elif bail and f.n == bail.n:
             r.require(f, step <= limit + 4.0, "pilot left the wreck beyond cockpit reach")
-            if r.branch in ("sea", "late"):
-                r.seam(f, "R/T rescue lost when pilot bails",
-                       prev["by"] == "pilot" and f["stage"] == "none",
-                       "leaving the aircraft cancels the answered R/T call. The swimmer starts a separate pickup")
+            if r.branch != "shore":
+                r.require(f, prev["by"] == f["by"] == "pilot" and f["need"] == "pickup"
+                          and f["name"] == prev["name"], "the responding pilot lost the survivor at bailout")
             r.seam(f, "bailout seat transfer", step > limit, f"pilot moved {step:.2f} m against {limit:.2f} m allowance")
         elif bail and prev.n == bail.n and f["phase"] == prev["phase"] == "swimming" and step > limit:
             # A submerged exit on this route snaps the swimmer up to the
@@ -430,7 +444,7 @@ def check_pilot_motion(r):
             seen_transfers.add(change)
         else:
             r.require(f, step <= limit, f"{prev['mode']} to {f['mode']} pilot moved {step:.2f} m against {limit:.2f} m")
-    if r.branch == "sea":
+    if r.branch in ("sea", "late", "radio"):
         r.require(r.frames[-1], len(seen_transfers) == 3, "rescue swimmer skipped a boarding phase")
 
 
