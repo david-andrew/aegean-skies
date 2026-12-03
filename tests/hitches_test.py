@@ -124,15 +124,18 @@ def main():
         print("ok  world action queues across held minute without synchronous flush and executes on completion")
 
         # 4. Early Enter during title opening fade is queued instead of dropped.
+        # Allow enough frames for an unbaked CI runner (capped at 12 ms/frame during title_leaving)
+        # to finish preparing the far economy and enter play.
         rows_title, _, _, out_title = run_probe(
-            binary, work, "title_early_enter", 160,
+            binary, work, "title_early_enter", 1200,
             "10:enter+ 12:enter-",
             AEGEAN_TITLE="1",
         )
         t_f = {int(r["f"]): r for r in rows_title}
         assert t_f[10]["topen"] == "1" and float(t_f[10]["tage"]) < 0.5, f"expected early title frame: {t_f.get(10)}"
+        assert any(int(r["f"]) > 10 and (r["tleave"] == "1" or r["topen"] == "0") for r in rows_title), "early Enter did not trigger title_leaving"
         assert "TITLE play:" in out_title, f"early Enter was dropped instead of queued:\n{out_title[-1500:]}"
-        assert t_f[150]["topen"] == "0", f"title still open after early Enter: {t_f.get(150)}"
+        assert rows_title[-1]["topen"] == "0", f"title still open after early Enter: {rows_title[-1]}"
         print("ok  early Enter on title is queued and enters play")
 
         # 5. Sleep timelapse and wake: no visible townsfolk teleports or pops.
