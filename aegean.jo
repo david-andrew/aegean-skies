@@ -797,15 +797,30 @@ talk_hold_frame = (dt: f64):
     if not talking:
         talk_walk_along = false
         talk_way_menu = false
-        scene_guide_stop()
-        if talk_hold.person < 0: return
-        # (gone from under the talk, aboard their boat: a word after them, as a parting is)
-        if ui == .talk and talk_hold.person < living_world.people.len():
-            line = talk_walk_line(.boat, talk_hold.person)
-            say_toast("{living_world.people[talk_hold.person].name}: {line}", line)
-            ui = .none
-        scene_release(); scene_walk_free()
-        talk_hold = TalkHold()
+        if talk_hold.person >= 0:
+            # (gone from under the talk, aboard their boat: a word after them, as a parting is)
+            if ui == .talk and talk_hold.person < living_world.people.len():
+                line = talk_walk_line(.boat, talk_hold.person)
+                say_toast("{living_world.people[talk_hold.person].name}: {line}", line)
+                ui = .none
+            scene_release()
+            if not scene_guiding(scene_guide.person): scene_walk_free()
+            talk_hold = TalkHold()
+        # (someone leading the pilot to a door after Escape closed the panel: let them keep walking,
+        # and point out the door once they arrive)
+        if scene_guide.person >= 0:
+            gp = scene_guide.person
+            gk = folk_of(gp)
+            if gk < 0 or me.mode != .walking or stay.active or f64(length(folks[gk].pos.xz - me.pos.xz)) > TALK_END_METRES * 1.5:
+                scene_guide_stop(); scene_walk_free()
+            else if scene_guide_arrived(gp):
+                scene_guide_stop(); scene_walk_free()
+                way_pointing = way_point_begin(gp, folks[gk].pos, way_guide_place.pos, t)
+                way_mark = way_mark_begin(way_guide_place, t)
+                arr = way_arrive_line(gp, way_guide_place)
+                if arr != "": say_toast("{living_world.people[gp].name}: {arr}", arr)
+            else:
+                scene_walk_with(gp)
         return
     f = folks[ui_folk]
     if talk_hold.person != f.person:
@@ -841,9 +856,12 @@ talk_hold_frame = (dt: f64):
     if me.mode == .walking and leisure.sitting == "" and not stay.active and me.stride < 0.08:
         to = f.pos - me.pos
         if f64(length(to.xz)) > 0.3: me.yaw = approach_angle(me.yaw, atan2(f64(to.x), f64(to.z)), 7.0, dt)
-    # (their day gives them somewhere to be: they say so and set off, talking still)
+    # (their day gives them somewhere to be: they say so and set off, talking still —
+    # held until the current turn finishes so a minute tick never replaces an active reply menu)
     if not talk_hold.walking:
-        call = talk_hold_step(living_world, talk_hold)
+        heard_now = spoken_peek("talk", ui_line)
+        turn_busy = (ui_turn.replies.len() > 0 and ui_turn.question_kind != .walk_along) or talk_way_menu or not heard_now.done or heard_now.since < 1.0
+        call = talk_hold_ready_call(living_world, talk_hold, turn_busy)
         if call != .none:
             talk_hold.walking = true; talk_hold.call = call
             ui_line = talk_walk_line(call, f.person, talk_waiting_name(living_world, f.person))
@@ -7486,10 +7504,11 @@ update_player_follow = (dt: f64,input: bool = true):
     sync_walker_point()
     target = if follow_steady == vec3(0, 0, 0) and seat_aim_offset == vec3(0, 0, 0): walker_point else: world_point(world_vec(walker_point) - follow_steady + seat_aim_offset)
     before = follow.distance
+    shown_before = if follow.placed: follow.shown_reach else: -1.0
     update_local_follow(follow,follow_frame,target,dt,input=input)
     # (the library's camera zooms by the wheel itself; the game's own zoom, smoothed, instead)
     follow.distance = if menus_open(): before else if input: clamp(before * wheel_zoom(), WALK_NEAREST, WALK_FARTHEST) else: follow.distance
-    follow_clear_of_walls(dt)
+    follow_clear_of_walls(dt, shown_before)
     if seat_view(): seat_cam_clear_of_people()
     actor_render_offsets[living_world.player]=world_residual(walker_point)
 
@@ -7505,7 +7524,7 @@ _fcw_dist = 0.0
 _fcw_my = 0.0
 _fcw_solid_along = 1e9
 
-follow_clear_of_walls = (dt: f64):
+follow_clear_of_walls = (dt: f64, shown_before: f64 = -1.0):
     global follow, _fcw_valid, _fcw_origin, _fcw_aim, _fcw_yaw, _fcw_pitch, _fcw_dist, _fcw_my, _fcw_solid_along
     a = aim(follow)
     cp = cos(follow.pitch)
@@ -7549,14 +7568,17 @@ follow_clear_of_walls = (dt: f64):
                     craft_along = along
                     break
     want = 1.0
+    craft_only = false
     if solid_along < 1e8 and solid_along <= craft_along:
         want = max(solid_along - 0.45, 1.0) / d
     else if craft_along < 1e8:
         want = max(craft_along - 0.45, if ui != .talk: 1.0 else: 2.6) / d
-    # (in quickly but not at once, from half a metre short of the solid, so it never pops and the
-    # view never goes inside; out again gently, as the library's camera does)
+        craft_only = true
+    # (ease inward at a bounded speed so turning past a parked aircraft never yanks the view;
+    # out again gently, as the library's camera does)
     follow.reach = want
-    if want < follow.shown_reach: follow.shown_reach = approach(follow.shown_reach, want, 18.0, dt)
+    base = if shown_before >= 0.0: shown_before else: follow.shown_reach
+    if want < base: follow.shown_reach = follow_reach_step(base, want, d, craft_only, dt)
 
 # Whether a point (the camera, in the world) is inside an aircraft standing on the water or the
 # ground nearby: a box about it in its own frame (its span across, nose to tail about the span,
@@ -17475,10 +17497,12 @@ update_frame = (dt: f64, saves: bool = true):
         if adrift_help_step(adrift_help, vessels, living_world, if me.mode==.aboard: pc.state.position else: me.pos, _help_wind(), dt):
             say_toast("The boat is in at {help_harbour_name(adrift_help.last_harbour)}.")
             if capture_adrift != none: print("ADRIFT in at frame {frame_number()} state {living_world.adrift[0].state} place {living_world.people[living_world.adrift[0].person].place}")
-        sync_workboat_vessels(vessels,vessel_bindings,living_world,dt,hidden_trip = adrift_help.hidden_trip)
+        sync_workboat_vessels(vessels,vessel_bindings,living_world,dt,hidden_trip = adrift_help.hidden_trip,extra_ticks = f64(traffic_scene.held_ticks) + traffic_scene.accumulator * 60.0)
         sync_adrift_hulls(vessels,living_world)
         sync_far_vessels(vessels,living_world,if me.mode==.aboard: pc.state.position else: me.pos,if render_quality.tier==0: 6 else: 16,refresh=int(t*4)!=int((t-dt)*4),hidden=if sos.hidden >= 0: sos.hidden else: adrift_help.hidden)
         commit_war_scene(living_world,vessels,battle)
+    else:
+        advance_workboat_vessels(vessels,dt)
     ci=combat_index(battle,living_world.people[living_world.player].craft)
     if ci>=0:
         pc.state.damage=battle.actors[ci].state.damage
@@ -19111,13 +19135,13 @@ draw_ui = ():
             replies = if ui_turn.exhausted: [] else: ui_turn.replies
             loop r in replies: answers.push("\"{r.label}\"")
             nrep = answers.len()
-            topics = if ui_turn.exhausted: [] else: [loop o in living.talk_topics(living_world, f.person, living_world.player): if o.topic != .greeting and o.topic != .farewell: o]
+            topics = if ui_turn.exhausted: [] else: [loop o in living.talk_topics(living_world, f.person, living_world.player): if o.topic != .greeting and o.topic != .farewell and o.topic != .work: o]
             # (a new pilot's greeter: where the work is and how she's flown come first, within the
             # number keys)
             # (a mechanic, Paolo or any other: where the work is and how she's flown, for anyone who
             # asks; a new pilot's greeter with the Hints on, first among the answers)
             welcoming = p.occupation == .mechanic or (welcome_active(living_world) and f.person == living_world.welcome.greeter)
-            most_topics = if welcoming: 3 else: 5
+            most_topics = if welcoming: 2 else: 3
             if topics.len() > most_topics:
                 kept = [loop k in 0..most_topics: topics[k]]
                 has_lodging = false
@@ -19228,7 +19252,11 @@ draw_ui = ():
             talk_options = says.len()
             talk_option_labels = says
             c = reply_bubbles(fonts, mine, says, "Goodbye.", said_fade(heard), heard.ready, their_x, keep_off, strength, pin_key = "talk:{f.person}")
-            if vpressed(.escape) or ctl_talk(.escape): c = answers.len() - 1
+            if vpressed(.escape) or ctl_talk(.escape):
+                if scene_guiding(f.person):
+                    ui = .none
+                    return
+                c = answers.len() - 1
             if world_held() and c >= 0:
                 queue_ui_act(QueuedUiAction(active = true, kind = "talk", i0 = f.person, i1 = c))
                 c = -1
@@ -19384,6 +19412,7 @@ draw_ui = ():
                   # (a parting word, left hanging over the quay as one walks off)
                   bye = living.talk(living_world, f.person, .farewell, living_world.player)
                   if bye.text != "": say_toast("{p.name}: {bye.text}", bye.text)
+                  scene_guide_stop()
                   ui = .none
         .board:
             yesterday: str[]

@@ -135,6 +135,11 @@ def main():
         )
         modes = [way[f]["mode"] for f in sorted(way) if accept_f + 5 <= f <= accept_f + 35]
         assert any(m in ("guide", "point") for m in modes), f"expected Sofia to guide or point to hotel: {set(modes)}"
+        # Pressing Escape while Sofia is leading closes the panel without saying goodbye and lets her walk.
+        assert probe[accept_f + 40]["ui"] == "none", "Escape did not close Sofia's talk panel"
+        if way.get(accept_f + 30, {}).get("guiding") == "true":
+            assert who[accept_f + 40]["toast"] == "", f"Escape fired goodbye toast while guiding: {who[accept_f + 40]['toast']}"
+            assert way[accept_f + 42]["guiding"] == "true", "Escape cancelled Sofia's walk to the hotel"
         # Wait until pilot looks at "Your room" while walking toward Hotel Ancora, then press Space!
         hover_f = next((f for f in sorted(way) if f >= walk_start and way[f]["hover"] == "Your_room"), None)
         assert hover_f is not None, f"pilot walking from dock never saw Your_room door (last hover={way.get(max(way))})"
