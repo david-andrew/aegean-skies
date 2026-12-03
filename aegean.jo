@@ -298,6 +298,7 @@ use 'src/plane_work.jo'
 use 'src/live_source.jo'
 use 'src/walk_shapes.jo'
 use 'src/walk_unstick.jo'
+use 'src/approach_anchors.jo'
 use 'src/music_data.jo'
 use 'src/build_label.jo'
 use 'src/town_sites.jo'
@@ -1362,6 +1363,15 @@ hotel_free_chair = (p: vec3, reach: f64) -> (int, int):
 # what one can do here, on foot (the card says it; F does it)
 leisure_prompt = () -> str:
     if me.mode != .walking or holding_cargo() >= 0: return ""
+    # When walking to a chosen leisure spot, honour that target's own reach first so a nearby
+    # terrace table cannot shadow the bar, desk, barber or tip jar.
+    if foot_goal >= 0 and foot_goal_act == "leisure" and foot_goal_sub != "":
+        if foot_goal_sub == "order at the bar" and hotel.ok and f64(length(me.pos - hotel.counter)) < 2.4: return "F  order at the bar"
+        if (foot_goal_sub == "desk" or foot_goal_sub == "your room") and hotel.ok and f64(length(me.pos - hotel.desk)) < 2.8:
+            return if hotel_room_paid(): "F  go up to your room" else: "F  ask at the desk for a room"
+        if foot_goal_sub == "barber" and hotel.ok and f64(length(me.pos - hotel.barber_seat)) < 1.6: return "F  a shave at the barber's"
+        if foot_goal_sub == "tip the band" and hotel.ok and tip_jar_here(): return "F  tip the band"
+        if foot_goal_sub == "coffee" and coffee.ok and f64(length(me.pos - coffee.seat)) < 2.4: return "F  sit at the coffee house"
     if family_invite_valid() and f64(length(me.pos - family_invite.door)) < 4.5:
         first = split(living_world.people[family_invite.host].name, " ")[0]
         return "F  go in to {first}'s spare room"
@@ -1954,9 +1964,15 @@ foot_goal_walker = -1
 crowd_trace = env("AEGEAN_CROWD_TRACE") != none
 foot_goal_at = vec3(0, 0, 0)
 foot_goal_since = 0.0
-foot_route: vec3[] = []             # (the points after foot_goal_at: the bath's stairs)
+foot_route: vec3[] = []             # (the waypoints after foot_goal_at: path-desk corners or bath stairs)
 foot_goal_best = 1e9                # (the nearest he's got, and when)
 foot_goal_best_t = -1.0
+foot_goal_anchors: vec3[] = []      # (collision-tested anchors for the current approach)
+foot_goal_search_id = 0
+foot_goal_plan_key = ""             # (non-empty while the shared path desk is computing this route)
+foot_goal_replan_at = vec3(0, 0, 0) # (target position when the current route was planned)
+foot_goal_replans = 0
+foot_goal_raw_target = vec3(0, 0, 0)# (actual target position, for facing on refusal and arrival)
 foot_then = ""                      # (to do once the card's act has been done: sat down, then the board)
 foot_hover = -1                     # (the thing the view looks at, lit: foot_look; Space uses it)
 foot_hover_since = 0.0              # (since when it has been that thing: the sweep starts from its top)
@@ -1964,20 +1980,93 @@ look_trace = env("AEGEAN_LOOK_TRACE") == "1"   # (captures: a LOOK line each tim
 seat_hover = -1
 talk_pick = -1                      # (the person Space or a tap chose to talk to, over the nearest)
 
+foot_cancel = (refuse: bool = false):
+    global foot_goal, foot_route, foot_goal_anchors, foot_goal_plan_key, foot_goal_replans, pilot_word, pilot_word_until, me
+    foot_goal = -1
+    foot_route = []
+    foot_goal_anchors = []
+    foot_goal_plan_key = ""
+    foot_goal_replans = 0
+    cargo_scene.player_walk_cancel()
+    if refuse:
+        to = vec2(foot_goal_raw_target.x - me.pos.x, foot_goal_raw_target.z - me.pos.z)
+        if length(to) > 0.05: me.yaw = atan2(f64(to.x), f64(to.y))
+        pilot_word = "Can't get through from here."
+        pilot_word_until = t + 2.8
+
+foot_request_path = (anchors: vec3[], target_ref: vec3):
+    global foot_goal_anchors, foot_goal_replan_at, foot_goal_search_id, foot_goal_plan_key, foot_route, foot_goal_best, foot_goal_best_t
+    foot_goal_anchors = anchors
+    foot_goal_replan_at = target_ref
+    foot_goal_search_id += 1
+    foot_goal_plan_key = "pilot:{foot_goal_search_id}"
+    foot_route = []
+    foot_goal_best = 1e9
+    foot_goal_best_t = t
+
+_foot_person_anchors = (at: vec3) -> vec3[]:
+    approach_anchors(towns, me.pos, at, vec2(0, 0), [1.0, 1.38, 1.72], exact_first = false)
+
+foot_goal_build_anchors = (th: FootThing) -> vec3[]:
+    if th.act == "aboard" or th.act == "tinker":
+        raw = approach_craft_anchors(towns, me.pos, pc.state.position, mooring_anchor())
+        return [loop q in raw: if not room_point_inside(hotel, q): q]
+    if th.folk >= 0 or th.crowd >= 0 or th.walker >= 0:
+        return _foot_person_anchors(th.stand)
+    if th.sub == "desk" or th.sub == "your room":
+        pref = if hotel.ok: vec2(-hotel.table_z.x, -hotel.table_z.z) else: vec2(0, 0)
+        return approach_anchors(towns, me.pos, hotel.desk, pref, [0.9, 1.4, 2.0], exact_first = false)
+    if th.sub == "barber":
+        pref = if hotel.ok: vec2(-hotel.table_z.x, -hotel.table_z.z) else: vec2(0, 0)
+        return approach_anchors(towns, me.pos, hotel.barber_seat, pref, [0.75, 1.1, 1.38], exact_first = false)
+    if th.sub == "order at the bar":
+        pref = if hotel.ok: vec2(hotel.table_z.x, hotel.table_z.z) else: vec2(0, 0)
+        spot = if hotel.stools.len() > 1: hotel.stools[1] else: hotel.counter
+        return approach_anchors(towns, me.pos, spot, pref, [0.45, 0.95, 1.45, 1.85], exact_first = true)
+    if th.sub == "sit at a table":
+        return approach_anchors(towns, me.pos, th.stand, vec2(0, 0), [0.35, 0.7], exact_first = true)
+    if th.sub == "tip the band":
+        pref = if hotel.ok: vec2(hotel.stage_out.x, hotel.stage_out.z) else: vec2(0, 0)
+        return approach_anchors(towns, me.pos, band_jar_at(hotel), pref, [1.0, 1.4, 1.8], exact_first = false)
+    if th.then == "song":
+        pref = if hotel.ok: vec2(hotel.stage_out.x, hotel.stage_out.z) else: vec2(0, 0)
+        return approach_anchors(towns, me.pos, th.stand, pref, [0.5, 1.1], exact_first = true)
+    if th.sub == "coffee":
+        return approach_anchors(towns, me.pos, coffee.seat, vec2(0, 0), [0.5, 1.1, 1.7], exact_first = true)
+    if th.then == "paint-shop":
+        return approach_anchors(towns, me.pos, th.stand, vec2(0, 0), [0.5, 1.1, 1.7], exact_first = true)
+    if th.sub == "spare room":
+        return approach_anchors(towns, me.pos, family_invite.door, vec2(0, 0), [1.0, 1.6, 2.4, 3.2], exact_first = false)
+    if th.act == "cat":
+        return approach_anchors(towns, me.pos, th.stand, vec2(0, 0), [0.45, 0.95, 1.45], exact_first = true)
+    approach_anchors(towns, me.pos, th.stand, vec2(0, 0), [0.5, 1.1, 1.7], exact_first = true, allow_wade = (bath_site_here() >= 0))
+
 foot_go = (things: FootThing[], k: int):
     global foot_goal, foot_goal_act, foot_goal_sub, foot_goal_then, foot_goal_folk, foot_goal_at, foot_goal_since, foot_goal_crowd, foot_goal_walker
+    global foot_route, foot_goal_plan_key, foot_goal_anchors, foot_goal_replans, foot_goal_raw_target, foot_goal_best, foot_goal_best_t
     if k < 0 or k >= things.len(): return
     th = things[k]
     foot_goal = k; foot_goal_act = th.act; foot_goal_sub = th.sub; foot_goal_then = th.then; foot_goal_folk = th.folk; foot_goal_crowd = th.crowd; foot_goal_walker = th.walker
-    foot_goal_at = th.stand; foot_goal_since = t
-    bath_route_to(th.stand)
-    # (a table on the terrace: by the aisle, round the other tables, to its chair)
-    if th.sub == "sit at a table" and hotel.ok and bar_room.level != 2:
-        ch = hotel_free_chair(th.stand, 0.3)
-        if ch.0 >= 0:
-            global foot_route
-            way = hotel_table_way(hotel, me.pos, ch.0, ch.1)
-            foot_goal_at = way[0]; way.remove_at(0); foot_route = way
+    foot_goal_at = th.stand; foot_goal_since = t; foot_goal_raw_target = th.stand
+    foot_goal_replans = 0; foot_goal_plan_key = ""; foot_goal_anchors = []; foot_route = []
+    foot_goal_best = 1e9; foot_goal_best_t = t
+    cargo_scene.player_walk_cancel()
+    # Thermal springs keep their dedicated terrace stair routing.
+    if bath_site_here() >= 0:
+        bath_route_to(th.stand)
+        return
+    # Already within reach right now (aircraft moored beside the pilot, chair right underfoot):
+    # let the offers step fire immediately without a detour.
+    if (th.act == "aboard" or th.act == "tinker") and near_own_craft():
+        foot_goal_at = me.pos
+        return
+    if th.sub == "sit at a table" and f64(length(vec2(me.pos.x - th.stand.x, me.pos.z - th.stand.z))) < 1.6:
+        return
+    anchors = foot_goal_build_anchors(th)
+    if anchors.len() == 0:
+        foot_cancel(refuse = true)
+        return
+    foot_request_path(anchors, th.stand)
 
 # What comes after: the board, the paper, the band's request, the tip jar.
 run_then = (what: str):
@@ -7479,18 +7568,6 @@ step_player_walk = (move: vec2):
     sync_walker_point()
     walker_point=walk_step_precise(towns,walker_point,move)
     me.pos=world_vec(walker_point);walker_published=me.pos
-# No dead ends on foot: held at a direction and getting nowhere for three seconds, in a pocket the
-# walker cannot walk out of (a pit under a quay, a gap between two blocks), steps up onto the
-# nearest open ground (src/walk_unstick.jo).
-walk_stuck = WalkStuck()
-walk_unstick_check = (before: WorldPoint, wanted: f64, dt: f64):
-    global walker_point,walker_published,me
-    moved = f64(length(vec2(f32(walker_point.x - before.x), f32(walker_point.z - before.z))))
-    if not walk_stuck_step(walk_stuck, wanted, moved, dt): return
-    if let up = walk_escape(towns, walker_point):
-        print("WALK unstuck from {walker_point.x:.2},{walker_point.y:.2},{walker_point.z:.2} to {up.x:.2},{up.y:.2},{up.z:.2}")
-        walker_point = up
-        me.pos = world_vec(walker_point); walker_published = me.pos
 # The way the camera looks, kept where each camera is placed (for hearing live music from it).
 ear_forward = vec3(0, 0, -1)
 
@@ -9275,6 +9352,13 @@ apply_saved_game = (game: lt.SaveGame,session: GameSession) -> bool:
         if id>=0 and id<living_world.far.vehicles.len(): living_world.far.vehicles[id].scene_owned=true
     me=Player(mode=Mode(session.player_mode),pos=session.player_position,yaw=session.player_yaw,phase=session.player_phase)
     walker_point=session.player_point;walker_published=me.pos
+    # Recover an invalid old walking checkpoint (inside a solid, submerged, or shut in a pocket)
+    # on load only; ordinary walking never relocates the pilot.
+    if me.mode==.walking and session.leisure.sitting=="" and session.hotel_visit.room=="":
+        if let fixed = walk_recover_checkpoint(towns, walker_point):
+            print("WALK checkpoint recovered from {walker_point.x:.2},{walker_point.y:.2},{walker_point.z:.2} to {fixed.x:.2},{fixed.y:.2},{fixed.z:.2}")
+            walker_point = fixed
+            me.pos = world_vec(walker_point); walker_published = me.pos
     t=session.world_time;hour=session.hour;wind_bias=session.wind_bias;wind_now=session.wind
     follow=session.follow;follow_frame=FollowFrame();free=session.free;descent_camera=DescentCamera()
     global cam_last, served_look_t
@@ -10760,9 +10844,10 @@ pet_cap_home = vec4(0, 0, 0, 0)
 pet_cap_keeper = -1
 
 pet_cap_walk = (p: vec3):
-    global foot_goal, foot_goal_act, foot_goal_sub, foot_goal_then, foot_goal_folk, foot_goal_at, foot_goal_since, foot_route
+    global foot_goal, foot_goal_act, foot_goal_sub, foot_goal_then, foot_goal_folk, foot_goal_at, foot_goal_since, foot_route, foot_goal_plan_key, foot_goal_anchors, foot_goal_raw_target, foot_goal_best, foot_goal_best_t
+    cargo_scene.player_walk_cancel()
     foot_goal = 0; foot_goal_act = ""; foot_goal_sub = ""; foot_goal_then = ""; foot_goal_folk = -1
-    foot_goal_at = vec3(p.x, f32(walk_height(towns, f64(p.x), f64(p.z))), p.z); foot_goal_since = t; foot_route = []
+    foot_goal_at = vec3(p.x, f32(walk_height(towns, f64(p.x), f64(p.z))), p.z); foot_goal_raw_target = foot_goal_at; foot_goal_since = t; foot_route = []; foot_goal_plan_key = ""; foot_goal_anchors = []; foot_goal_best = 1e9; foot_goal_best_t = t
 
 pet_cap_next = (why: str):
     global pet_cap_step, pet_cap_since
@@ -11168,9 +11253,10 @@ bath_fig = (person: int, bathing: bool) -> Figure:
 
 # Off to somewhere on the grounds on foot, then what comes after (run_then).
 bath_walk_to = (at: vec3, then: str):
-    global foot_goal, foot_goal_act, foot_goal_sub, foot_goal_then, foot_goal_folk, foot_goal_at, foot_goal_since, foot_goal_crowd, foot_goal_walker
+    global foot_goal, foot_goal_act, foot_goal_sub, foot_goal_then, foot_goal_folk, foot_goal_at, foot_goal_since, foot_goal_crowd, foot_goal_walker, foot_goal_plan_key, foot_goal_anchors, foot_goal_raw_target, foot_goal_best, foot_goal_best_t
+    cargo_scene.player_walk_cancel()
     foot_goal = 0; foot_goal_act = ""; foot_goal_sub = ""; foot_goal_then = then; foot_goal_folk = -1; foot_goal_crowd = -1; foot_goal_walker = -1
-    foot_goal_at = at; foot_goal_since = t
+    foot_goal_at = at; foot_goal_raw_target = at; foot_goal_since = t; foot_goal_plan_key = ""; foot_goal_anchors = []; foot_goal_best = 1e9; foot_goal_best_t = t
     bath_route_to(at)
 
 # The way across the grounds: the terraces step down the hill, so from one to another is by
@@ -16867,35 +16953,87 @@ update_frame = (dt: f64, saves: bool = true):
               # (walking himself, the keys or the Walk button, he forgets where he was going; there,
               # the card's act is done where the cards are read (offers, below), or a person is
               # talked to, or what comes after done)
-              global foot_goal, talk_pick, foot_goal_at, foot_then, foot_goal_best, foot_goal_best_t, foot_route
-              if foot_goal >= 0 and (length(move) > 0.1 or ui != .none): foot_goal = -1
+              global foot_goal, talk_pick, foot_goal_at, foot_then, foot_goal_best, foot_goal_best_t, foot_route, foot_goal_plan_key, foot_goal_replans, foot_goal_raw_target, foot_goal_since
+              foot_goal_arrived = false
+              if foot_goal >= 0 and (length(move) > 0.1 or ui != .none): foot_cancel(false)
               if foot_goal >= 0:
-                  if foot_goal_folk >= 0 and foot_goal_folk < folks.len(): foot_goal_at = folks[foot_goal_folk].pos
-                  if foot_goal_crowd >= 0 and foot_goal_crowd < ambient_town.figures.len(): foot_goal_at = ambient_pose(foot_goal_crowd, t).at
-                  if foot_goal_walker >= 0 and foot_goal_walker < walkers.len(): foot_goal_at = walkers[foot_goal_walker].pos
-                  to = vec3(foot_goal_at.x - me.pos.x, 0, foot_goal_at.z - me.pos.z)
-                  close = f64(length(to)) < (if foot_goal_folk >= 0 or foot_goal_crowd >= 0 or foot_goal_walker >= 0: 1.9 else: 0.45)
-                  if close and foot_route.len() > 0:
-                      foot_goal_at = foot_route[0]; foot_route.remove_at(0); foot_goal_best = 1e9
-                      close = false
+                  is_person = foot_goal_folk >= 0 or foot_goal_crowd >= 0 or foot_goal_walker >= 0
+                  if foot_goal_folk >= 0 and foot_goal_folk < folks.len(): foot_goal_raw_target = folks[foot_goal_folk].pos
+                  if foot_goal_crowd >= 0 and foot_goal_crowd < ambient_town.figures.len(): foot_goal_raw_target = ambient_pose(foot_goal_crowd, t).at
+                  if foot_goal_walker >= 0 and foot_goal_walker < walkers.len(): foot_goal_raw_target = walkers[foot_goal_walker].pos
+                  # Replan if a moving person drifted away from the planned anchor.
+                  if is_person and foot_goal_plan_key == "" and f64(length(vec2(foot_goal_raw_target.x - foot_goal_replan_at.x, foot_goal_raw_target.z - foot_goal_replan_at.z))) > 1.6:
+                      pa = _foot_person_anchors(foot_goal_raw_target)
+                      if pa.len() == 0: foot_cancel(true)
+                      else: foot_request_path(pa, foot_goal_raw_target)
+                  # Poll the shared time-sliced path desk while computing the route.
+                  if foot_goal >= 0 and foot_goal_plan_key != "":
+                      found = cargo_scene.player_walk_path(towns, foot_goal_plan_key, me.pos, foot_goal_anchors)
+                      foot_goal_best_t = t
+                      if let p = found:
+                          foot_goal_plan_key = ""
+                          if p.len() == 0:
+                              foot_cancel(true)
+                          else if p.len() == 1:
+                              foot_goal_at = p[0]; foot_route = []; foot_goal_best = 1e9; foot_goal_best_t = t
+                          else:
+                              foot_goal_at = p[1]
+                              foot_route = if p.len() > 2: p[2..p.len()] else: []
+                              foot_goal_best = 1e9; foot_goal_best_t = t; foot_goal_since = t
+                  if foot_goal >= 0 and foot_goal_plan_key == "":
                       to = vec3(foot_goal_at.x - me.pos.x, 0, foot_goal_at.z - me.pos.z)
-                  if close:
-                      if foot_goal_folk >= 0: talk_pick = foot_goal_folk; pad_talk = true
-                      else if foot_goal_crowd >= 0:
-                          mk = crowd_meet(foot_goal_crowd)
-                          if mk >= 0: talk_pick = mk; pad_talk = true
-                      else if foot_goal_walker >= 0:
-                          mk = walker_meet(foot_goal_walker)
-                          if mk >= 0: talk_pick = mk; pad_talk = true
-                      else if foot_goal_act == "": run_then(foot_goal_then)
-                      foot_goal = -1
-                  else if t - foot_goal_since > 25.0: foot_goal = -1
-                  else:
-                      # (no nearer for three seconds, against a wall or a crowd: he stops)
-                      dd = f64(length(to))
-                      if dd < foot_goal_best - 0.3 or foot_goal_best_t < foot_goal_since: foot_goal_best = dd; foot_goal_best_t = t
-                      if t - foot_goal_best_t > 3.0: foot_goal = -1
-                      else: move = normalize(to)
+                      person_near = is_person and f64(length(vec2(foot_goal_raw_target.x - me.pos.x, foot_goal_raw_target.z - me.pos.z))) < 1.9
+                      close = person_near or f64(length(to)) < 0.45
+                      if not person_near and close and foot_route.len() > 0:
+                          foot_goal_at = foot_route[0]; foot_route.remove_at(0); foot_goal_best = 1e9; foot_goal_best_t = t
+                          close = false
+                          to = vec3(foot_goal_at.x - me.pos.x, 0, foot_goal_at.z - me.pos.z)
+                      if close:
+                          if foot_goal_folk >= 0:
+                              if person_near: talk_pick = foot_goal_folk; pad_talk = true; foot_cancel(false)
+                              else:
+                                  pa = _foot_person_anchors(foot_goal_raw_target)
+                                  if pa.len() == 0: foot_cancel(true) else: foot_request_path(pa, foot_goal_raw_target)
+                          else if foot_goal_crowd >= 0:
+                              if person_near:
+                                  mk = crowd_meet(foot_goal_crowd)
+                                  if mk >= 0: talk_pick = mk; pad_talk = true
+                                  foot_cancel(false)
+                              else:
+                                  pa = _foot_person_anchors(foot_goal_raw_target)
+                                  if pa.len() == 0: foot_cancel(true) else: foot_request_path(pa, foot_goal_raw_target)
+                          else if foot_goal_walker >= 0:
+                              if person_near:
+                                  mk = walker_meet(foot_goal_walker)
+                                  if mk >= 0: talk_pick = mk; pad_talk = true
+                                  foot_cancel(false)
+                              else:
+                                  pa = _foot_person_anchors(foot_goal_raw_target)
+                                  if pa.len() == 0: foot_cancel(true) else: foot_request_path(pa, foot_goal_raw_target)
+                          else if foot_goal_act == "":
+                              run_then(foot_goal_then)
+                              foot_cancel(false)
+                          else:
+                              # Keep foot_goal alive through walk_offers() below so close-range
+                              # arrival triggers the card action cleanly instead of dropping it.
+                              foot_goal_arrived = true
+                      else if t - foot_goal_since > 45.0:
+                          foot_cancel(true)
+                      else:
+                          dd = f64(length(to))
+                          if dd < foot_goal_best - 0.25 or foot_goal_best_t < foot_goal_since: foot_goal_best = dd; foot_goal_best_t = t
+                          if t - foot_goal_best_t > 2.2:
+                              # Blocked along the planned leg: try replanning from here before refusing.
+                              if foot_goal_replans < 2 and (foot_goal_anchors.len() > 0 or is_person):
+                                  foot_goal_replans += 1
+                                  if is_person:
+                                      pa = _foot_person_anchors(foot_goal_raw_target)
+                                      if pa.len() == 0: foot_cancel(true) else: foot_request_path(pa, foot_goal_raw_target)
+                                  else:
+                                      foot_request_path(foot_goal_anchors, foot_goal_raw_target)
+                              else:
+                                  foot_cancel(true)
+                          else if dd > 0.01: move = normalize(to)
               if pad.tapped and not tapped_thing and not talk_afoot:
                   if let g = ground_under(pad.tap_at):
                       k = nearest_folk(folks, g, 2.0)
@@ -16944,13 +17082,10 @@ update_frame = (dt: f64, saves: bool = true):
                       swim_move(dir * f32(swim_speed(swim, run) * dt), dt, run)
                       me.phase += dt * 3.0
                   else:
-                      before = walker_point
                       step_player_walk(dir * f32(speed * dt))
-                      walk_unstick_check(before, speed * dt, dt)
                   me.stride = approach(me.stride, if run: 1.0 else: 0.7, 8.0, dt)
                   me.phase += dt * speed * 5.0
               else:
-                  walk_stuck.held = 0.0
                   if swim.active: swim_move(vec2(0, 0), dt, false)
                   me.stride = approach(me.stride, 0.0, 8.0, dt)
               update_player_follow(dt)
@@ -16963,14 +17098,18 @@ update_frame = (dt: f64, saves: bool = true):
               # (walking over to a thing: there when its card would be offered, and done as its key does)
               if act == "" and foot_goal >= 0 and foot_goal_act != "" and foot_goal_folk < 0 and foot_goal_crowd < 0 and foot_goal_walker < 0:
                   # (a table on the terrace: there at the chair chosen, not at the first one passed)
-                  at_chair = foot_route.len() == 0 and f64(length(vec3(me.pos.x - foot_goal_at.x, 0, me.pos.z - foot_goal_at.z))) < 1.8
+                  at_chair = foot_goal_plan_key == "" and foot_route.len() == 0 and f64(length(vec3(me.pos.x - foot_goal_raw_target.x, 0, me.pos.z - foot_goal_raw_target.z))) < 1.8
                   loop e in offers:
                       if e.act == foot_goal_act and (foot_goal_sub == "" or e.words.contains(foot_goal_sub)) and (foot_goal_sub != "sit at a table" or at_chair):
-                          act = e.act; foot_then = foot_goal_then; foot_goal = -1
+                          act = e.act; foot_then = foot_goal_then
                           if foot_goal_sub == "sit at a table":
                               global hotel_sit_target
-                              hotel_sit_target = foot_goal_at
+                              hotel_sit_target = foot_goal_raw_target
+                          foot_cancel(false)
                           break
+              if foot_goal_arrived and foot_goal >= 0:
+                  # Reached the final anchor but the offer is not available here (e.g. closed or occupied).
+                  foot_cancel(true)
               if offer_held(offers, "haul"):
                   global _walk_offers_valid
                   haul_in(dt); _walk_offers_valid = false
