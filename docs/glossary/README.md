@@ -3449,14 +3449,13 @@ you watch (`docs/SIM_SPEC.md`, `src/living_*.jo`).
   aboard, they go down to wait where it comes ashore, whether their home is on the quay or up the
   hill. They wait until it is due, or for as long as the aircraft is bound there or moored there.
   They wave as it comes in and ask after it ("Is that the medicine from Eleni?"). When the pilot
-  steps ashore beside them, the card offers **Hand over the medicine**. They thank the pilot and
-  take it from the aircraft, and once it is in their hands the job is delivered and paid through
-  the ledger. Then they walk home with it.
-- **Rules:** the pilot's own cargo comes ashore only at the handover (`cargo_plan_carriage`
-  leaves it aboard until `choose_collection` names who carries it). The waiting is the living
-  world's own day (`cargo_awaited`, `cargo_meeting_spot`), so the scene and the far world agree;
-  one waiting walks the world's way where the scene's paths can't find one. Picking the crate up
-  oneself is offered only when nobody waits for it. A new pilot's first job has at least twelve
+  steps ashore beside them, the pilot can ask them to collect the load, either directly or in
+  conversation. The receiver agrees once someone has the fetch task. A busy receiver can name a
+  porter or ask the pilot to leave the crate at the delivery address. The notebook records the
+  delivery and the ledger pays when the receiver takes the actual goods or they reach that address.
+- **Rules:** `request_handover` binds the receiver, job, lot, aircraft and berth. A repeated
+  request keeps the same carrier and walking route. The receiver's day brings them to the quay
+  (`cargo_awaited`, `cargo_meeting_spot`). A new pilot's first job has at least twelve
   hours to its due time.
 - **Code:** `src/living_portage.jo` (`cargo_awaited`, `cargo_meeting_spot`,
   `cargo_awaited_words`); `src/living_life.jo` (the waiting day); `src/life_scene.jo`;
