@@ -489,7 +489,10 @@ bag when the postmaster encloses fresh business notices. A no-show owes the
 actual fuel invoice to the original payer. A clerk who receives a shipment for the
 market walks it to the public shelf before the buyer pays its invoice.
 If a buyer fails to pay, goods already put
-ashore stay at their actual position under the sender's title. After a day,
+ashore stay at their actual position under the sender's title.
+An expired sealed bag can be lodged with the local office under that same title
+when the sender is away. The original letters and cargo stay at their recorded
+location. The carrier earns no fee for lodging the bag. After a day,
 a docked carrier can walk an unbought load ashore for its absent sender.
 
 A household can hire the player at the board to carry its shopping home. The
