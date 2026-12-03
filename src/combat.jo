@@ -4,7 +4,7 @@ use 'world_point.jo'
 use 'flight.jo'
 use 'flight_v2.jo'
 use 'tweaks.jo'
-from 'air_pilot.jo' import air_waypoint_controls, air_runway, AirRunway
+from 'air_pilot.jo' import air_waypoint_controls, air_autopilot, WaterLane, WaterSurvey, water_lanes, survey_done, survey_water
 use 'damage.jo'
 use 'bailout.jo'
 from 'planes.jo' import Craft, aircraft_profile, PartId
@@ -440,51 +440,94 @@ struct BattleHome:
     via: vec3[]                     # a way round to it by low ground, home end first (the tender's round the island)
     afloat = false                  # a ship lying off (the tender): the landing run ends abreast of her
 
-# Where to land at home in this wind: the traffic's own choice of water (air_runway), clear of the
-# shore ahead; else the base's own touchdown.
-home_runway = (h: BattleHome, e: FlightEnv) -> (vec3,f64):
-    global _ship_runways
-    # (the run out after a landing at the combat's pure-scale speeds is long: clear water for it)
-    rw = air_runway(h.centre,h.out,e.wind,e.ground,h.altitude,rollout=1900.0)
-    if not rw.valid: return (h.touchdown,h.heading)
+# The first survey chooses a wind-aligned lane. At a ship, or in rough water at
+# a harbour, a second survey tries sheltered lanes with a shorter taxi.
+struct HomeRunwaySurvey:
+    home: BattleHome
+    wind: vec3
+    rough: bool
+    scale: f64
+    ground_revision: int
+    sweep: WaterSurvey
+    touchdown: vec3
+    heading: f64
+    refining = false
+    ready = false
+    last_tick = -1
+
+_home_runways: HomeRunwaySurvey[]
+const HOME_SURVEY_SAMPLES = 12
+
+start_home_survey = (h: BattleHome, e: FlightEnv, rough: bool, scale: f64) -> HomeRunwaySurvey:
+    sweep=water_lanes(h.centre,h.out,e.wind,h.altitude,1900.0)
+    HomeRunwaySurvey(h,e.wind,rough,scale,e.ground_revision,sweep,h.touchdown,h.heading)
+
+home_lanes = (job: HomeRunwaySurvey) -> WaterSurvey:
+    h=job.home; approach=max(1800.0,h.altitude/0.065+500.0)
+    lanes: WaterLane[]
     if h.afloat:
-        # (found once for her and a wind: the search samples a lot of ground)
-        loop c in _ship_runways:
-            if length(c.0-h.centre) < 1.0 and length(c.1-e.wind) < 0.5: return (c.2,c.3)
-        found = _ship_runway(h,e,rw)
-        _ship_runways.push((h.centre,e.wind,found.0,found.1))
-        if _ship_runways.len() > 16: _ship_runways.remove_at(0)
-        return found
-    (rw.touchdown,rw.heading)
+        loop turn in [0.0,0.35,-0.35,0.7,-0.7,1.0,-1.0,1.3,-1.3,1.57,-1.57]:
+            heading=job.heading+turn
+            dir=heading_vector(heading); side=vec3(-dir.z,0,dir.x)
+            if abs(f64(dot(job.wind,side)))>6.0*job.scale: continue
+            # Choose water off the booms that lets the float and water run end abreast of the ship.
+            seaward=if dot(side,h.out)>=0: 1.0 else: -1.0
+            loop spacing in [140.0,240.0,320.0,480.0,-240.0,-320.0,-480.0]:
+                loop along in [0.0,250.0,-250.0]:
+                    end=h.centre+side*f32(seaward*spacing)+dir*f32(along)
+                    lanes.push(WaterLane(end-dir*f32(SHIP_RUN),dir,side,heading,approach,SHIP_RUN,31))
+    else if job.rough:
+        along=vec3(-h.out.z,0,h.out.x)
+        if dot(along,job.wind)>0: along=-along
+        loop off in [170.0,300.0,480.0,700.0]:
+            loop dir in [along,-along]:
+                point=h.dock+h.out*f32(off)-dir*250.0
+                lanes.push(WaterLane(point,dir,h.out,atan2(f64(dir.x),-f64(dir.z)),approach,1300.0,48,water_limit= -1.0))
+    WaterSurvey(lanes)
 
-_ship_runways: (vec3,vec3,vec3,f64)[]
+advance_home_survey = (job: mut HomeRunwaySurvey, e: FlightEnv, budget: int):
+    used=survey_water(job.sweep,e.ground,budget)
+    if not survey_done(job.sweep): return
+    if let lane=job.sweep.chosen:
+        job.touchdown=lane.target; job.heading=lane.heading
+        if not job.refining:
+            job.refining=true
+            job.sweep=home_lanes(job)
+            if job.sweep.lanes.len()>0:
+                advance_home_survey(job,e,budget-used)
+                return
+    job.ready=true
+    job.sweep=WaterSurvey()
 
-_ship_runway = (h: BattleHome, e: FlightEnv, rw: AirRunway) -> (vec3,f64):
-    # (at a ship: put down so the run ends abreast of her, a few hundred metres off her side by her
-    # moorings, each in and made fast while the rest are still landing, not a long taxi back from
-    # a mile past her; on a line clear of her, the approach and run over water as the runway's)
-    # (across the wind as far as a light wind allows, when the high ground lies under the way in
-    # from straight downwind of her)
-    approach = max(1800.0,h.altitude/0.065+500.0)
-    wind = f64(length(e.wind.xz))
-    loop turn in [0.0,0.35,-0.35,0.7,-0.7,1.0,-1.0]:
-        if wind*abs(sin(turn)) > 6.0: continue
-        heading = rw.heading+turn
-        dir = heading_vector(heading); side = vec3(-dir.z,0,dir.x)
-        loop lateral in [320.0,-320.0,480.0,-480.0]:
-            loop along in [0.0,250.0,-250.0]:
-                end = h.centre+side*f32(lateral)+dir*f32(along)
-                short = end-dir*f32(SHIP_RUN)
-                clear = true
-                loop i in 0..32:
-                    if not clear: break
-                    d = -approach+f64(i)*(approach+SHIP_RUN)/31.0
-                    ceiling = if d < -600.0: max(0.0,-d*0.065-100.0) else: 0.0
-                    loop lane in [-60.0,0.0,60.0]:
-                        q = short+dir*f32(d)+side*f32(lane)
-                        if e.ground(f64(q.x),f64(q.z)) > ceiling: clear = false
-                if clear: return (short,heading)
-    (rw.touchdown,rw.heading)
+# A negative tick requests a completed survey for an offline caller. In play,
+# pilots share the work, with a fixed sample budget per home and simulation tick.
+request_home_runway = (h: BattleHome, e: FlightEnv, tick: int) -> (vec3,f64)?:
+    global _home_runways
+    outside=h.centre+h.out*900.0
+    rough=not h.afloat and e.chop(f64(outside.x),f64(outside.z))>0.55
+    scale=if tweaks.pure_scale: max(1.0,min(speed_scale,lift_scale)) else: 1.0
+    if e.ground_revision<0:
+        job=start_home_survey(h,e,rough,scale)
+        advance_home_survey(job,e,100000)
+        return (job.touchdown,job.heading)
+    index= -1
+    loop i in 0.._home_runways.len():
+        c=_home_runways[i]
+        if c.ground_revision==e.ground_revision and c.home==h and c.rough==rough and c.scale==scale and length(c.wind-e.wind)<0.5:
+            index=i; break
+    if index<0:
+        if _home_runways.len()>=16: _home_runways.remove_at(0)
+        index=_home_runways.len()
+        _home_runways.push(start_home_survey(h,e,rough,scale))
+    job=_home_runways[index]
+    if not job.ready and (tick<0 or job.last_tick!=tick):
+        job.last_tick=tick
+        advance_home_survey(job,e,if tick<0: 100000 else: HOME_SURVEY_SAMPLES)
+        _home_runways[index]=job
+    if job.ready: return (job.touchdown,job.heading)
+    none
+
+home_runway = (h: BattleHome, e: FlightEnv) -> (vec3,f64): request_home_runway(h,e,-1)!
 
 # One fixed tick of visual latency removes held/advanced-frame alternation. Human/external
 # owners retain their own pose. This copy never feeds back into simulation or collision sweeps.
@@ -957,6 +1000,10 @@ combat_controls = (b: Battle, index: int, e: FlightEnv) -> CombatPilot:
     if p.mode == .homeward:
         p=_homeward(b,index,e,p)
         phase=p.plan.phase
+        if phase==.descend or phase==.land:
+            if let glide=damaged_home_glide(k,s,p.plan,e,p.controls):
+                p.controls=glide
+                return p
         # The arrival controller can turn a damaged aircraft onto the approach below
         # its glide path. Recover before the flare. The final metre belongs to the
         # landing controller once it has lined up and entered the land phase.
@@ -967,17 +1014,6 @@ combat_controls = (b: Battle, index: int, e: FlightEnv) -> CombatPilot:
             floor = max(0.0,e.ground(f64(ahead.x),f64(ahead.z)))
             if f64(ahead.y) < floor+(if approach: 40.0 else: 100.0):
                 p.controls = _pull_out(k,s)
-        # A downdraft on final can exceed the flare's authority. Wave off
-        # while there is still time to arrest it and fly the approach again.
-        if fdm2_active(k) and phase == .land and not s.on_water:
-            sink = -f64(s.velocity.y)
-            # Allow the normal 6.5% approach slope plus the flare's sink margin.
-            if sink > 0.065*f64(length(s.velocity))+2.0*pure_k(k):
-                wave = sea_surface(e,f64(s.position.x),f64(s.position.z),s.time)
-                clearance = f64(s.position.y)-wave.height-k.float_height
-                if clearance < 4.0+3.5*sink:
-                    p.plan.phase = .climb
-                    p.controls = _pull_out(k,s)
         return p
     order = _order_for(b,index)
     if order.kind == .form_on_me or order.kind == .circle:
@@ -1181,7 +1217,7 @@ combat_controls = (b: Battle, index: int, e: FlightEnv) -> CombatPilot:
 # ---------------- going home ----------------
 const CORNER = 2.2                 # (flight model v2: the multiple of the stall a fighter turning onto a target is held to)
 const SHIP_RUN = 750.0             # m from touchdown to the run's end at a ship (the run out's length, about)
-const LAND_GAP = 25*60              # ticks between aircraft landing in turn at a base
+const LAND_GAP = 12*60              # ticks between aircraft landing in turn at a base
 const RALLY_HEIGHT = 450.0          # where a side regroups after a fight (under the soft ceiling)
 const RALLY_NEAR = 1300.0           # in at the rally point
 const REGROUP_MOST = 150*60         # stragglers waited for this long at most
@@ -1205,6 +1241,8 @@ home_leader = (b: Battle, side: int) -> int:
     loop i in 0..b.actors.len():
         a = b.actors[i]
         if a.side != side or a.status != .flying or a.pilot.mode != .homeward or a.human or a.pilot.home_turn < first: continue
+        # A previous flight can still be visible on its moorings when another comes in.
+        if a.pilot.home_done and side>=0 and side<b.home_since.len() and b.home_since[side]>=0 and a.pilot.descend_tick<b.home_since[side]: continue
         if best < 0 or a.pilot.home_turn < b.actors[best].pilot.home_turn: best = i
     best
 
@@ -1224,9 +1262,9 @@ const CONTACT_LOST = 40*60
 # Whether any of a side still fighting is within CONTACT_RANGE of an enemy still fighting.
 _in_contact = (b: Battle, side: int) -> bool:
     loop a in b.actors:
-        if a.side != side or a.status != .flying or not a.present or a.pilot.mode == .homeward or a.pilot.mode == .withdrawing: continue
+        if a.side != side or not contests_engagement(b,a): continue
         loop o in b.actors:
-            if o.side == side or o.side < 0 or o.side > 2 or o.status != .flying or not o.present or o.pilot.mode == .homeward or o.pilot.mode == .withdrawing: continue
+            if o.side == side or o.engagement != a.engagement or not contests_engagement(b,o): continue
             if f64(length(o.state.position-a.state.position)) < CONTACT_RANGE: return true
     false
 
@@ -1249,12 +1287,12 @@ _turn_for_home = (b: mut Battle):
         if b.managed[side]: continue
         fighting = 0; other = 0
         loop a in b.actors:
-            if a.status != .flying or not a.present or a.pilot.mode == .homeward or a.pilot.mode == .withdrawing: continue
+            if not contests_engagement(b,a): continue
             # (the player counts only while near an enemy: one gone off on their own fights no one)
             if a.human:
                 near = false
                 loop o in b.actors:
-                    if o.side != a.side and o.status == .flying and o.present and f64(length(o.state.position-a.state.position)) < 5000.0: near = true
+                    if o.side != a.side and o.engagement == a.engagement and contests_engagement(b,o) and f64(length(o.state.position-a.state.position)) < 5000.0: near = true
                 if not near: continue
             if a.side == side: fighting += 1 else: other += 1
         lost = b.strength[side]-fighting
@@ -1272,7 +1310,7 @@ _turn_for_home = (b: mut Battle):
 
 # A side sent home (beaten, won, or told to on the radio): every one of its pilots still flying
 # turns for home, regrouping first unless `at_once` (led straight home: "lead me home").
-send_home = (b: mut Battle, side: int, beaten: bool, at_once: bool):
+send_home = (b: mut Battle, side: int, beaten: bool, at_once: bool, engagement: int = -1):
         if side < 0 or side > 2 or b.home_since[side] >= 0 or not _has_home(b,side): return
         b.home_since[side] = b.tick; b.home_leg[side] = -2; b.home_from[side] = 0
         if at_once: b.formed[side] = b.tick
@@ -1280,7 +1318,7 @@ send_home = (b: mut Battle, side: int, beaten: bool, at_once: bool):
         # kilometres toward home for the beaten, under the cloud)
         centre = vec3(0,0,0); n = 0
         loop a in b.actors:
-            if a.side == side and a.status == .flying and a.present and not a.human: centre += a.state.position; n += 1
+            if (engagement<0 or a.engagement==engagement) and a.side == side and a.status == .flying and a.present and not a.human: centre += a.state.position; n += 1
         centre = if n > 0: centre/f32(n) else: b.center
         if beaten:
             # (toward home, or for a home past high ground, toward its way round)
@@ -1291,7 +1329,8 @@ send_home = (b: mut Battle, side: int, beaten: bool, at_once: bool):
         order = 0
         loop i in 0..b.actors.len():
             a = b.actors[i]
-            if a.side != side or a.status != .flying or a.external or a.pilot.scripted or not a.present: continue
+            if a.side != side or a.status != .flying or a.external or a.pilot.scripted or not a.present or a.pilot.home_done: continue
+            if engagement>=0 and a.engagement!=engagement: continue
             a.pilot.home_turn = order; order += 1
             # A rescue already has a landing or departure plan. Reserve its
             # place at home and let the wingman finish the call first.
@@ -1478,6 +1517,82 @@ _player_near = (b: Battle, index: int) -> bool:
         if o.human and o.side == a.side and o.status == .flying and not o.state.on_water and f64(length(o.state.position-a.state.position)) < 1500.0: return true
     false
 
+# With much of the wing covering gone the normal idle glide sinks well below the
+# approach, even with both wings attached. Carry power along a shallower path and
+# allow room for the float. A wave-off has already selected climb and stays in force.
+damaged_home_glide = (k: CraftSpec, s: CraftState, plan: FlightPlan, e: FlightEnv, base: Controls) -> Controls?:
+    if not fdm2_active(k) or s.on_water: return none
+    lift=(wing_lift(s.damage,.left_wing)+wing_lift(s.damage,.right_wing))*0.5
+    if lift>=0.65: return none
+    along=heading_vector(plan.approach_heading); delta=plan.target-s.position
+    remaining=f64(dot(delta,along))
+    if remaining>6000.0 or remaining < -1700.0 or s.position.y>190.0: return none
+    ahead=s.position+s.velocity*3.0
+    if e.ground(ahead.x,ahead.z)>0.0: return none
+    side=vec3(-along.z,0,along.x)
+    course=normalize(along+side*f32(clamp(f64(dot(delta,side))/450.0,-0.9,0.9)))
+    speed=f64(length(s.velocity-e.wind))
+    stall=k.stall_speed*pure_k(k)
+    water=sea_surface(e,s.position.x,s.position.z,s.time)
+    height=f64(s.position.y)-k.float_height-water.height
+    path=clamp((remaining-5.0*stall)*0.052,0.0,plan.altitude-k.float_height)
+    vertical=if height<15.0: clamp(-height*0.20,-2.0,-0.8) else: clamp((path-height)*0.10-3.0,-8.0,5.0)
+    nose=asin(clamp(f64(forward(s).y),-1.0,1.0))
+    attitude=clamp(0.13+(vertical-f64(s.velocity.y))*0.021,-0.10,0.36)
+    c=base
+    c.pitch=clamp((attitude-nose)*4.0-f64(s.angular_velocity.x)*0.26,-0.5,1.0)
+    turn=steer(k,s,course,vec3(0,0,0),true,true)
+    level=clamp(f64(quat_rotate(s.orientation,vec3(1,0,0)).y)*5.5+f64(s.angular_velocity.z)*0.35,-1.0,1.0)
+    c.roll=level+clamp(turn.roll-level,-0.55,0.55)*smoothstep(2.0,24.0,height)
+    c.yaw=turn.yaw
+    # Indicated speed for the same lift rises as the inverse square root of remaining wing lift.
+    pace=stall*1.02/sqrt(max(0.3,lift))
+    c.throttle=if height<28.0: 0.0 else: clamp(0.45+(pace-speed)*0.02,0.12,0.9)
+    c.airbrake=if height<28.0: 1.0 else: 0.0
+    c
+
+# A returning boat starts rounding out above the crests. Hold the wings level through
+# the fast run and any bounce, before steering across the water to the mooring.
+home_landing_controls = (k: CraftSpec, s: CraftState, plan: mut FlightPlan, e: FlightEnv) -> Controls:
+    if plan.initialized and s.on_water and plan.phase != .taxi and plan.phase != .done:
+        plan.touchdown=s.position; plan.phase=.taxi
+    if not fdm2_active(k): return autopilot(k,s,plan,e)
+    fresh=not plan.initialized
+    c = if plan.phase == .taxi: autopilot(k,s,plan,e) else: air_autopilot(k,s,plan,e)
+    # A damaged wing needs more distance to finish the base turn and regain its glide.
+    if fresh: plan.approach_distance+=7000.0*clamp(s.hull_damage,0.0,0.65)
+    if plan.phase != .land and plan.phase != .taxi: return c
+    speed = f64(length(s.velocity))
+    stall = k.stall_speed*pure_k(k)
+    if plan.phase == .taxi and speed < stall*0.35: return c
+    wave = sea_surface(e,f64(s.position.x),f64(s.position.z),s.time)
+    clearance = f64(s.position.y)-wave.height-k.float_height
+    if clearance > 65.0: return c
+    sink = -f64(s.velocity.y)
+    bank = f64(quat_rotate(s.orientation,vec3(1,0,0)).y)
+    if plan.phase == .land and not s.on_water and (sink > 0.11*speed+2.0 or abs(bank)>0.5) and clearance < 5.0+4.0*max(sink,2.0):
+        plan.phase = .climb
+        return _pull_out(k,s)
+    along = heading_vector(plan.approach_heading)
+    side = vec3(-along.z,0,along.x)
+    drift = f64(dot(plan.target-s.position,side))
+    toward = normalize(along+side*f32(clamp(drift/400.0,-0.35,0.35)))
+    sink_want = clamp(clearance*0.35,0.8,0.075*speed)
+    flare = steer(k,s,normalize(toward+vec3(0,f32(-sink_want/max(speed,1.0)),0)),vec3(0,0,0),true,true)
+    c.pitch = flare.pitch
+    level = clamp(bank*5.5+f64(s.angular_velocity.z)*0.35,-1.0,1.0)
+    room = smoothstep(2.5,18.0,clearance)
+    c.roll = level+clamp(flare.roll-level,-0.45,0.45)*room
+    c.yaw = if plan.phase == .taxi: 0.0 else: clamp(flare.yaw,-0.65,0.65)
+    c.throttle = 0.0
+    c.water_brake = 1.0
+    c.airbrake = if clearance < 20 or plan.phase == .taxi: 1.0 else: clamp((speed/stall-1.16)*4.0,0.0,1.0)
+    if clearance < 16:
+        nose = asin(clamp(f64(forward(s).y),-1.0,1.0))
+        pitch = if plan.phase == .taxi: 0.08 else: clamp(0.075+(sink-sink_want)*0.019,-0.08,0.2)
+        c.pitch = clamp((pitch-nose)*2.6-f64(s.angular_velocity.x)*0.25,-0.5,0.65)
+    c
+
 # Home: the leader flies its own approach (the autopilot: cruise, descent, landing, taxi to the
 # first mooring); the others keep their slots on it until it starts down, then circle the bay,
 # stacked, and land in turn, LAND_GAP apart, each taxiing to its own mooring along the quay.
@@ -1532,12 +1647,17 @@ _homeward = (b: Battle, index: int, e: FlightEnv, p: mut CombatPilot) -> CombatP
         if o.side == a.side and o.status == .flying and o.pilot.mode == .homeward and not o.human and o.pilot.home_turn < p.home_turn and o.pilot.home_turn >= first: rank += 1
     descending = if lead >= 0 and lead != index: b.actors[lead].pilot.descend_tick else: p.descend_tick
     # (one down before the flight was called back, or already on the last of its own approach: its own way in)
-    mine = lead == index or p.home_turn < first or (p.plan.initialized and (p.plan.phase == .land or p.plan.phase == .taxi)) or (descending >= 0 and b.tick >= descending+rank*LAND_GAP)
+    mine = lead == index or p.home_turn < first or p.plan.initialized or (descending >= 0 and b.tick >= descending+rank*LAND_GAP)
     if mine:
         if not p.plan.initialized:
-            touchdown,landing = home_runway(h,e)
+            lane=request_home_runway(h,e,b.tick)
+            if lane==none:
+                # A leader already accompanying the player keeps their agreed cruise pace.
+                p.plan.speed=if lead==index: _home_pace(b,index) else: k.cruise_speed*0.8
+                p.controls=air_waypoint_controls(k,s,e,s.position+heading_vector(heading(s))*2000.0,max(h.altitude,f64(s.position.y)),p.plan.speed)
+                return p
+            touchdown,landing=lane!
             # (leading the player home: a pace they can follow)
-            leading = b.orders[a.side].kind == .lead_home
             p.plan = FlightPlan(target = touchdown, taxi_target = h.dock+h.step*f32(p.home_turn), altitude = h.altitude, landing_heading = landing, phase = .cruise, speed = if lead == index: _home_pace(b,index) else: 0.0)
         if lead == index and p.plan.phase == .cruise:
             # (leading the flight home at the player's pace; throttled back while a follower (not the
@@ -1555,7 +1675,7 @@ _homeward = (b: Battle, index: int, e: FlightEnv, p: mut CombatPilot) -> CombatP
             w = h.via[leg]
             p.controls = air_waypoint_controls(k,s,e,vec3(w.x,0,w.z),_way_height(e,s.position,w,h.altitude),p.plan.speed)
             return p
-        c = autopilot(k,s,p.plan,e)
+        c = home_landing_controls(k,s,p.plan,e)
         if (p.plan.phase == .descend or p.plan.phase == .land) and p.descend_tick < 0: p.descend_tick = b.tick
         if p.plan.phase == .failed and s.beached and not s.crashed and f64(length((p.plan.taxi_target-s.position).xz)) < 25.0 and f64(length(s.velocity)) < 4.0*pure_k(k):
             # (run gently aground at her own mooring by the shore: home, made fast where she lies,
@@ -1580,8 +1700,8 @@ _homeward = (b: Battle, index: int, e: FlightEnv, p: mut CombatPilot) -> CombatP
         p.controls = air_waypoint_controls(k,s,e,slot+direction*1000.0,f64(slot.y),pace)
         return p
     # (its turn not yet come: round the bay on the approach side, stacked by turn)
-    touchdown,landing = home_runway(h,e)
-    centre = touchdown-heading_vector(landing)*1600.0
+    lane=request_home_runway(h,e,b.tick) ?? (h.touchdown,h.heading)
+    centre=lane.0-heading_vector(lane.1)*1600.0
     out = s.position-centre; out.y = 0
     if length(out) < 1: out = vec3(1,0,0)
     around = f64(atan2(f64(out.z),f64(out.x)))+0.45
@@ -1962,10 +2082,15 @@ step_combat_rounds = (b: mut Battle, e: FlightEnv, broad_phase:bool = true):
 # Observer changes only simulation detail, never faction/intent. Fixed inputs + the same LOD
 # schedule are deterministic. Near bodies use full 120 Hz flight/contact physics; far bodies
 # above terrain use the same air equations once per tick, avoiding per-contact terrain reads.
-step_battle = (b: mut Battle, e: FlightEnv, observer: vec3):
+step_battle = (b: mut Battle, e: FlightEnv, observer: vec3, home_air: FlightEnv[] = []):
     if not b.enabled: return
     b.events.clear(); b.pair_tests=0; b.narrow_tests=0; b.brain_steps=0; b.physics_steps=0
     b.tick += 1
+    # Choose the arrival water while the flight is still regrouping.
+    loop j in 0..home_air.len():
+        h=b.homes[j]
+        if b.home_since[h.side]>=0 and b.formed[h.side]<0:
+            _=request_home_runway(h,home_air[j],b.tick)
     loop i in 0..b.actors.len():
         a = b.actors[i]
         # Presentation has finished sinking this wreck. Keep its identity/outcomes and
@@ -1986,10 +2111,15 @@ step_battle = (b: mut Battle, e: FlightEnv, observer: vec3):
         # swings her far past the bank wanted. Flying in formation, regrouping or the way home is
         # steered by the autopilot, no dogfight brain, so every other tick)
         if (a.pilot.mode==.homeward or a.pilot.mode==.regroup or a.pilot.formation) and fdm2_active(a.spec): period = min(period,2)
+        air=e
+        if a.pilot.mode==.homeward:
+            loop j in 0..home_air.len():
+                if a.side==b.homes[j].side and length(a.state.position-b.homes[j].centre)<9000:
+                    air=home_air[j]; break
         b.actors[i]=a
         if not a.external and not a.pilot.scripted and a.status == .flying and (a.pilot.brain_tick<0 or (b.tick+a.craft)%period==0):
             was=a.pilot.mode
-            a.pilot=combat_controls(b,i,e); b.brain_steps+=1
+            a.pilot=combat_controls(b,i,air); b.brain_steps+=1
             if a.pilot.mode!=was:
                 if b.tactics.len()<20:b.tactics=fill(0,20)
                 b.tactics[int(a.pilot.mode)]+=1
@@ -2010,8 +2140,8 @@ step_battle = (b: mut Battle, e: FlightEnv, observer: vec3):
             # Far clear air uses one flight integration; close/contact/wreck paths keep full step.
             high = a.state.position.y > max(0.0,e.ground(f64(a.state.position.x),f64(a.state.position.z)))+140
             if a.lod > 0 and high and not a.state.crashed:
-                step_distant(a.spec,a.state,a.pilot.controls,e)
-            else: step(a.spec,a.state,a.pilot.controls,e,COMBAT_DT)
+                step_distant(a.spec,a.state,a.pilot.controls,air)
+            else: step(a.spec,a.state,a.pilot.controls,air,COMBAT_DT)
             b.physics_steps+=1
         a.prop += COMBAT_DT*(8.0+70.0*a.state.throttle)
         if a.fire > 0:
@@ -2066,14 +2196,24 @@ step_battle = (b: mut Battle, e: FlightEnv, observer: vec3):
     if b.tick%30 == 0:
         _turn_for_home(b)
         _home_legs(b,e)
-    side=-1; contested=false
+    b.finished = not engagement_contested(b)
+
+contests_engagement = (b: Battle, a: Combatant) -> bool:
+    a.engagement >= 0 and (b.engagement < 0 or a.engagement == b.engagement) and a.present and (not a.external or a.human) and a.status == .flying and a.pilot.mode != .homeward and a.pilot.mode != .withdrawing
+
+engagement_contested = (b: Battle) -> bool:
+    side = -1
     loop a in b.actors:
-        # (one gone home, or withdrawing hurt, no longer contests the fight)
-        if a.status != .flying or a.pilot.mode == .homeward or a.pilot.mode == .withdrawing: continue
-        if side<0: side=a.side
-        else if side!=a.side: contested=true
+        if not contests_engagement(b,a): continue
+        if b.engagement < 0:
+            # Free play can host independent encounters in the same scene.
+            loop o in b.actors:
+                if o.engagement == a.engagement and o.side != a.side and contests_engagement(b,o): return true
+        else if side >= 0 and side != a.side: return true
+        else: side = a.side
     loop boat in b.boats:
-        if boat.disabled:continue
-        if side<0:side=boat.side
-        else if side!=boat.side:contested=true
-    b.finished=not contested
+        # Fleet projections are nearby hulls. Only boats supplied to this engagement count.
+        if boat.disabled or boat.external: continue
+        if side >= 0 and side != boat.side: return true
+        side = boat.side
+    false

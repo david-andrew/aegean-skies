@@ -17,13 +17,15 @@ def layers_after(folder, pick):
     # picture, and software rendering takes seconds a frame over the title's first shot;
     # SLOPPY_FRAMES only a bound, the game quitting once its report is done)
     env.update(SLOPPY_NO_AUDIO='1', SLOPPY_THREADS=env.get('SLOPPY_THREADS', '1'), SLOPPY_FRAMES='2400', SLOPPY_FIXED_STEP='1', SLOPPY_WINDOW='320x180', AEGEAN_NO_WORLD='1',
-               SLOPPY_SAVE_DIR=folder, AEGEAN_TITLE='1', AEGEAN_TITLE_PICK=pick)
+               SLOPPY_SAVE_DIR=folder, AEGEAN_TITLE='1', AEGEAN_TITLE_PICK=pick, AEGEAN_SCENARIO_TIMING='1')
     began = time.time()
     out = subprocess.run(['sloppy', '--release', 'aegean.jo'], cwd=ROOT, env=env, capture_output=True, text=True, timeout=600)
     assert 'TITLE leaving after' in out.stdout and 'TITLE play:' in out.stdout, (pick, out.stdout[-3000:] + out.stderr[-2000:])
     if pick == 'new' and (ROOT / 'assets/baked/far-opening-v1.bin').exists():
         assert 'TITLE far economy taken from the bake' in out.stdout, out.stdout[:2000]
         assert 'bake is for another world' not in out.stdout and 'bake unreadable' not in out.stdout, out.stdout[:2000]
+    if pick == 'strait':
+        assert 'STRAIT_LOAD peak_ms=' in out.stdout, out.stdout[-3000:]
     rows = [m.groups() for m in re.finditer(r'TITLE_LAYERS play frame (\d+): open (\w+) leaving (\w+) dusk ([\d.]+) panel (\d+)', out.stdout)]
     assert len(rows) >= 12, (pick, out.stdout[-3000:])
     return [(int(f), o == 'true', l == 'true', float(d), int(p)) for f, o, l, d, p in rows], time.time() - began
@@ -38,7 +40,7 @@ def main():
             rows, took = layers_after(folder, pick)
             for frame, opened, leaving, dusk, panel in rows:
                 assert not opened and not leaving and panel == 0, (pick, frame, opened, leaving, panel)
-                if frame >= 60:
+                if pick == 'strait' or frame >= 60:
                     assert dusk == 0.0, (pick, frame, dusk)
             print(f'{pick}: no title layer over play ({len(rows)} reports, the dusk gone by frame 60; {took:.0f} s)')
 
