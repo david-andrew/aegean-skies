@@ -5,7 +5,8 @@ from 'offshore_moorings.jo' import OffshoreMooring, moored_centre
 from 'living_refuel.jo' import FuelPier
 from 'living_money.jo' import burn_fuel
 from 'living_scene.jo' import scene_player_arrival
-from 'ports_scene.jo' import arrive_registry_port
+from 'living_travel.jo' import dock_claimed
+from 'ports_scene.jo' import arrive_registry_port, record_registry_berth
 import 'living_types.jo' as data
 
 type PlayerBerth = vec3 | FuelPier | OffshoreMooring
@@ -17,6 +18,23 @@ swing_moored_craft = (st: mut CraftState, buoy: vec3, h: f64, turn: f64, length:
     if turn != 0.0: st.mooring_orientation = normalize(quat_mul(quat_euler(0, -turn, 0), st.mooring_orientation))
     st.position = st.mooring_point; st.precise_ready = false
     st.orientation = st.mooring_orientation
+
+_core_dock_slot = (w: data.World, point: vec3) -> (int, int):
+    loop place in 0..w.harbors.len():
+        loop k in 0..w.harbors[place].docks.len():
+            if w.harbors[place].docks[k].xz == point.xz: return (place, k)
+    (-1, -1)
+
+# A flying club can register additional fuel berths beyond its town's surveyed docks.
+_register_port_stop = (w: mut data.World, berth: PlayerBerth, dock: vec3) -> bool:
+    if arrive_registry_port(w, dock, reach = 0.01): return true
+    if berth is FuelPier and berth.district in w.far.harbors:
+        harbour = w.far.harbors[berth.district]
+        loop k in 0..harbour.docks.len():
+            if harbour.docks[k] == dock:
+                record_registry_berth(w, berth.district, dock, harbour.quays[k])
+                return true
+    false
 
 # Publish the held pose and finish any core trip before a service reads the record.
 # On a refused arrival neither the flying body nor the registry keeps the proposed pose.
@@ -36,12 +54,17 @@ commit_player_berth = (st: mut CraftState, spec: CraftSpec, length: f64, berth: 
         if berth is FuelPier: water = berth.dock
         if berth is vec3: water = berth
         port_dock = water
-        loop place in 0..w.harbors.len():
-            loop k in 0..w.harbors[place].docks.len():
-                if w.harbors[place].docks[k].xz == water.xz:
-                    core = place; slot = k
-                    break
-            if core >= 0: break
+        found = _core_dock_slot(w, water)
+        core = found.0; slot = found.1
+        if slot >= 0 and dock_claimed(w, core, slot, craft): return false
+
+    # Reopening the same pier after hauling alongside must not pull the aircraft back
+    # out to the nominal slot. Its recorded berth still supplies the water datum.
+    if buoy_centre == none and st.moored:
+        c = w.aircraft[craft]
+        same = if core >= 0: c.place == core and c.dock == slot else: c.port_place >= 0 and c.port_at.xz == water.xz
+        if same:
+            water.x = st.position.x; water.z = st.position.z
 
     held = st
     moor_at_waterline(held, water, spec.float_height)
@@ -49,16 +72,26 @@ commit_player_berth = (st: mut CraftState, spec: CraftSpec, length: f64, berth: 
     pose = data.Pose(rot = held.orientation)
     data.place_pose(pose, craft_point(held))
     w.aircraft[craft].pose = pose
-    if core >= 0:
-        if w.aircraft[craft].trip >= 0:
-            if not scene_player_arrival(w, core, slot, buoy_centre):
-                w.aircraft[craft].pose = old
-                return false
-            w.people[w.player].far_place = -1; w.aircraft[craft].port_place = -1
-        else if w.aircraft[craft].place == core:
-            w.aircraft[craft].dock = slot
+    arrived = true
+    if core < 0:
+        arrived = _register_port_stop(w, berth, port_dock)
+    else if w.aircraft[craft].trip >= 0:
+        arrived = scene_player_arrival(w, core, slot, buoy_centre)
     else:
-        _ = arrive_registry_port(w, port_dock)
+        # A short taxi or a departure from a sparse port can have no active core trip.
+        pilot = w.player
+        previous = w.people[pilot].place
+        if previous >= 0 and previous != core: w.places[previous].residents.remove(pilot)
+        if not (pilot in w.places[core].residents): w.places[core].residents.push(pilot)
+        w.people[pilot].place = core
+        w.aircraft[craft].place = core; w.aircraft[craft].dock = slot
+    if not arrived:
+        w.aircraft[craft].pose = old
+        return false
+    if core >= 0:
+        w.aircraft[craft].port_place = -1; w.people[w.player].far_place = -1
+        w.people[w.player].far_visit = -1; w.far.air_berths.remove(craft)
+    w.aircraft[craft].pose = pose
     w.aircraft[craft].state = .moored
     _ = burn_fuel(w, craft, w.aircraft[craft].fuel_ml - int(round(held.fuel * 1000.0)))
     w.aircraft[craft].hull = min(w.aircraft[craft].hull, int(round((1.0 - held.hull_damage) * 1000.0)))
