@@ -1,0 +1,212 @@
+# Observe the ordinary game after update and draw for the evening/night replay.
+# All player actions come through SLOPPY_INPUT; this probe is strictly read-only.
+build:
+    name = "Aegean evening replay"
+    js = "../src/web_compat.js"
+
+import '../aegean.jo' as game
+use '../src/flight.jo'
+use '../src/controller.jo'
+use '../src/world_point.jo'
+use '../src/room_walk.jo'
+use '../src/bar_scene.jo'
+use '../src/vessel_types.jo'
+use '../src/living_types.jo'
+
+base_update: (f64) -> void = game.update
+base_draw: () -> void = game.draw
+capture_dir = env("EVENING_REPLAY_CAPTURE")
+capture_preload = to_int(env("EVENING_REPLAY_PRELOAD") ?? "-1") ?? -1
+capture_ranges: (int, int)[]
+loop span in split(env("EVENING_REPLAY_RANGES") ?? "", ","):
+    ends = split(span, "-")
+    if ends.len() == 2: capture_ranges.push((to_int(ends[0]) ?? -1, to_int(ends[1]) ?? -1))
+scout_mode = (env("EVENING_REPLAY_SCOUT") ?? "") == "1"
+
+# Previous-frame maps for per-frame NPC and vessel continuity checks.
+prev_folk_pos: {int: vec3} = {}
+prev_folk_place: {int: int} = {}
+prev_vessel_pos: {int: vec3} = {}
+prev_vessel_vel: {int: vec3} = {}
+prev_waiter_pos = vec3(0, 0, 0)
+prev_waiter_ready = false
+prev_obs_frame = -999
+scout_printed = false
+
+coords = (p: vec3) -> str: "{p.x:.3f},{p.y:.3f},{p.z:.3f}"
+clean_word = (s: str) -> str: replace(replace(replace(s, " ", "_"), "|", "/"), "=", ":")
+
+observe = ():
+    global prev_folk_pos, prev_folk_place, prev_vessel_pos, prev_vessel_vel
+    global prev_waiter_pos, prev_waiter_ready, prev_obs_frame, scout_printed
+    n = frame_number()
+    w = game.living_world
+    p = w.people[w.player]
+    id = p.craft
+    a = w.aircraft[id]
+    s = game.pc.state
+
+    if scout_mode and not scout_printed and n >= 5:
+        scout_printed = true
+        print("SCOUT spawn={coords(game.me.pos)} yaw={game.me.yaw:.4f} plane={coords(s.position)} heading={heading(s):.4f}")
+        print("SCOUT hotel_ok={game.hotel.ok} origin={coords(game.hotel.origin)} desk={coords(game.hotel.desk)} seat={coords(game.hotel.seat)} waiter_pass={coords(game.hotel.waiter_pass)}")
+        print("SCOUT coffee_ok={game.coffee.ok} seat={coords(game.coffee.seat)}")
+        if game.hotel.ok:
+            loop tk in 0..hotel_table_count():
+                cs: str[]
+                loop ci in 0..hotel_chair_count(tk):
+                    at = hotel_chair(game.hotel, tk, ci)
+                    cs.push("{ci}:{coords(at)}")
+                print("SCOUT table={tk} chairs={join(cs, ";")}")
+        objs = room_objects(.hotel)
+        names = [loop k in 0..objs.len(): "{k}:{objs[k].thing}@{coords(objs[k].stand)}"]
+        print("SCOUT hotel_room_objs={join(names, ",")}")
+
+    # Pilot world position: room-local inside a stay, cockpit when aboard, precise walk point on foot.
+    pilot = game.me.pos + world_residual(game.walker_point)
+    room_at = vec3(0, 0, 0)
+    if game.stay.active:
+        body = room_body(game.room_me, game.room_objs)
+        room_at = body.pos
+        pilot = game.stay_point(body.pos)
+    else if game.me.mode == .aboard:
+        pilot = s.position + quat_rotate(s.orientation, game.craft_models[game.pc.model].cockpit - vec3(0, 1.55, 0))
+
+    # Per-frame NPC continuity across all in-scene townsfolk (within 200 m of pilot) + Hotel Ancora waiter.
+    npc_max = 0.0
+    npc_hmax = 0.0
+    npc_vmax = 0.0
+    npc_who = -1
+    npc_at = vec3(0, 0, 0)
+    npc_origin = false
+    next_folk_pos: {int: vec3} = {}
+    next_folk_place: {int: int} = {}
+    consecutive = (n == prev_obs_frame + 1)
+    loop f in game.folks:
+        if not f.shown: continue
+        fp = f.pos
+        next_folk_pos[f.person] = fp
+        next_folk_place[f.person] = f.place
+        # Origin flash check for any shown NPC (world origin is far from every town)
+        if f64(length(vec2(fp.x, fp.z))) < 25.0 and f64(length(vec2(pilot.x, pilot.z))) > 200.0:
+            npc_origin = true
+        near_cam = f64(length(fp - pilot)) < 200.0
+        if near_cam and consecutive and (f.person in prev_folk_pos) and prev_folk_place.get(f.person, -1) == f.place:
+            prev_p = prev_folk_pos[f.person]
+            step = f64(length(fp - prev_p))
+            if step > npc_max:
+                npc_max = step
+                npc_hmax = f64(length(vec2(fp.x - prev_p.x, fp.z - prev_p.z)))
+                npc_vmax = abs(f64(fp.y - prev_p.y))
+                npc_who = f.person; npc_at = fp
+    # Also track the hotel waiter when active and near the pilot.
+    if game.house_waiter.ready:
+        wp = game.house_waiter.pos
+        if f64(length(vec2(wp.x, wp.z))) < 25.0 and f64(length(vec2(pilot.x, pilot.z))) > 200.0:
+            npc_origin = true
+        if f64(length(wp - pilot)) < 200.0 and consecutive and prev_waiter_ready:
+            wstep = f64(length(wp - prev_waiter_pos))
+            if wstep > npc_max:
+                npc_max = wstep
+                npc_hmax = f64(length(vec2(wp.x - prev_waiter_pos.x, wp.z - prev_waiter_pos.z)))
+                npc_vmax = abs(f64(wp.y - prev_waiter_pos.y))
+                npc_who = -99; npc_at = wp
+        prev_waiter_pos = wp; prev_waiter_ready = true
+    else:
+        prev_waiter_ready = false
+    prev_folk_pos = next_folk_pos
+    prev_folk_place = next_folk_place
+
+    # Per-frame vessel continuity across all in-scene vessels (within 2000 m of pilot).
+    ves_max = 0.0
+    ves_excess = 0.0
+    ves_who = -1
+    ves_at = vec3(0, 0, 0)
+    ves_origin = false
+    next_ves_pos: {int: vec3} = {}
+    next_ves_vel: {int: vec3} = {}
+    ships = game.vessels.ships
+    loop v in ships:
+        vp = v.position
+        vv = v.velocity
+        next_ves_pos[v.id] = vp
+        next_ves_vel[v.id] = vv
+        if f64(length(vec2(vp.x, vp.z))) < 15.0 and f64(length(vec2(pilot.x, pilot.z))) > 200.0:
+            ves_origin = true
+        near_ves = f64(length(vp - pilot)) < 2000.0
+        if near_ves and consecutive and (v.id in prev_vessel_pos):
+            step = f64(length(vp - prev_vessel_pos[v.id]))
+            spd = max(f64(length(vv)), f64(length(prev_vessel_vel[v.id])))
+            cap = max(vessel_spec(v.kind).speed, spd) / 60.0 + 0.50
+            exc = step - cap
+            if exc > ves_excess:
+                ves_excess = exc; ves_max = step; ves_who = v.id; ves_at = vp
+            else if ves_who < 0 and step > ves_max:
+                ves_max = step
+    prev_vessel_pos = next_ves_pos
+    prev_vessel_vel = next_ves_vel
+    prev_obs_frame = n
+
+    # Ledger counts for drink (.trade to keeper) and room (.rent to keeper).
+    keeper_id = game.hotel_place.keeper
+    keeper_acc = if keeper_id >= 0 and keeper_id < w.people.len(): w.people[keeper_id].account else: -1
+    keeper_cents = if keeper_acc >= 0 and keeper_acc < w.accounts.len(): w.accounts[keeper_acc].cents else: 0
+    drink_tx = 0; drink_cents = 0
+    room_tx = 0; room_cents = 0
+    loop e in w.ledger.recent:
+        if e.debit == p.account and e.credit == keeper_acc:
+            if e.kind == .trade: drink_tx += 1; drink_cents += e.cents
+            else if e.kind == .rent: room_tx += 1; room_cents += e.cents
+
+    fwd = forward(s)
+    ce = game.cam_last.eye
+    cd = if f64(length(game.cam_last.dir)) > 1e-5: normalize(game.cam_last.dir) else: vec3(0, 0, -1)
+    keys = join([loop o in game.observed_walk_offers(): "{o.key}:{o.act}"], ",")
+    prompt = clean_word(game.leisure_prompt())
+    slot0_exists = game.game_slot_views.len() > 0 and game.game_slot_views[0].exists
+    save_busy = game.game_saves.busy or game.game_save_command != ""
+    served_names = join([loop sv in game.leisure.served: clean_word(sv.item.name)], ",")
+    owed_list = game.pilot_owed()
+    coming_names = join([loop sv in owed_list: clean_word(sv.item.name)], ",")
+    room_on_name = if game.stay.active and game.room_me.on >= 0 and game.room_me.on < game.room_objs.len(): str(game.room_objs[game.room_me.on].thing) else: "none"
+    room_focus_name = if game.stay.active and game.room_focus >= 0 and game.room_focus < game.room_objs.len(): str(game.room_objs[game.room_focus].thing) else: "none"
+
+    line = "EVENING f={n} minute={w.minute} hour={game.hour:.4f} mode={game.me.mode} ui={game.ui} lui={game.leisure_ui} paused={game.paused} title={game.title.open} "
+    line += "skip={game.skip.active} skip_left={game.skip.left} skip_vis={game.skip.visible} skip_doing={clean_word(game.skip.doing)} "
+    line += "pilot={coords(pilot)} plane={coords(s.position)} v={coords(s.velocity)} heading={heading(s):.5f} pitch={asin(f64(fwd.y)):.5f} yaw={game.follow.yaw:.5f} "
+    line += "cam={ce.x:.3f},{ce.y:.3f},{ce.z:.3f} camdir={cd.x:.5f},{cd.y:.5f},{cd.z:.5f} camready={game.cam_last.ready} "
+    line += "person={w.player} craft={id} water={s.on_water} moored={s.moored} rope={s.moored and game.rope.tied} crashed={s.crashed} capsized={s.capsized} fuel={s.fuel:.5f} "
+    line += "place={p.place} craft_place={a.place} dock={a.dock} "
+    line += "sitting={if game.leisure.sitting != "": game.leisure.sitting else: "none"} coming={game.leisure.coming.len() + owed_list.len()} served={game.leisure.served.len()} "
+    line += "coming_items={if coming_names != "": coming_names else: "none"} served_items={if served_names != "": served_names else: "none"} "
+    line += "spent={game.leisure_spent} waiter={game.house_waiter.stage} waiter_pos={coords(game.house_waiter.pos)} "
+    line += "purse={w.accounts[p.account].cents} keeper_purse={keeper_cents} drink_tx={drink_tx} drink_cents={drink_cents} room_tx={room_tx} room_cents={room_cents} "
+    line += "booking={if game.room_booking.room != "": game.room_booking.room else: "none"} booking_until={game.room_booking.until} room_paid={game.hotel_room_paid()} "
+    line += "stay={game.stay.active} stay_stage={game.stay.stage} stay_slept={game.stay.slept} room_at={coords(room_at)} room_on={room_on_name} room_going={game.room_me.going} room_focus={room_focus_name} "
+    line += "slot0={slot0_exists} save_busy={save_busy} save_note={clean_word(game.game_ui_note)} "
+    line += "npc_max={npc_max:.3f} npc_hmax={npc_hmax:.3f} npc_vmax={npc_vmax:.3f} npc_who={npc_who} npc_at={coords(npc_at)} npc_orig={npc_origin} "
+    line += "ves_max={ves_max:.3f} ves_exc={ves_excess:.3f} ves_who={ves_who} ves_at={coords(ves_at)} ves_orig={ves_origin} "
+    line += "offers={keys} prompt={if prompt != "": prompt else: "none"}"
+    print(line)
+
+update = (dt: f64): base_update(dt)
+
+draw = ():
+    if capture_preload >= 0 and capture_ranges.len() > 0:
+        n = frame_number()
+        need_world = false
+        if not game.title.open:
+            loop span in capture_ranges:
+                if n >= span.0 - capture_preload and n <= span.1:
+                    need_world = true
+                    break
+        game.world_hidden = not need_world
+    base_draw()
+    observe()
+    if let output = capture_dir:
+        n = frame_number()
+        if n % 2 == 0:
+            loop span in capture_ranges:
+                if n >= span.0 and n <= span.1:
+                    _ = save_png("{output}/{n:06}.png", screenshot())
+                    break
