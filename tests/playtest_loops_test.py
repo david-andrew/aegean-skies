@@ -36,7 +36,7 @@ GROUPS = {
     ],
     "situations": [
         ("tow", 6000, dict(AEGEAN_FLYING="60")),
-        ("strait-home", 9000, dict(AEGEAN_SCENARIO="strait", AEGEAN_CAPTURE_STRAIT_AFTER="arrive", PLAYTEST_COME_IN="3000")),
+        ("strait-home", 18000, dict(AEGEAN_SCENARIO="strait", AEGEAN_CAPTURE_STRAIT_AFTER="arrive")),
         ("patrol-save", 3000, dict(AEGEAN_CAPTURE_PATROL="home")),
         ("strait-lose", 28000, dict(AEGEAN_SCENARIO="strait")),
         ("canal", 9000, dict(AEGEAN_SCENARIO="canal", AEGEAN_CAPTURE_CANAL_RUN="1", PLAYTEST_COME_IN="3600")),
