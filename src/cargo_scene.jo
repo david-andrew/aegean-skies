@@ -60,6 +60,10 @@ _walk_dequeue = (heap: mut WalkFrontier[]) -> WalkFrontier:
 struct WalkSearch:
     from: vec3
     target: vec3
+    goals: vec3[] = []            # optional candidate anchors (when non-empty, reaching any anchor wins)
+    goal_reach = 2.0
+    max_nodes = 40000
+    smooth = false
     stage = 0                     # 0 checks, 1 the direct line, 2 the grid search, 3 done
     segment = 1
     segment_count = 0
@@ -91,16 +95,40 @@ _WALK_DIRECTIONS = [vec2(1, 0), vec2(0, 1), vec2(-1, 0), vec2(0, -1), vec2(1, 1)
 
 walk_search = (from: vec3, target: vec3) -> WalkSearch: WalkSearch(from=from,target=target,segment_at=from)
 
+walk_search_approach = (from: vec3, goals: vec3[], cell: f64 = 0.75, goal_reach: f64 = 1.6, max_nodes: int = 8000) -> WalkSearch:
+    t0 = if goals.len() > 0: goals[0] else: from
+    WalkSearch(from=from, target=t0, goals=goals, goal_reach=goal_reach, max_nodes=max_nodes, smooth=true, segment_at=from, cell=cell)
+
+_walk_point_valid = (towns: Town[], target: vec3) -> bool:
+    if not finite_living_point(target): return false
+    if length(town_avoid_buildings(towns,target.xz,f64(target.y))-target.xz)>0.15: return false
+    tw = water_at(f64(target.x), f64(target.z))
+    tl = if geography_enabled and tw.wet: tw.level else: 0.0
+    walk_height(towns, f64(target.x), f64(target.z)) >= tl - WALK_WADE_DEPTH
+
+_walk_goal_dist = (s: WalkSearch, p: vec3) -> f64:
+    if s.goals.len() <= 1: return f64(length(s.target.xz - p.xz))
+    best = 1e30
+    loop g in s.goals:
+        d = f64(length(g.xz - p.xz))
+        if d < best: best = d
+    best
+
 _walk_search_grid = (s: mut WalkSearch):
     from=s.from; target=s.target; cell=s.cell
-    dx = f64(target.x - from.x); dz = f64(target.z - from.z)
-    s.xmin = int(floor(min(0.0, dx) / cell)) - 24; s.xmax = int(ceil(max(0.0, dx) / cell)) + 24
-    s.zmin = int(floor(min(0.0, dz) / cell)) - 24; s.zmax = int(ceil(max(0.0, dz) / cell)) + 24
+    min_dx = min(0.0, f64(target.x - from.x)); max_dx = max(0.0, f64(target.x - from.x))
+    min_dz = min(0.0, f64(target.z - from.z)); max_dz = max(0.0, f64(target.z - from.z))
+    loop g in s.goals:
+        min_dx = min(min_dx, f64(g.x - from.x)); max_dx = max(max_dx, f64(g.x - from.x))
+        min_dz = min(min_dz, f64(g.z - from.z)); max_dz = max(max_dz, f64(g.z - from.z))
+    pad = if cell >= 1.4: 24 else: 34
+    s.xmin = int(floor(min_dx / cell)) - pad; s.xmax = int(ceil(max_dx / cell)) + pad
+    s.zmin = int(floor(min_dz / cell)) - pad; s.zmax = int(ceil(max_dz / cell)) + pad
     s.nx = s.xmax - s.xmin + 1
     nz = s.zmax - s.zmin + 1
     total = s.nx * nz
     start = -s.xmin - s.zmin * s.nx
-    if total > 0 and total <= 20000:
+    if total > 0 and total <= 24000:
         s.use_flat = true
         s.flat_parent = [loop i in 0..total: -2]
         s.flat_pos = [loop i in 0..total: vec3(0, 0, 0)]
@@ -110,9 +138,9 @@ _walk_search_grid = (s: mut WalkSearch):
     else:
         s.use_flat = false
         s.parent[start] = -1; s.positions[start] = from; s.cost[start] = 0
-    s.queue=[WalkFrontier(start,f64(length(target.xz-from.xz)))]
+    s.queue=[WalkFrontier(start,_walk_goal_dist(s, from))]
 
-_walk_search_finish = (s: mut WalkSearch):
+_walk_search_finish = (towns: Town[], s: mut WalkSearch):
     s.stage=3
     if s.goal < 0:
         s.path=[]
@@ -134,6 +162,19 @@ _walk_search_finish = (s: mut WalkSearch):
         a = result[i].xz - result[i - 1].xz; b = result[i + 1].xz - result[i].xz
         if length(a) > 0.001 and length(b) > 0.001 and dot(normalize(a), normalize(b)) < 0.99: compact.push(result[i])
     compact.push(s.target)
+    if s.smooth and compact.len() > 2:
+        # String-pull through verified collision-free straight legs so detours walk smoothly.
+        pulled = [compact[0]]
+        ci = 0
+        loop ci < compact.len() - 1:
+            best = ci + 1
+            j = compact.len() - 1
+            loop j > ci + 1:
+                if _cargo_segment(towns, compact[ci], compact[j]): best = j; break
+                j -= 1
+            pulled.push(compact[best])
+            ci = best
+        compact = pulled
     s.path=compact
     s.flat_parent=[]; s.flat_pos=[]; s.flat_cost=[]; s.flat_closed=[]
     s.parent={}; s.positions={}; s.cost={}; s.closed={}; s.queue=[]
@@ -143,17 +184,25 @@ walk_search_step = (towns: Town[], s: mut WalkSearch, budget_ms: f64) -> bool:
     budgeted = budget_ms < 1e12
     started = if budgeted: time() else: 0.0
     if s.stage==0:
-        from=s.from; target=s.target
-        if not finite_living_point(from) or not finite_living_point(target):
-            living_fault("cargo_walk_path.nonfinite","from={from} target={target}")
+        from=s.from
+        if not finite_living_point(from):
+            living_fault("cargo_walk_path.nonfinite","from={from} target={s.target}")
             s.stage=3; s.path=[]; return true
-        # A destination inside a newly published prop or deeper than wading depth cannot be
-        # reached from any direction. Reject it before exploring the surrounding street network.
-        if length(town_avoid_buildings(towns,target.xz,f64(target.y))-target.xz)>0.15: s.stage=3; s.path=[]; return true
-        tw = water_at(f64(target.x), f64(target.z))
-        tl = if geography_enabled and tw.wet: tw.level else: 0.0
-        if walk_height(towns, f64(target.x), f64(target.z)) < tl - WALK_WADE_DEPTH: s.stage=3; s.path=[]; return true
-        s.segment_count=max(1, int(ceil(f64(length(target.xz - from.xz)) / 0.7)))
+        if s.goals.len() > 0:
+            valid: vec3[]
+            loop g in s.goals:
+                if _walk_point_valid(towns, g): valid.push(g)
+            if valid.len() == 0: s.stage=3; s.path=[]; return true
+            s.goals = valid; s.target = valid[0]
+        else:
+            target=s.target
+            if not finite_living_point(target):
+                living_fault("cargo_walk_path.nonfinite","from={from} target={target}")
+                s.stage=3; s.path=[]; return true
+            # A destination inside a newly published prop or deeper than wading depth cannot be
+            # reached from any direction. Reject it before exploring the surrounding street network.
+            if not _walk_point_valid(towns, target): s.stage=3; s.path=[]; return true
+        s.segment_count=max(1, int(ceil(f64(length(s.target.xz - from.xz)) / 0.7)))
         s.stage=1
     if s.stage==1:
         # The straight line first, as _cargo_segment walks it.
@@ -164,15 +213,19 @@ walk_search_step = (towns: Town[], s: mut WalkSearch, budget_ms: f64) -> bool:
             s.segment_at = next; s.segment+=1
             if budgeted and (s.segment & 3) == 0 and (time()-started)*1000>=budget_ms: return false
         if s.segment==s.segment_count+1: s.stage=3; s.path=[s.from,s.target]; return true
+        if s.goals.len() > 1:
+            loop gi in 1..s.goals.len():
+                g = s.goals[gi]
+                if _cargo_segment(towns, s.from, g): s.target=g; s.stage=3; s.path=[s.from,g]; return true
         _walk_search_grid(s); s.stage=2
     if s.stage==2:
         # One walk step at a time (a node's eight neighbours are visited in order and the
         # search may stop between any two), so a single slice stays near its budget even
         # where every step is costly.
-        target=s.target; cell=s.cell; nx=s.nx; flat=s.use_flat
+        target=s.target; cell=s.cell; nx=s.nx; flat=s.use_flat; has_multi=s.goals.len() > 0
         loop true:
             if s.node<0:
-                if s.queue.len()==0 or s.at>=40000: break
+                if s.queue.len()==0 or s.at>=s.max_nodes: break
                 id=_walk_dequeue(s.queue).id
                 if flat:
                     if s.flat_closed[id] != 0: continue
@@ -182,7 +235,14 @@ walk_search_step = (towns: Town[], s: mut WalkSearch, budget_ms: f64) -> bool:
                     s.closed[id]=true
                 s.at+=1
                 p = if flat: s.flat_pos[id] else: s.positions[id]
-                if length(p.xz - target.xz) < 2.0 and _cargo_segment(towns, p, target): s.goal = id; break
+                if not has_multi:
+                    if f64(length(p.xz - target.xz)) < s.goal_reach and _cargo_segment(towns, p, target): s.goal = id; break
+                else:
+                    hit = false
+                    loop g in s.goals:
+                        if f64(length(p.xz - g.xz)) < s.goal_reach and _cargo_segment(towns, p, g):
+                            s.target = g; s.goal = id; hit = true; break
+                    if hit: break
                 s.node=id; s.node_at=p; s.direction=0
             id=s.node; p=s.node_at
             id_cost = if flat: s.flat_cost[id] else: s.cost[id]
@@ -208,15 +268,21 @@ walk_search_step = (towns: Town[], s: mut WalkSearch, budget_ms: f64) -> bool:
                         s.flat_cost[next_id] = next_cost; s.flat_parent[next_id] = id; s.flat_pos[next_id] = moved
                     else:
                         s.cost[next_id] = next_cost; s.parent[next_id] = id; s.positions[next_id] = moved
-                    _walk_enqueue(s.queue,WalkFrontier(next_id,next_cost+2.0*max(0.0,f64(length(target.xz-moved.xz))-2.0)))
+                    _walk_enqueue(s.queue,WalkFrontier(next_id,next_cost+2.0*max(0.0,_walk_goal_dist(s, moved)-s.goal_reach)))
             s.node= -1
             if budgeted and (s.at & 3) == 0 and (time()-started)*1000>=budget_ms: return false
-        _walk_search_finish(s)
+        _walk_search_finish(towns, s)
     true
 
 cargo_walk_path = (towns: Town[], from: vec3, target: vec3) -> vec3[]:
     s=walk_search(from,target)
     loop not walk_search_step(towns,s,1e30): pass
+    s.path
+
+approach_walk_path = (towns: Town[], from: vec3, goals: vec3[], cell: f64 = 0.75, reach: f64 = 1.6, max_nodes: int = 8000) -> vec3[]:
+    if goals.len() == 0: return []
+    s=walk_search_approach(from, goals, cell=cell, goal_reach=reach, max_nodes=max_nodes)
+    loop not walk_search_step(towns, s, 1e30): pass
     s.path
 
 # ---------------- the scenes' path desk ----------------
@@ -225,18 +291,53 @@ cargo_walk_path = (towns: Town[], from: vec3, target: vec3) -> vec3[]:
 # the person waits where they stand until it is ready. Without walk_paths_frame (tests, tools)
 # every path is found at once, as cargo_walk_path finds it.
 _walk_budget = -1.0               # this frame's remaining milliseconds; negative: unlimited
+_walk_frame_budget = -1.0         # budget granted by walk_paths_frame for this frame
 _walk_frame = 0
 _walk_key = ""
 _walk_asked = -1
 _walk_busy = false
 _walk_job: WalkSearch
 
+_player_walk_key = ""
+_player_walk_asked = -1
+_player_walk_busy = false
+_player_walk_job: WalkSearch
+
 walk_paths_frame = (budget_ms: f64):
-    global _walk_budget, _walk_frame
-    _walk_budget=budget_ms; _walk_frame+=1
+    global _walk_budget, _walk_frame_budget, _walk_frame
+    _walk_budget=budget_ms; _walk_frame_budget=budget_ms; _walk_frame+=1
 
 scene_walk_owns = (key: str) -> bool:
     _walk_budget != 0.0 and (not _walk_busy or _walk_key == key or _walk_asked < _walk_frame - 1)
+
+player_walk_cancel = ():
+    global _player_walk_busy, _player_walk_key, _player_walk_job
+    _player_walk_busy = false; _player_walk_key = ""
+    _player_walk_job = WalkSearch(from=vec3(0,0,0),target=vec3(0,0,0),segment_at=vec3(0,0,0))
+
+# Priority player-approach slot on the shared path desk: never blocked behind background NPC
+# searches, shares the frame budget, returns none while searching, [] when unreachable, else path.
+player_walk_path = (towns: Town[], key: str, from: vec3, goals: vec3[], cell: f64 = 0.75, reach: f64 = 1.6, max_nodes: int = 8000) -> vec3[]?:
+    global _walk_budget, _player_walk_key, _player_walk_asked, _player_walk_busy, _player_walk_job
+    if goals.len() == 0:
+        player_walk_cancel()
+        return []
+    if _player_walk_busy and _player_walk_key != key:
+        _player_walk_busy = false
+    if not _player_walk_busy:
+        _player_walk_key = key
+        _player_walk_job = walk_search_approach(from, goals, cell=cell, goal_reach=reach, max_nodes=max_nodes)
+        _player_walk_busy = true
+    _player_walk_asked = _walk_frame
+    if _walk_frame_budget == 0.0: return none
+    started = time()
+    slice_ms = if _walk_frame_budget < 0.0: 1e30 else: max(_walk_budget, 1.2)
+    done = walk_search_step(towns, _player_walk_job, slice_ms)
+    if _walk_budget > 0.0: _walk_budget = max(0.0, _walk_budget - (time() - started) * 1000.0)
+    if not done: return none
+    path = _player_walk_job.path
+    player_walk_cancel()
+    path
 
 # The finished path for this request, or none while it is still being searched (ask again
 # next frame with the same key). The key names the leg: a new target is a new key.
