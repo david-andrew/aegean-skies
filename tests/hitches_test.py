@@ -138,7 +138,7 @@ def main():
         assert rows_title[-1]["topen"] == "0", f"title still open after early Enter: {rows_title[-1]}"
         print("ok  early Enter on title is queued and enters play")
 
-        # 5. Sleep timelapse and wake: no visible townsfolk teleports or pops.
+        # 5. Sleep timelapse and early wake: no visible townsfolk teleports or pops.
         rows_sleep, jumps, pops, _ = run_probe(
             binary, work, "sleep_no_teleport", 200,
             "140:space+ 142:space-",
@@ -150,7 +150,22 @@ def main():
         in_sight_jumps = [j for j in jumps if float(re.search(r"sight=([-\d.]+)", j).group(1)) > 0.1]
         assert not in_sight_jumps, "visible townsfolk teleported during sleep/wake:\n" + "\n".join(in_sight_jumps[:10])
         assert not pops, "visible townsfolk popped during sleep/wake:\n" + "\n".join(pops[:10])
-        print(f"ok  sleep timelapse and wake ({len(skip_rows)} sleep frames, 0 visible jumps, 0 visible pops)")
+        print(f"ok  sleep timelapse and early wake ({len(skip_rows)} sleep frames, 0 visible jumps, 0 visible pops)")
+
+        # 6. Full 2h nap (05:00 -> 07:00) finishes naturally at decoupled pace without stalling or teleporting.
+        rows_nap, nap_jumps, nap_pops, _ = run_probe(
+            binary, work, "sleep_full_nap", 220,
+            AEGEAN_TITLE="0", AEGEAN_WEATHER="fair", AEGEAN_LEISURE="stay-hotel-asleep",
+            AEGEAN_CAPTURE_MINUTES="1170",
+        )
+        nap_skip = [r for r in rows_nap if r["skip"] == "1"]
+        assert 90 <= len(nap_skip) <= 170, f"unexpected 2h nap sleep frame count: {len(nap_skip)}"
+        assert rows_nap[-1]["skip"] == "0", f"2h nap did not finish naturally: {rows_nap[-1]}"
+        assert int(rows_nap[-1]["min"]) >= 1290, f"2h nap did not reach 07:00: {rows_nap[-1]}"
+        nap_sight_jumps = [j for j in nap_jumps if float(re.search(r"sight=([-\d.]+)", j).group(1)) > 0.1]
+        assert not nap_sight_jumps, "visible townsfolk teleported during full nap:\n" + "\n".join(nap_sight_jumps[:10])
+        assert not nap_pops, "visible townsfolk popped during full nap:\n" + "\n".join(nap_pops[:10])
+        print(f"ok  full 2h nap finishes naturally ({len(nap_skip)} sleep frames -> min={rows_nap[-1]['min']}, 0 visible jumps, 0 pops)")
 
 
 if __name__ == "__main__":
