@@ -9006,7 +9006,7 @@ capture_running_game = () -> lt.SaveGame | save_types.LivingSaveError:
         craft=CRAFT_NAMES[clamp(int(pc.kind),0,CRAFT_NAMES.len()-1)],cents=sandbox_own_cents(player_cents(),purse_hold),saved_at=unix_time())
     # (saved while swimming: the pilot is kept where he went in, dressed again)
     kept_pos=if swim.active and me.mode==.walking:swim.shore else:me.pos
-    kept_point=if swim.active and me.mode==.walking:world_point(swim.shore) else:walker_point
+    kept_point=if swim.active and me.mode==.walking:world_point(swim.shore) else:if sos.aboard: world_point(me.pos) else:walker_point
     kept_yaw=me.yaw
     # Keep the outdoor exit as a fallback if the saved room no longer exists.
     if stay.active:
@@ -14338,6 +14338,9 @@ help_drop = ():
             loop n in 0..battle.descents.len():
                 i = battle.descents.len() - 1 - n
                 if battle.descents[i].person == living_world.player and battle.descents[i].phase == .swimming:
+                    swim_at = vec3(me.pos.x, f32(swim_level(f64(me.pos.x),f64(me.pos.z))), me.pos.z)
+                    battle.descents[i].position = swim_at; battle.descents[i].point = world_point(swim_at)
+                    battle.descents[i].published = swim_at; battle.descents[i].previous_point = world_point(swim_at)
                     battle.descents[i].released = false
                     break
         else:
@@ -14798,6 +14801,16 @@ help_seat_pose = () -> (vec3, f64):
     if k < 0: return (pc.state.position, 0.0)
     boat_deck_seat(vessels.ships[k])
 
+help_passenger_at = (seat: vec3) -> vec3:
+    age = t-sos.climbed
+    if age < DROP_OFF: return rider_climb_point(help_from,help_in_water-vec3(0,1.3,0),age/DROP_OFF)
+    if age < DROP_OFF+help_swim_s:
+        p = mix(help_in_water,help_swim_to,f32((age-DROP_OFF)/max(help_swim_s,0.1)))
+        return vec3(p.x,swell_at(f64(p.x),f64(p.z),t).x-0.5,p.z)
+    if age < DROP_OFF+help_swim_s+CLIMB_ACROSS:
+        return rider_climb_point(help_swim_to-vec3(0,1.3,0),seat-vec3(0,0.4,0),(age-DROP_OFF-help_swim_s)/CLIMB_ACROSS)
+    seat
+
 help_boat_seat_model = () -> mat4?:
     if sos.by == .wingman or sos.by == .pilot: return none
     ship = vessel_view.poses.get(sos.vessel) ?? return none
@@ -14841,7 +14854,12 @@ help_carried_home = ():
     side = if i >= 0: battle.actors[i].side else: -1
     home = help_base(side)
     if i < 0 or home == none:
-        sos.aboard = false; me.mode = .aboard; help_drop()
+        dock = help_dock(sos.harbour,[])
+        leave_aircraft_for_recovery()
+        step_ashore(if dock != none: dock!.0 else: towns[0].docks[0],from_aircraft=false)
+        sync_walker_point()
+        say_toast("Safely ashore. Ask the harbour crew to recover your aircraft.")
+        sos = HelpCall()
         return
     h = home!
     slot = h.dock + h.step * f32(max(0, battle.actors[i].pilot.home_turn))
@@ -14993,7 +15011,11 @@ help_wait = ():
         if i < 0: return
         a = battle.actors[i]
         home = help_base(a.side)
-        far = if let h = home: f64(length(h.dock - a.state.position)) else: 20000.0
+        # Keep a reachable landing in the agreed itinerary if the wingman's
+        # squadron is stood down while the ride advances the world clock.
+        sos.harbour = if home != none and home!.place >= 0: home!.place else: pickup_harbour(a.state.position)
+        sos.harbour_name = help_harbour_name(sos.harbour)
+        far = if let h = home: f64(length(h.dock - a.state.position)) else: f64(length(help_harbour_at(sos.harbour)-a.state.position))
         sos.stage = .done
         leisure_skip(max(5, int(far / max(a.spec.cruise_speed * 0.8, 20.0) / 60.0) + 8), "flown back to {sos.harbour_name}", after = 7)
         return
@@ -17087,6 +17109,13 @@ update_frame = (dt: f64, saves: bool = true):
     tender_step(dt)
     tender_xfer_step()
     help_step(dt)
+    if sos.aboard and me.mode == .free:
+        # Checkpoints and rescuer loss use the pilot's actual position on
+        # the way across or on the carrier, independently of the aircraft.
+        valid = if sos.by == .wingman or sos.by == .pilot: help_carrier().0 else: vessel_index(vessels,sos.vessel) >= 0
+        if valid:
+            me.pos = help_passenger_at(help_seat_pose().0)
+            lt.place_pose(living_world.people[living_world.player].pose,world_point(me.pos))
     if not rope.tied and pc.state.moored and offshore == none: tie_up()
     dust_ps.update(dt)
     # debugging: F1 opens the panel; its standing switches
@@ -17803,18 +17832,13 @@ draw_world = (L: Light):
             swim_yaw = atan2(f64(swim_way.x), f64(swim_way.z))
             if age < DROP_OFF:
                 # (down off the wreck into the water)
-                p = rider_climb_point(help_from, help_in_water - vec3(0, 1.3, 0), age / DROP_OFF)
-                draw_figure(player_figure(), p, swim_yaw, t * 3.0, 0.3, Lw, t, offset=world_residual(world_point(p)), arms=vec2(2.6, 2.6))
+                draw_figure(player_figure(), me.pos, swim_yaw, t * 3.0, 0.3, Lw, t, offset=world_residual(world_point(me.pos)), arms=vec2(2.6, 2.6))
             else if age < DROP_OFF + help_swim_s:
                 # (swimming across in the vest, on the swell)
-                p = mix(help_in_water, help_swim_to, f32((age - DROP_OFF) / max(help_swim_s, 0.1)))
-                sw = swell_at(f64(p.x), f64(p.z), t)
-                draw_figure(player_figure(), vec3(p.x, sw.x - 0.5, p.z), swim_yaw, t * 2.2, 0.7, Lw, t, offset=world_residual(world_point(p)), posture=5, lean=1.35)
+                draw_figure(player_figure(), me.pos, swim_yaw, t * 2.2, 0.7, Lw, t, offset=world_residual(world_point(me.pos)), posture=5, lean=1.35)
             else if age < DROP_OFF + help_swim_s + CLIMB_ACROSS:
                 # (up the side and in)
-                k = (age - DROP_OFF - help_swim_s) / CLIMB_ACROSS
-                p = rider_climb_point(help_swim_to - vec3(0, 1.3, 0), seat.0 - vec3(0, 0.4, 0), k)
-                draw_figure(player_figure(), p, swim_yaw, t * 3.0, 0.3, Lw, t, offset=world_residual(world_point(p)), arms=vec2(2.6, 2.6))
+                draw_figure(player_figure(), me.pos, swim_yaw, t * 3.0, 0.3, Lw, t, offset=world_residual(world_point(me.pos)), arms=vec2(2.6, 2.6))
             else if let at = help_boat_seat_model():
                 draw_figure_at(player_figure(),at,0,0,Lw,t,posture=1,render_local=true)
             else: draw_figure(player_figure(), seat.0, seat.1, 0.0, 0.0, Lw, t, offset=world_residual(world_point(seat.0)), posture=1)
