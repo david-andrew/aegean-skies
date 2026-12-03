@@ -1,7 +1,6 @@
-"""The situations of the automated playtest (tests/playtest_loops_test.py): a wreck towed in by
-the call for help, the strait won and brought home, the strait lost and towed in, and the canal
-escape brought in, each handing back to the ordinary game, which then saves. A real GPU only: run
-it on the desktop.
+"""Play the tow, strait, returning patrol and canal cases through the headless game update loop.
+
+The patrol and strait saves reopen in fresh processes before their returning flights finish.
 """
 import playtest_loops_test
 

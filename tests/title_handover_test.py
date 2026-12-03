@@ -24,6 +24,8 @@ def layers_after(folder, pick):
     binary = prebuilt_or_build('AEGEAN_GAME_BIN', 'aegean.jo', folder, 'aegean')
     out = subprocess.run([str(binary)], cwd=ROOT, env=env, capture_output=True, text=True, timeout=600)
     assert 'TITLE leaving after' in out.stdout and 'TITLE play:' in out.stdout, (pick, out.stdout[-3000:] + out.stderr[-2000:])
+    cam_m = re.search(r'TITLE_HANDOVER_CAM dist=([\d.]+)', out.stdout)
+    assert cam_m and float(cam_m.group(1)) < 50.0, (pick, out.stdout[-3000:])
     if pick == 'new' and (ROOT / 'assets/baked/far-opening-v1.bin').exists():
         assert 'TITLE far economy taken from the bake' in out.stdout, out.stdout[:2000]
         assert 'bake is for another world' not in out.stdout and 'bake unreadable' not in out.stdout, out.stdout[:2000]
