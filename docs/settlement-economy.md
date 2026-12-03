@@ -517,6 +517,9 @@ wages and walking distance. Weekly lines report new funded and claimable
 regional freight, capital prices, cash and external flows, crude and pier fuel,
 crewed ships, serviceable aircraft in the full and core fleets, and named
 people in the idle state.
+The hold check measures two consecutive days without movement or an accountable
+owner. Time spent under a verified blockade, casualty or other owned hold is
+reported separately from the time after it clears.
 Districts track labor in cohorts. The replay estimates idle worker equivalents
 from their last hour of actual output and paid fieldwork. The weekly labor line
 records which production constraint binds at the closing stock and payroll
