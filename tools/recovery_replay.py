@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Fly a fresh Porto Gull through a sea rescue and an independent shore flare.
-Two timing controls wait in the water for the radio pilot or request a boat after a later bailout.
+Radio controls stay with the wreck or wait in the water. A later bailout requests a fishing boat.
 
 Bake the game assets, then run python3 tools/recovery_replay.py --out DIR.
 --capture records four excerpts. --capture-rescues records the tow arrival and boat pickup.
@@ -31,7 +31,7 @@ EXCERPTS = (
 def tape(branch):
     inputs = []
     names = ["departure", "shore"] if branch == "shore" else ["departure", "distress"]
-    if branch in ("sea", "late", "radio"):
+    if branch in ("sea", "late", "swimmer"):
         names.append(branch)
     for name in names:
         path = PROBE.with_name(f"recovery_replay_{name}.input")

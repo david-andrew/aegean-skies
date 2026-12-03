@@ -7,7 +7,7 @@ from pathlib import Path
 
 from porto_replay import Frame
 
-LAST = {"sea": 17100, "shore": 3350, "radio": 13800, "late": 10450}
+LAST = {"sea": 17100, "shore": 3350, "radio": 15200, "swimmer": 13800, "late": 10450}
 ZERO = (0.0, 0.0, 0.0)
 HZ = 60
 
@@ -122,14 +122,15 @@ def check_stages(r):
     reply = stage("distress acknowledged", radio.n, 60, lambda f: not f.yes("rt") and f["need"] == "tow"
                   and f["stage"] == "coming" and f["air"] and f["name"] in f["toast"],
                   lambda f: f"{f['name'].replace('_',' ')} answered by radio")
-    if r.branch == "radio":
+    if r.branch in ("radio", "swimmer"):
         identifier = next(iter(vehicles(reply["air"])))
 
         def responding(f):
             return f["by"] == "pilot" and f["name"] == reply["name"] and identifier in vehicles(f["air"])
 
-        swimmer = stage("leave the wreck", reply.n, 120, lambda f: f["mode"] == "descent" and f.yes("abandoned"))
-        stage("swimming", swimmer.n, 60, lambda f: f["phase"] == "swimming" and responding(f))
+        if r.branch == "swimmer":
+            swimmer = stage("leave the wreck", reply.n, 120, lambda f: f["mode"] == "descent" and f.yes("abandoned"))
+            stage("swimming", swimmer.n, 60, lambda f: f["phase"] == "swimming" and responding(f))
         wet = stage("radio pilot lands on the sea", reply.n, int(reply["eta"]) * 3600,
                     lambda f: responding(f) and f.yes("air_wet"))
         near = stage("radio pilot taxis alongside", wet.n, 8200,
@@ -139,6 +140,7 @@ def check_stages(r):
                        lambda f: responding(f) and f.yes("rider") and f["transfer"] == "seated"
                        and f["stage"] == "carrying"
                        and dist(vehicles(f["air"])[identifier][0], f.point("pilot")) < 10)
+        r.require(aboard, aboard.yes("abandoned") and not aboard.yes("moored"), "the pilot is still recorded aboard the wreck")
         stage("rescue aircraft flies away with survivor", aboard.n, 3200,
               lambda f: responding(f) and f.yes("rider") and not f.yes("air_wet")
               and vehicles(f["air"])[identifier][0][1] > 20)
@@ -217,7 +219,7 @@ def check_stages(r):
 def check_money(r, charges):
     """Reconcile every purse observation with the new journal entries on that frame."""
     ev = r.events
-    if r.branch in ("radio", "late"):
+    if r.branch in ("radio", "swimmer", "late"):
         r.require(r.frames[-1], not charges and all(f["money"] == r.frames[0]["money"] for f in r.frames),
                   "unexpected charge for a pilot pickup")
         return
@@ -444,7 +446,7 @@ def check_pilot_motion(r):
             seen_transfers.add(change)
         else:
             r.require(f, step <= limit, f"{prev['mode']} to {f['mode']} pilot moved {step:.2f} m against {limit:.2f} m")
-    if r.branch in ("sea", "late", "radio"):
+    if r.branch in ("sea", "late", "radio", "swimmer"):
         r.require(r.frames[-1], len(seen_transfers) == 3, "rescue swimmer skipped a boarding phase")
 
 
