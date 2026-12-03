@@ -1207,13 +1207,21 @@ struct TimeSkip:
     folded = false
     visible = false             # (a stay's: the room seen while time passes, no dark card)
     rate = 15                   # (minutes passed a frame)
+    visual_start = 0.0          # starting world minute of a visible timelapse
+    visual_min = 0.0            # displayed world minute (advances smoothly with sun and room clock)
+    visual_elapsed = 0.0        # wall seconds elapsed in the visible timelapse
+    visual_duration = 0.0       # target wall seconds for the full visible timelapse
+    visual_last_t = 0.0         # wall clock timestamp of previous visible timelapse frame
+    waking = false              # player requested early wake
 skip = TimeSkip()
 skip_run = living.minute_run_empty()
 reset_skip_run = ():
     global skip_run
     skip_run = living.minute_run_empty()
-SLEEP_FRAME_MS = 3.5
-SLEEP_FIXED_UNITS = 18
+SLEEP_FRAME_MS = 5.0
+SLEEP_FIXED_UNITS = 48
+SLEEP_COARSE_STEP = 30
+SLEEP_CORE_STEP = 5
 
 # (the menu's search line has the keyboard: letters don't also work the game's keys)
 leisure_typing = () -> bool: ui == .leisure and (leisure_ui == 0 or leisure_ui == 15 or leisure_ui == 16 or leisure_ui == 18 or leisure_ui == 19 or leisure_ui == 13 or leisure_ui == 14 or leisure_ui == 1 or leisure_ui == 7 or leisure_ui == 9 or leisure_ui == 10 or leisure_ui == 12)
@@ -2057,7 +2065,7 @@ leisure_time_step = (dt: f64):
     ambience_hush(world_ambience.sound)
     life_audio.hush_life_audio(life_sound)
     radio.radio_silence(cockpit_radio)
-    if skip.left > 0:
+    if skip.left > 0 or (skip.visible and not skip.waking and skip.visual_elapsed < skip.visual_duration):
         if not skip.visible:
             skip.fade = min(1.0, skip.fade + dt * 2.5)
             if skip.fade < 1.0: return
@@ -2068,47 +2076,73 @@ leisure_time_step = (dt: f64):
                 step_held_minute(traffic,living_world,traffic_scene,pc.state,battle,(events:CombatEvent[]): pass)
                 if skip.visible:
                     update_folk(folks, living_world, towns, stay_eye(), dt, scene_camera(), ear_forward, sight_aware = true, timelapse = true)
+                    room_place_folk(folks, hotel)
                 return
             fold_living_scene_for_save(traffic, pc, living_world, traffic_scene)
             skip.folded = true
         if skip.visible:
-            # Step the world under a per-frame budget so the visible sleep timelapse stays smooth.
-            began = time()
-            minutes_done = 0
+            # Decouple the visible timelapse (sun, light, room clock) from the budgeted simulation:
+            # the sky sweeps smoothly over skip.visual_duration (real wall seconds in live play,
+            # deterministic dt under fixed-step tests) while out-of-sight far transport steps
+            # coarsely and catches up on checkpoints and before wake.
+            now_t = time()
+            wall_dt = if MINUTE_SPREAD and skip.visual_last_t > 0.0: clamp(now_t - skip.visual_last_t, 0.001, 0.1) else: min(dt, 0.05)
+            skip.visual_last_t = now_t
+            skip.visual_elapsed += wall_dt
+            end_min = skip.visual_start + f64(skip.total)
+            if not skip.waking:
+                frac = clamp(skip.visual_elapsed / max(0.1, skip.visual_duration), 0.0, 1.0)
+                want_min = skip.visual_start + f64(skip.total) * frac
+                lead_cap = if skip.left == 0: end_min else: f64(living_world.minute) + 24.0
+                skip.visual_min = max(skip.visual_min, min(want_min, lead_cap))
+            began = now_t
+            did_core = false
             units_left = SLEEP_FIXED_UNITS
-            loop skip.left > 0 and minutes_done < skip.rate:
+            target_sim_min = if skip.waking or skip.visual_elapsed >= skip.visual_duration: living_world.minute + skip.left else: min(living_world.minute + skip.left, int(ceil(skip.visual_min)))
+            loop skip.left > 0 and (skip_run.active or living_world.minute < target_sim_min):
                 if not skip_run.active:
                     target = (living_world.tick / lt.TICKS_PER_MINUTE + 1) * lt.TICKS_PER_MINUTE
                     living_world.tick = target; living_world.minute = target / lt.TICKS_PER_MINUTE
-                    skip_run = living.minute_run_begin(living_world)
+                    is_checkpoint = (skip.left <= 1) or (living_world.minute % SLEEP_COARSE_STEP == 0)
+                    is_core = is_checkpoint or (living_world.minute % SLEEP_CORE_STEP == 0)
+                    coarse_level = if is_checkpoint: 0 else: (if is_core: 1 else: 2)
+                    econ_on = is_checkpoint or (skip.left <= 60) or ((living_world.minute / 60) % 4 == 0)
+                    skip_run = living.minute_run_begin(living_world, coarse = coarse_level, economy_on = econ_on)
                 finished = false
-                if MINUTE_SPREAD:
+                if not skip_run.active:
+                    finished = true
+                else if MINUTE_SPREAD:
                     left_ms = max(0.0, SLEEP_FRAME_MS - (time() - began) * 1000.0)
                     finished = living.minute_run_step(living_world, skip_run, left_ms)
                 else:
                     finished = living.minute_run_step_units(living_world, skip_run, units_left)
-                    units_left = 0
+                    units_left = if finished: units_left - 16 else: 0
                 if finished:
+                    if living_world.minute % SLEEP_CORE_STEP == 0 or skip.left <= 1: did_core = true
                     skip.left -= 1
-                    minutes_done += 1
-                    hour = f64(lt.local_minute(living_world.minute)) / 60.0
-                    sync_folk(folks, living_world, towns, scene_camera(), ear_forward, sight_aware = true)
                 else:
-                    frac = clamp(f64(skip_run.unit) / 35.0, 0.0, 0.99)
-                    prev_m = f64(lt.local_minute(max(0, living_world.minute - 1)))
-                    hour = ((prev_m + frac) % 1440.0) / 60.0
                     break
                 if MINUTE_SPREAD and (time() - began) * 1000.0 >= SLEEP_FRAME_MS: break
                 if not MINUTE_SPREAD and units_left <= 0: break
-            # Keep townsfolk walking smoothly outside the window during the timelapse (never teleport).
+            if did_core:
+                sync_folk(folks, living_world, towns, scene_camera(), ear_forward, sight_aware = true)
+            if skip.waking and skip.left == 0:
+                skip.visual_min = f64(living_world.minute)
+            vm_i = int(floor(skip.visual_min))
+            vm_f = skip.visual_min - f64(vm_i)
+            hour = ((f64(lt.local_minute(vm_i)) + vm_f) % 1440.0) / 60.0
+            # Keep townsfolk walking smoothly outside the window (and bar-room placement consistent).
             update_folk(folks, living_world, towns, stay_eye(), dt, scene_camera(), ear_forward, sight_aware = true, timelapse = true)
+            room_place_folk(folks, hotel)
         else:
             step = min(skip.left, skip.rate)
             living.advance_minutes(living_world, step)
             skip.left -= step
             hour = f64(lt.local_minute(living_world.minute)) / 60.0
-        if skip.left == 0:
+        done_now = skip.left == 0 and (not skip.visible or skip.waking or skip.visual_elapsed >= skip.visual_duration)
+        if done_now:
             reset_skip_run()
+            hour = f64(lt.local_minute(living_world.minute)) / 60.0
             if skip.after == 2: finish_launch()
             if skip.after == 8: tender_repaired()
             if skip.after == 5: help_after_wait()
@@ -2123,6 +2157,9 @@ leisure_time_step = (dt: f64):
                 follow.yaw = me.yaw + PI
             if skip.after == 12: paint_berth_arrived()
             sync_folk(folks, living_world, towns, scene_camera(), ear_forward, sight_aware = skip.visible)
+            if skip.visible:
+                update_folk(folks, living_world, towns, stay_eye(), 0.0, scene_camera(), ear_forward, sight_aware = true, timelapse = true)
+                room_place_folk(folks, hotel)
             publish_leisure_venue(living_world, hotel.venue)
             loop shed in paint_sheds: publish_leisure_venue(living_world, paint_shed_venue(shed))
             folk_sync_t = t
@@ -3487,8 +3524,20 @@ _resident_age = (id: int) -> int:
 stay_sleep = (minutes: int, doing: str):
     global skip, skip_run, stay
     stay.stage = .asleep
-    skip = TimeSkip(active = true, left = minutes, total = minutes, doing = doing, after = 3, visible = true, rate = if minutes > 120: 3 else: 1)
+    start_m = f64(living_world.minute)
+    dur = clamp(f64(minutes) / 96.0, 2.0, 5.5)
+    skip = TimeSkip(active = true, left = minutes, total = minutes, doing = doing, after = 3, visible = true, rate = if minutes > 120: 3 else: 1, visual_start = start_m, visual_min = start_m, visual_duration = dur, visual_last_t = time())
     reset_skip_run()
+
+stay_wake_early = ():
+    global skip
+    if not skip.active or not skip.visible or skip.waking: return
+    skip.waking = true
+    if skip.left > 0:
+        done_min = living_world.minute - (if skip_run.active: 1 else: 0)
+        want = max(done_min + 1, int(ceil(skip.visual_min)))
+        skip.left = clamp(want - done_min, 1, skip.left)
+        skip.visual_min = max(skip.visual_min, f64(done_min + skip.left))
 
 stay_woke = ():
     global stay
@@ -3591,11 +3640,11 @@ stay_frame = ():
         room_hover = -1
         # (a touch tap on a thing wakes him and sends him there once he's up; a key, Back
         # among them, only wakes him)
-        if skip.after == 3 and skip.left > 1:
+        if skip.after == 3 and not skip.waking and (skip.left > 1 or skip.visual_elapsed < skip.visual_duration):
             woke = false
             if pad.tapped: room_after_wake = room_pick_at(pad.tap_at); woke = true
             else if vpressed(.enter) or vpressed(.escape) or vpressed(.space): room_after_wake = -1; woke = true
-            if woke: skip.left = 1; room_escape_quiet = t + 0.6
+            if woke: stay_wake_early(); room_escape_quiet = t + 0.6
         return
     # (woken by a tap on a thing: there he goes)
     if room_after_wake >= 0:
@@ -18248,7 +18297,9 @@ draw = ():
     if not paused: cat_name_panel()
     hud_nav(false)
     if stay.active: draw_stay_talk()
-    if skip.active: time_card(fonts, skip.doing, "{lt.local_minute(living_world.minute) / 60:02}:{lt.local_minute(living_world.minute) % 60:02}", skip.fade)
+    if skip.active:
+        disp_m = lt.local_minute(if skip.visible: int(floor(skip.visual_min)) else: living_world.minute)
+        time_card(fonts, skip.doing, "{disp_m / 60:02}:{disp_m % 60:02}", skip.fade)
     if paused and not dbg.picking: rect(0, 0, f64(screen_width()), f64(screen_height()), rgba(0.03, 0.05, 0.08, 0.25))
     if dbg.open:
         was = debug_view()
@@ -18351,7 +18402,9 @@ draw = ():
             if kv.len() != 2 or frame_number() != (to_int(kv[0]) ?? -1): continue
             what = kv[1]
             if what == "wake":
-                if skip.active and skip.left > 1: skip.left = 1
+                if skip.active:
+                    if skip.visible: stay_wake_early()
+                    else if skip.left > 1: skip.left = 1
                 continue
             focus = what.starts_with("focus-")
             name = if focus: what[6..] else: what
