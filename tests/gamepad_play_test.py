@@ -10,6 +10,8 @@ import re
 import subprocess
 import tempfile
 
+from _prebuilt import prebuilt_or_build
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -33,7 +35,8 @@ def run(work, name, frames, script, draw=True, **extra):
         env.update(SLOPPY_SCREENSHOT=str(Path(work) / f"{name}.png"), AEGEAN_NO_WORLD="1")
     else:
         env["SLOPPY_NO_DRAW"] = "1"
-    out = subprocess.run(["sloppy", "--release", "tools/gamepad_probe.jo"], cwd=ROOT, env=env,
+    binary = prebuilt_or_build("AEGEAN_GAMEPAD_PROBE_BIN", "tools/gamepad_probe.jo", work, "gamepad_probe")
+    out = subprocess.run([str(binary)], cwd=ROOT, env=env,
                          capture_output=True, text=True, timeout=1200)
     assert out.returncode == 0, f"{name}: exit {out.returncode}\n{out.stderr[-3000:]}"
     states = []

@@ -7,6 +7,7 @@ Add --capture to check the same tape with the world drawn and export an MP4.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from math import acos, degrees, dist, hypot, pi, remainder
 import os
@@ -379,6 +380,7 @@ def main() -> int:
     parser.add_argument("--capture", action="store_true", help="replay full-world footage headlessly and encode four excerpts")
     parser.add_argument("--compare-conversation", action="store_true",
                         help="replay the same delivery through Maria's dialogue and compare both receipts")
+    parser.add_argument("--workers", type=int, default=1, help="parallel comparison runs (default 1)")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -391,13 +393,26 @@ def main() -> int:
                 env = dict(headless_env(), TMPDIR=str(out))
                 subprocess.run(["sloppy", "build", PROBE, "--release", "-o", probe], cwd=ROOT,
                                env=env, stdout=log, stderr=subprocess.STDOUT, timeout=600, check=True)
-        receipt = validate(run(probe, out, trace))
-        if args.compare_conversation and not receipt.failed:
-            talk = validate(run(probe, out, out / "conversation-trace.log", conversation=True))
-            compare_conversation(receipt, talk)
-            (out / "conversation-receipt.txt").write_text("\n".join(talk.lines) + "\n")
-            receipt.lines.append(talk.lines[-1])
-            receipt.failed = talk.failed
+        if args.compare_conversation and args.workers > 1:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_main = pool.submit(run, probe, out, trace)
+                f_talk = pool.submit(run, probe, out, out / "conversation-trace.log", conversation=True)
+                receipt = validate(f_main.result())
+                talk_frames = f_talk.result()
+            if not receipt.failed:
+                talk = validate(talk_frames)
+                compare_conversation(receipt, talk)
+                (out / "conversation-receipt.txt").write_text("\n".join(talk.lines) + "\n")
+                receipt.lines.append(talk.lines[-1])
+                receipt.failed = talk.failed
+        else:
+            receipt = validate(run(probe, out, trace))
+            if args.compare_conversation and not receipt.failed:
+                talk = validate(run(probe, out, out / "conversation-trace.log", conversation=True))
+                compare_conversation(receipt, talk)
+                (out / "conversation-receipt.txt").write_text("\n".join(talk.lines) + "\n")
+                receipt.lines.append(talk.lines[-1])
+                receipt.failed = talk.failed
     except (subprocess.SubprocessError, OSError) as exc:
         receipt = validate(read_frames(trace) if trace.exists() else [])
         receipt.lines.append(f"FAIL  process did not complete: {exc}")

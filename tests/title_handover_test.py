@@ -8,6 +8,8 @@ itself two seconds into play.
 import os, re, subprocess, tempfile, time
 from pathlib import Path
 
+from _prebuilt import prebuilt_or_build
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -16,10 +18,11 @@ def layers_after(folder, pick):
     # (a small window and no world drawn, AEGEAN_NO_WORLD: the layers are what is read, not the
     # picture, and software rendering takes seconds a frame over the title's first shot;
     # SLOPPY_FRAMES only a bound, the game quitting once its report is done)
-    env.update(SLOPPY_NO_AUDIO='1', SLOPPY_THREADS=env.get('SLOPPY_THREADS', '1'), SLOPPY_FRAMES='2400', SLOPPY_FIXED_STEP='1', SLOPPY_WINDOW='320x180', AEGEAN_NO_WORLD='1',
+    env.update(SLOPPY_NO_AUDIO='1', SLOPPY_JOYSTICK='0', SLOPPY_THREADS=env.get('SLOPPY_THREADS', '1'), SLOPPY_FRAMES='2400', SLOPPY_FIXED_STEP='1', SLOPPY_WINDOW='320x180', AEGEAN_NO_WORLD='1',
                SLOPPY_SAVE_DIR=folder, AEGEAN_TITLE='1', AEGEAN_TITLE_PICK=pick, AEGEAN_SCENARIO_TIMING='1')
     began = time.time()
-    out = subprocess.run(['sloppy', '--release', 'aegean.jo'], cwd=ROOT, env=env, capture_output=True, text=True, timeout=600)
+    binary = prebuilt_or_build('AEGEAN_GAME_BIN', 'aegean.jo', folder, 'aegean')
+    out = subprocess.run([str(binary)], cwd=ROOT, env=env, capture_output=True, text=True, timeout=600)
     assert 'TITLE leaving after' in out.stdout and 'TITLE play:' in out.stdout, (pick, out.stdout[-3000:] + out.stderr[-2000:])
     if pick == 'new' and (ROOT / 'assets/baked/far-opening-v1.bin').exists():
         assert 'TITLE far economy taken from the bake' in out.stdout, out.stdout[:2000]
