@@ -476,7 +476,9 @@ households. Its counter can sell imported surplus after covering local needs.
 A public freight offer lasts at most three days. A carrier who accepts it keeps
 the buyer's delivery term. When an offer closes, the receiving buyer keeps
 title to the load at the origin until a funded resale succeeds. Regional offices
-reserve part of their posting capacity for work with a berth at each end.
+reserve part of their posting capacity for work with a berth at each end. A
+counter or carrier that holds several versions of the same buyer’s order keeps
+the latest signed terms for that good, leaving room for other buyers and goods.
 A profitable signed air freight bid can include an allowance of outward fuel
 from the sending counter's stock. The board shows the cash fee and the fuel
 terms. If a buyer fails to pay after a porter unloads the goods, those goods
@@ -499,6 +501,7 @@ The daily lines record each capital's minimum stock and grain eaten or missed,
 core air postings, claims, departures and deliveries, and the worker's actual
 wages and walking distance. Weekly lines report new funded and claimable
 regional freight, capital prices, cash and external flows, crude and pier fuel,
-crewed ships, serviceable core planes and named people in the idle state.
+crewed ships, serviceable aircraft in the full and core fleets, and named
+people in the idle state.
 Districts track labor in cohorts. The replay estimates idle worker equivalents
 from their last hour of actual output and paid fieldwork.
