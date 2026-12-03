@@ -29,9 +29,11 @@ shard-0 summary lists what is not run in CI:
 - `tests/playtest_loops_test.py` and `tests/playtest_town_test.py`: the whole game played through
   a pleasure flight and the town's loops by `tools/playtest_probe.jo` (a minute a case here, some
   five in CI, two at a time, with a 45 min item timeout); also with `slow: true`.
-  `tests/playtest_situations_test.py` (a wreck towed in by the call for help, the strait and the
-  canal escape) needs a real GPU: run it on the desktop (`python3 tests/playtest_situations_test.py`). One case alone:
-  `PLAYTEST_NO_DRAW=1 tools/playtest.sh <case> [AEGEAN_...]` (cases and their staging in the test).
+
+The regular shards run `tests/playtest_situations_test.py` headlessly. The tow, strait, returning
+patrol and canal cases check the game state, including saves reopened in fresh processes.
+For a single case, run `PLAYTEST_NO_DRAW=1 tools/playtest.sh <case> [AEGEAN_...]` with its
+fixture from `tests/playtest_loops_test.py`.
 
 A new push to the same branch cancels the run before it.
 
