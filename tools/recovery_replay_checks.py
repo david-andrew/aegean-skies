@@ -6,6 +6,7 @@ from math import dist, hypot
 from pathlib import Path
 
 from porto_replay import Frame
+from replay_fuel import fuel_accuracy
 
 LAST = {"sea": 17100, "shore": 3350, "radio": 15200, "swimmer": 13800, "late": 10450}
 ZERO = (0.0, 0.0, 0.0)
@@ -80,6 +81,15 @@ class Receipt:
         self.log("XFAIL", f, label, detail)
 
 
+def check_departure_fuel(r, off, end):
+    at = next((f for f in r.frames[off.n:end.n + 1]
+               if horizontal(f.point("plane"), off.point("plane")) >= 2000), None)
+    r.require(end, at is not None, "departure did not reach the two-kilometre mark")
+    ok, detail = fuel_accuracy(float(off["outbound_fuel"]), float(off["fuel"]), float(at["fuel"]))
+    r.require(at, ok, detail)
+    r.log("PASS", at, "outbound fuel reckoning", detail)
+
+
 def check_stages(r):
     stage = r.stage
     opening = stage("fresh Porto quay", 0, 1, lambda f: f["mode"] == "walking" and f["quay"] == "0"
@@ -96,6 +106,7 @@ def check_stages(r):
     failure = stage("engine failure", flight.n, 660, lambda f: float(f["engine"]) == 1
                     and "engine:" in f["hits"] and float(f["fuel"]) > 0,
                     lambda f: f"impact events {f['hits']}, {float(f['fuel']):.3f} L aboard")
+    check_departure_fuel(r, off, failure)
     wreck = stage("disabled airframe", failure.n, 12, lambda f: f.yes("crashed") and f["wengine"] == "0")
     if r.branch == "shore":
         bail = stage("leave the wreck", wreck.n, 20, lambda f: f.yes("abandoned") and f["mode"] == "descent",
@@ -161,6 +172,11 @@ def check_stages(r):
                    and dist(vehicles(f["boats"])[f["vessel"]][0], f.point("pilot")) < 22
                    and dist(vehicles(f["boats"])[f["vessel"]][0], vehicles(launch["boats"])[launch["vessel"]][0]) > 35,
                    "same fishing boat sailed to the swimmer")
+    at_rail = stage("swimmer reaches the rail", beside.n, 900,
+                    lambda f: f["vessel"] == launch["vessel"] and "is_alongside" in f["card"])
+    for f in r.frames[beside.n:at_rail.n + 1]:
+        if horizontal(vehicles(f["boats"])[launch["vessel"]][0], f.point("pilot")) > 7:
+            r.require(f, "is_alongside" not in f["card"], "alongside called before the swimmer reached the hull")
     aboard = stage("pilot aboard rescue boat", beside.n, 1000, lambda f: f["stage"] == "carrying" and f.yes("rider")
                    and f["vessel"] == launch["vessel"] and f["transfer"] == "seated"
                    and dist(vehicles(f["boats"])[f["vessel"]][0], f.point("pilot")) < 8,
@@ -215,9 +231,10 @@ def check_stages(r):
     off = stage("cast off again", reboard.n, 140, lambda f: not f.yes("moored") and f.yes("water"))
     lift = stage("repaired Gull lifts off", off.n, 2500, lambda f: not f.yes("water") and f.point("plane")[1] > 5
                  and float(f["throttle"]) > .5 and f.point("v")[1] > 2)
-    stage("flying again", lift.n, 380, lambda f: not f.yes("crashed") and not f.yes("water") and f.point("plane")[1] > 75
+    flying = stage("flying again", lift.n, 380, lambda f: not f.yes("crashed") and not f.yes("water") and f.point("plane")[1] > 75
           and horizontal(f.point("plane"), lift.point("plane")) > 240 and int(f["ml"]) < int(fixed["ml"]),
           lambda f: f"same Gull climbing at {f.point('plane')[1]:.1f} m, using its original fuel")
+    check_departure_fuel(r, off, flying)
 
 
 def check_money(r, charges):
