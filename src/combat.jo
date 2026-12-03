@@ -4,7 +4,7 @@ use 'world_point.jo'
 use 'flight.jo'
 use 'flight_v2.jo'
 use 'tweaks.jo'
-from 'air_pilot.jo' import air_waypoint_controls, air_runway, air_autopilot, AirRunway
+from 'air_pilot.jo' import air_waypoint_controls, air_autopilot, WaterLane, WaterSurvey, water_lanes, survey_done, survey_water
 use 'damage.jo'
 use 'bailout.jo'
 from 'planes.jo' import Craft, aircraft_profile, PartId
@@ -440,88 +440,94 @@ struct BattleHome:
     via: vec3[]                     # a way round to it by low ground, home end first (the tender's round the island)
     afloat = false                  # a ship lying off (the tender): the landing run ends abreast of her
 
-# Where to land at home in this wind: the traffic's own choice of water (air_runway), clear of the
-# shore ahead; else the base's own touchdown.
-struct HomeRunwayChoice:
+# The first survey chooses a wind-aligned lane. At a ship, or in rough water at
+# a harbour, a second survey tries sheltered lanes with a shorter taxi.
+struct HomeRunwaySurvey:
     home: BattleHome
     wind: vec3
     rough: bool
     scale: f64
+    ground_revision: int
+    sweep: WaterSurvey
     touchdown: vec3
     heading: f64
+    refining = false
+    ready = false
+    last_tick = -1
 
-_home_runways: HomeRunwayChoice[]
+_home_runways: HomeRunwaySurvey[]
+const HOME_SURVEY_SAMPLES = 12
 
-home_runway = (h: BattleHome, e: FlightEnv) -> (vec3,f64):
+start_home_survey = (h: BattleHome, e: FlightEnv, rough: bool, scale: f64) -> HomeRunwaySurvey:
+    sweep=water_lanes(h.centre,h.out,e.wind,h.altitude,1900.0)
+    HomeRunwaySurvey(h,e.wind,rough,scale,e.ground_revision,sweep,h.touchdown,h.heading)
+
+home_lanes = (job: HomeRunwaySurvey) -> WaterSurvey:
+    h=job.home; approach=max(1800.0,h.altitude/0.065+500.0)
+    lanes: WaterLane[]
+    if h.afloat:
+        loop turn in [0.0,0.35,-0.35,0.7,-0.7,1.0,-1.0,1.3,-1.3,1.57,-1.57]:
+            heading=job.heading+turn
+            dir=heading_vector(heading); side=vec3(-dir.z,0,dir.x)
+            if abs(f64(dot(job.wind,side)))>6.0*job.scale: continue
+            # Choose water off the booms that lets the float and water run end abreast of the ship.
+            seaward=if dot(side,h.out)>=0: 1.0 else: -1.0
+            loop spacing in [140.0,240.0,320.0,480.0,-240.0,-320.0,-480.0]:
+                loop along in [0.0,250.0,-250.0]:
+                    end=h.centre+side*f32(seaward*spacing)+dir*f32(along)
+                    lanes.push(WaterLane(end-dir*f32(SHIP_RUN),dir,side,heading,approach,SHIP_RUN,31))
+    else if job.rough:
+        along=vec3(-h.out.z,0,h.out.x)
+        if dot(along,job.wind)>0: along=-along
+        loop off in [170.0,300.0,480.0,700.0]:
+            loop dir in [along,-along]:
+                point=h.dock+h.out*f32(off)-dir*250.0
+                lanes.push(WaterLane(point,dir,h.out,atan2(f64(dir.x),-f64(dir.z)),approach,1300.0,48,water_limit= -1.0))
+    WaterSurvey(lanes)
+
+advance_home_survey = (job: mut HomeRunwaySurvey, e: FlightEnv, budget: int):
+    used=survey_water(job.sweep,e.ground,budget)
+    if not survey_done(job.sweep): return
+    if let lane=job.sweep.chosen:
+        job.touchdown=lane.target; job.heading=lane.heading
+        if not job.refining:
+            job.refining=true
+            job.sweep=home_lanes(job)
+            if job.sweep.lanes.len()>0:
+                advance_home_survey(job,e,budget-used)
+                return
+    job.ready=true
+    job.sweep=WaterSurvey()
+
+# A negative tick requests a completed survey for an offline caller. In play,
+# pilots share the work, with a fixed sample budget per home and simulation tick.
+request_home_runway = (h: BattleHome, e: FlightEnv, tick: int) -> (vec3,f64)?:
     global _home_runways
     outside=h.centre+h.out*900.0
     rough=not h.afloat and e.chop(f64(outside.x),f64(outside.z))>0.55
     scale=if tweaks.pure_scale: max(1.0,min(speed_scale,lift_scale)) else: 1.0
-    # Pilots waiting to peel off also use this fix. Share the corridor search for a base and wind.
-    loop c in _home_runways:
-        if c.home==h and c.rough==rough and c.scale==scale and length(c.wind-e.wind)<0.5: return (c.touchdown,c.heading)
-    rw = air_runway(h.centre,h.out,e.wind,e.ground,h.altitude,rollout=1900.0)
-    found = (h.touchdown,h.heading)
-    if rw.valid:
-        found = (rw.touchdown,rw.heading)
-        if h.afloat: found = _ship_runway(h,e,rw,scale)
-        else if rough: found=_sheltered_runway(h,e,rw)
-    _home_runways.push(HomeRunwayChoice(h,e.wind,rough,scale,found.0,found.1))
-    if _home_runways.len()>16: _home_runways.remove_at(0)
-    found
+    if e.ground_revision<0:
+        job=start_home_survey(h,e,rough,scale)
+        advance_home_survey(job,e,100000)
+        return (job.touchdown,job.heading)
+    index= -1
+    loop i in 0.._home_runways.len():
+        c=_home_runways[i]
+        if c.ground_revision==e.ground_revision and c.home==h and c.rough==rough and c.scale==scale and length(c.wind-e.wind)<0.5:
+            index=i; break
+    if index<0:
+        if _home_runways.len()>=16: _home_runways.remove_at(0)
+        index=_home_runways.len()
+        _home_runways.push(start_home_survey(h,e,rough,scale))
+    job=_home_runways[index]
+    if not job.ready and (tick<0 or job.last_tick!=tick):
+        job.last_tick=tick
+        advance_home_survey(job,e,if tick<0: 100000 else: HOME_SURVEY_SAMPLES)
+        _home_runways[index]=job
+    if job.ready: return (job.touchdown,job.heading)
+    none
 
-
-# In a running sea use the lee of the harbour. Fly along the shore so a long float
-# or a wave-off still has open water ahead. Prefer the direction with the headwind.
-_sheltered_runway = (h: BattleHome, e: FlightEnv, rw: AirRunway) -> (vec3,f64):
-    along=vec3(-h.out.z,0,h.out.x)
-    if dot(along,e.wind)>0: along=-along
-    approach=max(1800.0,h.altitude/0.065+500.0)
-    loop off in [170.0,300.0,480.0,700.0]:
-        loop dir in [along,-along]:
-            point=h.dock+h.out*f32(off)-dir*250.0
-            clear=true
-            loop i in 0..49:
-                d=-approach+f64(i)*(approach+1300.0)/48.0
-                ceiling=if d < -600.0:max(0.0,-d*0.065-100.0) else: -1.0
-                loop lateral in [-60.0,0.0,60.0]:
-                    q=point+dir*f32(d)+h.out*f32(lateral)
-                    if e.ground(f64(q.x),f64(q.z))>ceiling: clear=false; break
-                if not clear: break
-            if clear: return (point,atan2(f64(dir.x),-f64(dir.z)))
-    (rw.touchdown,rw.heading)
-
-_ship_runway = (h: BattleHome, e: FlightEnv, rw: AirRunway, scale: f64) -> (vec3,f64):
-    # (at a ship: put down so the run ends abreast of her, a few hundred metres off her side by her
-    # moorings, each in and made fast while the rest are still landing, not a long taxi back from
-    # a mile past her; on a line clear of her, the approach and run over water as the runway's)
-    # (across the wind as far as a light wind allows, when the high ground lies under the way in
-    # from straight downwind of her)
-    approach = max(1800.0,h.altitude/0.065+500.0)
-    loop turn in [0.0,0.35,-0.35,0.7,-0.7,1.0,-1.0,1.3,-1.3,1.57,-1.57]:
-        heading = rw.heading+turn
-        dir = heading_vector(heading); side = vec3(-dir.z,0,dir.x)
-        # The wind vector and the approach are in drawn metres. A modest true
-        # crosswind permits an alongshore final where a head-on final crosses land.
-        if abs(f64(dot(e.wind,side))) > 6.0*scale: continue
-        # The float and water run end on the side with the booms. Stay clear of
-        # the hull while keeping the taxi through open swell as short as the coast allows.
-        seaward = if dot(side,h.out)>=0: 1.0 else: -1.0
-        loop spacing in [140.0,240.0,320.0,480.0,-240.0,-320.0,-480.0]:
-            lateral=seaward*spacing
-            loop along in [0.0,250.0,-250.0]:
-                end = h.centre+side*f32(lateral)+dir*f32(along)
-                short = end-dir*f32(SHIP_RUN)
-                clear = true
-                loop i in 0..32:
-                    if not clear: break
-                    d = -approach+f64(i)*(approach+SHIP_RUN)/31.0
-                    ceiling = if d < -600.0: max(0.0,-d*0.065-100.0) else: 0.0
-                    loop lane in [-60.0,0.0,60.0]:
-                        q = short+dir*f32(d)+side*f32(lane)
-                        if e.ground(f64(q.x),f64(q.z)) > ceiling: clear = false
-                if clear: return (short,heading)
-    (rw.touchdown,rw.heading)
+home_runway = (h: BattleHome, e: FlightEnv) -> (vec3,f64): request_home_runway(h,e,-1)!
 
 # One fixed tick of visual latency removes held/advanced-frame alternation. Human/external
 # owners retain their own pose. This copy never feeds back into simulation or collision sweeps.
@@ -1644,7 +1650,11 @@ _homeward = (b: Battle, index: int, e: FlightEnv, p: mut CombatPilot) -> CombatP
     mine = lead == index or p.home_turn < first or p.plan.initialized or (descending >= 0 and b.tick >= descending+rank*LAND_GAP)
     if mine:
         if not p.plan.initialized:
-            touchdown,landing = home_runway(h,e)
+            lane=request_home_runway(h,e,b.tick)
+            if lane==none:
+                p.controls=air_waypoint_controls(k,s,e,s.position+heading_vector(heading(s))*2000.0,max(h.altitude,f64(s.position.y)),k.cruise_speed*0.8)
+                return p
+            touchdown,landing=lane!
             # (leading the player home: a pace they can follow)
             p.plan = FlightPlan(target = touchdown, taxi_target = h.dock+h.step*f32(p.home_turn), altitude = h.altitude, landing_heading = landing, phase = .cruise, speed = if lead == index: _home_pace(b,index) else: 0.0)
         if lead == index and p.plan.phase == .cruise:
@@ -1688,8 +1698,8 @@ _homeward = (b: Battle, index: int, e: FlightEnv, p: mut CombatPilot) -> CombatP
         p.controls = air_waypoint_controls(k,s,e,slot+direction*1000.0,f64(slot.y),pace)
         return p
     # (its turn not yet come: round the bay on the approach side, stacked by turn)
-    touchdown,landing = home_runway(h,e)
-    centre = touchdown-heading_vector(landing)*1600.0
+    lane=request_home_runway(h,e,b.tick) ?? (h.touchdown,h.heading)
+    centre=lane.0-heading_vector(lane.1)*1600.0
     out = s.position-centre; out.y = 0
     if length(out) < 1: out = vec3(1,0,0)
     around = f64(atan2(f64(out.z),f64(out.x)))+0.45
@@ -2074,6 +2084,11 @@ step_battle = (b: mut Battle, e: FlightEnv, observer: vec3, home_air: FlightEnv[
     if not b.enabled: return
     b.events.clear(); b.pair_tests=0; b.narrow_tests=0; b.brain_steps=0; b.physics_steps=0
     b.tick += 1
+    # Choose the arrival water while the flight is still regrouping.
+    loop j in 0..home_air.len():
+        h=b.homes[j]
+        if b.home_since[h.side]>=0 and b.formed[h.side]<0:
+            _=request_home_runway(h,home_air[j],b.tick)
     loop i in 0..b.actors.len():
         a = b.actors[i]
         # Presentation has finished sinking this wreck. Keep its identity/outcomes and
