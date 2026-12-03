@@ -161,6 +161,11 @@ def check_stages(r):
                    and dist(vehicles(f["boats"])[f["vessel"]][0], f.point("pilot")) < 22
                    and dist(vehicles(f["boats"])[f["vessel"]][0], vehicles(launch["boats"])[launch["vessel"]][0]) > 35,
                    "same fishing boat sailed to the swimmer")
+    at_rail = stage("swimmer reaches the rail", beside.n, 900,
+                    lambda f: f["vessel"] == launch["vessel"] and "is_alongside" in f["card"])
+    for f in r.frames[beside.n:at_rail.n + 1]:
+        if horizontal(vehicles(f["boats"])[launch["vessel"]][0], f.point("pilot")) > 7:
+            r.require(f, "is_alongside" not in f["card"], "alongside called before the swimmer reached the hull")
     aboard = stage("pilot aboard rescue boat", beside.n, 1000, lambda f: f["stage"] == "carrying" and f.yes("rider")
                    and f["vessel"] == launch["vessel"] and f["transfer"] == "seated"
                    and dist(vehicles(f["boats"])[f["vessel"]][0], f.point("pilot")) < 8,
