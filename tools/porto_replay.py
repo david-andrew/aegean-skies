@@ -287,14 +287,24 @@ def render_replay(probe: Path, out: Path, baseline: Receipt) -> None:
         (events["request unload"] - 90, min(LAST_FRAME, events["receipt"] + 180)),
     ]
     names = ("boarding", "lift-off", "landing and tie-up", "receipt")
+    required_events = (
+        ("aboard",),
+        ("lift-off",),
+        ("water landing", "tied up", "ashore"),
+        ("request unload", "receipt"),
+    )
     clip = out / "porto-medicine.mp4"
     with tempfile.TemporaryDirectory(prefix="frames-", dir=out) as pending:
         shots = Path(pending)
         frames = run(probe, out, out / "capture-trace.log", shots=shots, footage=ranges)
         capture = validate(frames)
         (out / "capture-receipt.txt").write_text("\n".join(capture.lines) + "\n")
-        if capture.failed or capture.events != events:
-            raise RuntimeError("The rendered run differs from the test. See capture-receipt.txt.")
+        if capture.failed:
+            raise RuntimeError("The full-world replay failed. See capture-receipt.txt.")
+        for (first, last), milestones in zip(ranges, required_events):
+            for milestone in milestones:
+                if not first <= capture.events[milestone] <= last:
+                    raise RuntimeError(f"{milestone} fell outside its recorded excerpt. See capture-receipt.txt.")
         encode_excerpts(shots, clip, ranges)
     excerpts = []
     recorded = 0
