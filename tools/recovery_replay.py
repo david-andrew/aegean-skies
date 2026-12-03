@@ -96,19 +96,21 @@ def record_clip(probe, out):
 
 def record_rescues(probe, out, events):
     # Derive the footage from the measured receipts. Capture the last run to the
-    # quay and the first seconds on the yard line, and the whole swim and climb.
+    # quay, the haul to the bollard and receipt, and the whole swim and climb.
     yard = events["sea"]["tow arrives at yard"].n
+    made_fast = events["sea"]["wreck received by yard"].n
     alongside = events["late"]["boat alongside"].n
     seated = events["late"]["pilot aboard rescue boat"].n
-    clips = (("sea", "tow-arrival", yard - 950, yard + 450, "tow arrives at yard"),
-             ("late", "boat-pickup", alongside - 380, seated + 90, "pilot aboard rescue boat"))
-    for branch, name, start, end, milestone in clips:
+    clips = (("sea", "tow-arrival", ((yard - 780, yard + 180, 2), (yard + 182, made_fast - 92, 12),
+                                     (made_fast - 90, made_fast + 50, 2)), "wreck received by yard"),
+             ("late", "boat-pickup", ((alongside - 380, seated + 90, 2),), "pilot aboard rescue boat"))
+    for branch, name, ranges, milestone in clips:
         with tempfile.TemporaryDirectory(prefix=name+"-", dir=out) as pending:
             shots = Path(pending)
-            excerpt = ((name, ((start, end, 2),)),)
+            excerpt = ((name, ranges),)
             r = run(probe, out, branch, shots, excerpt)
             (out / (name + "-receipt.txt")).write_text("\n".join(r.lines) + "\n")
-            if r.failed or not start <= r.events[milestone].n <= end:
+            if r.failed or not any(start <= r.events[milestone].n <= end for start, end, _ in ranges):
                 raise RuntimeError(f"Review {name}-receipt.txt before accepting the footage")
             (out / (name + ".txt")).write_text(encode(shots, out / (name + ".mp4"), excerpt))
 
