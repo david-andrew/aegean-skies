@@ -481,8 +481,10 @@ counter or carrier that holds several versions of the same buyer’s order keeps
 the latest signed terms for that good, leaving room for other buyers and goods.
 A profitable signed air freight bid can include an allowance of outward fuel
 from the sending counter's stock. The board shows the cash fee and the fuel
-terms. If a buyer fails to pay after a porter unloads the goods, those goods
-stay at the receiving warehouse under the sender's title.
+terms. A pilot at a berth can sell their own loose cargo to the local shop to
+cover fuel for a paying tender. If a buyer fails to pay, goods already put
+ashore stay at their actual position under the sender's title. After a day,
+a docked carrier can walk an unbought load ashore for its absent sender.
 
 A household can hire the player at the board to carry its shopping home. The
 order draws on the real household budget and shop stock. The player picks up
