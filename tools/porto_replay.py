@@ -241,7 +241,9 @@ def await_receipt(receipt: Receipt, ashore: Frame) -> None:
                                        f"offers {f['offers']}",
                              after=ashore.n, within=7200)
     accepted = receipt.reach("request unload", lambda f: int(f["handover"]) == MEDICINE_JOB or f.yes("collected"),
-                             "the receiver accepted the request", after=receiver.n, within=300)
+                             "Maria has the fetch task", after=receiver.n, within=300)
+    receipt.reach("acknowledgement", lambda f: f.yes("fetching") and int(f["handover"]) == MEDICINE_JOB,
+                  "Maria agrees to fetch the medicine", after=accepted.n, within=1)
     lot_id = receipt.frames[0]["cargo"].split(":", 1)[0]
     picked_up = receipt.reach("Maria takes the lot", lambda f: f["rcarrying"] == lot_id,
                               f"the original lot {lot_id} is in Maria's hands",
