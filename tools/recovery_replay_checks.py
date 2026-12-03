@@ -197,13 +197,17 @@ def check_stages(r):
     quay = stage("tow arrives at yard", wait.n, 3500, lambda f: f["stage"] == "warping" and f["vessel"] == tug
                  and horizontal(vehicles(f["boats"])[tug][0], harbour) < 1 and f.yes("rope") and f.yes("abandoned"))
     yard = stage("wreck received by yard", quay.n, 3600, lambda f: f["yard"] == "0" and f.yes("moored") and f.yes("crashed")
-                 and not f.yes("abandoned") and f["quay"] == "0" and dist(f.point("plane"), opening.point("plane")) < 1
+                 and not f.yes("abandoned") and f["quay"] == "0" and horizontal(f.point("plane"), opening.point("plane")) < 1
                  and tug in vehicles(f["boats"]), "yard lines made fast, original damage and launch still present")
+    r.require(yard, abs(yard.point("plane")[1] - quay.point("plane")[1]) < .3,
+              "the stripped hull rose out of the water when the yard took its line")
     offered = stage("fitters quote", yard.n, 190, lambda f: "r:yard-repair" in f["offers"] and int(f["quote"]) > 0)
     repair = stage("pay fitters", offered.n, 250, lambda f: f.yes("skip") and "fitters" in f["reason"] and f["total"] == "45",
                    lambda f: f"45 minute running repair, quoted {offered['quote']} cents")
     fixed = stage("running repair complete", repair.n, 120, lambda f: f["yard"] == "-1" and not f.yes("crashed")
                   and min(vector(f["parts"])) >= .60 and int(f["minute"]) >= int(repair["minute"]) + 45)
+    r.require(fixed, abs(fixed.point("plane")[1] - opening.point("plane")[1]) < .1,
+              "the repaired Gull did not rise onto its replacement floats")
     board = stage("board repaired Gull", fixed.n, 380, lambda f: f["mode"] == "aboard" and f.yes("moored"))
     unmoor = stage("test repaired Gull at berth", board.n, 100, lambda f: not f.yes("moored"))
     tie = stage("make fast and step ashore", unmoor.n, 160, lambda f: f.yes("moored") and f["mode"] == "walking" and f["quay"] == "0")
