@@ -394,11 +394,13 @@ payment history; field_date(day) formats its civil date. Use these live facts lo
 news still requires actual carried reports. No existing talk/contract signature changes.
 
 
-Opening plot agreements use the area a real supplier can actually seed; they never assume
-one granary can fill a whole100hectareparcel. Further registered parcels can be planted from
-other suppliers, while unsupported land remains fallow. Actual full-registry opening proof:
-5038parcels,334standing crops,1372.13hectares and10290975milli-packages of existing seed
-consumed, with no opening harvest and no increase in the opening commodity ledger.
+Opening plot agreements record the area actually sown. A capital can buy seed
+for one parcel from several growers. Each receipt records the supplier, original
+grain batches, quantity, purchase price, carrier route and freight cost. The
+capital reserves the labor bill before buying each load. Unsupplied land stays
+fallow. The field keeps the receipts through harvest. The earlier single-supplier
+opening recorded 5,038 parcels, 334 standing crops, 1,372.13 hectares planted
+and 10,290,975 milli-packages of existing seed consumed.
 
 The producer primitive also checks the paid but not-yet-recorded harvest work before issuing
 any field grain. Merely changing a crop to ripe cannot obtain a free harvest. Crop validation
@@ -463,26 +465,40 @@ three-day threshold is80%; actual cargo must arrive every day and natural battle
 Use `--release`. Focused regressions are living_fields, living_trade_opening, living_war_pacing,
 living_war_peace and living_far_delivery_month; they also exercise saved continuation.
 
-### Sixty-day unattended economy replay
+### Long economy replay
 
-At a fresh opening, a national capital whose food takes more than three days to
-replenish can retain grain from its preceding local crop. Its field register
-records the land, earlier season, local seed, paid household labor and harvest.
-The wholesale counter protects household rations until the standing crop ripens.
-The district meal counter advances only when households buy and eat grain.
+A national capital whose food takes more than three days to replenish can
+retain grain from its preceding local crop at the opening. Its field register
+records the parcel, season, seed, paid labor and harvest. The capital aims to
+sow a year's ration within its surveyed land and keeps the resulting grain for
+households. Its counter can sell imported surplus after covering local needs.
 
 A public freight offer lasts at most three days. A carrier who accepts it keeps
 the buyer's delivery term. When an offer closes, the receiving buyer keeps
 title to the load at the origin until a funded resale succeeds. Regional offices
 reserve part of their posting capacity for work with a berth at each end.
-Pilots considering a profitable air tender can draw on their own cargo or buy
-the missing departure fuel at the local price. A business charter can still
-supply its own allocated fuel.
+A profitable signed air freight bid can include an allowance of outward fuel
+from the sending counter's stock. The board shows the cash fee and the fuel
+terms. If a buyer fails to pay after a porter unloads the goods, those goods
+stay at the receiving warehouse under the sender's title.
 
-Run `sloppy --release tools/economy_soak.jo` after the terrain bake for the full
-registry and seeds 42, 0 and 7. Set `ECONOMY_SEED` to run one seed. The compact
-registry in `tests/economy_soak_test.py` uses the same scheduler for sixty days.
-The replay prints each capital's lowest stock in milli-packages, meals eaten
-and missed, its spring low and its recovery day. It counts new funded regional
-freight offers weekly and prints core air postings, claims, departures and
-signed deliveries daily. It also checks conservation and long-held assignments.
+A household can hire the player at the board to carry its shopping home. The
+order draws on the real household budget and shop stock. The player picks up
+the load at the counter and receives the fee at the marked door. Subsequent
+meals consume those same pantry batches before the household buys more food.
+
+Run `sloppy --release tools/economy_soak.jo` after the terrain bake. The full
+registry runs for 120 days on seeds 0, 7, 42, 17 and 91. `ECONOMY_SEED` selects
+one seed and `ECONOMY_DAYS` sets the duration. `ECONOMY_SITE=porto` or
+`ECONOMY_SITE=capital` runs a working player from the local board. The manual
+Tests workflow with `economy=true` runs all three scenarios and uploads their
+logs. Adding `economy_extended=true` runs unattended seed 7 through day 180.
+Normal CI uses the compact registry for the unattended world and both players.
+
+The daily lines record each capital's minimum stock and grain eaten or missed,
+core air postings, claims, departures and deliveries, and the worker's actual
+wages and walking distance. Weekly lines report new funded and claimable
+regional freight, capital prices, cash and external flows, crude and pier fuel,
+crewed ships, serviceable core planes and named people in the idle state.
+Districts track labor in cohorts. The replay estimates idle worker equivalents
+from their last hour of actual output and paid fieldwork.
