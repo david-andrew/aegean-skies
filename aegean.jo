@@ -1,3 +1,4 @@
+import 'src/aircraft_sales.jo' as sales
 use 'src/runtime_options.jo'
 use 'src/build_slice.jo'
 use 'src/canal_render.jo'
@@ -8965,6 +8966,51 @@ plunge_v = 0.0
 slap_t = -1.0                       # (the last weak float slap that threw spray)
 MUZZLES: vec3[] = [vec3(-2.7, 1.7, -1.3), vec3(2.7, 1.7, -1.3)]
 
+can_exchange_aircraft = (old: int, next: int) -> bool:
+    if me.mode!=.walking or not pc.state.moored or sos.stage!=.none or paint_job.active: return false
+    loop id in [old,next]:
+        ci=combat_index(battle,id)
+        if ci>=0 and battle.actors[ci].engagement>=0: return false
+    true
+
+# Both hulls stay at their own moorings. Only their scene roles change.
+exchange_player_flyer = (old: int):
+    global pc,traffic,player_paint,paint_dirty,was_moored,rope
+    cid=living_world.people[living_world.player].craft
+    rec=living_world.aircraft[cid]
+    ci=combat_index(battle,old)
+    if ci>=0:
+        battle.actors[ci].human=false
+        battle.actors[ci].person=living_world.aircraft[old].owner
+        battle.actors[ci].side=100+max(0,living_world.people[battle.actors[ci].person].faction)
+    old_state=pc.state
+    living_world.aircraft[old].scene_extension=to_text(old_state)
+    living_world.aircraft[old].scene_extension_tick=living_world.tick
+    _=living_scene.release_scene(living_world,traffic_scene,old)
+    old_tr=registry_traffic(living_world,craft_models,old)
+    old_tr.state=old_state;old_tr.model=pc.model
+    k=0
+    loop k<traffic.len():
+        if traffic[k].craft==cid: traffic.remove_at(k);break
+        k+=1
+    traffic.push(old_tr)
+    model=rec.model_index
+    pc=make_flyer(Craft(int(rec.kind)),model,craft_models[model].contacts,rec.pose.pos,0.0)
+    pc.spec.player=true
+    bind_living_player(pc,living_world,traffic_scene)
+    was_moored=true;rope.tied=true;rope.anchor=rec.pose.pos
+    player_paint=paint_from_record(rec.paint);paint_dirty=true
+    _=register_combat_body(battle,living_world,cid,pc.spec,pc.state,true)
+    rebind_player_combatant()
+    ci=combat_index(battle,cid)
+    if ci>=0: battle.actors[ci].side=0
+
+other_owned_at_quay = () -> int:
+    active=living_world.people[living_world.player].craft
+    loop c in living_world.aircraft:
+        if c.owner==living_world.player and c.id!=active and sales.sale_berth(living_world,c.id) and length(me.pos-sales.sale_quay(living_world,c.place,c.dock))<4: return c.id
+    -1
+
 # a new aircraft of another kind for the player, where the old one is (moored where it was moored)
 change_craft = (kind: Craft, model: int):
     global pc, paint_dirty
@@ -16387,6 +16433,8 @@ _walk_offers_now = () -> Offer[]:
     held = holding_cargo() >= 0
     busy = fish_hands_busy()
     if not held and sos.stage == .none:
+        other=other_owned_at_quay()
+        if other>=0: offer_add(o,"choose-owned","take the papers for your {living_world.aircraft[other].kind}")
         if fitters_here(): offer_add(o,"yard-repair","ask the fitters for running repairs ({phoenix_text(recovery_repair_cost(pc.state))})",.r)
         else if aircraft_abandoned():
             if recovery_quay(me.pos)>=0: offer_add(o,"salvage","ask the harbour crew to bring in your aircraft",.r)
@@ -17604,6 +17652,10 @@ update_frame = (dt: f64, saves: bool = true):
                   if not pc.state.moored and not (landplane_parked() and airfield_at(pc.state.position.xz)>=0): leave_aircraft_for_recovery()
                   help_flare(me.pos)
                   help_search(me.pos,.none)
+              if act=="choose-owned":
+                  other=other_owned_at_quay();old=living_world.people[living_world.player].craft
+                  if other>=0 and can_exchange_aircraft(old,other) and sales.sale_unladen(living_world,old):
+                      living_world.people[living_world.player].craft=other;exchange_player_flyer(old)
               if act == "salvage": help_call(false, surface_only=true, salvage=recovery_quay(me.pos))
               if act == "salvage-wait" or act == "search-wait": help_wait()
               if act == "yard-repair": recovery_repair()
@@ -18004,6 +18056,11 @@ update_frame = (dt: f64, saves: bool = true):
         crowd_check_met()
         crowd_hold_step(dt)
     notebook.live = [loop id in my_jobs.keys(): if id in living_world.jobs and living_world.jobs[id].state == .claimed: "{job_cargo(id)} for {SETTLEMENTS[living_world.jobs[id].destination].name}: {portage.cargo_status(living_world,id)}"]
+    loop note in living_world.aircraft_sales.notes: notebook.live.push(sales.sale_note_text(living_world,note))
+    meeting=sales.sale_ad_index(living_world,living_world.aircraft_sales.appointment)
+    if meeting>=0:
+        ad=living_world.aircraft_sales.listings[meeting]
+        notebook.live.push("Meet {living_world.people[ad.agent].name} at {living.place_name(living_world,ad.place)}, berth {ad.dock+1}, to see the {living_world.aircraft[ad.craft].kind}.")
     loop id in rescue_aboard(living_world): notebook.live.push("{rescue_aboard_name(living_world, id)}: aboard, to be set ashore at a harbour")
     if ride.person >= 0:
         lift_line = ride_live_line(ride, split(living_world.people[ride.person].name, " ")[0])
@@ -19911,6 +19968,25 @@ draw_ui = ():
             way_offer = not ui_turn.exhausted and town_way_places(f.place, f.person).len() > 0
             way_k = answers.len() - ntop - work_k
             if way_offer: answers.push("Where is...?")
+            sale_start=answers.len()
+            sale_opts: int[]
+            sale_id= -1
+            viewing=sales.sale_meeting(living_world,f.person)
+            if viewing>=0 and me.mode==.walking:
+                ad=living_world.aircraft_sales.listings[viewing]
+                sale_id=ad.id
+                at=sales.sale_quay(living_world,ad.place,ad.dock)
+                if length(me.pos-at)<=5 and length(living_world.people[f.person].pose.pos-at)<=4:
+                    credit=sales.sale_trade_value(living_world,ad)
+                    loop option in 0..4:
+                        trade=option>=2; loan=option%2==1
+                        if trade and credit<=0 or loan and not sales.sale_credit_clear(living_world): continue
+                        total=ad.price-(if trade: credit else: 0)
+                        down=min(total,sales.sale_deposit(ad.price))
+                        if loan and down==total: continue
+                        terms=if loan: "{phoenix_text(down)} down and {phoenix_text(sales.sale_instalment(total-down))} weekly (one phoenix for a missed payment)" else: "{phoenix_text(total)} cash"
+                        answers.push("I'll buy the {living_world.aircraft[ad.craft].kind} for {terms}{if trade: ", trading in my aircraft" else: ""}.")
+                        sale_opts.push(option)
             answers.push("Goodbye.")
             # (no panel: what he can say is in small bubbles beside his head, each as he would
             # say it; their line is over their own head, draw_talk_bubbles. They come once the
@@ -19939,13 +20015,20 @@ draw_ui = ():
                     return
                 c = answers.len() - 1
             if world_held() and c >= 0:
-                if c == wait_at:
+                if c>=sale_start and c<sale_start+sale_opts.len():
+                    queue_ui_act(QueuedUiAction(active=true,kind="sign aircraft",i0=f.person,i1=sale_id,i2=sale_opts[c-sale_start]))
+                else if c == wait_at:
                     queue_ui_act(QueuedUiAction(active=true,kind="fare wait",i0=f.person,i1=wait_job))
                 else if c >= offers.len() and c < nerr:
                     at = c - offers.len()
                     queue_ui_act(QueuedUiAction(active = true, kind = "talk cargo", i0 = f.person, i1 = int(handover_choices[at]), target = handovers[at]))
                 else: queue_ui_act(QueuedUiAction(active = true, kind = "talk", i0 = f.person, i1 = c))
                 c = -1
+            else if not world_held() and queued_ui_act.active and queued_ui_act.kind=="sign aircraft":
+                if c<0 and queued_ui_act.i0==f.person and queued_ui_act.i1==sale_id:
+                    loop k in 0..sale_opts.len():
+                        if sale_opts[k]==queued_ui_act.i2: c=sale_start+k
+                clear_ui_act()
             else if not world_held() and queued_ui_act.active and queued_ui_act.kind == "fare wait":
                 if c < 0 and queued_ui_act.i0 == f.person and queued_ui_act.i1 == wait_job: c = wait_at
                 clear_ui_act()
@@ -19967,7 +20050,16 @@ draw_ui = ():
                 else if c < offers.len() and offer_choices[c] == .automatic: words = "I'll take it."
                 else if c >= nrep and c < ntop: words = pilot_asks(topics[c - nrep].topic)
                 if not (way_offer and c == ntop + work_k + way_k): talk_bubbles_pilot(talk_bubbles, words, t)
-            if c >= 0 and c < offers.len():
+            if c>=sale_start and c<sale_start+sale_opts.len():
+                ad=living_world.aircraft_sales.listings[viewing]
+                option=sale_opts[c-sale_start]
+                old=living_world.people[living_world.player].craft
+                if can_exchange_aircraft(old,ad.craft) and sales.sale_sign(living_world,sale_id,f.person,me.pos,option%2==1,option>=2):
+                    exchange_player_flyer(old)
+                    ui_line=said_by(p.name,"Here are her papers. She's yours.")
+                    log_note(notebook,"Took delivery of {pc.kind} No. {ad.craft} from {p.name} at berth {ad.dock+1}.",clock_text(living_world,living_world.minute))
+                else: ui_line=said_by(p.name,"We need the money and clear papers for both aircraft before I can sign.")
+            else if c >= 0 and c < offers.len():
                 id = offers[c]
                 choice = offer_choices[c]
                 ui_line = said_by(p.name,agree_cargo_job(id,choice))
@@ -20120,7 +20212,30 @@ draw_ui = ():
                     if l != "": yesterday.push(l)
                 district = core_district(living_world, ui_place)
                 notices = military_notices(living_world, district, living_world.player, presentation.declined_missions, (m: int) -> str: clock_text(living_world, m)) + job_notices(living_world, ui_place) + air_meet_notices(air_events, living_world, me.pos, (m: int) -> str: clock_text(living_world, m), reach = player_meet_reach(), pier_sells = ui_place < living_world.harbors.len() and fuel_pier_here(living_world, living_world.harbors[ui_place].center) != none)
+            ads: Notice[]
+            loop ad in living_world.aircraft_sales.listings:
+                if ad.place==ui_place:
+                    ads.push(Notice(1000000000+ad.id,living_world.people[ad.seller].name,"Secondhand {living_world.aircraft[ad.craft].kind}",sales.sale_ad_text(living_world,ad),ad.price,"Berth {ad.dock+1}",pay_text="Arrange a viewing"))
+            notices=ads+notices
             res = notice_board(fonts, living.place_name(living_world, ui_place), notices, yesterday)
+            if world_held() and res.take>=1000000000:
+                queue_ui_act(QueuedUiAction(active=true,kind="view aircraft",i0=ui_place,i1=res.take))
+                res.take= -1
+            else if not world_held() and queued_ui_act.active and queued_ui_act.kind=="view aircraft":
+                if queued_ui_act.i0==ui_place: res.take=queued_ui_act.i1
+                clear_ui_act()
+            if res.take>=1000000000:
+                id=res.take-1000000000
+                agent=sales.sale_viewing(living_world,id)
+                if agent>=0:
+                    ad=living_world.aircraft_sales.listings[sales.sale_ad_index(living_world,id)]
+                    set_life_destination(living_world,agent,life_daily_goal(living_world,agent))
+                    msg="Meet {living_world.people[agent].name} at berth {ad.dock+1}. {sales.sale_ad_text(living_world,ad)}"
+                    log_note(notebook,msg,clock_text(living_world,living_world.minute))
+                    say_toast("Meet {living_world.people[agent].name} at berth {ad.dock+1}.")
+                else: say_toast("Nobody is free to show the aircraft just now.")
+                ui=.none
+                return
             if mission_of_notice(res.take) >= 0:
                 ui_mission = mission_of_notice(res.take)
                 if let m = find_mission(living_world, ui_mission): ui_line = "{m.why} Due {clock_text(living_world, m.deadline)}. {contract_status(living_world, m)}"
