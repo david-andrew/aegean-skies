@@ -14,7 +14,7 @@ def main():
         env.pop("DISPLAY", None)
         env.pop("WAYLAND_DISPLAY", None)
         for write in ("1", "0"):
-            subprocess.run(["sloppy", "tools/aircraft_sale_save_probe.jo"], cwd=ROOT,
+            subprocess.run(["sloppy", "--release", "tools/aircraft_sale_save_probe.jo"], cwd=ROOT,
                            env={**env, "AIRCRAFT_SALE_WRITE": write}, check=True)
 
 
