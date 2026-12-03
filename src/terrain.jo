@@ -217,7 +217,11 @@ coast_world_fs_ws_log = (i: GroundOut, u: GroundParams) -> vec4:
     set_depth(world_depth_encode(1.0 / i.pos.w))
     coast_world_fs_ws(i, u)
 
-coast_world_fs_ws = (i: GroundOut,u: GroundParams) -> vec4: ground_material_body(i,u,true,true,1,1)
+coast_world_fs_ws = (i: GroundOut,u: GroundParams) -> vec4: coast_world_body_ws(i,u)
+coast_world_dry_fs_ws_log = (i: GroundOut, u: GroundParams) -> vec4:
+    set_depth(world_depth_encode(1.0 / i.pos.w))
+    coast_world_dry_fs_ws(i, u)
+coast_world_dry_fs_ws = (i: GroundOut,u: GroundParams) -> vec4: coast_world_dry_body_ws(i,u)
 # (the low tier's read two layers, not four: wind_study 2)
 coast_fs_low_ws_log = (i: GroundOut, u: GroundParams) -> vec4:
     set_depth(world_depth_encode(1.0 / i.pos.w))
@@ -263,17 +267,19 @@ coast_sh: Shader
 coast_world_sh: Shader
 coast_sh_ws: Shader
 coast_world_sh_ws: Shader
+coast_world_dry_sh_ws: Shader
 terrain_study_ready = false
 
 # the wind study's ground shaders, made the first time its Tweaks box is on
 terrain_study_shaders = ():
-    global coast_sh_ws,coast_world_sh_ws,ground_sh_ws,terrain_study_ready
+    global coast_sh_ws,coast_world_sh_ws,coast_world_dry_sh_ws,ground_sh_ws,terrain_study_ready
     if terrain_study_ready: return
     low = render_quality.tier == 0
     warm = tweaks.wind_study_grass
     ground_sh_ws = make_shader(if low: world_shader(shader(ground_vs, ground_fs_low_ws), shader(ground_vs, ground_fs_low_ws_log)) else: world_shader(shader(ground_vs, ground_fs_ws), shader(ground_vs, ground_fs_ws_log)),warm)
     coast_sh_ws = make_shader(if low: world_shader(shader(coast_vs_low, coast_fs_low_ws), shader(coast_vs_low, coast_fs_low_ws_log)) else: world_shader(shader(coast_vs, coast_fs_ws), shader(coast_vs, coast_fs_ws_log)),warm)
     coast_world_sh_ws = make_shader(if low: world_shader(shader(coast_vs_low, coast_world_fs_low_ws), shader(coast_vs_low, coast_world_fs_low_ws_log)) else: world_shader(shader(coast_vs, coast_world_fs_ws), shader(coast_vs, coast_world_fs_ws_log)),warm)
+    coast_world_dry_sh_ws = if low: coast_world_sh_ws else: make_shader(world_shader(shader(coast_vs_low, coast_world_dry_fs_ws), shader(coast_vs_low, coast_world_dry_fs_ws_log)),warm)
     terrain_study_ready = true
 
 coast_buf_pool: InstanceBuffer[CoastInstance][] = []
@@ -327,22 +333,32 @@ draw_coast_batches = (batches: CoastInstance[][],given: GroundParams,large: bool
         if batches[level].len() == 0: continue
         plain_sh = if large: coast_world_sh else: coast_sh
         if tweaks.surf:
-            # Partition 14 m coastal cells by corner elevation so dry sandbars (> mix(0.36, 0.72, energy)),
-            # hills, and submerged seabed (< -0.35 m) draw with the plain coastal shader (zero surf
-            # register cost), while only the narrow active waterline ribbon runs coast_surf_sh.
+            # Partition 14 m coastal cells by corner elevation so dry hillside cells (> 2.5 m)
+            # use the slim dry shader (zero seabed/caustic fetches), deep submerged seabed
+            # (< -25 m, 100% opaque sea) is skipped, and only the narrow waterline ribbon runs surf.
+            dry_cells: CoastInstance[] = []
             plain_cells: CoastInstance[] = []
             surf_cells: CoastInstance[] = []
             beach_top = mix(0.36, 0.72, params.surf.y)
+            has_ws = params.meadow_c.w > 0.0
             loop inst in batches[level]:
                 h = inst.heights
                 lo = min(min(h.x, h.y), min(h.z, h.w))
                 hi = max(max(h.x, h.y), max(h.z, h.w))
+                if hi < -25.0: continue
                 top_lim = if hi - lo > 2.2: 2.3 else: beach_top
                 if lo <= top_lim and hi >= -0.35: surf_cells.push(inst)
+                else if large and has_ws and lo > 2.5: dry_cells.push(inst)
                 else: plain_cells.push(inst)
+            if dry_cells.len() > 0:
+                terrain_study_shaders()
+                _coast_draw_pooled(coast_world_dry_sh_ws, coast_grids[level], dry_cells, params)
+                coast_triangles += coast_grids[level].index_count / 3 * dry_cells.len()
+                coast_instances += dry_cells.len()
+                coast_draws += 1
             if plain_cells.len() > 0:
                 sh_p = plain_sh
-                if params.meadow_c.w > 0.0:
+                if has_ws:
                     terrain_study_shaders()
                     sh_p = if large: coast_world_sh_ws else: coast_sh_ws
                 _coast_draw_pooled(sh_p, coast_grids[level], plain_cells, params)
@@ -402,7 +418,7 @@ ground_haze = (world: vec3,u: GroundParams) -> vec3:
     air_tangent(u.haze,u.haze_tangent,world,u.cam,u.sky,u.horizon_dir,u.horizon_sun,u.horizon_warm)
 
 ground_material_body = (i: GroundOut,u:GroundParams,large_terrain:bool,coastal:bool=false,detail:int=1,wind_study:int=0,surf:bool=false)->vec4:
-    if i.world.y < -40.0:return vec4(u.haze*0.2,1)
+    if i.world.y < -20.0:return vec4(u.haze*0.2,1)
     strata=vec3(0,0,0)
     if 1.0-normalize(i.normal).y>0.28:strata=ground_strata(i,u)
     footprint=max(length(vec3(fwidth(i.world.x),fwidth(i.world.y),fwidth(i.world.z))),0.01)
@@ -412,7 +428,275 @@ ground_material_body = (i: GroundOut,u:GroundParams,large_terrain:bool,coastal:b
     contact = vec2(0,0)
     if i.cliff.w > 0.0 and i.world.y > -3.0 and i.world.y < 260.0:
         contact = cliff_contact(i.cliff,i.world.y)
-    col=ground_surface(i,u,large_terrain,coastal,footprint,strata,fwidth(strata.x),fwidth(ndl)*0.65,1.0,detail,contact,vec3(-1,0,0),wind_study,surf)
+    col=ground_surface(i,u,large_terrain,coastal,footprint,strata,fwidth(strata.x),fwidth(ndl)*0.65,1.0,detail,contact,vec3(-1,0,0),wind_study,surf,ndl)
+    vec4(col.xyz*paint_paper(i.pos.xy),col.w)
+
+# Slim specialized entry points for high-tier wind-study world & coastal ground:
+# exclude dead surf_swash_ground, canopy_paint_low, meadow_wave, and (for non-coastal
+# world tiles) caustic_seabed so Adreno 650 keeps lower register pressure and higher occupancy.
+struct GroundLitHi:
+    col: vec3
+    lit: f32
+    wooded: f32
+    meadow: f32
+    near: f32
+    riparian: f32
+    y: f32
+
+ground_surface_lit_hi = (i: GroundOut,u: GroundParams,coastal: bool,footprint: f32,strata: vec3,bed_width: f32,light_width: f32,contact: vec2,ndl_known: f32) -> GroundLitHi:
+    wooded: f32 = 0.0
+    world = i.world+u.origin
+    n = normalize(i.normal)
+    y = i.world.y
+    dist_eye = length(i.world - u.cam)
+    slope = 1.0 - n.y
+    stone = vec3(0.84,0.79,0.69)
+    along = dot(world.xz,normalize(vec2(-n.z,n.x)+vec2(0.0001,0)))
+    if slope > 0.28:
+        fracture=strata.y
+        beds = strata.x*0.62
+        bed = floor(beds); f = beds-bed
+        bw = bed_width*0.62
+        tone = fract(sin(bed*12.9898+0.7)*43758.547)
+        visible = 1.0-smoothstep(0.35,0.9,bw)
+        under: f32 = 0.0; lip: f32 = 0.0; held: f32 = 0.0; ledge: f32 = 0.5
+        if visible > 0.0:
+            ledge = sample(u.pigment,vec2(along/64.0,bed*0.37)).w
+            held = smoothstep(0.3,0.55,fract(sin((bed+1.0)*7.233)*9341.37))*smoothstep(0.35,0.6,ledge)
+            under = smoothstep(0.70,0.95,f)*(1.0-smoothstep(0.97,1.0,f))*held
+            lip = (1.0-smoothstep(0.0,0.09,f))*held
+        stone = mix(vec3(0.93,0.89,0.79),vec3(0.79,0.72,0.59),mix(0.45,tone*0.8+(fracture+0.2)*0.4,visible))
+        stone = mix(stone,vec3(0.50,0.50,0.62),under*0.72*visible+0.07*(1.0-visible))
+        stone = mix(stone,vec3(1.0,0.97,0.90),lip*0.45*visible)
+        stone = mix(stone,vec3(0.86,0.70,0.46),i.tint.y*0.3)
+        if held*visible > 0.0:
+            clump = fract(ledge*7.3+sin(along*0.7+bed*2.1)*0.5)
+            tuft = smoothstep(0.72,0.86,clump)*(1.0-smoothstep(0.02,0.24,f))*held*visible
+            stone = mix(stone,vec3(0.22,0.34,0.19),tuft*smoothstep(0.2,0.75,1.0-slope+0.3)*0.85)
+    flat_rock = 1.0 - smoothstep(0.3, 0.6, slope)
+    if flat_rock > 0.0 and ((y >= 0.25 and (slope > 0.13 or y < 1.5 or contact.x > 0.0 or i.tint.w < 1.0)) or (y < 0.25 and slope > 0.35)):
+        scree = mix(vec3(0.8, 0.77, 0.7), vec3(0.62, 0.6, 0.55), vnoise(world.xz * 0.004) * 0.6 + i.tint.y * 0.4)
+        stone = mix(stone, scree, flat_rock)
+    if y > 1500.0:
+        stone = mix(stone, stone * vec3(0.86, 0.87, 0.9), smoothstep(1500.0, 2500.0, y))
+    resolved = 1.0-smoothstep(1.5,6.0,footprint)
+    sand = vec3(0.78,0.71,0.55)
+    wet = vec3(0.78,0.72,0.56)
+    c = stone
+    canopy = vec4(0.5,1,0.5,0.5)
+    woody: f32 = 0.0; veg: f32 = 0.0; dry: f32 = 0.0; crease: f32 = 0.0
+    canopy_bend = vec2(0,0); canopy_lit: f32 = 0.0; canopy_offset: f32 = 0.0; canopy_shadow: f32 = 0.0
+    field_shadow: f32 = 0.0; farmed: f32 = 0.0
+    bare = contact.x >= 1.0 and contact.y < -15.0 and y > 6.5 and i.orchard == 0.0 and slope > 0.11
+    if not bare and y >= (if coastal: 0.25 else: 0.6):
+        if contact.x > 0.0 or i.working.w > 0.01 or i.orchard > 0.01:
+            canopy = sample(u.pigment,world.xz/320.0)
+        ridge = i.tint.z*2.0-1.0
+        crease = smoothstep(0.05,-0.6,ridge)
+        broad = vnoise(world.xz*0.006)
+        wash = 0.5+(broad-0.5)*0.8
+        field = i.tint.x*0.65+wash*0.35+(i.tint.y-0.5)*0.25
+        patch = smoothstep(0.30,0.67,field)
+        cover = summer_cover(n,y,ridge,patch)
+        dry = cover.x; woody = cover.y+cover.z
+        grass = mix(vec3(0.48,0.61,0.34),vec3(0.74,0.67,0.42),dry)
+        maquis = mix(vec3(0.18,0.32,0.22),vec3(0.28,0.40,0.25),i.tint.y)
+        pine = mix(vec3(0.08,0.22,0.17),vec3(0.14,0.28,0.19),i.tint.x)
+        green = grass*(1.0-woody)+maquis*cover.y+pine*cover.z
+        flats = (1.0 - smoothstep(0.04, 0.16, slope)) * (1.0 - smoothstep(300.0, 900.0, y))
+        if flats > 0.0:
+            fields = smoothstep(0.35, 0.65, vnoise(world.xz * 0.0011) * 0.7 + broad * 0.3)
+            green = mix(green, mix(vec3(0.64, 0.60, 0.35), vec3(0.48, 0.56, 0.31), i.tint.x), flats * fields * (1.0 - crease * 0.7) * 0.50)
+        if y > 500.0:
+            forest = smoothstep(500.0, 1100.0, y) * (1.0 - smoothstep(1800.0, 2200.0, y))
+            green = mix(green, mix(vec3(0.07, 0.20, 0.16), vec3(0.11, 0.26, 0.18), i.tint.x), forest * 0.8)
+            if y > 1800.0:
+                alpine = smoothstep(1800.0, 2200.0, y)
+                green = mix(green, vec3(0.48, 0.50, 0.34), alpine * 0.7)
+        outcrop = smoothstep(0.62,0.79,i.tint.y)*smoothstep(0.15,0.4,slope)
+        exposure = max(smoothstep(0.26,0.72,slope+(patch-0.5)*0.26),outcrop*0.78)
+        cliff = max(smoothstep(0.48,0.78,slope),outcrop*0.7)
+        face = stone
+        scree = mix(vec3(0.60,0.54,0.40),stone,0.25+cliff*0.75)
+        stone = mix(scree,stone,cliff)
+        veg = (1.0-exposure)*smoothstep(0.6,1.5,y)*i.tint.w
+        if contact.x > 0.0:
+            gap = contact.y+3.5*smoothstep(8.0,36.0,y)+(canopy.w-0.5)*1.25
+            width = min(footprint*0.35,3.0)
+            shelf = clamp((gap+2.7+width)/(1.7+width),0.0,1.0)
+            rim_detail = clamp((8.0-footprint)*0.25,0.0,1.0)
+            if rim_detail > 0.0 and gap > -9.0 and gap < 6.2:
+                soil = clamp(min((gap+3.6+width)/(1.1+width),(3.1+width-gap)/(2.1+width)),0.0,1.0)
+                shadow = clamp(1.0-abs(gap+3.0)/(1.5+width),0.0,1.0)
+                face = mix(face*(1.0-shadow*0.28*rim_detail),vec3(0.53,0.46,0.34)+vec3(0.11,0.11,0.09)*canopy.w,soil*rim_detail)
+            if y < 6.5:
+                apron = clamp((5.5-y-(canopy.w-0.5)*2.0)/3.1,0.0,1.0)
+                gravel = vec3(0.70,0.66,0.56)+vec3(0.10,0.10,0.08)*((canopy.w-0.5)*rim_detail)
+                face = mix(face,mix(vec3(0.39,0.40,0.37),gravel,clamp((y-0.4)/1.6,0.0,1.0)),apron)
+            stone = mix(stone,face,contact.x)
+            above = mix(i.tint.w,veg,clamp((gap-2.0)/7.0,0.0,1.0))
+            veg = mix(veg,shelf*above*clamp((y-3.0)/6.0,0.0,1.0),contact.x)
+        c = mix(stone, green, veg)
+        farmed = i.working.w*veg
+        c = mix(c,i.working.xyz,farmed)
+        fm_seen: f32 = 0.0
+        if farmed > 0.01 and u.field_window.z > 64.0 and footprint < 420.0:
+            rel = world.xz-u.field_window.xy
+            margin = min(min(rel.x,rel.y),min(u.field_window.z-rel.x,u.field_window.z-rel.y))
+            if margin > 24.0:
+                m = sample(u.field_map,world.xz/u.field_window.w)
+                edge_fade = clamp((margin-24.0)/900.0,0.0,1.0)
+                foot_fade = clamp((420.0-footprint)/160.0,0.0,1.0)
+                seen = edge_fade*foot_fade
+                seen = seen*seen*(3.0-2.0*seen)*farmed
+                fm_seen = seen
+                c *= 1.0+(m.z-0.5)*0.78*seen
+                c = mix(c,vec3(0.90,0.87,0.78),m.y*seen)
+                hedge_col = mix(vec3(0.08,0.20,0.15),vec3(0.24,0.38,0.20),clamp(0.42+(m.z-0.5)*1.9,0.0,1.0))
+                c = mix(c,hedge_col,m.x*seen)
+                field_shadow = m.w*seen
+        far_patch = (canopy.w-0.5)*0.16*clamp((140.0-footprint)/90.0,0.0,1.0)
+        c *= 1.0+(far_patch-0.055)*farmed*(1.0-fm_seen)
+        stand = max(woody,canopy_stand(n,ridge,field))*veg*(1.0-i.orchard*0.92)*clamp(1.0-farmed*1.35,0.0,1.0)
+        wooded = clamp((stand-0.5)*5.0,0.0,1.0)*clamp((dist_eye-1800.0)/800.0,0.0,1.0)
+        paint = canopy_paint(c,n,world.xz,y,footprint,i.tint.x,stand,dist_eye,normalize(u.sun_dir),u.canopy_light,u.canopy,u.grove)
+        c = paint.color
+        canopy_bend = paint.bend; canopy_lit = paint.crown; canopy_offset = paint.offset; canopy_shadow = paint.shadow
+        if (i.orchard > 0.01 or (farmed > 0.01 and slope > 0.08)) and slope > 0.04 and footprint < 22.0:
+            terrace_w = max(i.orchard,farmed*smoothstep(0.08,0.18,slope)*0.75)*smoothstep(0.04,0.12,slope)*veg
+            t_nyq = clamp((22.0-footprint)/11.0,0.0,1.0)*terrace_w
+            tf = fract(y/5.2+(canopy.w-0.5)*0.06)
+            riser = (1.0-smoothstep(0.14,0.26,tf))*smoothstep(0.0,0.04,tf)
+            step_shd = smoothstep(0.75,0.94,tf)*(1.0-smoothstep(0.96,1.0,tf))
+            bench = mix(vec3(0.56,0.52,0.32),c,farmed*0.55)
+            t_col = mix(bench*(1.0-step_shd*0.34),vec3(0.86,0.82,0.72),riser*0.88)
+            c = mix(c,t_col,t_nyq*0.76)
+        beach = (1.0 - smoothstep(0.65, 1.35, y)) * (1.0 - smoothstep(0.035, 0.12, slope))
+        c = mix(c, sand, beach*(1.0-contact.x))
+    if y < (if coastal: 0.9 else: 0.6):
+        shore_color = mix(wet, sand * 0.9, clamp(y + 0.4, 0.0, 1.0))
+        shore_color = mix(shore_color, stone * 0.8, smoothstep(0.35, 0.6, slope))
+        shore_color = mix(shore_color,vec3(0.39,0.40,0.37),contact.x)
+        c = if coastal: mix(c,shore_color,1.0-smoothstep(0.25,0.9,y)) else: shore_color
+        if not coastal and y < -0.5 and y > -20.0 and dist_eye < 650.0:
+            patch = vnoise(world.xz*0.045)+vnoise(world.xz*0.23)*0.25
+            grass_bed = smoothstep(0.74,0.88,patch)*smoothstep(0.5,2.5,-y)*(1.0-smoothstep(22.0,38.0,-y))
+            blades: f32 = 0.96
+            if resolved > 0.0:
+                blades += (vnoise(world.xz*1.7+vec2(u.time*0.02,0))-0.5)*0.08*resolved
+            c = mix(c,vec3(0.22,0.40,0.32)*blades,grass_bed*0.5)
+            rocks = smoothstep(0.80,0.9,vnoise(world.xz*0.18+vec2(17,9)))
+            c = mix(c,vec3(0.36,0.42,0.40),rocks*0.7)
+            c = mix(c,vec3(0.92,0.89,0.79),(1.0-grass_bed*0.6)*(1.0-rocks*0.55)*0.5)
+        if y < -0.2: c = c*mix(vec3(1,1,1),mix(vec3(0.74,0.96,0.97),vec3(0.36,0.80,0.90),smoothstep(2.0,8.0,-y)),smoothstep(0.2,2.0,-y))
+    near = 1.0 - smoothstep(60.0, 260.0, dist_eye)
+    if near > 0.0:
+        q = world.xz
+        rough = (1.0-farmed*0.82)*veg
+        p4 = sample(u.pigment,q/24.0)
+        pn = p4.w
+        if rough > 0.12:
+            rocky = smoothstep(0.04, 0.24, slope + (1.0 - dry) * 0.08) * rough * near
+            boulder = smoothstep(0.54, 0.72, p4.x * p4.w) * rocky
+            tuft_r = smoothstep(0.64, 0.82, p4.z) * (1.0 - boulder) * rough * near
+            c = mix(c, vec3(0.18, 0.28, 0.16), tuft_r * 0.45)
+            c = mix(c, vec3(0.83, 0.79, 0.69), boulder * 0.62)
+        if length(u.flow.xy) > 0.01:
+            ph = u.time / u.flow.z
+            pa = ph - floor(ph)
+            ph2 = ph + 0.5
+            pb2 = ph2 - floor(ph2)
+            wa = 1.0 - abs(2.0 * pa - 1.0)
+            qa = q + u.flow.xy * ((pa - 0.5) * u.flow.z)
+            qb = q + u.flow.xy * ((pb2 - 0.5) * u.flow.z)
+            na = sample(u.pigment,qa/24.0).w
+            nb = sample(u.pigment,qb/24.0).w
+            pn = 0.5 + ((na - 0.5) * wa + (nb - 0.5) * (1.0 - wa)) / sqrt(wa * wa + (1.0 - wa) * (1.0 - wa))
+        detail = mix(vec3(0.84, 0.88, 0.80), vec3(1.13, 1.10, 0.96), pn)
+        c = mix(c, c * detail, near * mix(1.0, 0.48, farmed))
+        if rough > 0.0:
+            pb = sample(u.pigment,world.xz/96.0+vec2(7,1)).w*2.0-0.5
+            earth = smoothstep(0.68, 0.82, pb) * rough
+            c = mix(c, vec3(0.55, 0.46, 0.34), earth * near * 0.28)
+    if y > 0.5:
+        road=road_coverage(u.roads,u.road_rect,i.world.xz,footprint)
+        c=mix(c,mix(c,vec3(0.76,0.73,0.61),0.55),road.y*0.52)
+        c=mix(c,vec3(0.91,0.88,0.79)*(1.0-smoothstep(0.45,0.95,road.x)*0.025*near),road.x)
+        veg*=1.0-road.x;canopy_lit*=1.0-road.x;canopy_shadow*=1.0-road.x;field_shadow*=1.0-road.x*0.86
+    riparian:f32=0.0
+    if i.river.x>0.0:
+        riparian=i.river.x
+        moist=mix(vec3(0.23,0.34,0.15),vec3(0.34,0.40,0.19),i.tint.x)
+        alluvial=mix(vec3(0.47,0.43,0.33),moist,smoothstep(0.4,2.8,i.river.y))
+        c=mix(c,alluvial,riparian)
+    if u.lake_area.z>0.0:
+        luv=(i.world.xz-u.lake_area.xy)/u.lake_area.zw
+        if luv.x>0.0 and luv.x<1.0 and luv.y>0.0 and luv.y<1.0:
+            bank=sample(u.lake_map,luv)
+            distance=bank.x*128.0-64.0
+            strip=(1.0-smoothstep(3.0,22.0,abs(distance)))*smoothstep(0.51,0.72,bank.y)
+            bank_wet=1.0-smoothstep(-3.0,2.0,-distance)
+            pebble=mix(vec3(0.55,0.52,0.42),vec3(0.38,0.40,0.32),bank_wet*0.55)
+            pebble=mix(pebble,vec3(0.61,0.59,0.51),bank.z*0.3)
+            c=mix(c,pebble,strip);veg*=1.0-strip;canopy_lit*=1.0-strip;canopy_shadow*=1.0-strip
+            reed=(1.0-smoothstep(5.0,13.0,abs(distance-3.0)))*smoothstep(0.64,0.78,bank.y)
+            c=mix(c,mix(vec3(0.37,0.42,0.20),vec3(0.46,0.47,0.26),bank.z),reed*0.85)
+    light_normal = if coastal: normalize(i.relief_normal) else: n
+    bare_wall = max(contact.x,smoothstep(0.3,0.55,slope))
+    ndl = mix(ndl_known,i.wall_sun,bare_wall*(1.0-veg))
+    ndl = mix(ndl,i.land,u.land_light.w)
+    lit = paint_ramp(ndl,max(light_width,if coastal: 0.08 else: 0.015))
+    if slope > 0.3:
+        bold = smoothstep(-0.1,0.1,ndl+strata.y*0.18)
+        lit = mix(lit,bold,smoothstep(0.35,0.6,slope)*(1.0-veg)*0.6)
+    if canopy_lit > 0.0:
+        crown_normal = normalize(vec3(light_normal.x+canopy_bend.x*0.9,light_normal.y,light_normal.z+canopy_bend.y*0.9))
+        cdl = mix(dot(render_normal(crown_normal,i.world,u.cam),normalize(u.sun_dir)),dot(render_normal(crown_normal,i.world,u.cam),u.canopy_light.xyz),u.canopy_light.w)
+        crown_lit = paint_ramp((cdl+0.28)/1.28+canopy_offset,max(light_width,0.05))
+        lit = mix(lit,crown_lit,canopy_lit)
+    lit *= 1.0-canopy_shadow*(1.0-canopy_lit*0.3)
+    lit *= 1.0-field_shadow*0.85
+    shade = mix(u.shade,vec3(dot(u.shade,vec3(0.22,0.62,0.16))),(1.0-veg)*0.28)
+    light = mix(shade*vec3(0.76,0.96,1.12)+vec3(0.03,0.04,0.06)*min(u.sun,vec3(1,1,1)),u.sun*vec3(1.02,1.0,0.94),lit)
+    col = c * light
+    meadow = veg * (1.0 - smoothstep(0.15, 0.4, slope)) * (0.45 + 0.55 * dry) * (1.0 - crease * 0.6)
+    GroundLitHi(col,lit,wooded,meadow,near,riparian,y)
+
+world_ground_body_ws = (i: GroundOut,u: GroundParams) -> vec4:
+    if i.world.y < -20.0: return vec4(u.haze*0.2,1)
+    strata = vec3(0,0,0)
+    if 1.0-normalize(i.normal).y > 0.28: strata = ground_strata(i,u)
+    footprint = max(length(vec3(fwidth(i.world.x),fwidth(i.world.y),fwidth(i.world.z))),0.01)
+    ndl = dot(render_normal(normalize(i.normal),i.world,u.cam),normalize(u.sun_dir))
+    contact = vec2(0,0)
+    if i.cliff.w > 0.0 and i.world.y > -3.0 and i.world.y < 260.0:
+        contact = cliff_contact(i.cliff,i.world.y)
+    g = ground_surface_lit_hi(i,u,false,footprint,strata,fwidth(strata.x),fwidth(ndl)*0.65,contact,ndl)
+    col = meadow_study_sheen(i,u,g.col,g.meadow,g.near,g.riparian,g.y,vec3(-1,0,0),0)
+    vec4(apply_land_air(col,i.haze,i.air)*paint_paper(i.pos.xy),1.0-g.wooded)
+
+coast_world_dry_body_ws = (i: GroundOut,u: GroundParams) -> vec4:
+    strata = vec3(0,0,0)
+    if 1.0-normalize(i.normal).y > 0.28: strata = ground_strata(i,u)
+    footprint = max(length(vec3(fwidth(i.world.x),fwidth(i.world.y),fwidth(i.world.z))),0.01)
+    ndl = dot(render_normal(normalize(i.relief_normal),i.world,u.cam),normalize(u.sun_dir))
+    contact = vec2(0,0)
+    if i.cliff.w > 0.0 and i.world.y > -3.0 and i.world.y < 260.0:
+        contact = cliff_contact(i.cliff,i.world.y)
+    g = ground_surface_lit_hi(i,u,true,footprint,strata,fwidth(strata.x),fwidth(ndl)*0.65,contact,ndl)
+    col = meadow_study_sheen(i,u,g.col,g.meadow,g.near,g.riparian,g.y,vec3(-1,0,0),0)
+    vec4(apply_land_air(col,i.haze,i.air)*paint_paper(i.pos.xy),1.0-g.wooded)
+
+coast_world_body_ws = (i: GroundOut,u: GroundParams) -> vec4:
+    if i.world.y < -20.0: return vec4(u.haze*0.2,1)
+    strata = vec3(0,0,0)
+    if 1.0-normalize(i.normal).y > 0.28: strata = ground_strata(i,u)
+    footprint = max(length(vec3(fwidth(i.world.x),fwidth(i.world.y),fwidth(i.world.z))),0.01)
+    ndl = dot(render_normal(normalize(i.relief_normal),i.world,u.cam),normalize(u.sun_dir))
+    contact = vec2(0,0)
+    if i.cliff.w > 0.0 and i.world.y > -3.0 and i.world.y < 260.0:
+        contact = cliff_contact(i.cliff,i.world.y)
+    col = ground_surface(i,u,true,true,footprint,strata,fwidth(strata.x),fwidth(ndl)*0.65,1.0,1,contact,vec3(-1,0,0),1,false,ndl)
     vec4(col.xyz*paint_paper(i.pos.xy),col.w)
 
 ground_material = (i: GroundOut,u:GroundParams,large_terrain:bool,coastal:bool=false,detail:int=1,wind_study:int=0,surf:bool=false)->vec4:
@@ -495,14 +779,15 @@ meadow_study_sheen = (i:GroundOut,u:GroundParams,col:vec3,meadow_in:f32,near:f32
             out += vec3(0.055,0.048,0.026)*u.sun*(s.y*2.2+s.x*2.6+s.z*1.8)*far_meadow*rise
     out
 
-ground_surface=(i:GroundOut,u:GroundParams,large_terrain:bool,coastal:bool,footprint:f32,strata:vec3,bed_width:f32,light_width:f32,blade_response:f32=1.0,canopy_detail:int=1,contact:vec2=vec2(0,0),study_known:vec3=vec3(-1,0,0),wind_study:int=0,surf:bool=false)->vec4:
+ground_surface=(i:GroundOut,u:GroundParams,large_terrain:bool,coastal:bool,footprint:f32,strata:vec3,bed_width:f32,light_width:f32,blade_response:f32=1.0,canopy_detail:int=1,contact:vec2=vec2(0,0),study_known:vec3=vec3(-1,0,0),wind_study:int=0,surf:bool=false,ndl_known:f32=-2.0)->vec4:
     # The sea is fully opaque above this depth, including clear coves. Keep
     # its occluding geometry/depth, but do not shade hidden offshore seabed.
-    if i.world.y < -40.0: return vec4(u.haze*0.2,1)
+    if i.world.y < -20.0: return vec4(u.haze*0.2,1)
     wooded: f32 = 0.0
     world = i.world+u.origin
     n = normalize(i.normal)
     y = i.world.y
+    dist_eye = length(i.world - u.cam)
     slope = 1.0 - n.y                                  # 0 flat, 1 a wall
     stone = vec3(0.84,0.79,0.69)
     # Flat ground is fully vegetated, sand or scree below; do not shade hidden
@@ -541,9 +826,11 @@ ground_surface=(i:GroundOut,u:GroundParams,large_terrain:bool,coastal:bool,footp
         # (the strata are cliffs' and steep slopes': on gentler bare ground they would draw the
         # height's contours like wood grain; there the stone is a mottled scree, greyer up high)
         flat_rock = 1.0 - smoothstep(0.3, 0.6, slope)
-        scree = mix(vec3(0.8, 0.77, 0.7), vec3(0.62, 0.6, 0.55), vnoise(world.xz * 0.004) * 0.6 + i.tint.y * 0.4)
-        stone = mix(stone, scree, flat_rock)
-        stone = mix(stone, stone * vec3(0.86, 0.87, 0.9), smoothstep(1500.0, 2500.0, y))
+        if flat_rock > 0.0 and ((y >= 0.25 and (slope > 0.13 or y < 1.5 or contact.x > 0.0 or i.tint.w < 1.0)) or (y < 0.25 and slope > 0.35)):
+            scree = mix(vec3(0.8, 0.77, 0.7), vec3(0.62, 0.6, 0.55), vnoise(world.xz * 0.004) * 0.6 + i.tint.y * 0.4)
+            stone = mix(stone, scree, flat_rock)
+        if y > 1500.0:
+            stone = mix(stone, stone * vec3(0.86, 0.87, 0.9), smoothstep(1500.0, 2500.0, y))
     resolved = 1.0-smoothstep(1.5,6.0,footprint)
     sand = vec3(0.78,0.71,0.55)
     wet = vec3(0.78,0.72,0.56)
@@ -564,7 +851,8 @@ ground_surface=(i:GroundOut,u:GroundParams,large_terrain:bool,coastal:bool,footp
     # fields. Its original limestone colour in c is already the result.
     bare = contact.x >= 1.0 and contact.y < -15.0 and y > 6.5 and i.orchard == 0.0 and slope > 0.11
     if not bare and y >= (if coastal: 0.25 else: 0.6):
-        canopy = sample(u.pigment,world.xz/320.0)
+        if not large_terrain or contact.x > 0.0 or i.working.w > 0.01 or i.orchard > 0.01:
+            canopy = sample(u.pigment,world.xz/320.0)
         ridge = i.tint.z*2.0-1.0
         crease = smoothstep(0.05,-0.6,ridge)
         # Expand the baked field's narrow middle range into distinct patches;
@@ -589,12 +877,15 @@ ground_surface=(i:GroundOut,u:GroundParams,large_terrain:bool,coastal:bool,footp
             # (the country's lowlands are a sunlit summer patchwork: golden grass and fresh meadows on the
             # flats among the olive and the maquis; up the mountains, deep cool pine and emerald woods)
             flats = (1.0 - smoothstep(0.04, 0.16, slope)) * (1.0 - smoothstep(300.0, 900.0, y))
-            fields = smoothstep(0.35, 0.65, vnoise(world.xz * 0.0011) * 0.7 + broad * 0.3)
-            green = mix(green, mix(vec3(0.64, 0.60, 0.35), vec3(0.48, 0.56, 0.31), i.tint.x), flats * fields * (1.0 - crease * 0.7) * 0.50)
-            forest = smoothstep(500.0, 1100.0, y) * (1.0 - smoothstep(1800.0, 2200.0, y))
-            green = mix(green, mix(vec3(0.07, 0.20, 0.16), vec3(0.11, 0.26, 0.18), i.tint.x), forest * 0.8)
-            alpine = smoothstep(1800.0, 2200.0, y)
-            green = mix(green, vec3(0.48, 0.50, 0.34), alpine * 0.7)
+            if flats > 0.0:
+                fields = smoothstep(0.35, 0.65, vnoise(world.xz * 0.0011) * 0.7 + broad * 0.3)
+                green = mix(green, mix(vec3(0.64, 0.60, 0.35), vec3(0.48, 0.56, 0.31), i.tint.x), flats * fields * (1.0 - crease * 0.7) * 0.50)
+            if y > 500.0:
+                forest = smoothstep(500.0, 1100.0, y) * (1.0 - smoothstep(1800.0, 2200.0, y))
+                green = mix(green, mix(vec3(0.07, 0.20, 0.16), vec3(0.11, 0.26, 0.18), i.tint.x), forest * 0.8)
+                if y > 1800.0:
+                    alpine = smoothstep(1800.0, 2200.0, y)
+                    green = mix(green, vec3(0.48, 0.50, 0.34), alpine * 0.7)
         # Broad outcrops on steep faces, not bright slivers tracing every
         # eroded ridge. Intermediate slopes carry ochre scree; bare limestone
         # is reserved for continuous cliff faces and irregular exposed patches.
@@ -666,11 +957,11 @@ ground_surface=(i:GroundOut,u:GroundParams,large_terrain:bool,coastal:bool,footp
         stand = max(woody,canopy_stand(n,ridge,field))*veg*(1.0-i.orchard*0.92)*clamp(1.0-farmed*1.35,0.0,1.0)
         # (how wooded the land is, for its outline drawn on the screen (src/silhouette.jo): where
         # the stand is closed, and none near enough that the canopy's domes are the outline)
-        wooded = clamp((stand-0.5)*5.0,0.0,1.0)*clamp((length(i.world-u.cam)-1800.0)/800.0,0.0,1.0)
+        wooded = clamp((stand-0.5)*5.0,0.0,1.0)*clamp((dist_eye-1800.0)/800.0,0.0,1.0)
         if canopy_detail == 0:
-            c = canopy_paint_low(c,n,world.xz,y,footprint,i.tint.x,stand,length(i.world-u.cam),u.canopy_light,u.canopy,u.grove)
+            c = canopy_paint_low(c,n,world.xz,y,footprint,i.tint.x,stand,dist_eye,u.canopy_light,u.canopy,u.grove)
         else:
-            paint = canopy_paint(c,n,world.xz,y,footprint,i.tint.x,stand,length(i.world-u.cam),normalize(u.sun_dir),u.canopy_light,u.canopy,u.grove)
+            paint = canopy_paint(c,n,world.xz,y,footprint,i.tint.x,stand,dist_eye,normalize(u.sun_dir),u.canopy_light,u.canopy,u.grove)
             c = paint.color
             canopy_bend = paint.bend; canopy_lit = paint.crown; canopy_offset = paint.offset; canopy_shadow = paint.shadow
         # Parcels vary over hundreds of metres: vertex interpolation is sufficient
@@ -697,7 +988,7 @@ ground_surface=(i:GroundOut,u:GroundParams,large_terrain:bool,coastal:bool,footp
         c = if coastal: mix(c,shore_color,1.0-smoothstep(0.25,0.9,y)) else: shore_color
         # Offshore opaque water hides this material. Restrict its extra work
         # to the shallow seabed and filter fine blades out in the distance.
-        if y < -0.5 and y > -38.0 and length(i.world-u.cam) < 650.0:
+        if y < -0.5 and y > -38.0 and dist_eye < 650.0:
             # Reuse the smooth procedural noise tile at broad and fine scales,
             # rather than rebuilding five value-noise fields per seabed pixel.
             bed = if coastal: sample(u.coast_pattern,world.xz/448.0)*2.0-vec4(0.5,0.5,0.5,0) else: vec4(0,0,0,0)
@@ -725,7 +1016,7 @@ ground_surface=(i:GroundOut,u:GroundParams,large_terrain:bool,coastal:bool,footp
         # the film's cove is turquoise over its sand, gold only at the very edge)
         if y < -0.2: c = c*mix(vec3(1,1,1),mix(vec3(0.74,0.96,0.97),vec3(0.36,0.80,0.90),smoothstep(2.0,8.0,-y)),smoothstep(0.2,2.0,-y))
     # close up: patches of lighter and darker growth, bare earth, small stones
-    near = 1.0 - smoothstep(60.0, 260.0, length(i.world - u.cam))
+    near = 1.0 - smoothstep(60.0, 260.0, dist_eye)
     if near > 0.0:
         # (the fine growth streams past faster than the ground when going fast, as the sea's
         # detail does: two copies slid and crossfaded)
@@ -751,12 +1042,13 @@ ground_surface=(i:GroundOut,u:GroundParams,large_terrain:bool,coastal:bool,footp
             na = sample(u.pigment,qa/24.0).w
             nb = sample(u.pigment,qb/24.0).w
             pn = 0.5 + ((na - 0.5) * wa + (nb - 0.5) * (1.0 - wa)) / sqrt(wa * wa + (1.0 - wa) * (1.0 - wa))
-        pb = sample(u.pigment,world.xz/96.0+vec2(7,1)).w*2.0-0.5
         detail = mix(vec3(0.84, 0.88, 0.80), vec3(1.13, 1.10, 0.96), pn)
         # Keep farmed fields calm and worked; give uncultivated scrub & slopes stony roughness
-        earth = smoothstep(0.68, 0.82, pb) * rough
         c = mix(c, c * detail, near * mix(1.0, 0.48, farmed))
-        c = mix(c, vec3(0.55, 0.46, 0.34), earth * near * 0.28)
+        if rough > 0.0:
+            pb = sample(u.pigment,world.xz/96.0+vec2(7,1)).w*2.0-0.5
+            earth = smoothstep(0.68, 0.82, pb) * rough
+            c = mix(c, vec3(0.55, 0.46, 0.34), earth * near * 0.28)
     if large_terrain and y>0.5:
         road=road_coverage(u.roads,u.road_rect,i.world.xz,footprint)
         # Subtle sun-bleached dusty verge fading organically into the adjacent fields (no dark outline)
@@ -792,8 +1084,8 @@ ground_surface=(i:GroundOut,u:GroundParams,large_terrain:bool,coastal:bool,footp
     # over the cliff)
     bare_wall = contact.x
     if canopy_detail > 0: bare_wall = max(bare_wall,smoothstep(0.3,0.55,slope))
-    rn = render_normal(light_normal,i.world,u.cam)
-    ndl = mix(dot(rn,normalize(u.sun_dir)),i.wall_sun,bare_wall*(1.0-veg))
+    ndl_raw = if ndl_known > -1.5: ndl_known else: dot(render_normal(light_normal,i.world,u.cam),normalize(u.sun_dir))
+    ndl = mix(ndl_raw,i.wall_sun,bare_wall*(1.0-veg))
     # (medium and high: low's ground draws pre-blend u.land_light into u.sun_dir on the CPU
     # so low gets identical sculpted noon mountain relief with zero extra live registers)
     if canopy_detail > 0: ndl = mix(ndl,i.land,u.land_light.w)

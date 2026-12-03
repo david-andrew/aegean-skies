@@ -188,7 +188,7 @@ cloud_stamp_value = (atlas: Texture, p: vec3, slab: vec4, voxels: vec4) -> f32:
     a = slab.xy+vec2(z0-floor(z0/slab.z)*slab.z,floor(z0/slab.z))*tile+q.xy+vec2(1.5,1.5)
     b = slab.xy+vec2(z1-floor(z1/slab.z)*slab.z,floor(z1/slab.z))*tile+q.xy+vec2(1.5,1.5)
     size = vec2(f32(CLOUD_ATLAS_W),f32(CLOUD_ATLAS_H))
-    texel = mix(sample(atlas,a/size),sample(atlas,b/size),q.z-z0)
+    texel = mix(sample_lod(atlas,a/size,0.0),sample_lod(atlas,b/size,0.0),q.z-z0)
     if voxels.z < 0.5: return texel.x
     if voxels.z < 1.5: return texel.y
     if voxels.z < 2.5: return texel.z
@@ -231,6 +231,7 @@ cloud_growth_padding = (growth: vec4) -> vec3: vec3(abs(growth.z)+abs(growth.w),
 
 cloud_growing_point = (p: vec3, growth: vec4) -> vec3:
     # Slow roll around rising plumes, followed by wind shear as they spread.
+    if abs(growth.z) + abs(growth.w) <= 0.0: return p
     q = p
     q.x += sin(p.y*5.0-growth.y)*growth.z+p.y*growth.w
     q.z += cos(p.y*4.0-growth.y+p.x*3.0)*growth.z
@@ -670,7 +671,150 @@ volume_fs = (i: VolumeOut, u: VolumeParams) -> vec4:
     fade = if i.meta.z == 4.0 or i.meta.z >= 6.0: 1.0 else: 1.0-smoothstep(125000.0,150000.0,distance)
     vec4(color, 1.0 - trans)*fade
 
+# Specialized fair-weather cumulus shader (shape < 4, weather.y == 0, camera outside box):
+# compiles out storm shelves/canopies, lightning, rain shafts, weather decks, and inside-cloud
+# mist so mobile tile GPUs keep high wave occupancy across large scattered cloud fields.
+cloud_cumulus_paint = (local_normal: vec3, p: vec3, world: vec3, ray: vec3, mpp: f32, i: VolumeOut, u: VolumeParams) -> vec3:
+    normal = cloud_to_world(local_normal,i.meta.xy)
+    normal /= max(length(normal),0.000001)
+    sun = normalize(u.sun_dir)
+    facing = dot(normal,sun)
+    wash = vnoise(p.xz*19.0+vec2(p.y*13.0,p.y*7.0))-0.5
+    stroke: f32 = if u.paint.y > 0.0: cloud_strokes(p*i.extent,normalize(local_normal),cloud_to_local(sun,i.meta.xy),mpp) else: 0.0
+    mass_normal = p*vec3(0.8,0.55,0.8)+vec3(0,0.18,0)
+    mass_normal = cloud_to_world(mass_normal/max(length(mass_normal),0.000001),i.meta.xy)
+    value = mix(facing,dot(mass_normal,sun),0.3)+wash*0.08+stroke*0.22
+    value -= smoothstep(0.1,-0.65,p.y)*0.65
+    shade = mix(u.shade*0.9,u.paint_shade,smoothstep(-0.12,0.15,sun.y))
+    white = u.sun*u.paint_light
+    shade = mix(shade,white,0.08)
+    middle = mix(shade,white,0.55)
+    light = mix(shade,middle,smoothstep(-0.23,-0.15,value))
+    light = mix(light,white*0.9,smoothstep(0.24,0.32,value))
+    light = mix(light,white,smoothstep(0.66,0.72,facing+stroke*0.3)*smoothstep(0.24,0.32,value))
+    under = smoothstep(f32(-CLOUD_BASE+0.01),f32(-CLOUD_BASE+0.04),p.y)
+    if u.shadows > 0.0:
+        probe = cloud_stamp_value(u.atlas,p+cloud_to_local(sun,i.meta.xy)/i.extent*min(i.extent.x,min(i.extent.y,i.extent.z))*0.26,i.slab,i.voxels)
+        light = mix(light,shade,smoothstep(0.54,0.58,probe+stroke*0.04)*0.24*(1.0-smoothstep(0.0,0.4,facing)))
+    edge = 1.0-abs(dot(normal,ray))
+    rim = smoothstep(0.80,0.90,edge+stroke*0.1)*smoothstep(0.0,0.15,facing)
+    light = mix(light,white*1.04,rim*0.45)
+    low_sun = clamp(1.0-sun.y*7.0,0.0,1.0)*clamp(sun.y*25.0+1.0,0.0,1.0)
+    base = shade*0.86
+    if low_sun > 0.0:
+        toward = max(dot(ray,sun),0.0)
+        through = smoothstep(0.62,0.9,edge+stroke*0.1)*toward*toward*toward*toward
+        light = mix(light,white*1.12,through*low_sun*0.85)
+        base = mix(base,white*0.8,low_sun*0.55)
+    light = mix(base,light,under)
+    light *= 1.0+stroke*0.08
+    distance = length(world-u.cam)
+    air = 1.0-exp(-distance*max(u.fog,0.000001)*0.14)
+    mix(light,mix(i.air,vec3(dot(i.air,vec3(0.2126,0.7152,0.0722))),0.75),air)
+
+cloud_cumulus_hit = (p: vec3, world: vec3, ray: vec3, t: f32, leave: f32, fade: vec2, seed: f32, mpp: f32, i: VolumeOut, u: VolumeParams) -> vec4:
+    path = max(leave-t,0.0)
+    hv = vec3(3.4/(i.voxels.x-1.0),3.4/(i.voxels.y-1.0),3.4/(i.slab.w-1.0))
+    grad = vec3(0,0,0)
+    loop k in 0..4:
+        sx: f32 = if k == 0 or k == 3: 1.0 else: -1.0
+        sy: f32 = if k >= 2: 1.0 else: -1.0
+        sz: f32 = if k == 1 or k == 3: 1.0 else: -1.0
+        v = cloud_stamp_value(u.atlas,p+vec3(sx*hv.x,sy*hv.y,sz*hv.z),i.slab,i.voxels)
+        grad += vec3(sx,sy,sz)*v
+    local = -grad/hv/i.extent
+    local = if length(local) > 0.0000001: normalize(local) else: normalize(p*vec3(0.8,0.55,0.8)+vec3(0,0.18,0))
+    if fade.x+fade.y > 0.0:
+        m = p*i.extent; h: f32 = 6.0
+        keep = cloud_relief_keep(p)
+        r0: f32 = 0.0; g = vec3(0,0,0)
+        loop k in 0..4:
+            v = cloud_relief(m+(if k == 1: vec3(h,0,0) else: if k == 2: vec3(0,h,0) else: if k == 3: vec3(0,0,h) else: vec3(0,0,0)),fade,seed)
+            if k == 0: r0 = v
+            else if k == 1: g.x = v-r0
+            else if k == 2: g.y = v-r0
+            else: g.z = v-r0
+        local = normalize(local+(g/h)*(keep*0.3))
+    opacity = i.weather.x*(1.0-exp(-path*0.018))
+    color = cloud_cumulus_paint(local,p,world,ray,mpp,i,u)
+    vec4(color*opacity,opacity)
+
+volume_cumulus_fs = (i: VolumeOut, u: VolumeParams) -> vec4:
+    if u.edge_pass > 0.0 and u.repair_ready == 0.0:
+        uv = i.ndc*0.5+vec2(0.5,0.5)
+        nearest = (floor(uv * u.low_size) + vec2(0.5, 0.5)) / u.low_size
+        center_raw = sample(u.depth,uv).x; nearest_raw = sample(u.depth,nearest).x
+        if center_raw == nearest_raw: discard()
+        center_z = volume_view_depth(center_raw,u.depth_ab)
+        nearest_z = volume_view_depth(nearest_raw,u.depth_ab)
+        if volume_nearest_resolves(center_z,nearest_z): discard()
+        if volume_edge_weight(u.depth, uv, u.low_size, u.depth_ab) >= 0.0001: discard()
+    ray = normalize((u.rays * vec4(i.ndc, 1, 0)).xyz)
+    bent = render_world(i.center, u.cam)
+    origin = cloud_to_local(u.cam - bent, i.meta.xy)
+    direction = cloud_to_local(ray, i.meta.xy)
+    reach = length(i.extent.xz)
+    distance_xz = length(i.center.xz - u.cam.xz)
+    pad = world_drop(vec2(distance_xz + reach, 0)) - world_drop(vec2(distance_xz, 0))
+    inv = vec3(1.0 / (if abs(direction.x) < 0.000001: 0.000001 else: direction.x), 1.0 / (if abs(direction.y) < 0.000001: 0.000001 else: direction.y), 1.0 / (if abs(direction.z) < 0.000001: 0.000001 else: direction.z))
+    a = (i.extent * (CLOUD_MIN-cloud_growth_padding(i.growth)) - vec3(0, pad, 0) - origin) * inv; b = (i.extent * (CLOUD_MAX+cloud_growth_padding(i.growth)) + vec3(0, pad, 0) - origin) * inv
+    lo = min(a, b); hi = max(a, b)
+    enter = max(0.0, max(lo.x, max(lo.y, lo.z)))
+    leave = min(hi.x, min(hi.y, hi.z))
+    depth = sample(u.depth, i.ndc * 0.5 + vec2(0.5, 0.5)).x
+    if world_has_depth(depth,u.depth_ab):
+        view_depth = world_depth_decode(depth,u.depth_ab)
+        leave = min(leave, view_depth / max(dot(ray, u.forward), 0.0001))
+    sea = sea_intersection(ray, u.cam.y)
+    if sea > 0.0: leave = min(leave, sea)
+    if leave <= enter: discard()
+    distance = length(i.center - u.cam)
+    scale = i.extent.x
+    ray_scale = scale/(1.0+leave/f32(EARTH_RADIUS))
+    pixel = max(fwidth(i.ndc.x),fwidth(i.ndc.y))*0.4
+    seed = i.meta.w*61.0
+    fade_far = 1.0-smoothstep(125000.0,150000.0,distance)
+    inv_ext = vec3(1.0,1.0,1.0)/i.extent
+    origin_p = cloud_to_local(u.cam-i.center,i.meta.xy)*inv_ext
+    dir_p = direction*inv_ext
+    drop_p = dot(ray.xz,ray.xz)/(2.0*f32(EARTH_RADIUS)*i.extent.y)
+    has_growth = abs(i.growth.z)+abs(i.growth.w) > 0.0
+    t = enter
+    near_r: f32 = 1000.0; near_t: f32 = 0.0
+    hit = false; hit_p = vec3(0,0,0); hit_t: f32 = 0.0
+    hit_fade = vec2(0,0); hit_mpp: f32 = 0.0; hit_weight: f32 = 1.0
+    loop k in 0..96:
+        if t >= leave: break
+        p_raw = origin_p+dir_p*t+vec3(0,drop_p*(t*t),0)
+        p = if has_growth: cloud_growing_point(p_raw,i.growth) else: p_raw
+        d = (0.5-cloud_stamp_value(u.atlas,p,i.slab,i.voxels))/f32(CLOUD_ENCODE)+i.growth.x
+        epsilon = max(0.004,t*pixel/scale*0.55)
+        mpp = t*pixel*2.5
+        fade = cloud_relief_fade(mpp)
+        relief = d*scale < 60.0 and fade.x > 0.0
+        if relief: d += cloud_relief(p*i.extent,fade,seed)*cloud_relief_keep(p)/scale
+        brush = u.paint.x > 0.0 and fade.x < 1.0 and d*scale < min(95.0*pow(2.0,ceil(cloud_brush_octave(mpp)))*0.7,0.12*scale)
+        if brush: d += clamp(cloud_brush(p*i.extent,mpp,seed),-0.1*scale,0.1*scale)*(1.0-fade.x)*cloud_relief_keep(p)/scale
+        if d < epsilon:
+            hit = true; hit_p = p; hit_t = t
+            hit_fade = if relief: fade else: vec2(0,0)
+            hit_mpp = mpp
+            break
+        if d/epsilon < near_r: near_r = d/epsilon; near_t = t
+        t += max((d-0.001)*ray_scale*(if relief: 0.45 else: if brush: 0.62 else: 0.72),epsilon*ray_scale*0.5)
+    if not hit and near_r < 3.0:
+        p_raw = origin_p+dir_p*near_t+vec3(0,drop_p*(near_t*near_t),0)
+        hit = true; hit_p = if has_growth: cloud_growing_point(p_raw,i.growth) else: p_raw
+        hit_t = near_t; hit_fade = vec2(0,0); hit_mpp = near_t*pixel*2.5
+        hit_weight = 1.0-smoothstep(1.0,3.0,near_r)
+    if hit:
+        hit_world = u.cam+ray*hit_t
+        hit_world.y += world_drop(ray.xz*hit_t)
+        return cloud_cumulus_hit(hit_p,hit_world,ray,hit_t,leave,hit_fade,seed,hit_mpp,i,u)*(fade_far*hit_weight)
+    vec4(0,0,0,0)
+
 volume_sh: Shader
+volume_cumulus_sh: Shader
 volume_quad: Mesh
 volume_atlas: Texture
 volume_instances: InstanceBuffer[VolumeInstance]
@@ -863,12 +1007,13 @@ volume_repair_sh: Shader
 volume_composite_sh: Shader
 
 init_cloud_volumes = ():
-    global volume_sh, volume_quad, volume_atlas, volume_instances, volume_composite_sh,volume_repair_sh
+    global volume_sh, volume_cumulus_sh, volume_quad, volume_atlas, volume_instances, volume_composite_sh,volume_repair_sh
     global volume_paint_light,volume_paint_shade,volume_paint_grain
     volume_paint_light = paint_env_color("CLOUD_PAINT_LIGHT",volume_paint_light)
     volume_paint_shade = paint_env_color("CLOUD_PAINT_SHADE",volume_paint_shade)
     volume_paint_grain = f32(clamp(to_float(env("CLOUD_PAINT_GRAIN") ?? "0.025") ?? 0.025,0.0,0.2))
     volume_sh = make_shader(shader(volume_vs, volume_fs))
+    volume_cumulus_sh = make_shader(shader(volume_vs, volume_cumulus_fs))
     volume_composite_sh = make_shader(shader(volume_composite_vs, volume_composite_fs))
     volume_repair_sh = make_shader(shader(volume_repair_vs,volume_repair_fs))
     volume_quad = mesh([VolumeVertex(vec2(0, 0)), VolumeVertex(vec2(1, 0)), VolumeVertex(vec2(0, 1)), VolumeVertex(vec2(1, 1))], [u32(0), u32(1), u32(2), u32(2), u32(1), u32(3)])
@@ -945,12 +1090,22 @@ draw_cloud_volumes = (clouds: CloudVolume[], L: Light):
     weather_coverage: f32 = 0.0
     paint_coverage: f32 = 0.0
     deck_coverage: f32 = 0.0; rain_coverage: f32 = 0.0
+    all_cumulus = true
+    eye_horizon = sqrt(2.0 * EARTH_RADIUS * max(f64(cam.y), 0.0))
     loop oi in order:
         v = clouds[sel_idx[oi]]
         local_center = sel_local[oi]
         yaw = vec2(cos(v.heading), sin(v.heading))
         pad = sel_pad[oi]
         selected.push(v); occ_local.push(local_center); occ_yaw.push(yaw); occ_pad.push(pad)
+        # Skip fair-weather clouds whose distance fade is identically zero (>=150 km) or whose
+        # entire curved box sits below the spherical sea horizon (sea_intersection <= enter).
+        if v.shape < 4.0:
+            if sel_dist2[oi] >= 150000.0 * 150000.0: continue
+            top_y = f64(v.center.y) + f64(v.extent.y * (CLOUD_MAX.y + abs(v.growth.z)))
+            reach_xz = f64(length(v.extent.xz) * (1.0 + abs(v.growth.z) + abs(v.growth.w)))
+            dist_xz = f64(length(local_center.xz - eye.xz))
+            if top_y <= 0.0 or dist_xz - reach_xz > eye_horizon + sqrt(2.0 * EARTH_RADIUS * top_y): continue
         rect = _volume_bounds_with(v, local_center, eye, vp, yaw, pad)
         if rect.x >= rect.z or rect.y >= rect.w: continue
         area = (rect.z-rect.x)*(rect.w-rect.y)*v.weather.x*0.25
@@ -961,6 +1116,15 @@ draw_cloud_volumes = (clouds: CloudVolume[], L: Light):
         # A distant thunderhead can be costly while occupying less area than
         # a broad deck. Use the same weather target once it is visibly substantial.
         if v.shape == 5.0 and area > 0.03: weather_coverage = max(weather_coverage,0.31)
+        if v.shape >= 4.0 or v.weather.y > 0.0:
+            all_cumulus = false
+        else if all_cumulus:
+            gpad = cloud_growth_padding(v.growth)
+            rel_cam = cloud_to_local(eye - local_center, yaw)
+            box_lo = v.extent * (CLOUD_MIN - gpad) - vec3(20.0, pad + 20.0, 20.0)
+            box_hi = v.extent * (CLOUD_MAX + gpad) + vec3(20.0, pad + 20.0, 20.0)
+            if rel_cam.x >= box_lo.x and rel_cam.x <= box_hi.x and rel_cam.y >= box_lo.y and rel_cam.y <= box_hi.y and rel_cam.z >= box_lo.z and rel_cam.z <= box_hi.z:
+                all_cumulus = false
         composite_low = min(composite_low,rect.xy); composite_high = max(composite_high,rect.zw)
         air = sky_air_color(normalize(render_world(v.center,cam)-cam).y,cam.y,L.sun_dir.y,L.sky_top,L.sky_horizon,L.haze)
         instances.push(VolumeInstance(rect, local_center, v.extent, vec4(yaw.x, yaw.y, v.shape, v.tone), v.weather,v.growth,air,cloud_stamp_slab(int(v.stamp)),cloud_stamp_voxels(int(v.stamp),v.mirror)))
@@ -1031,8 +1195,10 @@ draw_cloud_volumes = (clouds: CloudVolume[], L: Light):
     clear(vec4(0,0,0,0))
     blend(.premultiplied)
     cull(.none)
+    sh_vol = if all_cumulus: volume_cumulus_sh else: volume_sh
     zone("cloud color")
-    draw_instanced(volume_sh, volume_quad, volume_instances, p)
+    if instances.len() > 0:
+        draw_instanced(sh_vol, volume_quad, volume_instances, p)
     zone_end()
     # Sample scene depth through the full-resolution composite framebuffer.
     bind_cloud_composite()
@@ -1057,20 +1223,21 @@ draw_cloud_volumes = (clouds: CloudVolume[], L: Light):
     # Edge quads at the same depth pass the strict nearer test only in holes.
     # Large nearby paintings benefit from the same early depth rejection as
     # weather: don't shade every overlapping full-resolution quad in clear sky.
-    if volume_weather_small or volume_rain_small or paint_coverage > 0.7:
-        depth_test(.nearer); depth_write(true)
-        clear_depth()
-        color_write(false)
-        rect = vec4(composite_low*0.5+vec2(0.5,0.5),composite_high*0.5+vec2(0.5,0.5))
-        zone("cloud guide")
-        draw(volume_repair_sh,volume_quad,VolumeRepairParams(scene_depth(),p.low_size,p.depth_ab,rect))
+    if instances.len() > 0:
+        if volume_weather_small or volume_rain_small or paint_coverage > 0.7:
+            depth_test(.nearer); depth_write(true)
+            clear_depth()
+            color_write(false)
+            rect = vec4(composite_low*0.5+vec2(0.5,0.5),composite_high*0.5+vec2(0.5,0.5))
+            zone("cloud guide")
+            draw(volume_repair_sh,volume_quad,VolumeRepairParams(scene_depth(),p.low_size,p.depth_ab,rect))
+            zone_end()
+            color_write(true); depth_write(false)
+            p.repair_ready = 1.0
+        p.edge_pass = 1.0
+        zone("cloud edges")
+        draw_instanced(sh_vol, volume_quad, volume_instances, p)
         zone_end()
-        color_write(true); depth_write(false)
-        p.repair_ready = 1.0
-    p.edge_pass = 1.0
-    zone("cloud edges")
-    draw_instanced(volume_sh, volume_quad, volume_instances, p)
-    zone_end()
     depth_test(.nearer_or_equal)
     __rebind_target()
     zone_end()
