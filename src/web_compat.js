@@ -430,7 +430,12 @@
     async read(slot) {
       const tx=this.db.transaction("banks","readonly"), store=tx.objectStore("banks");
       const result=await Promise.all([0,1].map(bank=>this.request(store.get(this.key(slot,bank)))));
-      for(const bank of result) if(bank && (typeof bank.text!=="string" || bank.text.length>8000000 || !(bank.body instanceof ArrayBuffer) || bank.body.byteLength>16000000))throw Error("Saved game exceeds storage bounds.");
+      // Treat malformed records individually so their sibling can still be recovered.
+      for (const bank of result) {
+        if (!bank) continue;
+        if (typeof bank.text !== "string" || !bank.text || bank.text.length > 8000000) bank.text = "?";
+        if (!(bank.body instanceof ArrayBuffer) || bank.body.byteLength > 16000000) bank.body = new ArrayBuffer(0);
+      }
       result.forEach((v,b)=>{const k=this.key(slot,b);if(v)this.headers.set(k,{text:v.text,generation:v.generation});else this.headers.delete(k);});
       return result;
     }
@@ -477,6 +482,7 @@
   function copy(value,p,n){const dst=sloppy.bytes(p,n);if(dst.length!==value.length)throw Error("Save bridge length mismatch.");dst.set(value);}
   sloppy.env.aegean_slots_open=()=>start(()=>store.open());
   sloppy.env.aegean_slots_status=()=>BigInt(state);
+  sloppy.env.aegean_slots_generation=(slot,bank)=>BigInt(store.headers.get(store.key(Number(slot),Number(bank)))?.generation || 0);
   sloppy.env.aegean_slots_header_size=(slot,bank)=>BigInt(enc.encode(store.header(Number(slot),Number(bank))).length);
   sloppy.env.aegean_slots_header_copy=(slot,bank,p,n)=>copy(enc.encode(store.header(Number(slot),Number(bank))),p,n);
   sloppy.env.aegean_slots_read=slot=>start(async()=>{
