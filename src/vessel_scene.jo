@@ -10,13 +10,53 @@ use 'damage.jo'
 use 'planes.jo'
 import 'living_types.jo' as lt
 import 'living_boats.jo' as workboats
+import 'living_adrift.jo' as adrift
 
 const WORKBOAT_ID_BASE = 700000000
 struct VesselBindings:
     combat: int[]
     workboats: int[]
 
-sync_workboat_vessels = (f: mut VesselFleet,binding: mut VesselBindings,w: mut lt.World,dt: f64,hidden_trip: int = -1):
+# Continuous workboat pose along its living Trip at `w.tick + extra_ticks`,
+# without mutating `w`. Returns (precise point on sea level, velocity m/s).
+workboat_trip_pose = (w: lt.World,trip: lt.Trip,fallback: lt.Pose,adrift_held: bool,extra_ticks: f64 = 0.0) -> (WorldPoint,vec3):
+    if adrift_held:
+        p = lt.pose_point(fallback); p.y = 0.0
+        return (p,vec3(0,0,0))
+    last_seg = min(trip.route.len()-1,trip.segment_ticks.len())
+    if last_seg <= 0 or trip.segment < 0 or trip.segment >= last_seg:
+        p = lt.pose_point(fallback); p.y = 0.0
+        return (p,vec3(0,0,0))
+    s = trip.segment
+    elapsed = f64(trip.segment_elapsed_ticks)
+    rem = max(0.0,f64(w.tick-trip.last_tick)+extra_ticks)
+    loop rem > 0.0 and s < last_seg:
+        dur = f64(max(1,trip.segment_ticks[s]))
+        step = min(rem,max(0.0,dur-elapsed))
+        elapsed += step; rem -= step
+        if elapsed >= dur:
+            s += 1; elapsed = 0.0
+    if s >= last_seg:
+        p = world_point(trip.route[last_seg]); p.y = 0.0
+        return (p,vec3(0,0,0))
+    dur = f64(max(1,trip.segment_ticks[s]))
+    p = world_lerp(world_point(trip.route[s]),world_point(trip.route[s+1]),clamp(elapsed/dur,0.0,1.0)); p.y = 0.0
+    vel = (trip.route[s+1]-trip.route[s])*f32(60.0/dur); vel.y = 0.0
+    (p,vel)
+
+# While a world minute is held over a frame or two, carry underway workboats on
+# smoothly by their velocity so hull, wake, collision and target stay continuous.
+advance_workboat_vessels = (f: mut VesselFleet,dt: f64):
+    if dt <= 0.0: return
+    step = min(dt,0.1)
+    loop k in 0..f.ships.len():
+        v = f.ships[k]
+        if not v.external or v.source_trip < 0 or v.status != .underway: continue
+        p = world_advance(vessel_point(v),v.velocity,step); p.y = 0.0
+        v.precise = p; v.position = world_vec(p); v.published = v.position; v.precise_ready = true
+        f.ships[k] = v
+
+sync_workboat_vessels = (f: mut VesselFleet,binding: mut VesselBindings,w: mut lt.World,dt: f64,hidden_trip: int = -1,extra_ticks: f64 = 0.0):
     seen: int[]
     loop marker in workboats.query_boats(w):
         # Public ferry/tow tasks do not yet expose a suspendable vessel lease.
@@ -26,7 +66,8 @@ sync_workboat_vessels = (f: mut VesselFleet,binding: mut VesselBindings,w: mut l
         if marker.trip == hidden_trip: continue
         id = WORKBOAT_ID_BASE+marker.trip; seen.push(id)
         k = vessel_index(f,id)
-        if k < 0:
+        fresh = k < 0
+        if fresh:
             kind = if marker.reason.purpose == .fishing: VesselKind.sail_caique else: VesselKind.motor_caique
             owner = w.trips[marker.trip].actor
             if not spawn_vessel(f,Vessel(id=id,kind=kind,owner=owner,side=100+max(0,w.people[owner].faction),crew=if marker.person >= 0: [marker.person] else: [],position=marker.pose.pos,status=.underway,external=true,source_trip=marker.trip)): continue
@@ -42,17 +83,22 @@ sync_workboat_vessels = (f: mut VesselFleet,binding: mut VesselBindings,w: mut l
         v.broken_mast = false
         loop a in w.adrift:
             if a.trip == marker.trip and a.cause == .mast and a.state != .home: v.broken_mast = true
-        v.precise=lt.pose_point(marker.pose);v.precise.y=0
-        v.position=world_vec(v.precise);v.published=v.position;v.precise_ready=true
         trip = w.trips[marker.trip]
-        v.velocity = vec3(0,0,0)
-        if trip.segment < trip.route.len()-1 and trip.segment < trip.segment_ticks.len():
-            v.velocity = (trip.route[trip.segment+1]-trip.route[trip.segment])*f32(60.0/f64(max(1,trip.segment_ticks[trip.segment])))
+        held = adrift.adrift_holds(w,marker.trip)
+        pose_p, vel = workboat_trip_pose(w,trip,marker.pose,held,extra_ticks)
+        v.precise = pose_p
+        v.position = world_vec(v.precise); v.published = v.position; v.precise_ready = true
+        v.velocity = vel
         v.speed = min(12.0,f64(length(v.velocity)))
-        if v.speed > 0.05: v.yaw = atan2(f64(v.velocity.x),f64(v.velocity.z))
+        target_yaw = v.yaw
+        if v.speed > 0.05: target_yaw = atan2(f64(v.velocity.x),f64(v.velocity.z))
         # (on a line astern of the help, nosed after it: src/adrift_help.jo)
         loop a in w.adrift:
-            if a.trip == marker.trip and a.yaw > -10.0 and a.state != .home: v.yaw = a.yaw; v.speed = 1.0; v.velocity = vec3(f32(sin(a.yaw)),0,f32(cos(a.yaw)))
+            if a.trip == marker.trip and a.yaw > -10.0 and a.state != .home: target_yaw = a.yaw; v.speed = 1.0; v.velocity = vec3(f32(sin(a.yaw)),0,f32(cos(a.yaw)))
+        if fresh or dt <= 0.0: v.yaw = target_yaw
+        else:
+            turn = atan2(sin(target_yaw-v.yaw),cos(target_yaw-v.yaw))
+            v.yaw += turn*(1.0-exp(-min(dt,0.25)/0.35))
         v.status = if v.speed > 0.05: .underway else: .anchored
         v.seen_tick = f.tick; f.ships[k] = v
     loop id in binding.workboats:
