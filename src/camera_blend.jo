@@ -1,0 +1,133 @@
+# Continuous camera pose blending across view transitions (boarding, mooring,
+# stepping ashore, room entry/exit, tabletop serving). Nothing snaps or flashes.
+use 'world_point.jo'
+
+struct CameraPose:
+    eye: WorldPoint = WorldPoint(0, 0, 0)
+    dir: vec3 = vec3(0, 0, -1)
+    up: vec3 = vec3(0, 1, 0)
+    fov: f64 = 58.0
+    near: f64 = 0.3
+    ready = false
+
+struct CameraBlend:
+    active = false
+    from: CameraPose = CameraPose()
+    elapsed: f64 = 0.0
+    duration: f64 = 0.55
+    base_duration: f64 = 0.55
+    max_speed: f64 = 26.0          # m/s peak glide speed (~0.43 m/frame at 60 Hz)
+    max_turn: f64 = 180.0          # deg/s peak angular speed (~3.0 deg/frame at 60 Hz)
+    max_distance: f64 = 120.0      # beyond this (captures / teleports), do not glide across the map
+    fitted = false
+    current: CameraPose = CameraPose()
+
+_safe_norm = (v: vec3, fallback: vec3) -> vec3:
+    if f64(length(v)) > 1e-5: normalize(v) else: fallback
+
+_blend_dir = (a: vec3, b: vec3, w: f64) -> vec3:
+    na = _safe_norm(a, vec3(0, 0, -1))
+    nb = _safe_norm(b, vec3(0, 0, -1))
+    # For ordinary non-zenith views, interpolate yaw and pitch separately so wide horizontal pans
+    # sweep smoothly across the room/harbour instead of dipping toward the floor along a great circle.
+    if abs(f64(na.y)) < 0.85 and abs(f64(nb.y)) < 0.85:
+        ya = atan2(f64(na.x), f64(na.z))
+        yb = atan2(f64(nb.x), f64(nb.z))
+        dy = yb - ya
+        dy = dy - TAU * floor((dy + PI) / TAU)
+        y_now = ya + dy * w
+        pa = asin(clamp(f64(na.y), -1.0, 1.0))
+        pb = asin(clamp(f64(nb.y), -1.0, 1.0))
+        p_now = pa + (pb - pa) * w
+        cp = cos(p_now)
+        return _safe_norm(vec3(f32(sin(y_now) * cp), f32(sin(p_now)), f32(cos(y_now) * cp)), nb)
+    c = clamp(f64(dot(na, nb)), -1.0, 1.0)
+    ang = acos(c)
+    if ang < 1e-5: return nb
+    axis = cross(na, nb)
+    if f64(length(axis)) < 1e-5:
+        ref = if abs(f64(na.y)) < 0.9: vec3(0, 1, 0) else: vec3(1, 0, 0)
+        axis = _safe_norm(cross(na, ref), vec3(0, 1, 0))
+    else: axis = normalize(axis)
+    _safe_norm(quat_rotate(quat_axis_angle(axis, ang * w), na), nb)
+
+_blend_up = (from_up: vec3, to_up: vec3, dir: vec3, w: f64) -> vec3:
+    raw = mix(_safe_norm(from_up, vec3(0, 1, 0)), _safe_norm(to_up, vec3(0, 1, 0)), f32(w))
+    proj = raw - dir * dot(raw, dir)
+    if f64(length(proj)) > 1e-4: return normalize(proj)
+    ref = if abs(f64(dir.y)) < 0.95: vec3(0, 1, 0) else: vec3(0, 0, 1)
+    _safe_norm(ref - dir * dot(ref, dir), vec3(0, 1, 0))
+
+camera_blend_start = (b: mut CameraBlend, from: CameraPose, base_duration: f64 = 0.55):
+    if not from.ready: return
+    b.active = true
+    b.from = from
+    b.elapsed = 0.0
+    b.base_duration = max(0.1, base_duration)
+    b.duration = b.base_duration
+    b.fitted = false
+    b.current = from
+
+camera_blend_cancel = (b: mut CameraBlend):
+    b.active = false
+    b.fitted = false
+
+camera_blend_step = (b: mut CameraBlend, dt: f64):
+    if not b.active or dt <= 0.0: return
+    b.elapsed += dt
+
+camera_blend_apply = (b: mut CameraBlend, target: CameraPose) -> CameraPose:
+    if not b.active or not b.from.ready:
+        b.current = target
+        return target
+    dist = f64(length(world_delta(target.eye, b.from.eye)))
+    if dist > b.max_distance:
+        b.active = false
+        b.fitted = false
+        b.current = target
+        return target
+    if not b.fitted:
+        na = _safe_norm(b.from.dir, vec3(0, 0, -1))
+        nb = _safe_norm(target.dir, vec3(0, 0, -1))
+        ang_deg = acos(clamp(f64(dot(na, nb)), -1.0, 1.0)) * 180.0 / PI
+        if dist < 0.04 and ang_deg < 0.8:
+            b.active = false
+            b.fitted = false
+            b.current = target
+            return target
+        need_pos = 1.5 * dist / max(b.max_speed, 1.0)
+        need_ang = 1.5 * ang_deg / max(b.max_turn, 10.0)
+        b.duration = clamp(max(b.base_duration, max(need_pos, need_ang)), b.base_duration, 1.35)
+        b.fitted = true
+    u = clamp(b.elapsed / max(b.duration, 0.001), 0.0, 1.0)
+    if u >= 1.0:
+        b.active = false
+        b.fitted = false
+        b.current = target
+        return target
+    w = smoothstep(0.0, 1.0, u)
+    eye = world_lerp(b.from.eye, target.eye, w)
+    dir = _blend_dir(b.from.dir, target.dir, w)
+    up = _blend_up(b.from.up, target.up, dir, w)
+    fov = b.from.fov + (target.fov - b.from.fov) * w
+    near = b.from.near + (target.near - b.from.near) * w
+    out = CameraPose(eye, dir, up, fov, near, true)
+    b.current = out
+    out
+
+# Gentle tabletop framing nudge while a drink or dish is set down: leans slightly closer
+# toward the table from the current over-the-shoulder side without cutting across the table.
+served_look_pose = (base_eye: WorldPoint, base_aim: WorldPoint, table_top: vec3, w: f64) -> (WorldPoint, vec3, f64):
+    if w <= 0.0001:
+        dir0 = _safe_norm(world_delta(base_aim, base_eye), vec3(0, 0, -1))
+        return (base_eye, dir0, 58.0)
+    focus = world_point(table_top + vec3(0, 0.14, 0))
+    rel = world_delta(base_eye, focus)
+    nudge_eye = world_offset(focus, rel * 0.70)
+    min_y = f64(table_top.y) + 0.65
+    if nudge_eye.y < min_y: nudge_eye.y = min_y
+    nudge_aim = world_lerp(base_aim, focus, 0.65)
+    eye = world_lerp(base_eye, nudge_eye, w)
+    aim_p = world_lerp(base_aim, nudge_aim, w)
+    dir = _safe_norm(world_delta(aim_p, eye), vec3(0, 0, -1))
+    (eye, dir, 58.0 - 5.0 * w)
