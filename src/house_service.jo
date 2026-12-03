@@ -12,13 +12,17 @@ use 'leisure_menu.jo'
 use 'leisure.jo'
 use 'table_service.jo'
 
-# A table the house serves: the pilot's (-1), the one he got up from (-2), a patron's (0..).
+# The same ID names a physical tabletop throughout a visit, including after the pilot leaves.
 struct HouseTable:
     id = 0
     spots: ServiceSpots
     served: Served[]
     clear_all = false               # (nobody there now: everything on it is cleared)
-    asks = false                    # (the waiter asks about something long untouched: the pilot's)
+    asks = false                    # occupied by the pilot
+    can_clear = true                # the pickup at a table left by the pilot can be seen
+    left_at = -1.0
+    patron_wait = 0.0
+    patron_empty = 0.0
 
 # Something being made, or made and waiting at the pass, and the table it is for.
 struct Making:
@@ -37,6 +41,76 @@ struct Scullery:
     cook_take = 0.0                 # (seconds to the kitchen's hand taking in the next plate)
     cook_seen = 0.0                 # (seconds the cook is still at the hatch: drawn while > 0)
     pouring = 0.0                   # (seconds the barkeep has been pouring the drink in hand)
+
+# Each side of the hotel has four dining tables, the small window/rail table, and
+# the place at the counter. Chair numbers use the furniture's construction order.
+const HOTEL_SMALL_TABLE = 4
+const HOTEL_COUNTER = 5
+const HOTEL_SIDE_PLACES = 6
+const HOTEL_PLACES = 12
+struct HouseSeat:
+    table = -1
+    chair = 0
+
+house_table_id = (place: int, inside: bool) -> int: place + (if inside: HOTEL_SIDE_PLACES else: 0)
+
+# Only occupied table settings live in LeisureState, where the eating controls work
+# on them. On leaving, put those settings back under their permanent table ID.
+house_leave_settings = (tb: mut HouseTable, leisure: mut LeisureState, taking: mut Taking, now: f64):
+    take_step(taking, leisure.served, 0.0, -1, false, true)
+    tb.served.extend(leisure.served)
+    leisure.served = []
+    tb.left_at = now
+    tb.asks = false
+
+house_resume_settings = (tb: mut HouseTable, leisure: mut LeisureState):
+    leisure.served = [loop s in tb.served: if not s.patron: s]
+    tb.served = [loop s in tb.served: if s.patron: s]
+    tb.left_at = -1.0
+    tb.asks = true
+
+# Session data only. The geometry is rederived from table IDs when the house opens.
+struct SavedSetting:
+    id = 0
+    served: Served[]
+    left_at = -1.0
+    patron_wait = 0.0
+    patron_empty = 0.0
+
+struct HouseCheckpoint:
+    seat: HouseSeat
+    tables: SavedSetting[]
+    waiter: Waiter
+    barkeep: Waiter
+    scullery: Scullery
+    taking: Taking
+    level = 0
+    coffee_server: Waiter
+    coffee_left: Served[]
+    coffee_left_at = -1.0
+
+# Reject broken references before a load replaces the current game.
+house_checkpoint_error = (h: HouseCheckpoint, leisure: LeisureState) -> str:
+    seated = leisure.sitting == "hotel" or leisure.sitting == "guest" or leisure.sitting == "bar"
+    id = h.seat.table
+    if h.level < 0 or h.level > 2 or (h.tables.len() != 0 and h.tables.len() != HOTEL_PLACES): return "Invalid hotel layout."
+    if seated:
+        if id < 0 or id >= h.tables.len(): return "Missing hotel table."
+        place = id % HOTEL_SIDE_PLACES
+        if (leisure.sitting == "bar") != (place == HOTEL_COUNTER): return "Invalid counter seat."
+        if h.seat.chair < 0 or h.seat.chair >= (if place == HOTEL_SMALL_TABLE: 2 else: 4): return "Invalid hotel chair."
+    else if id != -1: return "Unexpected occupied hotel chair."
+    loop k in 0..h.tables.len():
+        tb = h.tables[k]
+        if tb.id != k or not is_finite(tb.left_at): return "Invalid saved table setting."
+        loop s in tb.served:
+            if s.held or s.seat < 0 or s.seat >= SERVE_SPOTS.len(): return "Invalid place setting."
+    if h.taking.held < -1 or h.taking.held >= leisure.served.len(): return "Invalid held serving."
+    loop m in h.scullery.making + h.scullery.ready:
+        if m.to < 0 or m.to >= h.tables.len() or not is_finite(m.left): return "Invalid kitchen destination."
+    loop srv in [h.waiter, h.barkeep]:
+        if srv.table < -1 or srv.table >= h.tables.len() or (srv.stage > 0 and srv.stage < 10 and srv.table < 0): return "Invalid serving trip."
+    ""
 
 const SHELF_SLOTS = 14
 const SHELF_STEP = 0.2              # (between glasses on the shelf)
@@ -125,6 +199,7 @@ _table_index = (tables: HouseTable[], id: int) -> int:
     -1
 
 house_table_work = (t: HouseTable) -> bool:
+    if not t.can_clear: return false
     loop s in t.served:
         if not s.held and s.amount <= 0.0 and s.empty_for >= EMPTY_WAIT: return true
         if t.clear_all and not s.held: return true
@@ -143,15 +218,16 @@ house_waiter_step = (wt: mut Waiter, sc: mut Scullery, tables: mut HouseTable[],
             if found: break
             loop t in tables:
                 if found: break
-                if (turn == 0) != (t.id == -1): continue
+                if (turn == 0) != t.asks or t.served.len() >= SERVE_SPOTS.len(): continue
                 loop m in sc.ready:
                     if m.to == t.id:
                         chosen = t.id; found = true
         if found:
+            limit = min(3, SERVE_SPOTS.len() - tables[_table_index(tables, chosen)].served.len())
             i = 0
             taken = 0
             loop i < sc.ready.len():
-                if sc.ready[i].to == chosen and taken < 3:
+                if sc.ready[i].to == chosen and taken < limit:
                     waiter_order(wt, sc.ready[i].s)
                     sc.ready.remove_at(i)
                     taken += 1
@@ -176,7 +252,7 @@ house_waiter_step = (wt: mut Waiter, sc: mut Scullery, tables: mut HouseTable[],
         return -1
     wt.clear_all = tables[k].clear_all
     wt.asks = tables[k].asks
-    waiter_step(wt, tables[k].spots, tables[k].served, dt, height)
+    waiter_step(wt, tables[k].spots, tables[k].served, dt, height, tables[k].can_clear)
     house_take_dropped(sc, wt)
     k
 
