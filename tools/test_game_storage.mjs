@@ -50,9 +50,20 @@ try {
   reopened.db.transaction=original;assert(refused,'aborted write refused');
   const intact=await reopened.read(0);assert(intact[0].text==='header-0-1'&&intact[1].text==='header-0-2','atomic abort retained both headers');
   assert(await digest(intact[0].body)===expected,'atomic abort retained body');
+  // Damage only the newest bank, leaving its transaction counter and the old bank intact.
+  for(const bad of [42,{text:"",body:"torn",generation:"bad counter"}]) {
+   await new Promise((resolve,reject)=>{
+    const tx=reopened.db.transaction('banks','readwrite');tx.objectStore('banks').put(bad,'0:1');
+    tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);
+   });
+   const banks=await reopened.read(0);
+   assert(banks[1].text==='?'&&banks[1].body.byteLength===0,'unreadable bank isolated');
+   assert(banks[1].generation>=2&&await digest(banks[0].body)===expected,'transaction counter and old bank intact');
+   await reopened.write(0,1,'repaired',body,banks[1].generation+1,banks[1].generation);
+  }
   const estimate=await navigator.storage.estimate();assert(localStorage.length===before,'no localStorage growth');
   await reopened.delete(1);assert((await reopened.read(1)).every(v=>v===undefined),'both generations deleted');
-  assert((await reopened.read(0))[1].generation===2&&(await reopened.read(2))[1].generation===2,'other slots preserved');
+  assert((await reopened.read(0))[1].generation===4&&(await reopened.read(2))[1].generation===2,'other slots preserved');
   let denied=false;try{await new Store(null).open()}catch{denied=true;}assert(denied,'unavailable browser storage is an error');
   reopened.db.close();return {pass:true,slots:3,banks:6,bodyBytes:size,totalBodyBytes:size*6,localStorageGrowth:localStorage.length-before,estimate};
  })()`;
