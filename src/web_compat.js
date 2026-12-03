@@ -176,6 +176,15 @@
     return getContext.call(this, kind, options);
   };
   let sceneScale = 1;
+  // Phone full-look trial (Tweaks -> Look -> "Phone full look", off by default): full tier-2
+  // content with a scene-only pixel cap and quarter-resolution volumetric clouds.
+  const PHONE_LOOK_MAX_PIXELS = 850000;
+  let phoneLook = false;
+  let setPhoneLookImpl = null;
+  sloppy.env.__aegean_set_phone_look = (on) => {
+    phoneLook = !!on;
+    if (setPhoneLookImpl) setPhoneLookImpl(phoneLook);
+  };
   // (the automatic step down for phones on medium, above)
   const STEP_DOWN_KEY = "aegean-quality-step-down", FRAMES_SETTLE_MS = 3000, FRAMES_WATCHED = 150, FRAMES_LONG_MS = 45;
   // The phone's Back gesture closes the panel on top, as Escape does, instead of leaving the game:
@@ -203,7 +212,8 @@
       fragmentLimit:gl.getParameter(gl.MAX_FRAGMENT_UNIFORM_VECTORS),
       renderer:debug ? gl.getParameter(debug.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)};
     const tier = chooseTier(device);
-    let maxPixels = [230400, 518400, 2600000][tier];
+    let baseMaxPixels = [230400, 518400, 2600000][tier];
+    let maxPixels = phoneLook ? PHONE_LOOK_MAX_PIXELS : baseMaxPixels;
     const originalFit = sloppy.res.fit;
     const fit = () => {
       originalFit();
@@ -215,11 +225,20 @@
       if (canvas.height !== h) canvas.height = h;
       root.AegeanWeb.resolution = plan;
     };
+    setPhoneLookImpl = (on) => {
+      maxPixels = on ? PHONE_LOOK_MAX_PIXELS : baseMaxPixels;
+      fit();
+      if (root.AegeanWeb.quality) {
+        root.AegeanWeb.quality.phoneLook = on;
+        root.AegeanWeb.quality.maxPixels = maxPixels;
+      }
+      console.info("Aegean phone full look", JSON.stringify({on, maxPixels, resolution: root.AegeanWeb.resolution}));
+    };
     sloppy.res.fit = fit;
     window.addEventListener("resize", fit);
     window.visualViewport?.addEventListener("resize", fit);
     fit();
-    root.AegeanWeb.quality = {tier,maxPixels,...device};
+    root.AegeanWeb.quality = {tier,maxPixels,phoneLook,...device};
     console.info("Aegean render quality", JSON.stringify(root.AegeanWeb.quality));
     // A phone given medium by itself watches its first seconds once the title shows: frames running
     // long (median over FRAMES_LONG_MS) take the scene to low's pixel budget at once, and if they
@@ -228,13 +247,14 @@
       let since = -1, gaps = [], last = 0, stage = 0;
       const median = (a) => { const b = [...a].sort((x, y) => x - y); return b[b.length >> 1]; };
       const watch = (now) => {
+        if (phoneLook) return;
         if (last > 0 && since >= 0 && now - since > FRAMES_SETTLE_MS) gaps.push(now - last);
         last = now;
         if (since < 0 && !document.getElementById("aegean-loading")) since = now;
         if (gaps.length >= FRAMES_WATCHED) {
           const m = median(gaps); gaps = []; since = now;
           if (m > FRAMES_LONG_MS && stage === 0) {
-            stage = 1; maxPixels = 230400; fit(); root.AegeanWeb.quality.maxPixels = maxPixels;
+            stage = 1; baseMaxPixels = 230400; maxPixels = 230400; fit(); root.AegeanWeb.quality.maxPixels = maxPixels;
             console.info(`Aegean render quality: frames ran long (median ${m.toFixed(0)} ms): scene pixels lowered`);
           } else if (m > FRAMES_LONG_MS && stage === 1) {
             stage = 2;
@@ -578,7 +598,7 @@
   if (typeof document !== "undefined") document.getElementById("sloppy-loading")?.remove();
   const keys = [...new URLSearchParams(location.search)].map(([k, v]) => [k.toUpperCase(), v]);
   const title = keys.find(([k]) => k === "AEGEAN_TITLE")?.[1];
-  const staged = keys.some(([k]) => k.startsWith("AEGEAN_") && !["AEGEAN_QUALITY", "AEGEAN_TOUCH", "AEGEAN_TITLE"].includes(k));
+  const staged = keys.some(([k]) => k.startsWith("AEGEAN_") && !["AEGEAN_QUALITY", "AEGEAN_TOUCH", "AEGEAN_TITLE", "AEGEAN_PHONE_LOOK"].includes(k));
   sloppy.env.__aegean_staged = () => staged ? 1 : 0;
   let card = null;
   sloppy.env.__aegean_shown = () => { if (card) { card.remove(); card = null; } };
