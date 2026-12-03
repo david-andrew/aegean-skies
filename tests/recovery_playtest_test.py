@@ -1,4 +1,4 @@
-"""Exercise the paid room, a bailout and shore signalling through the game update loop."""
+"""Exercise the paid room, fuel pier, a bailout and shore signalling through the game update loop."""
 import os
 from pathlib import Path
 import subprocess
@@ -26,6 +26,7 @@ def main():
         subprocess.run(["sloppy", "build", "tools/playtest_probe.jo", "--release", "-o", binary], cwd=ROOT, check=True)
         play(binary, root / "room", "room", 3000, AEGEAN_LEISURE="stay-hotel-window")
         play(binary, root / "room", "room-resume", 3000)
+        play(binary, root / "fuel", "fuel-passenger", 3000)
         play(binary, root / "sea", "bail-sea", 20000, AEGEAN_FLYING="150 60")
         play(binary, root / "shore", "audit-shore", 8000)
 
