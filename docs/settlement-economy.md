@@ -462,3 +462,27 @@ meal counters, not seed/furnace consumption, and separately checks each capital.
 three-day threshold is80%; actual cargo must arrive every day and natural battles must occur.
 Use `--release`. Focused regressions are living_fields, living_trade_opening, living_war_pacing,
 living_war_peace and living_far_delivery_month; they also exercise saved continuation.
+
+### Sixty-day unattended economy replay
+
+At a fresh opening, a national capital whose food takes more than three days to
+replenish can retain grain from its preceding local crop. Its field register
+records the land, earlier season, local seed, paid household labor and harvest.
+The wholesale counter protects household rations until the standing crop ripens.
+The district meal counter advances only when households buy and eat grain.
+
+A public freight offer lasts at most three days. A carrier who accepts it keeps
+the buyer's delivery term. When an offer closes, the receiving buyer keeps
+title to the load at the origin until a funded resale succeeds. Regional offices
+reserve part of their posting capacity for work with a berth at each end.
+Pilots considering a profitable air tender can draw on their own cargo or buy
+the missing departure fuel at the local price. A business charter can still
+supply its own allocated fuel.
+
+Run `sloppy --release tools/economy_soak.jo` after the terrain bake for the full
+registry and seeds 42, 0 and 7. Set `ECONOMY_SEED` to run one seed. The compact
+registry in `tests/economy_soak_test.py` uses the same scheduler for sixty days.
+The replay prints each capital's lowest stock in milli-packages, meals eaten
+and missed, its spring low and its recovery day. It counts new funded regional
+freight offers weekly and prints core air postings, claims, departures and
+signed deliveries daily. It also checks conservation and long-held assignments.

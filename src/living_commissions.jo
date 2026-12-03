@@ -55,14 +55,14 @@ commission_views = (w: World, place: int = -1, actor: int = -1) -> CommissionVie
         c=w.far.commissions[id]
         if place>=0 and c.origin!=place and c.destination!=place: continue
         if actor>=0 and c.carrier!=actor: continue
-        result.push(CommissionView(id,c.kind,c.phase,c.origin,c.destination,c.poster,c.carrier,c.reward,c.deadline,commission_mass(w,c),c.pos,c.why))
+        result.push(CommissionView(id,c.kind,c.phase,c.origin,c.destination,c.poster,c.carrier,c.reward,if c.phase==.open: commission_claim_until(c) else: c.deadline,commission_mass(w,c),c.pos,c.why))
     result
 
 _post_far_commission = (w: mut World, origin: int, destination: int, good: int, qty: int, kind: CommissionKind = .freight, reward: int = 0, sponsor: int = -1, request: FarReport? = none) -> int:
     if not w.far.populated or not (origin in w.far.districts) or not (destination in w.far.districts) or origin==destination or good<0 or good>=9 or qty<=0 or reward<0 or sponsor< -1 or sponsor>=3 or w.far.commissions.len()>=FAR_COMMISSION_LIMIT: return -1
     if qty*w.goods[good].package_grams/1000>25000 or far_market_qty(w,origin,good)<qty: return -1
     loop _, old in w.far.commissions:
-        if old.origin==origin and old.phase==.open and w.minute<=old.deadline: return -1
+        if old.origin==origin and (old.phase==.awaiting_resale or (old.phase==.open and w.minute<=commission_claim_until(old))): return -1
     source=w.far.districts[origin]; dest=w.far.districts[destination]
     if let bid=request:
         if not received_supply_request(w,origin,bid) or bid.origin!=destination or bid.supply_good!=good or qty>bid.supply_qty or source.prices[good]>bid.supply_bid: return -1
@@ -109,7 +109,7 @@ post_far_commission = (w: mut World, origin: int, destination: int, good: int, q
 claim_far_commission = (w: mut World, id: int, actor: int = 0, loader: CarriageChoice = .player, board_place: int = -1) -> bool:
     if not (id in w.far.commissions) or actor<0 or actor>=w.people.len(): return false
     c=w.far.commissions[id]
-    if c.phase!=.open or w.minute>c.deadline: return false
+    if c.phase!=.open or w.minute>commission_claim_until(c): return false
     at=person_world_position(w,actor)
     if board_place>=0:
         if c.origin!=board_place or c.kind!=.freight or not (board_place in w.place_contexts): return false
@@ -180,7 +180,7 @@ collect_far_commission = (w: mut World, id: int, actor: int = 0) -> bool:
     true
 
 # Only a local counter can make new offers; preview/query functions never reserve stock.
-refresh_far_work = (w: mut World, place: int) -> int:
+refresh_far_work = (w: mut World, place: int, berth_pairs_only: bool = false) -> int:
     if not (place in w.far.districts): return -1
     source=w.far.districts[place]
     # A remote inventory/price table is not a message. Only physically received signed
@@ -190,8 +190,9 @@ refresh_far_work = (w: mut World, place: int) -> int:
     loop r in reports:
         g=r.supply_good
         if r.kind!="supply_request" or r.origin==place or g<0 or g>=8 or r.hops!=0 or r.confidence<900 or w.minute>r.supply_due or r.id in w.far.accepted_requests: continue
+        if berth_pairs_only and not (r.origin in w.far.harbors): continue
         if w.goods[g].shelf_hours>0: continue
-        surplus=max(0,far_market_qty(w,place,g)-source.target[g]/2)
+        surplus=if g==3: counter_sale_available(w,place,g) else: max(0,far_market_qty(w,place,g)-source.target[g]/2)
         qty=min(surplus,r.supply_qty)
         if qty<100 or source.prices[g]>r.supply_bid: continue
         result=post_far_commission(w,place,r.origin,g,qty,request=r)
@@ -209,15 +210,19 @@ far_commissions_minute = (w: mut World):
         if c.phase==.delivered or c.phase==.expired or c.phase==.cancelled:
             if w.minute-max(c.created,max(c.collected_minute,c.failed_minute))>1440 and c.cargo.roots.len()==0: w.far.commissions.remove(id)
             continue
-        if w.minute>c.deadline and c.failed_minute<0:
+        overdue=w.minute>(if c.phase==.open: commission_claim_until(c) else: c.deadline)
+        if overdue and c.failed_minute<0:
             cents=max(0,w.accounts[c.escrow].cents-c.porter_fee)
             if cents>0: transfer(w,c.escrow,c.funder,cents,.refund,id)
             w.far.commissions[id].failed_minute=w.minute
         # A full warehouse or temporary lack of cash is a blocked resale, not a one-shot
         # permanent freeze. The buyer retains title until a real purchase can take place.
-        if w.minute>c.deadline and c.phase==.open and c.paper!=none:
+        if overdue and c.phase==.open and c.paper!=none:
             w.far.commissions[id].paper=none; w.far.commissions[id].phase=.expired
-        if w.minute>c.deadline and c.phase==.open and c.good>=0 and far_market_accepts(w,c.origin,c.cargo):
+        if overdue and c.phase==.open and c.good>=0:
+            w.far.commissions[id].phase=.awaiting_resale
+            w.far.commissions[id].why="The carriage tender closed. {w.people[c.poster].name} holds the buyer's freight at the origin counter pending a funded resale."
+        if w.far.commissions[id].phase==.awaiting_resale and far_market_accepts(w,c.origin,c.cargo):
             origin=w.far.districts[c.origin]
             price=max(1,(c.quantity*origin.prices[c.good]+999)/1000)
             if w.accounts[origin.market_account].cents>=price and transfer(w,origin.market_account,c.owner,price,.trade,id):
@@ -232,10 +237,17 @@ far_commissions_minute = (w: mut World):
     # One district per minute, rather than793 path/offer decisions per frame.
     place=w.far.place_ids[w.far.next_commission_place%w.far.place_ids.len()]
     w.far.next_commission_place=(w.far.next_commission_place+1)%w.far.place_ids.len()
-    active=0
+    if w.far.commissions.len()>=FAR_COMMISSION_LIMIT: return
+    # Keep half the records for work in custody, resale and board history.
+    # Each country has sixteen public freight slots, including eight for direct ports.
+    country=w.far.districts[place].controller; regional=0; inland=0
     loop _, c in w.far.commissions:
-        if c.phase!=.delivered and c.phase!=.expired and c.phase!=.cancelled: active+=1
-    if active<FAR_COMMISSION_LIMIT/2 and w.far.commissions.len()<FAR_COMMISSION_LIMIT: refresh_far_work(w,place)
+        if c.phase!=.open or c.kind!=.freight or w.far.districts[c.origin].controller!=country: continue
+        regional+=1
+        if not (c.origin in w.far.harbors) or not (c.destination in w.far.harbors): inland+=1
+    if regional>=FAR_COMMISSION_LIMIT/6: return
+    ports_only=inland>=FAR_COMMISSION_LIMIT/12
+    if not ports_only or place in w.far.harbors: refresh_far_work(w,place,ports_only)
 
 # Offscene walking shares the same named person's saved route and clock as daily life. Near
 # the camera far_scene walks that route against actual collision; this never moves a lease.
@@ -247,6 +259,22 @@ commission_set_target = (w: mut World, person: int, target: vec3, key: str):
 
 commission_portage = (w: mut World, id: int):
     c=w.far.commissions[id]
+    if c.porter>=0 and w.far.people[c.porter].blocked!="":
+        porter=w.far.people[c.porter]
+        if porter.route_retry<0: w.far.people[c.porter].route_retry=w.minute+60
+        if porter.route_retry<0 or w.minute<porter.route_retry: return
+        # The handler gives up the obstructed leg. Cargo in their hands is set
+        # down at their feet; the contracted pilot can collect it at that same pose.
+        if c.phase==.carrying or c.phase==.collecting:
+            w.far.commissions[id].pos=w.people[c.porter].pose.pos
+            w.far.commissions[id].phase=.claimed
+        if c.porter_fee>0 and not transfer(w,c.escrow,w.people[c.carrier].account,c.porter_fee,.refund,id):
+            living_fault("commission.porter_refund",guard_context(w)+" id={id}"); return
+        w.far.commissions[id].porter= -1; w.far.commissions[id].porter_fee=0
+        w.far.commissions[id].loader=int(CarriageChoice.player)
+        w.far.commissions[id].why="The porter could not complete the walk. {w.people[c.carrier].name} holds the carriage contract and can collect the load where it stands."
+        w.far.people[c.porter].commission= -1; w.far.people[c.porter].last_hour= -1
+        return
     if c.carrier<0 or c.loader==int(CarriageChoice.player): return
     craft=w.people[c.carrier].craft
     place=if c.phase==.aboard or c.phase==.collecting: c.destination else: c.origin
