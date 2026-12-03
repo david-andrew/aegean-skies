@@ -39,7 +39,7 @@ cargo_awaited = (w: World, person: int) -> int:
     loop id in w.active_jobs:
         j = w.jobs[id]
         if j.state != .claimed or j.carrier != pilot or not j.loaded or j.collected or j.delivery_mode != .aircraft or j.cargo_mode == .none or j.return_place >= 0: continue
-        if j.destination != p.place or cargo_receiver(w, id) != person: continue
+        if j.collector != .automatic or j.destination != p.place or cargo_receiver(w, id) != person: continue
         bound = a.trip in w.trips and w.trips[a.trip].destination == j.destination
         # (once it is aboard the sender wires ahead, and they go down to wait for it until it is
         # due; past that, only while it is actually on its way or there)
@@ -88,7 +88,7 @@ cargo_worker_free = (w: World, person: int, place: int, job: int = -1) -> bool:
     p = w.people[person]
     if person == w.player: return false
     if p.action.activity == .fulfill and p.action.reason.job >= 0 and p.action.reason.job != job: return false
-    p.place == place and p.trip < 0 and p.carriage < 0 and p.carrying < 0 and p.injured_until <= w.minute and p.state != .resting and p.state != .departed and p.local_work_escrow < 0 and p.action.purpose != .repair
+    p.place == place and p.trip < 0 and p.carriage < 0 and p.injured_until <= w.minute and p.state != .resting and p.state != .departed and p.local_work_escrow < 0 and p.action.purpose != .repair and not person_vehicle_bound(w, person) and not person_has_load(w, person)
 
 carriage_fee = (w: World, lot: CargoLot) -> int: 40 + max(1, cargo_grams(w, lot) / 1000) * 2
 
@@ -142,12 +142,12 @@ cargo_all_collected = (w: World, job: int) -> bool:
         quantity += c.quantity
     quantity == (if j.return_place >= 0: j.loaded_quantity - j.delivered_quantity - j.lost_quantity - j.returned_quantity else: j.quantity - j.lost_quantity)
 
-cargo_plan_carriage = (w: mut World, job: int, unloading: bool):
+cargo_plan_carriage = (w: mut World, job: int, unloading: bool, only_lot: int = -1):
     j = w.jobs[job]
     if j.cargo_mode == .none or (j.state != .claimed and j.return_place < 0): return
     if j.carrier < 0: return
     # (the pilot's own cargo, flown by the pilot in the scene, comes ashore when they hand it over to
-    # its receiver waiting on the dock, cargo_awaited: choose_collection then names who carries it.
+    # its receiver waiting on the dock, cargo_awaited: request_handover then assigns a carrier.
     # Flown by the world, with nobody there to hand it over, it is collected as any other)
     if unloading and j.carrier == w.player and j.collector == .automatic and j.return_place < 0 and j.delivery_mode == .aircraft:
         craft = w.people[j.carrier].craft
@@ -158,6 +158,7 @@ cargo_plan_carriage = (w: mut World, job: int, unloading: bool):
     target = if unloading or j.delivery_mode == .foot: j.dropoff else: point!
     place = if unloading: (if j.return_place >= 0: j.return_place else: j.destination) else: j.origin
     loop lot_id in j.cargo_ids:
+        if only_lot >= 0 and lot_id != only_lot: continue
         if not (lot_id in w.cargo) or w.cargo[lot_id].job != job: continue
         c = w.cargo[lot_id]
         if not cargo_job_stock(w,job,c): continue
@@ -350,15 +351,76 @@ fold_carriage_for_save = (w: mut World):
         w.carriage[id].move_owner = .abstract_world; w.carriage[id].last_tick = w.tick
         w.people[w.carriage[id].person].move_owner = .abstract_world
 
-choose_collection = (w: mut World, job: int, actor: int, choice: CarriageChoice) -> bool:
-    if not (job in w.jobs) or w.jobs[job].state != .claimed or w.jobs[job].carrier != actor or not w.jobs[job].loaded or w.jobs[job].collected: return false
-    if w.people[actor].place != w.jobs[job].destination: return false
-    ids = w.active_carriage
-    loop id in ids:
-        if w.carriage[id].job == job and w.carriage[id].unloading: cargo_cancel_carriage(w, id)
-    w.jobs[job].collector = choice
-    if choice != .player: cargo_plan_carriage(w, job, true)
-    true
+# Bind both the spoken and the dock offer to the same physical consignment.
+struct CargoHandover:
+    job = -1
+    receiver = -1
+    lot = -1
+    craft = -1
+    berth: vec3 = vec3(0,0,0)
+
+handover_target = (w: World, job: int, receiver: int) -> CargoHandover:
+    empty = CargoHandover()
+    if not (job in w.jobs) or receiver < 0 or receiver >= w.people.len(): return empty
+    j = w.jobs[job]; pilot = w.people[w.player]
+    if j.state != .claimed or j.carrier != w.player or j.collected or j.return_place >= 0: return empty
+    if j.cargo_mode == .none or cargo_receiver(w, job) != receiver: return empty
+    if w.people[receiver].trip >= 0 or w.people[receiver].place != j.destination or pilot.place != j.destination: return empty
+    if j.delivery_mode == .foot:
+        lot = pilot.carrying
+        if lot in w.cargo and w.cargo[lot].job == job: return CargoHandover(job, receiver, lot, -1, j.dropoff)
+        return empty
+    if not j.loaded: return empty
+    craft = pilot.craft
+    if craft < 0 or craft >= w.aircraft.len(): return empty
+    a = w.aircraft[craft]
+    if a.place != j.destination or a.state != .moored or a.trip >= 0: return empty
+    berth = cargo_loading_spot(w, craft)
+    if berth == none: return empty
+    loop lot in j.cargo_ids:
+        if not (lot in w.cargo): continue
+        c = w.cargo[lot]
+        if c.job != job or not cargo_job_stock(w, job, c): continue
+        if c.where == .aircraft or c.where == .quay and c.place == j.destination or c.where == .person and c.place == j.destination:
+            return CargoHandover(job, receiver, lot, craft, berth!)
+    empty
+
+# At the dock the pilot addresses the nearby person directly. In conversation
+# they choose a specific job; both selections bind the same target.
+dock_handover_target = (w: World, receiver: int) -> CargoHandover:
+    loop id in w.active_jobs:
+        target = handover_target(w, id, receiver)
+        if target.craft >= 0 and w.jobs[id].collector != .player and unloading_task(w, target) < 0: return target
+    CargoHandover()
+
+enum HandoverState: unavailable, assigned, underway, set_down
+struct HandoverResult:
+    state: HandoverState = .unavailable
+    person = -1
+
+unloading_task = (w: World, target: CargoHandover) -> int:
+    loop id in w.active_carriage:
+        task = w.carriage[id]
+        if task.unloading and task.job == target.job and task.cargo == target.lot: return id
+    -1
+
+request_handover = (w: mut World, target: CargoHandover, self_carry: bool = false) -> HandoverResult:
+    if target.lot < 0 or handover_target(w, target.job, target.receiver) != target: return HandoverResult()
+    if target.craft < 0: return HandoverResult(.set_down)
+    id = unloading_task(w, target)
+    if id >= 0: return HandoverResult(.underway, w.carriage[id].person)
+    j = w.jobs[target.job]
+    if not self_carry and w.cargo[target.lot].where != .person:
+        # Let the receiver collect in person if free. Otherwise a local porter is
+        # named only after the fee is funded and their saved fetch leg exists.
+        w.jobs[target.job].collector = if cargo_worker_free(w, target.receiver, j.destination): CarriageChoice.sender else: CarriageChoice.porter
+        cargo_plan_carriage(w, target.job, true, target.lot)
+        id = unloading_task(w, target)
+        if id >= 0: return HandoverResult(.assigned, w.carriage[id].person)
+    # The pilot can fetch this same lot at the berth and leave it at the
+    # warehouse. Its marker and the put-down command use the same dropoff.
+    w.jobs[target.job].collector = .player
+    HandoverResult(.set_down)
 
 cargo_put_down = (w: mut World, person: int, aboard: bool = false) -> bool:
     if person < 0 or person >= w.people.len(): return false
@@ -388,6 +450,12 @@ cargo_put_down = (w: mut World, person: int, aboard: bool = false) -> bool:
     if c.job >= 0 and c.job in w.jobs: w.jobs[c.job].collected = cargo_all_collected(w, c.job)
     true
 
+cargo_delivery_address = (w: World, job: int) -> str:
+    j = w.jobs[job]
+    if j.drop_store == .boat: return "by the boat"
+    if j.dropoff == cargo_anchor(w, j.destination): return "at the warehouse"
+    "at the marked delivery point"
+
 cargo_status = (w: World, job: int) -> str:
     if not (job in w.jobs): return "This errand is archived."
     j = w.jobs[job]
@@ -409,6 +477,8 @@ cargo_status = (w: World, job: int) -> str:
         if c.where == .person: return "{w.people[c.person].name} is carrying the crate."
         if c.where == .quay: return "Your crate is where it was put down, at {c.pos.x:.0}, {c.pos.z:.0}."
     if j.delivery_mode == .foot: return "Fetch the crate at the warehouse and carry it to the marked destination."
+    if j.loaded and j.collector == .player and w.people[j.carrier].place == j.destination:
+        return "Fetch the crate at the aircraft and leave it {cargo_delivery_address(w, job)}."
     if j.loaded: return "Cargo aboard; {if w.people[j.carrier].place == j.destination: "waiting for collection" else: "bound for the destination harbour"}."
     if j.loader == .player: return "Fetch the crate at the warehouse; carry it to the aircraft's loading point."
     "Waiting for an available carrier or a free berth at the dock."
