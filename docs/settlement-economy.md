@@ -482,7 +482,9 @@ the latest signed terms for that good, leaving room for other buyers and goods.
 A profitable signed air freight bid can include an allowance of outward fuel
 from the sending counter's stock. The board shows the cash fee and the fuel
 terms. A pilot at a berth can sell their own loose cargo to the local shop to
-cover fuel for a paying tender. If a buyer fails to pay, goods already put
+cover fuel for a paying tender. A clerk who receives a shipment for the
+market walks it to the public shelf before the buyer pays its invoice.
+If a buyer fails to pay, goods already put
 ashore stay at their actual position under the sender's title. After a day,
 a docked carrier can walk an unbought load ashore for its absent sender.
 
