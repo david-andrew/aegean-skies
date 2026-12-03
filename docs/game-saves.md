@@ -13,7 +13,7 @@ confirmation and presentation; the backend adds no keyboard shortcuts or menu la
 
 | Function | Result |
 | --- | --- |
-| `game_save_slots() -> GameSlotView[]` | Three cached metadata rows; no World copy or body decoding |
+| `game_save_slots() -> GameSlotView[]` | Three cached rows from validated banks |
 | `game_save_status() -> GameSaveStatus` | `ready`, `busy`, `operation`, `slot`, `sequence`, `error`, `active_slot` |
 | `request_game_save(slot) -> bool` | Queue a complete checkpoint in that slot |
 | `request_game_load(slot) -> bool` | Queue validation/restore, falling back to the older intact bank |
@@ -30,8 +30,8 @@ in place: Load was chosen to play on, so the pause menu closes and the loaded ga
 
 `GameSlotView` has `slot`, `exists`, `compatible`, `generation`, `summary`, `error`. The summary has
 `minute` (world minutes, the usual calendar/clock contract), stable `place`, `place_name`,
-`player_name`, and `mode`. Listing inspects headers only; load verifies checksums, world invariants
-and the complete session, and can recover an older bank if the newest body is corrupt. A future
+`player_name`, and `mode`. Listing, loading and rotation select the newest compatible bank that passes the checksums, world
+invariants and complete session check. Each falls back to its sibling if the newest bank is damaged. A future
 schema or different terrain is not overwritten. Full-body verification is intentionally not done
 every time a menu draws. Initial listing is unavailable until `status.ready`.
 
@@ -49,8 +49,8 @@ decode with them empty and simply omit them), and marks the active autosave slot
 empty slot saves at once; saving over a slot, Load and Delete ask for a yes. Buttons are disabled
 while `busy`. A note under the slots says what the last request came to (`Saved in slot 2.`, an
 error text, `Slot 1 deleted.`) and where the autosave goes or why it is off. A successful load
-unpauses and closes the menu. A finished autosave shows only the quiet Saved card
-(`src/hud.jo saved_toast`), never a menu note. `tools/game_menu_probe.jo` drives the
+unpauses and closes the menu. A successful autosave shows the quiet Saved card. A failed autosave gives the slot and reason
+in play and on the Game page. `tools/game_menu_probe.jo` drives the
 page's requests end to end (autosave and its card, save, change, load, delete; position, purse, a
 cat's friendship and a seen battle card restored).
 
@@ -187,8 +187,9 @@ The following frames run the save check in short steps (`save_check_step`: the s
 element at a time from a small template (`src/living_save_stream.jo`, byte for byte
 `canonical_text`), hash it as it goes, compress it with a resumable deflate (`src/save_stream.jo`,
 4096-symbol blocks: a raw deflate stream as before), then store it. The format is unchanged.
-Choosing the bank to overwrite reads only the headers and body sizes; the full check of a stored
-game (inflate, parse, every World rule, the session) happens when it is loaded. A failing check
+Choosing the bank to overwrite checks the stored headers and bodies. A validation result can be
+reused while the hashes of both byte strings match. Changed or previously unseen banks are
+decoded and checked before they can serve as a fallback. A failing check
 refuses the save and keeps both banks. Tests and tools call `save_game_slot` without `spread`
 and get the same work done at once.
 
@@ -205,8 +206,8 @@ slot body remains authoritative for game restore.
 
 Three complete worlds plus recovery banks cannot fit localStorage's small UTF-16 quota. Browser
 slots therefore use IndexedDB (`aegean-skies-game-v1`), with raw compressed ArrayBuffers and atomic
-header/body transactions. Only small slot headers are read at startup. A selected slot's bodies
-are read on demand; candidates are decoded newest first, keeping one parsed World at a time.
+header/body transactions. Occupied slots are read one at a time at startup. Only their validation results and summaries
+are kept. Saving and loading read the selected slot again.
 A save in progress holds its checkpoint (a copy-on-write World) until its text is written,
 then only compressed bytes. A
 stale-tab writer is refused. Browser denial/quota/transaction failures surface through `error`;

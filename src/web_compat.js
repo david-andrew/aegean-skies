@@ -426,13 +426,29 @@
     }
     request(r) { return new Promise((resolve,reject)=>{r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);}); }
     key(slot,bank) { if(!Number.isInteger(slot)||slot<0||slot>2||bank<0||bank>1)throw Error("Invalid game slot.");return `${slot}:${bank}`; }
-    header(slot,bank) { return this.headers.get(this.key(slot,bank))?.text || ""; }
+    header(slot,bank) {
+      const key=this.key(slot,bank);
+      if (!this.headers.has(key)) return "";
+      const text=this.headers.get(key)?.text;
+      return typeof text==="string" && text.length && text.length<=8000000 ? text : "?";
+    }
     async read(slot) {
-      const tx=this.db.transaction("banks","readonly"), store=tx.objectStore("banks");
-      const result=await Promise.all([0,1].map(bank=>this.request(store.get(this.key(slot,bank)))));
-      for(const bank of result) if(bank && (typeof bank.text!=="string" || bank.text.length>8000000 || !(bank.body instanceof ArrayBuffer) || bank.body.byteLength>16000000))throw Error("Saved game exceeds storage bounds.");
-      result.forEach((v,b)=>{const k=this.key(slot,b);if(v)this.headers.set(k,{text:v.text,generation:v.generation});else this.headers.delete(k);});
-      return result;
+      const tx=this.db.transaction(["banks","headers"],"readonly");
+      return Promise.all([0,1].map(async bank=>{
+        const key=this.key(slot,bank);
+        const [record,meta]=await Promise.all(["banks","headers"].map(name=>this.request(tx.objectStore(name).get(key))));
+        if(record===undefined && meta===undefined) {
+          this.headers.delete(key);
+          return undefined;
+        }
+        // The transaction counter belongs to the header index. A damaged bank
+        // must not prevent a compare-and-swap write from replacing that bank.
+        const generation=Number.isSafeInteger(meta?.generation) && meta.generation>=0 ? meta.generation : 0;
+        const text=typeof record?.text==="string" && record.text.length && record.text.length<=8000000 ? record.text : "?";
+        const body=record?.body instanceof ArrayBuffer && record.body.byteLength<=16000000 ? record.body : new ArrayBuffer(0);
+        this.headers.set(key,{text,generation});
+        return {text,body,generation};
+      }));
     }
     async write(slot,bank,text,body,generation,expected) {
       const key=this.key(slot,bank);
@@ -444,7 +460,8 @@
         for(let b=0;b<2;b++) {
           const r=h.get(this.key(slot,b));
           r.onsuccess=()=>{
-            current=Math.max(current,r.result?.generation||0);
+            const g=r.result?.generation;
+            if(Number.isSafeInteger(g) && g>=0)current=Math.max(current,g);
             if(++count!==2)return;
             if(current!==expected){failure=Error("Another tab changed this slot; reload it before saving.");tx.abort();return;}
             try {tx.objectStore("banks").put(value,key);h.put({text,generation},key);}
@@ -477,6 +494,7 @@
   function copy(value,p,n){const dst=sloppy.bytes(p,n);if(dst.length!==value.length)throw Error("Save bridge length mismatch.");dst.set(value);}
   sloppy.env.aegean_slots_open=()=>start(()=>store.open());
   sloppy.env.aegean_slots_status=()=>BigInt(state);
+  sloppy.env.aegean_slots_generation=(slot,bank)=>BigInt(store.headers.get(store.key(Number(slot),Number(bank)))?.generation || 0);
   sloppy.env.aegean_slots_header_size=(slot,bank)=>BigInt(enc.encode(store.header(Number(slot),Number(bank))).length);
   sloppy.env.aegean_slots_header_copy=(slot,bank,p,n)=>copy(enc.encode(store.header(Number(slot),Number(bank))),p,n);
   sloppy.env.aegean_slots_read=slot=>start(async()=>{
