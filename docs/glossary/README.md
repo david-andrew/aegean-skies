@@ -4053,8 +4053,7 @@ of it. There are no needs meters and no penalties, ever (`docs/leisure.md`).
   line in if she lies off, does the job from the quay when it is within an arm's reach, else steps
   aboard (onto a float or a flying boat's deck) and climbs a strut to the lower wing's root (over
   the fuselage to the far side if need be), works in a pose that fits (reaching up, leaning in,
-  crouching), and comes back ashore. The sun moves while he works; the world's clock catches up at
-  the end.
+  crouching), and comes back ashore. Finishing the work advances the world by the time the job takes.
 - **Code:** `src/plane_work.jo` (`craft_layout` from each model's flat parts, hub, head and
   step-off point; `task_stops`, `choose_stand`, `choose_boarding`, `craft_route`, `plan_work`);
   the stepper `plane_job_step` in `aegean.jo`; `tests/plane_work_test.jo`.

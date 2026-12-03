@@ -244,8 +244,8 @@ All shaders stay within WebGL2's guaranteed limits (`tools/check_web_shaders.cjs
   metres, sampled along the view in world metres, so they rush past with speed and
   turbulence. `CLOUD_INSIDE_SIZE`, `_CONTRAST` and `_BRIGHTNESS` tune it;
   `AEGEAN_CLOUD_INSIDE="size contrast brightness"` overrides them without a rebuild.
-- **Turbulence** (`weather_turbulence`): the bodies of the clouds near the camera
-  (`cloud_weather_bodies`) make the air rough inside them, 0.12 in fair cumulus up
+- **Turbulence** (`weather_turbulence`): the cloud forms at the aircraft’s world position
+  (`flight_weather.jo`) make the air rough inside them, 0.12 in fair cumulus up
   to 1 in a thunderstorm, plus the gust front under a storm. It reaches the flight
   model twice: eddies and drafts in the wind (`weather_turbulent_gust`), and roll,
   pitch and yaw kicks, each the change of a bounded displacement
