@@ -585,6 +585,7 @@ def run_capture(repo_root, cap_dir, use_gpu=False, clips=None):
     env = {k: v for k, v in os.environ.items() if k not in ('DISPLAY', 'WAYLAND_DISPLAY', 'AEGEAN_OUTLINE', 'AEGEAN_PAINTED_LAYERS')}
     env.update(
         SLOPPY_NO_AUDIO='1',
+        SLOPPY_JOYSTICK='0',
         SLOPPY_THREADS='1',
         SLOPPY_WINDOW='384x216',
         SLOPPY_FRAMES='500',
@@ -652,7 +653,11 @@ def main():
         by_clip.setdefault(it['clip'], []).append(it)
 
     results = {}
-    for clip in ('still', 'pan_150', 'pan_800', 'flight_300', 'chase_dusk', 'horizon_woods', 'night_approach', 'caustics_beach', 'beach_surf', 'approach_woods', 'pan_4000'):
+    for clip in (
+        'still', 'pan_150', 'pan_800', 'flight_300', 'chase_dusk', 'horizon_woods',
+        'night_approach', 'caustics_beach', 'beach_surf', 'approach_woods', 'pan_4000',
+        'porto_quay', 'ancora_bar', 'kalyrassa_dusk', 'terrace_night',
+    ):
         if clip in by_clip:
             results[clip] = evaluate_clip(clip, by_clip[clip], cap_dir, worst_dir)
 
