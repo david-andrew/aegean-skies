@@ -237,8 +237,9 @@ struct WorldTileJob:
     z: int = 0
     level: int = 0
     row: int = 0
+    col: int = 0
     asked: int = -100             # (the frame it was last asked for)
-    advanced: int = -100          # (the frame it last took a row)
+    advanced: int = -100          # (the frame it last took a sample)
     h: Image
     m: Image
     cliff_stations: vec3[]
@@ -256,15 +257,16 @@ struct WorldTileJob:
 world_tile_job_start = (x: int,z: int,level: int) -> WorldTileJob:
     WorldTileJob(world_tile_key(x,z,level),x,z,level,h=image(17,17),m=image(17,17),working=image(17,17),working_far=image(17,17),cover=image(17,17))
 
-# Rows until `until` (a time()), at least one; true once all 17 are done.
+# Samples until `until` (a time()), at least one; true once all 17x17 are done.
 world_tile_job_rows = (job: mut WorldTileJob,until: f64) -> bool:
     ox,oz = world_tile_origin(job.x,job.z,job.level)
     cell = 14.0*f64(1<<job.level)
     loop job.row < 17:
-        if job.advanced == world_frame and time() > until: return false
-        job.advanced = world_frame
         j = job.row
-        loop i in 0..17:
+        loop job.col < 17:
+            if job.advanced == world_frame and time() > until: return false
+            job.advanced = world_frame
+            i = job.col
             wx = ox + f64(i)*cell; wz = oz+f64(j)*cell
             sy,ridge = world_source_sample(wx,wz)
             y = round(sy*4096.0)/4096.0
@@ -322,9 +324,11 @@ world_tile_job_rows = (job: mut WorldTileJob,until: f64) -> bool:
                 # canopy's domes over the tile, and whether the canopy covers it at all)
                 covered = wood_cover(normal,hy,f32(ridge),m_fbm,m_noise,wash,work.w,orchard,true)
                 rise_far = if job.level >= 1 and job.level <= 4 and i%2 == 0 and j%2 == 0: wood_cover(normal,hy,f32(ridge),m_fbm,m_noise,wash,work_far.w,orchard,true).y else: covered.y
-                if water_at(wx,wz).wet or ((covered.x > 0.0 or covered.y > 0.0 or rise_far > 0.0) and town_plant_excluded(p2,2.0)):
+                # Coarse tiles (level >= 4, cell >= 224 m) stay far past canopy shell/billow range
+                # and never need per-house settlement exclusion caches built across distant islands.
+                if water_at(wx,wz).wet or (job.level <= 3 and (covered.x > 0.0 or covered.y > 0.0 or rise_far > 0.0) and town_plant_excluded(p2,2.0)):
                     covered = vec2(0,0); rise_far = 0.0
-                else if (covered.y > 0.0 or rise_far > 0.0) and town_plant_excluded(p2,min(max(11.0,cell*0.85),13.5)):
+                else if job.level <= 3 and (covered.y > 0.0 or rise_far > 0.0) and town_plant_excluded(p2,min(max(11.0,cell*0.85),13.5)):
                     covered.y = 0.0; rise_far = 0.0
             job.working.set(i,j,work)
             if i%2 == 0 and j%2 == 0: job.working_far.set(i,j,work_far)
@@ -334,6 +338,8 @@ world_tile_job_rows = (job: mut WorldTileJob,until: f64) -> bool:
             if job.level <= 2: job.stand.push(covered.x); job.rise.push(covered.y)
             job.material_bytes.push(job.h.pixels[a+3])
             loop c in 0..4:job.material_bytes.push(job.m.pixels[a+c])
+            job.col += 1
+        job.col = 0
         job.row += 1
     true
 
@@ -2234,17 +2240,22 @@ world_prepare_contact = (cam: vec3,enabled: bool = true):
     if ground < -40.0 or f64(cam.y)-ground>80.0:return
     cx=int(floor((f64(cam.x)-WORLD_ROOT_ORIGIN)/WORLD_TILE_SPAN))
     cz=int(floor((f64(cam.z)-WORLD_ROOT_ORIGIN)/WORLD_TILE_SPAN))
-    # Nine uploads only on a cold arrival; walking across an edge adds three.
+    # Build the 3x3 contact ring center-out: up to 3 new tiles per frame during live play so
+    # cold arrival puts the walker's own 224 m tile in place immediately without a 9-tile spike,
+    # while non-interactive tools/tests (build_slice_at < 0) finish all 9 at once.
     ordinary_budget=world_generate_budget
-    world_generate_budget=max(world_generate_budget,WORLD_CONTACT_GENERATE_LIMIT)
-    # All nine are made at once, never a slice at a time: until the nine are there the
-    # contact area is off and a coarser tile still draws under the walker beside the fine
-    # ones. (The ring the camera is heading into is made ahead, in slices: world_prefetch_contact.)
+    contact_cap=if build_slice_at < 0.0: WORLD_CONTACT_GENERATE_LIMIT else: 3
+    world_generate_budget=max(world_generate_budget,contact_cap)
     world_contact_requesting=true
-    loop dz in [-1,0,1]:
-        loop dx in [-1,0,1]:
-            slot=world_request_tile(cx+dx,cz+dz,0)
-            if slot>=0:world_contact_slots.push(slot)
+    contact_order=[ivec2(0,0),ivec2(-1,0),ivec2(1,0),ivec2(0,-1),ivec2(0,1),ivec2(-1,-1),ivec2(1,-1),ivec2(-1,1),ivec2(1,1)]
+    made_contact=0
+    loop off in contact_order:
+        key=world_tile_key(cx+off.x,cz+off.y,0)
+        if not (key in world_cache) and made_contact >= contact_cap: continue
+        before=world_generated
+        slot=world_request_tile(cx+off.x,cz+off.y,0)
+        if world_generated > before: made_contact += 1
+        if slot>=0:world_contact_slots.push(slot)
     world_contact_requesting=false
     world_generate_budget=max(ordinary_budget,world_generated)
     if world_contact_slots.len()!=9:return
