@@ -1,0 +1,34 @@
+"""Exercise the paid room, a bailout and shore signalling through the game update loop."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def play(binary, saves, case, frames, **fixture):
+    env = {key: value for key, value in os.environ.items()
+           if key not in ("DISPLAY", "WAYLAND_DISPLAY") and not key.startswith(("AEGEAN_", "SLOPPY_", "PLAYTEST_"))}
+    env.update(SLOPPY_NO_DRAW="1", SLOPPY_NO_AUDIO="1", SLOPPY_JOYSTICK="0", SLOPPY_THREADS="1",
+               SLOPPY_FIXED_STEP="1", SLOPPY_SAVE_DIR=str(saves), SLOPPY_FRAMES=str(frames + 1),
+               PLAYTEST_CASE=case, PLAYTEST_FRAMES=str(frames), **fixture)
+    result = subprocess.run([binary], cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, timeout=420)
+    assert result.returncode == 0 and f"PLAYTEST PASS {case}" in result.stdout, result.stdout[-5000:]
+    print(f"PASS {case}", flush=True)
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="recovery-playtest-") as directory:
+        root = Path(directory)
+        binary = root / "probe"
+        subprocess.run(["sloppy", "build", "tools/playtest_probe.jo", "--release", "-o", binary], cwd=ROOT, check=True)
+        play(binary, root / "room", "room", 3000, AEGEAN_LEISURE="stay-hotel-window")
+        play(binary, root / "room", "room-resume", 3000)
+        play(binary, root / "sea", "bail-sea", 20000, AEGEAN_FLYING="150 60")
+        play(binary, root / "shore", "audit-shore", 8000)
+
+
+if __name__ == "__main__":
+    main()
