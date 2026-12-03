@@ -1,0 +1,185 @@
+# Unattended full registry by default. The small CI registry exercises the same
+# minute scheduler, households, counter orders, contracts and six detailed pilots.
+use '../src/world.jo'
+use '../src/geography.jo'
+use '../src/settlements.jo'
+use '../src/living_types.jo'
+use '../src/life_types.jo'
+use '../src/living_far_types.jo'
+use '../src/living_field_land.jo'
+use '../src/living_far_recipes.jo'
+use '../src/living_seed.jo'
+use '../src/life_scene.jo'
+use '../src/far_scene.jo'
+use '../src/living_place_context.jo'
+use '../src/living_commissions.jo'
+use '../src/living_claims.jo'
+use '../src/living_far_economy.jo'
+use '../src/living_far_stock.jo'
+use '../src/living_far_orders.jo'
+use '../src/living_checks.jo'
+use '../src/living_sim.jo'
+use '../src/living_guard.jo'
+
+compact_registry = (w: mut World):
+    contexts: LifePlaceContext[]; seeds: FarPlaceSeed[]; links: FarLink[]; ports: FarHarbor[]
+    loop k in 0..6:
+        contexts.push(LifePlaceContext(k,"Core {k}",0,k,w.harbors[k].center,true,k))
+        seeds.push(FarPlaceSeed(k,[80,36,20,24,12,8][k],0,[0,0,3,0,2,1][k]))
+    loop country in [1,2]:
+        city=country*100; farm=city+1; coast=city+2
+        at=vec3(f32(country*100000),0,0)
+        loop pair in [(city,at),(coast,at+vec3(12000,0,0)),(farm,at+vec3(13000,0,0))]:
+            contexts.push(LifePlaceContext(pair.0,"Port {pair.0}",country,pair.0,pair.1))
+            ports.push(FarHarbor(pair.0,vec3(0,0,1),[pair.1],[pair.1+vec3(0,0,2)],pair.1+vec3(0,0,80)))
+        field=field_cell_id(country,0)
+        land=FarFieldLand(field,vec3(field_cell_center(field).x,5,field_cell_center(field).y),1000,10000)
+        seeds.push(FarPlaceSeed(city,800,country,5,raw_ore=10000000,fields=[land],opening_crop_per_mille=200))
+        seeds.push(FarPlaceSeed(coast,200,country,2))
+        seeds.push(FarPlaceSeed(farm,2000,country,3))
+        links.push(FarLink(links.len(),city,coast,.cart,[at,at+vec3(12000,0,0)],12000000,road=0))
+        links.push(FarLink(links.len(),coast,farm,.cart,[at+vec3(12000,0,0),at+vec3(13000,0,0)],1000000,road=1))
+    assert(publish_place_contexts(w,1,contexts,[-1,100,200]))
+    assert(populate_settlement_economy(w,1,seeds,links))
+    assert(publish_far_harbors(w,ports))
+
+# Track elapsed time without movement on the same voyage or walking assignment.
+# Neither the crew clock nor a rewritten ETA constitutes progress.
+struct Holds:
+    ships: {int:(vec3,int)}
+    workers: {int:(str,vec3,int)}
+    longest = 0
+    casualties: {int:bool}
+
+inspect_holds = (w: World, h: mut Holds):
+    current: {int:(vec3,int)}
+    loop id, j in w.far.journeys:
+        v=w.far.vehicles[j.vehicle]
+        old=h.ships.get(id,(v.pos,w.minute))
+        since=if length(v.pos-old.0)>1: w.minute else: old.1
+        current[id]=(v.pos,since)
+        elapsed=w.minute-since; h.longest=max(h.longest,elapsed)
+        if elapsed<2*1440: continue
+        if let hold=v.hold:
+            assert(hold.owner==v.account and v.motion_blocked!="")
+            if hold.survivor>=0:
+                s=w.war.survivors[hold.survivor]
+                assert(s.vehicle==v.id and s.unit>=0 and w.war.units[s.unit].vehicle==v.id)
+                if s.resolved and v.crew==[0,0,0]: assert(hold.kind==.derelict)
+                h.casualties[v.id]=true
+            continue
+        if v.battle>=0 and v.battle in w.war.contacts: continue
+        if j.blocked_by>=0 or j.hold_until_tick>w.tick: continue
+        if j.segment==w.far.links[j.link].points.len()-1 and j.buyer==v.cargo_owner and not far_market_accepts(w,j.destination,v.cargo): continue
+        panic("Unowned hold on voyage {id}, vehicle {v.id}, for {elapsed} minutes")
+    h.ships=current
+    loop id, a in w.far.people:
+        p=w.people[id]
+        old=h.workers.get(id,(a.anchor,p.pose.pos,w.minute))
+        since=if a.anchor!=old.0 or length(p.pose.pos-old.1)>1: w.minute else: old.2
+        h.workers[id]=(a.anchor,p.pose.pos,since)
+        if person_vehicle_bound(w,id) or p.state==.departed or p.injured_until>w.minute: continue
+        if w.minute-since<2*1440: continue
+        # Someone who has reached their current workplace or home is accounted for.
+        if a.commission<0 and length(p.pose.pos-a.target)<3: continue
+        assert(false,"Worker {id} has not progressed on {a.anchor} for {w.minute-since} minutes")
+
+run_economy_soak = (seed: int, compact: bool, days: int, gates: bool):
+    w=build_world(u64(seed))
+    if compact: compact_registry(w)
+    else:
+        publish_settlement_life(w)
+        assert(configure_far_economy(w) and configure_far_harbors(w))
+    next_offer=w.far.next_commission; weekly=0; weekly_ports=0
+    held=Holds(); errors: str[]
+    spring_low: int[3]=[1000000000,1000000000,1000000000]; spring_day: int[3]
+    recovery: int[3]; ripe: int[3]; late_days: int[]; circuits: {str:int}
+    claims: {int:bool}
+    loop c in w.countries:
+        if not (c.capital_id in w.far.districts): continue
+        first=1000
+        loop field in w.far.districts[c.capital_id].fields:
+            if let crop=field.crop: first=min(first,crop.ready_day)
+        assert(first<1000)
+        ripe[c.id]=first
+    loop day in 0..days:
+        meals: int[3]; missing: int[3]; lowest: int[3]
+        loop c in w.countries:
+            if not (c.capital_id in w.far.districts): continue
+            d=w.far.districts[c.capital_id]
+            meals[c.id]=d.staple_eaten; missing[c.id]=d.unmet[3]; lowest[c.id]=d.stock.qty[3]
+        start=w.minute; cargo=w.far.cargo_deliveries; claimed=0
+        loop w.minute<start+1440:
+            step_minute(w)
+            assert(living_faults().len()==0,"Recovery during unattended replay, minute {w.minute}")
+            if w.far.next_commission>next_offer:
+                loop id in next_offer..w.far.next_commission:
+                    if not (id in w.far.commissions): continue
+                    c=w.far.commissions[id]
+                    if c.phase!=.open or c.kind!=.freight or commission_claim_until(c)<=w.minute: continue
+                    assert(w.accounts[c.escrow].cents==c.reward and c.cargo.qty[c.good]==c.quantity)
+                    weekly+=1
+                    if c.origin in w.far.harbors and c.destination in w.far.harbors: weekly_ports+=1
+                next_offer=w.far.next_commission
+            loop c in w.countries:
+                if c.capital_id in w.far.districts: lowest[c.id]=min(lowest[c.id],w.far.districts[c.capital_id].stock.qty[3])
+            if w.minute%60==0:
+                loop id, j in w.jobs:
+                    if j.delivery_mode==.aircraft and j.carrier>=0 and not (id in claims):
+                        claims[id]=true; claimed+=1
+            if w.minute%360==0: inspect_holds(w,held)
+        posted=0; dispatched=0; delivered=0; routes: {str:int}; carriers: {str:bool}
+        loop _, j in w.jobs:
+            if j.delivery_mode!=.aircraft: continue
+            if j.created_minute>start and j.created_minute<=w.minute: posted+=1
+            if j.state==.delivered and j.status_minute>start and j.status_minute<=w.minute:
+                delivered+=1; key="{j.origin}-{j.destination}"; routes[key]=routes.get(key,0)+1
+                carriers["{j.carrier}:{key}"]=true
+        loop _, t in w.trips:
+            if t.reason.job>=0 and t.mode==.aircraft and not t.harbor_move and t.departed_tick>start*TICKS_PER_MINUTE and t.departed_tick<=w.tick: dispatched+=1
+        if day>=32 and delivered>0:
+            late_days.push(day+1)
+            loop key, _ in carriers: circuits[key]=circuits.get(key,0)+1
+        loop c in w.countries:
+            if not (c.capital_id in w.far.districts): continue
+            d=w.far.districts[c.capital_id]; eaten=d.staple_eaten-meals[c.id]; missed=d.unmet[3]-missing[c.id]
+            need=eaten+missed
+            eprint("CAPITAL seed={seed} day={day+1} country={c.id} stock_low={lowest[c.id]} stock_close={d.stock.qty[3]} eaten={eaten} missed={missed}")
+            if day<ripe[c.id] and lowest[c.id]<spring_low[c.id]: spring_low[c.id]=lowest[c.id]; spring_day[c.id]=day+1
+            if day>=ripe[c.id] and recovery[c.id]==0 and d.stock.qty[3]>=2*need and eaten*100>=99*need: recovery[c.id]=day+1
+            if need<=0 or eaten*10<9*need or lowest[c.id]<need/8: errors.push("day {day+1} country {c.id} missed stock/meal floor")
+        eprint("AIR seed={seed} day={day+1} posted={posted} claimed={claimed} dispatched={dispatched} delivered={delivered} routes={routes}")
+        if not compact and w.far.cargo_deliveries==cargo: errors.push("day {day+1} has no regional goods deliveries")
+        if (day+1)%7==0:
+            eprint("OFFERS seed={seed} week={(day+1)/7} new={weekly} berth_pairs={weekly_ports}")
+            if weekly<1 or weekly_ports<1: errors.push("week {(day+1)/7} has no new claimable port work")
+            weekly=0; weekly_ports=0
+        if day>=38 and (late_days.len()==0 or day+1-late_days[late_days.len()-1]>=7): errors.push("week ending day {day+1} has no core air delivery")
+        faults=invariant_errors(w); assert(faults.len()==0,faults.join("; "))
+    if env("ECONOMY_TRACE")!=none:
+        loop _, j in w.jobs:
+            if j.delivery_mode!=.aircraft or j.state!=.open: continue
+            loop p in 1..core_person_count(w):
+                pilot=w.people[p]; craft=pilot.craft
+                if craft<0 or pilot.place!=j.origin: continue
+                a=w.aircraft[craft]
+                eprint("TENDER seed={seed} job={j.id} route={j.origin}-{j.destination} wet={j.wet_charter} pilot={p} claim={claim_refusal(w,j.id,p)} cash={w.accounts[pilot.account].cents} tank={a.fuel_ml} fuel_stock={w.places[j.origin].market.inventory.qty[4]} fuel_reserved={w.places[j.origin].market.inventory.reserved[4]} hold={a.cargo.qty} passengers={a.passengers} manifests={a.job_manifests} action={pilot.action.activity} reason={pilot.action.failure_code}")
+    if days>=60:
+        loop c in w.countries:
+            if c.capital_id in w.far.districts and (recovery[c.id]<=0 or recovery[c.id]>32): errors.push("country {c.id} did not recover after harvest by day 32")
+        repeated=false
+        loop _, count in circuits:
+            if count>=2: repeated=true
+        if not repeated: errors.push("no pilot repeated a late delivery lane on different days")
+    eprint("SOAK seed={seed} days={days} compact={compact} spring_low={spring_low} low_day={spring_day} recovered={recovery} late_days={late_days} circuits={circuits} longest_hold_minutes={held.longest} casualty_hulls={held.casualties.keys()} failures={errors}")
+    if gates: assert(errors.len()==0,errors.join("; "))
+
+compact=env("ECONOMY_CORE")!=none
+if not compact:
+    assert(load_land(embed('../assets/terrain.bin')))
+    assert(load_geography(embed('../assets/world.bin')))
+    geography_enabled=true; init_settlements(); finish_settlement_registry()
+set_living_strict(false)
+days=to_int(env("ECONOMY_DAYS") ?? "60") ?? 60
+seeds=if let value=env("ECONOMY_SEED"): [to_int(value) ?? 42] else: [42,0,7]
+loop seed in seeds: run_economy_soak(seed,compact,days,env("ECONOMY_OBSERVE")==none)
