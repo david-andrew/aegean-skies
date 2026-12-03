@@ -25,7 +25,7 @@ AGIOS_BERTH = (4898.567, 0.0, -4942.499)
 
 # The exceptions name the corresponding findings in the dee8d063 game audit.
 # Removing an exception makes its continuity check an ordinary failure.
-EXPECTED = {"boarding": 1, "mooring": 1, "step ashore": 1, "handover": 5}
+EXPECTED = {"boarding": 1, "mooring": 1, "step ashore": 1}
 LAST_FRAME = 16200
 
 
@@ -242,9 +242,6 @@ def await_receipt(receipt: Receipt, ashore: Frame) -> None:
                              after=ashore.n, within=7200)
     accepted = receipt.reach("request unload", lambda f: int(f["handover"]) == MEDICINE_JOB or f.yes("collected"),
                              "the receiver accepted the request", after=receiver.n, within=300)
-    receipt.seam("handover", accepted,
-                 f"notebook logged the handover before collection; lot {accepted['cargo']}"
-                 if accepted.yes("noted") and not accepted.yes("collected") else "")
     lot_id = receipt.frames[0]["cargo"].split(":", 1)[0]
     picked_up = receipt.reach("Maria takes the lot", lambda f: f["rcarrying"] == lot_id,
                               f"the original lot {lot_id} is in Maria's hands",
@@ -253,6 +250,13 @@ def await_receipt(receipt: Receipt, ashore: Frame) -> None:
                          and f["received"] == f["quantity"] and int(f["paid"]) == REWARD and f["escrow"] == "0",
                          lambda f: f"Maria received {int(f['received']) / 1000:g} packages; paid {f['paid']} lepta once",
                          after=picked_up.n, within=600)
+    early = next((f for f in receipt.frames if f["receipts"] != "0" and not f.yes("collected")), None)
+    receipt.seam("handover", early or picked_up,
+                 f"notebook logged the handover before collection; lot {early['cargo']}" if early else "")
+    receipt.reach("notebook receipt", lambda f: f["receipts"] == "1", "one entry for Maria's medicine",
+                  after=paid.n, within=2)
+    if duplicate_note := next((f for f in receipt.frames if int(f["receipts"]) > 1), None):
+        receipt.record("FAIL", "notebook receipt", duplicate_note, "duplicate entry for the same cargo")
     before_unload = next(f for f in receipt.frames if f.n == accepted.n - 1)
     if int(paid["purse"]) - int(before_unload["purse"]) != REWARD:
         receipt.record("FAIL", "single receipt", paid, "the purse change differs from the escrow payment")
