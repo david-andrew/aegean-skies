@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Fly a fresh Porto Gull through a sea rescue and an independent shore flare.
-Two timing controls stay with the radio responder or leave the wreck after its low pass.
+Radio controls stay with the wreck or wait in the water. A later bailout requests a fishing boat.
 
 Bake the game assets, then run python3 tools/recovery_replay.py --out DIR.
---capture also records four full-world excerpts and validates the captured run.
+--capture records four excerpts. --capture-rescues records the tow arrival and boat pickup.
 """
 from __future__ import annotations
 
@@ -24,14 +24,14 @@ EXCERPTS = (
     ("Engine failure", ((2580, 2760, 2),)),
     ("Ditching and R/T", ((2780, 2890, 2),)),
     ("Fishing boat arrives", ((4970, 5920, 2),)),
-    ("Repair and take-off", ((6600, 7250, 2), (7252, 9110, 12), (9112, 9570, 2))),
+    ("Repair and take-off", ((14000, 14650, 2), (14652, 16510, 12), (16512, 17000, 2))),
 )
 
 
 def tape(branch):
     inputs = []
     names = ["departure", "shore"] if branch == "shore" else ["departure", "distress"]
-    if branch in ("sea", "late"):
+    if branch in ("sea", "late", "swimmer"):
         names.append(branch)
     for name in names:
         path = PROBE.with_name(f"recovery_replay_{name}.input")
@@ -39,15 +39,15 @@ def tape(branch):
     return " ".join(" ".join(inputs).split())
 
 
-def run(probe, out, branch, shots=None):
-    trace = out / (f"{branch}.log" if shots is None else "capture.log")
+def run(probe, out, branch, shots=None, excerpts=EXCERPTS):
+    trace = out / (f"{branch}.log" if shots is None else "capture.log" if excerpts is EXCERPTS else f"capture-{branch}.log")
     env = {k: v for k, v in headless_env().items() if not k.startswith("RECOVERY_REPLAY_")}
     env.update(SLOPPY_SEED="5", SLOPPY_FIXED_STEP="1", SLOPPY_FRAMES=str(LAST[branch]),
                SLOPPY_WINDOW="640x360", SLOPPY_INPUT=tape(branch), AEGEAN_QUALITY="low")
     if shots is None:
         env.update(AEGEAN_NO_WORLD="1", SLOPPY_SOFTWARE="1")
     else:
-        ranges = [part for _, parts in EXCERPTS for part in parts]
+        ranges = [part for _, parts in excerpts for part in parts]
         env.update(RECOVERY_REPLAY_CAPTURE=str(shots), RECOVERY_REPLAY_RANGES=",".join(
             f"{start}-{end}-{step}" for start, end, step in ranges),
             AEGEAN_SETTLE="1", AEGEAN_QUALITY="medium", SLOPPY_WINDOW="960x540")
@@ -58,14 +58,14 @@ def run(probe, out, branch, shots=None):
     return validate(branch, *read_trace(trace))
 
 
-def encode(shots, out):
+def encode(shots, video, excerpts):
     command = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "image2pipe",
                "-framerate", "30", "-c:v", "png", "-i", "-", "-an", "-c:v", "libx264",
-               "-threads", "2", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out / "recovery.mp4")]
+               "-threads", "2", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(video)]
     index = []
     count = 0
     with subprocess.Popen(command, stdin=subprocess.PIPE) as encoder:
-        for title, parts in EXCERPTS:
+        for title, parts in excerpts:
             index.append(f"{count / 30:05.2f} s  {title}")
             for start, end, step in parts:
                 index.append(f"    frames {start}–{end} at {step / 2:g}×")
@@ -76,7 +76,7 @@ def encode(shots, out):
         encoder.stdin.close()
         if encoder.wait():
             raise RuntimeError("ffmpeg could not encode the review clip")
-    (out / "excerpts.txt").write_text("\n".join(index) + "\n")
+    return "\n".join(index) + "\n"
 
 
 def record_clip(probe, out):
@@ -91,7 +91,28 @@ def record_clip(probe, out):
         for (name, parts), keys in zip(EXCERPTS, required):
             if not all(any(a <= r.events[k].n <= b for a, b, _ in parts) for k in keys):
                 raise RuntimeError(f"{name} fell outside its footage")
-        encode(shots, out)
+        (out / "excerpts.txt").write_text(encode(shots, out / "recovery.mp4", EXCERPTS))
+
+
+def record_rescues(probe, out, events):
+    # Derive the footage from the measured receipts. Capture the last run to the
+    # quay, the haul to the bollard and receipt, and the whole swim and climb.
+    yard = events["sea"]["tow arrives at yard"].n
+    made_fast = events["sea"]["wreck received by yard"].n
+    alongside = events["late"]["boat alongside"].n
+    seated = events["late"]["pilot aboard rescue boat"].n
+    clips = (("sea", "tow-arrival", ((yard - 780, yard + 180, 2), (yard + 182, made_fast - 92, 12),
+                                     (made_fast - 90, made_fast + 50, 2)), "wreck received by yard"),
+             ("late", "boat-pickup", ((alongside - 380, seated + 90, 2),), "pilot aboard rescue boat"))
+    for branch, name, ranges, milestone in clips:
+        with tempfile.TemporaryDirectory(prefix=name+"-", dir=out) as pending:
+            shots = Path(pending)
+            excerpt = ((name, ranges),)
+            r = run(probe, out, branch, shots, excerpt)
+            (out / (name + "-receipt.txt")).write_text("\n".join(r.lines) + "\n")
+            if r.failed or not any(start <= r.events[milestone].n <= end for start, end, _ in ranges):
+                raise RuntimeError(f"Review {name}-receipt.txt before accepting the footage")
+            (out / (name + ".txt")).write_text(encode(shots, out / (name + ".mp4"), excerpt))
 
 
 def main():
@@ -99,6 +120,7 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--probe", type=Path, help="use an existing release probe")
     parser.add_argument("--capture", action="store_true", help="record and verify four full-world excerpts")
+    parser.add_argument("--capture-rescues", action="store_true", help="record the tow arriving and the fishing boat pickup")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -113,13 +135,18 @@ def main():
                 subprocess.run(["sloppy", "build", PROBE, "--release", "-o", probe], cwd=ROOT,
                                env=dict(headless_env(), TMPDIR=str(out)), stdout=log, stderr=subprocess.STDOUT,
                                timeout=600, check=True)
+        events = {}
         for branch in LAST:
             r = run(probe, out, branch)
+            events[branch] = r.events
             lines.extend([f"\n{branch.upper()}", *r.lines])
             failed |= r.failed
         if args.capture and not failed:
             record_clip(probe, out)
             lines.append(f"Review clip {out / 'recovery.mp4'}")
+        if args.capture_rescues and not failed:
+            record_rescues(probe, out, events)
+            lines.append(f"Review clips {out / 'tow-arrival.mp4'} and {out / 'boat-pickup.mp4'}")
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         lines.append(f"FAIL  {exc}")
         failed = True
