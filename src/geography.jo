@@ -290,8 +290,36 @@ bake_erosion_basis = () -> u8[]:
                 b.push(u8(int(round(clamp(ridge,-1.0,1.0)*127.0)) & 255))
     b
 
+_macro_heights: f32[] = []
+_macro_coasts: f32[] = []
+_erosion_dh: f32[] = []
+_erosion_ridge: f64[] = []
+
+_unpack_geography_tables = (b: u8[]):
+    global _macro_heights, _macro_coasts, _erosion_dh, _erosion_ridge
+    n = MACRO_NX * MACRO_NZ
+    mh: f32[]; mh.reserve(n)
+    mc: f32[]; mc.reserve(n)
+    loop a in 0..n:
+        off = 16 + a * 5
+        mh.push(f32(f64(get_le(b, off, 2)) * 0.25))
+        mc.push(f32(f64(get_le_signed(b, off + 2, 2)) * 2.0))
+    en = 8 * 4096
+    edh: f32[]; edh.reserve(en)
+    er: f64[]; er.reserve(en)
+    loop idx in 0..en:
+        at = EROSION_OFFSET + idx * 3
+        edh.push(f32(f64(get_le_signed(b, at, 2)) / 256.0))
+        er.push(f64(get_le_signed(b, at + 2, 1)) / 127.0)
+    _macro_heights = mh
+    _macro_coasts = mc
+    _erosion_dh = edh
+    _erosion_ridge = er
+
 erosion_basis_value = (direction: int,ix: int,iz: int) -> (f64,f64):
-    at = EROSION_OFFSET+((direction & 7)*4096+(iz & 63)*64+(ix & 63))*3
+    idx = (direction & 7)*4096+(iz & 63)*64+(ix & 63)
+    if _erosion_dh.len() > 0: return (f64(_erosion_dh[idx]), _erosion_ridge[idx])
+    at = EROSION_OFFSET+idx*3
     (f64(get_le_signed(macro_field.packed,at,2))/256.0,f64(get_le_signed(macro_field.packed,at+2,1))/127.0)
 
 erosion_basis = (direction: int,x: f64,z: f64) -> (f64,f64):
@@ -322,11 +350,14 @@ load_geography = (b: u8[]) -> bool:
     if get_le(b, 4, 4) != GEOGRAPHY_VERSION or get_le_signed(b, 8, 8) != geography_key(): return false
     if get_le_signed(b, b.len() - 8, 8) != int(hash(b[0..b.len() - 8]) & u64(0x7FFFFFFFFFFFFFFF)): return false
     macro_field = MacroField(b)
+    _unpack_geography_tables(b)
     geography_revision += 1
     init_geography()
     true
 
 macro_value = (a: int,coast: bool) -> f64:
+    if _macro_coasts.len() > 0:
+        return if coast: f64(_macro_coasts[a]) else: f64(_macro_heights[a])
     if coast: f64(get_le_signed(macro_field.packed,16+a*5+2,2))*2.0
     else: f64(get_le(macro_field.packed,16+a*5,2))*0.25
 
@@ -335,6 +366,14 @@ macro_sample = (coast: bool, x: f64, z: f64) -> f64:
     fz = clamp((z - MACRO_Z) / MACRO_STEP, 0.0, f64(MACRO_NZ - 1) - 0.000001)
     ix = int(floor(fx)); iz = int(floor(fz)); u = fx - f64(ix); v = fz - f64(iz)
     a = iz * MACRO_NX + ix
+    if _macro_coasts.len() > 0:
+        if coast:
+            v00 = f64(_macro_coasts[a]); v10 = f64(_macro_coasts[a + 1])
+            v01 = f64(_macro_coasts[a + MACRO_NX]); v11 = f64(_macro_coasts[a + MACRO_NX + 1])
+            return mix(mix(v00, v10, u), mix(v01, v11, u), v)
+        v00 = f64(_macro_heights[a]); v10 = f64(_macro_heights[a + 1])
+        v01 = f64(_macro_heights[a + MACRO_NX]); v11 = f64(_macro_heights[a + MACRO_NX + 1])
+        return mix(mix(v00, v10, u), mix(v01, v11, u), v)
     mix(mix(macro_value(a,coast),macro_value(a+1,coast),u),mix(macro_value(a+MACRO_NX,coast),macro_value(a+MACRO_NX+1,coast),u),v)
 
 # Exact derivative of the bilinear macro interior, except within a 4 m strip
@@ -352,10 +391,10 @@ macro_gradient = (x: f64,z: f64) -> (f64,f64):
 
 # Macro coast shelter comes from signed-distance curvature, not a new palette.
 # A convex headland is exposed (.cliffs), a concave bay sheltered (.hills).
-new_land_base = (x: f64,z: f64) -> (f64,f64,f64):
-    if abs(x) < LEGACY_RESERVE and abs(z) < LEGACY_RESERVE: return (-60.0,100.0,0.0)
-    if abs(x) >= WORLD_WIDTH*0.5 or abs(z) >= WORLD_DEPTH*0.5: return (-60.0,100.0,0.0)
-    if macro_field.packed.len() == 0: return (-60.0,100.0,0.0)
+new_land_base_with_d0 = (x: f64,z: f64) -> (f64,f64,f64,f64):
+    if abs(x) < LEGACY_RESERVE and abs(z) < LEGACY_RESERVE: return (-60.0,100.0,0.0,-60000.0)
+    if abs(x) >= WORLD_WIDTH*0.5 or abs(z) >= WORLD_DEPTH*0.5: return (-60.0,100.0,0.0,-60000.0)
+    if macro_field.packed.len() == 0: return (-60.0,100.0,0.0,-60000.0)
     d0 = macro_sample(true,x,z)
     d = d0
     h = -60.0; peak = 100.0; seed = 3.3
@@ -382,9 +421,13 @@ new_land_base = (x: f64,z: f64) -> (f64,f64,f64):
             if q > 1.9: continue
             ih = max(-60.0,island_profile(isl.form,q,lx,lz))
             if ih > h: h = ih; peak = isl.peak; seed = isl.seed
-    (min(h,3000.0),peak,seed)
+    (min(h,3000.0),peak,seed,d0)
 
-_near_small_island = (x: f64,z: f64) -> bool:
+new_land_base = (x: f64,z: f64) -> (f64,f64,f64):
+    h,peak,seed,_ = new_land_base_with_d0(x,z)
+    (h,peak,seed)
+
+near_small_island = (x: f64,z: f64) -> bool:
     if let bucket = island_bins.get(geography_bin(x,z)):
         loop k in bucket:
             isl = small_islands[k]
@@ -396,21 +439,27 @@ _near_small_island = (x: f64,z: f64) -> bool:
 # neutral ridge/valley basis replaces expensive per-query Phacelle evaluation.
 # Fade detail off flats/beaches exactly in the authoritative source, never as
 # a render-only displacement. Seed phase offsets keep island detail distinct.
-new_land_relief = (x: f64,z: f64) -> (f64,f64):
-    h,peak,seed = new_land_base(x,z)
-    if h < 1.0: return (h,0.0)
-    gx = 0.0; gz = 0.0
-    if macro_sample(true,x,z) > 2600.0 and not _near_small_island(x,z):
-        gx,gz = macro_gradient(x,z)
-    else:
-        gx = (new_land_base(x+4.0,z).0-new_land_base(x-4.0,z).0)/8.0
-        gz = (new_land_base(x,z+4.0).0-new_land_base(x,z-4.0).0)/8.0
+new_land_relief_from_grad = (x: f64, z: f64, h: f64, seed: f64, gx: f64, gz: f64) -> (f64, f64):
     direction = atan2(gz,gx)*8.0/TAU
     k = int(floor(direction)); u = direction-f64(k)
     a = erosion_basis(k,x+seed*17.0,z-seed*11.0)
     b = erosion_basis(k+1,x+seed*17.0,z-seed*11.0)
     mask = smoothstep(1.0,22.0,h)*0.7*smoothstep(0.0,0.20,sqrt(gx*gx+gz*gz))
     (min(3000.0,max(h+mix(a.0,b.0,u)*mask,min(h,1.5))),mix(a.1,b.1,u)*mask)
+
+new_land_carve = (x: f64, z: f64, h: f64) -> f64:
+    thermal_carve(x, z, water_carve(x, z, h))
+
+new_land_relief = (x: f64,z: f64) -> (f64,f64):
+    h,_,seed,d0 = new_land_base_with_d0(x,z)
+    if h < 1.0: return (h,0.0)
+    gx = 0.0; gz = 0.0
+    if d0 > 2600.0 and not near_small_island(x,z):
+        gx,gz = macro_gradient(x,z)
+    else:
+        gx = (new_land_base(x+4.0,z).0-new_land_base(x-4.0,z).0)/8.0
+        gz = (new_land_base(x,z+4.0).0-new_land_base(x,z-4.0).0)/8.0
+    new_land_relief_from_grad(x, z, h, seed, gx, gz)
 
 # Pure pre-water relief also feeds offline basin/spill surveys. Water carving is
 # applied exactly once here; it must never call back into this source.
