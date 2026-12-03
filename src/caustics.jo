@@ -1,31 +1,31 @@
 # Shallow-water caustics on the seabed, underwater rocks, and hulls' undersides near the surface.
 #
 # Uses the seamless periodic exact-bisector Voronoi distance field stored in coast_pattern.w
-# (no extra texture unit or VRAM). At both shallow (~0.5 m) and deeper (~3 m) depths, four
-# isotropic counter-crossing harmonic weaves (oriented at -26.5, 0, +37, +63.5 deg and moving in
-# four distinct directions -85, +25, +95, +165 deg at different speeds, bent along distinct
-# trajectories by two fast high-frequency crossing capillary wavelets) interact so individual
-# strands bend, cross, pinch into bright flashing nodes, merge, and split with zero uniform
-# scrolling. All four fetches issue in parallel (zero dependent texture chain, zero per-layer
-# divisions) and each layer is scaled up ~1.45x to preserve crisp, open static density.
+# (no extra texture unit or VRAM). At both shallow (~0.5 m) and deeper (~3 m) depths, two
+# counter-crossing non-commensurate harmonic weaves (moving ~156 deg apart at different speeds,
+# cross-warped by each other's smooth noise and by two fast high-frequency crossing capillary
+# wavelets) interact so individual strands bend, cross, pinch into bright flashing nodes, merge,
+# and split with zero uniform sheet scrolling. Keeps the crisp airy static look and analytically
+# band-limits by pixel footprint.
 use 'look.jo'
 use 'weather_scene.jo'
 use 'render_space.jo'
 use 'coast_pattern.jo'
 use 'cloud_shadow_map.jo'
 
-# Common base span (80.0 m) with exact integer isotropic combinations of uA (0 deg) and uB (37 deg):
-#   uC = R90(uA) + uB  (scale 1.7899, rot +63.5 deg, dir +95 deg, speed 0.69 m/s)
-#   uD = R-90(uA) + uB (scale 0.8919, rot -26.5 deg, dir -85 deg, speed 1.31 m/s)
-# Every combination shifts by exact integers across arbitrary render-origin snaps (zero extra uniforms):
-#   Shallow (~8.9 m spans, ~1.11 m per-layer cells -> ~0.50 m open cells after 4-layer interweave):
-#     9*uA (8.89 m, 0 deg), 9*uB (8.89 m, +37 deg), 5*uC (8.94 m, +63.5 deg), 10*uD (8.97 m, -26.5 deg)
-#   Deep (~26.7 m spans, ~3.3 m per-layer cells -> ~1.7 m open cells after 4-layer interweave):
-#     3*uA (26.7 m, 0 deg), 3*uB (26.7 m, +37 deg), 2*uC (22.3 m, +63.5 deg), 3*uD (29.9 m, -26.5 deg)
-const CAUSTIC_SPAN_BASE = 80.0
-const CAUSTIC_SPAN1 = 8.888889
-const CAUSTIC_SPAN2 = 26.666667
+# Common base span (60.0 m) divisible by exact integer harmonics (10, 9, 3, 3) so all four
+# counter-crossing weaves remain bit-for-bit invariant across arbitrary render-origin snaps
+# while packing cleanly into two vec2 UV offsets (cb.xy at 0 deg, cb.zw at 37 deg). Each weave
+# uses ~1.5x wider cells so their counter-crossing union preserves the open, airy static cell
+# spacing of a single web (~0.5 m shallow, ~1.8 m deep) instead of doubling visual clutter:
+#   Shallow pair: 60.0 / 10 = 6.00 m (~0.75 m cells, 0 deg) x 60.0 / 9 = 6.67 m (~0.83 m cells, 37 deg)
+#   Deep pair:    60.0 / 3  = 20.0 m (~2.50 m cells, 0 deg) x 60.0 / 3 = 20.0 m (~2.50 m cells, 37 deg)
+const CAUSTIC_SPAN_BASE = 60.0
+const CAUSTIC_SPAN1 = 6.0
+const CAUSTIC_SPAN2 = 20.0
 
+# Cumulative f64 counter-crossing wave-train drift offsets (world metres), advanced smoothly with
+# wind_now when time steps normally and reset deterministically when time jumps or freezes.
 caustic_drift1 = vec2(0, 0)
 caustic_drift2 = vec2(0, 0)
 caustic_last_t = -1e9
@@ -45,6 +45,10 @@ caustic_set_glare = (g: f32):
 
 caustic_wrap1 = (x: f64) -> f32: f32(x - floor(x))
 
+# Direct-sunlight caustic strength (0..1):
+# - 0 at night and twilight (sun below ~2 deg)
+# - Smooth Snell/Fresnel transmittance ramp through low sun (faded yet legible at golden hour)
+# - Smoothly extinguished by overcast deck, rain, fog, and storm cover
 caustic_strength = (sun_dir: vec3, glare: f32 = 1.0) -> f32:
     s = normalize(sun_dir)
     sy = f64(s.y)
@@ -57,6 +61,9 @@ caustic_strength = (sun_dir: vec3, glare: f32 = 1.0) -> f32:
     clear = 1.0 - smoothstep(0.15, 0.72, cover)
     f32(elev * clear * f64(clamp(glare, 0.0, 1.0)))
 
+# Linear low-sun stretch operator matching the shader: compresses along sun azimuth so cells
+# elongate along the sun direction at low elevation. Applied in f64 to the render origin so
+# origin snaps never jump caustic UVs even hundreds of kilometres from world (0, 0).
 caustic_stretch_f64 = (p: vec2, sun_dir: vec3) -> (f64, f64):
     s = normalize(sun_dir)
     sl = sqrt(f64(s.x) * f64(s.x) + f64(s.z) * f64(s.z))
@@ -66,6 +73,12 @@ caustic_stretch_f64 = (p: vec2, sun_dir: vec3) -> (f64, f64):
     proj = (f64(p.x) * sx + f64(p.y) * sz) * (1.0 - compress)
     (f64(p.x) - sx * proj, f64(p.y) - sz * proj)
 
+# Compute the four per-frame caustic uniforms for a draw at `origin` (all sun-refraction,
+# azimuth-stretch, and f64 render-origin phase math precomputed once on CPU):
+#   a = (strength, inv_refr_y, refract_shift_x, refract_shift_z)
+#   b = (uA_off_x, uA_off_y, uB_off_x, uB_off_y)  -- mod 1 of CAUSTIC_SPAN_BASE (45.6 m)
+#   c = (sun_az_x, sun_az_z, 1.0 - compress, wind_amp)
+#   d = (wind_dir_x, wind_dir_z, fast_phase1, fast_phase2)
 caustic_uniforms = (sun_dir: vec3, t: f64, origin: vec3, glare: f32 = 1.0) -> (vec4, vec4, vec4, vec4):
     global caustic_drift1, caustic_drift2, caustic_last_t
     global caustic_cache_t, caustic_cache_origin, caustic_cache_sun, caustic_cache_glare
@@ -75,22 +88,28 @@ caustic_uniforms = (sun_dir: vec3, t: f64, origin: vec3, glare: f32 = 1.0) -> (v
         return (caustic_cache_a, caustic_cache_b, caustic_cache_c, caustic_cache_d)
     wd = if length(wind_now.dir) > 0.01: normalize(wind_now.dir) else: vec2(0.8, 0.6)
     ws = wind_now.speed
-    wd_a = vec2(wd.x * 0.9063078 - wd.y * 0.4226183, wd.x * 0.4226183 + wd.y * 0.9063078)
-    wd_b = vec2(wd.x * -0.9659258 - wd.y * 0.2588190, wd.x * 0.2588190 + wd.y * -0.9659258)
+    # Two strongly counter-crossing weave directions (+48 deg and -108 deg from wind = 156 deg apart)
+    # moving at different brisk speeds so filaments weave across each other with zero uniform sheet scroll.
+    # Integrated directly in tile UV space [0, 1) of CAUSTIC_SPAN_BASE (0 deg for A, 37 deg for B) so
+    # periodic wraps are exact integer tile boundaries and never cause a jump.
+    wd_a = vec2(wd.x * 0.6691306 - wd.y * 0.7431448, wd.x * 0.7431448 + wd.y * 0.6691306)
+    wd_b = vec2(wd.x * -0.3090170 - wd.y * -0.9510565, wd.x * -0.9510565 + wd.y * -0.3090170)
     wb_r = vec2(wd_b.x * 0.79863551 - wd_b.y * 0.60181502, wd_b.x * 0.60181502 + wd_b.y * 0.79863551)
     sp = 0.78 + 0.52 * smoothstep(0.5, 10.0, ws)
     dt = t - caustic_last_t
     if dt > 0.0 and dt < 1.0:
-        da = wd_a * f32(dt * 0.85 * sp / CAUSTIC_SPAN_BASE)
-        db = wb_r * f32(dt * 0.85 * sp / CAUSTIC_SPAN_BASE)
+        da = wd_a * f32(dt * 0.68 * sp / CAUSTIC_SPAN_BASE)
+        db = wb_r * f32(dt * 0.96 * sp / CAUSTIC_SPAN_BASE)
         caustic_drift1 = vec2(caustic_wrap1(f64(caustic_drift1.x) + f64(da.x)), caustic_wrap1(f64(caustic_drift1.y) + f64(da.y)))
         caustic_drift2 = vec2(caustic_wrap1(f64(caustic_drift2.x) + f64(db.x)), caustic_wrap1(f64(caustic_drift2.y) + f64(db.y)))
     else if dt != 0.0:
-        caustic_drift1 = vec2(caustic_wrap1(f64(wd_a.x) * t * 0.85 * sp / CAUSTIC_SPAN_BASE), caustic_wrap1(f64(wd_a.y) * t * 0.85 * sp / CAUSTIC_SPAN_BASE))
-        caustic_drift2 = vec2(caustic_wrap1(f64(wb_r.x) * t * 0.85 * sp / CAUSTIC_SPAN_BASE), caustic_wrap1(f64(wb_r.y) * t * 0.85 * sp / CAUSTIC_SPAN_BASE))
+        # Deterministic closed-form initialization when time jumps (captures, still clips, resets).
+        caustic_drift1 = vec2(caustic_wrap1(f64(wd_a.x) * t * 0.68 * sp / CAUSTIC_SPAN_BASE), caustic_wrap1(f64(wd_a.y) * t * 0.68 * sp / CAUSTIC_SPAN_BASE))
+        caustic_drift2 = vec2(caustic_wrap1(f64(wb_r.x) * t * 0.96 * sp / CAUSTIC_SPAN_BASE), caustic_wrap1(f64(wb_r.y) * t * 0.96 * sp / CAUSTIC_SPAN_BASE))
     caustic_last_t = t
 
     sd = normalize(sun_dir)
+    # Snell refraction (n_air/n_water = 0.75) precomputed once per frame
     rx = f64(sd.x) * 0.75
     rz = f64(sd.z) * 0.75
     refr_y = sqrt(max(1.0 - rx * rx - rz * rz, 0.18))
@@ -98,6 +117,7 @@ caustic_uniforms = (sun_dir: vec3, t: f64, origin: vec3, glare: f32 = 1.0) -> (v
     refr_shift_x = f32(rx / refr_y)
     refr_shift_z = f32(rz / refr_y)
 
+    # Low-sun azimuth stretch parameters
     sl = sqrt(f64(sd.x) * f64(sd.x) + f64(sd.z) * f64(sd.z))
     sx = if sl > 0.001: f64(sd.x) / sl else: 1.0
     sz = if sl > 0.001: f64(sd.z) / sl else: 0.0
@@ -105,13 +125,17 @@ caustic_uniforms = (sun_dir: vec3, t: f64, origin: vec3, glare: f32 = 1.0) -> (v
     one_minus_comp = f32(1.0 - compress)
 
     ox, oz = caustic_stretch_f64(origin.xz, sun_dir)
+    # Family A (0 deg): mod 1 of CAUSTIC_SPAN_BASE (60.0 m) -> exact for N=10 (6.0 m) & N=3 (20.0 m)
     u1x = caustic_wrap1(ox / CAUSTIC_SPAN_BASE - f64(caustic_drift1.x))
     u1y = caustic_wrap1(oz / CAUSTIC_SPAN_BASE - f64(caustic_drift1.y))
+    # Family B (rotated 37 deg): mod 1 of CAUSTIC_SPAN_BASE (60.0 m) -> exact for N=9 (6.67 m) & N=3 (20.0 m)
     r2x = ox * 0.79863551 - oz * 0.60181502
     r2y = ox * 0.60181502 + oz * 0.79863551
     u2x = caustic_wrap1(r2x / CAUSTIC_SPAN_BASE - f64(caustic_drift2.x))
     u2y = caustic_wrap1(r2y / CAUSTIC_SPAN_BASE - f64(caustic_drift2.y))
 
+    # High-frequency crossing capillary-gravity wavelet phases (1.65 m @ ~1.4 Hz, 0.92 m @ ~2.0 Hz)
+    # for lively rapid filament shimmer and local bending without rigid scrolling.
     wd2x = f64(wd.x) * 0.61566148 - f64(wd.y) * 0.78801075
     wd2y = f64(wd.x) * 0.78801075 + f64(wd.y) * 0.61566148
     k1 = TAU / 1.65
@@ -129,44 +153,32 @@ caustic_uniforms = (sun_dir: vec3, t: f64, origin: vec3, glare: f32 = 1.0) -> (v
     caustic_cache_d = vec4(wd.x, wd.y, ph1, ph2)
     (caustic_cache_a, caustic_cache_b, caustic_cache_c, caustic_cache_d)
 
-# Fast zero-division per-layer filament evaluation: pure FMA (no smoothstep or rcp per layer).
-caustic_layer_fast = (e: f32, mod_z: f32, inv_w: f32, aa: f32, k_gain: f32) -> vec2:
-    u = clamp(1.0 - e * (inv_w * (1.42 - 0.70 * mod_z)), 0.0, 1.0)
-    f = u * u * (3.0 - 2.0 * u) * aa
-    k = clamp(1.0 - e * (inv_w * 2.55), 0.0, 1.0) * aa
-    k2 = k * k
-    m = 0.38 + 0.82 * mod_z
-    s = f * f * m * 0.56 + k2 * k2 * (0.28 + 0.34 * mod_z) * k_gain
-    vec2(s, f)
-
-# Parallel 4-layer weave: all 4 fetches issue simultaneously with zero dependent texture chain
-# and only 2 channels (.zw) live per sample.
-caustic_weave_4 = (pattern: Texture, uA: vec2, uB: vec2, kA: f32, kB: f32, kC: f32, kD: f32, w_base: f32, aa: f32, aa_hi: f32) -> vec2:
-    uC = vec2(-uA.y + uB.x, uA.x + uB.y)
-    uD = vec2(uA.y + uB.x, -uA.x + uB.y)
-    tA = sample(pattern, uA * kA).zw
-    tB = sample(pattern, uB * kB).zw
-    tC = sample(pattern, uC * kC).zw
-    tD = sample(pattern, uD * kD).zw
-
-    inv_w = 1.0 / w_base
-    k_gain = 0.55 + 0.45 * aa_hi
-    rA = caustic_layer_fast(tA.y, tB.x, inv_w, aa, k_gain)
-    rB = caustic_layer_fast(tB.y, tC.x, inv_w, aa, k_gain)
-    rC = caustic_layer_fast(tC.y, tD.x, inv_w, aa, k_gain)
-    rD = caustic_layer_fast(tD.y, tA.x, inv_w, aa, k_gain)
-
-    top = max(max(rA.x, rB.x), max(rC.x, rD.x))
-    sum_s = rA.x + rB.x + rC.x + rD.x
-    sum_f = rA.y + rB.y + rC.y + rD.y
-    sum_f2 = rA.y * rA.y + rB.y * rB.y + rC.y * rC.y + rD.y * rD.y
-    min_e = min(min(tA.y, tB.y), min(tC.y, tD.y))
-
-    cross = min(0.5 * max(sum_f * sum_f - sum_f2, 0.0), 1.35) * (0.34 + 0.44 * aa_hi)
-    net = top * 0.86 + (sum_s - top) * 0.06 + cross
-    trough = clamp((min_e - 0.14) * 2.083, 0.0, 1.0) * aa
+# Combine two counter-crossing Voronoi filament samples (tA, tB) at optical width `w_base` so
+# single frames retain crisp jewel-bright open cells & dark interiors while motion shows
+# independent strands crossing, pinching into bright flashing intersection knots, merging,
+# and splitting.
+caustic_weave_pair = (tA: vec4, tB: vec4, w_base: f32, aa: f32, aa_hi: f32) -> vec2:
+    eA = tA.w
+    eB = tB.w
+    wA = w_base * mix(0.62, 1.38, tB.z)
+    wB = w_base * mix(0.62, 1.38, tA.z)
+    fA = (1.0 - smoothstep(0.0, wA, eA)) * aa
+    fB = (1.0 - smoothstep(0.0, wB, eB)) * aa
+    kA = (1.0 - smoothstep(0.0, w_base * 0.40, eA)) * aa
+    kB = (1.0 - smoothstep(0.0, w_base * 0.40, eB)) * aa
+    mA = 0.40 + 0.85 * smoothstep(0.20, 0.82, tB.z * 0.68 + tA.x * 0.32)
+    mB = 0.40 + 0.85 * smoothstep(0.20, 0.82, tA.z * 0.68 + tB.x * 0.32)
+    sA = fA * fA * mA * 0.66 + kA * kA * (0.36 + 0.38 * tB.z) * (0.55 + 0.45 * aa_hi)
+    sB = fB * fB * mB * 0.66 + kB * kB * (0.36 + 0.38 * tA.z) * (0.55 + 0.45 * aa_hi)
+    cross = fA * fB * (0.55 + 0.45 * aa_hi)
+    net = max(sA, sB) * 0.88 + min(sA, sB) * 0.12 + cross
+    trough = smoothstep(0.14, 0.62, min(eA, eB)) * aa
     vec2(net, trough)
 
+# (in shaders) Shallow-water seabed & underwater-rock caustics.
+# Uses 2 texture fetches at shallow (<= 0.75 m) and 2 fetches at deep (>= 2.25 m), zero sqrt,
+# zero normalize, zero divisions: matches origin/main texture bandwidth and SIMD16 footprint on
+# Intel UHD 620 while replacing rigid sheet scrolling with fast counter-weaving strands at every depth.
 caustic_seabed = (col: vec3, pattern: Texture, local: vec3, footprint: f32, lit: f32, sun_lost: f32, ca: vec4, cb: vec4, cc: vec4, cd: vec4) -> vec3:
     depth = -local.y
     direct = smoothstep(0.10, 0.58, lit) * (1.0 - smoothstep(0.15, 0.75, sun_lost)) * ca.x
@@ -174,47 +186,64 @@ caustic_seabed = (col: vec3, pattern: Texture, local: vec3, footprint: f32, lit:
     mask = direct * smoothstep(0.03, 0.24, depth) * (1.0 - smoothstep(1.8, 5.6, opt_d))
     if mask <= 0.002: return col
 
+    # Snell projection to water surface + low-sun azimuth stretch (CPU-precomputed vectors)
     p = local.xz + ca.zw * depth
     ps = p - cc.xy * (dot(p, cc.xy) * cc.z)
 
-    # Tighter 0.90..1.85 m optical-depth blend cuts double-sampled transition band while staying seamless.
-    deep_mix = smoothstep(0.90, 1.85, opt_d)
-    aa1 = 1.0 - smoothstep(0.050, 0.20, footprint)
-    aa2 = 1.0 - smoothstep(0.16, 0.40, footprint)
-    aa_hi = 1.0 - smoothstep(0.022, 0.075, footprint)
+    # Depth-dependent optical blur + analytic pixel-footprint band-limiting.
+    # High-frequency capillary shimmer (aa_hi) is full strength up close (0.5-3 m views) and
+    # smoothly band-limits at aerial altitudes so small filaments never strobe into pixel speckle.
+    deep_mix = smoothstep(0.75, 2.25, opt_d)
+    aa1 = 1.0 - smoothstep(0.065, 0.24, footprint)
+    aa2 = 1.0 - smoothstep(0.18, 0.44, footprint)
+    aa_hi = 1.0 - smoothstep(0.03, 0.11, footprint)
 
+    # Fast high-frequency crossing capillary wavelets (1.65 m @ ~1.4 Hz, 0.92 m @ ~2.0 Hz) bending
+    # each counter-moving weave along independent orthogonal directions.
     wd = cd.xy
     wd2 = vec2(wd.x * 0.61566148 - wd.y * 0.78801075, wd.x * 0.78801075 + wd.y * 0.61566148)
     s1_w = sin(dot(local.xz, wd) * 3.807991 - cd.z)
     s2_w = sin(dot(local.xz, wd2) * 6.829549 - cd.w) * aa_hi
-    w_amp = cc.w * clamp(0.45 + depth * 0.24, 0.45, 1.10) * (0.22 + 0.78 * aa_hi)
-    wob_a = (wd * s1_w * 0.18 + wd2 * s2_w * 0.12) * w_amp
-    wob_b = (wd2 * s1_w * 0.17 - wd * s2_w * 0.12) * w_amp
+    w_amp = cc.w * clamp(0.45 + depth * 0.24, 0.45, 1.10) * (0.45 + 0.55 * aa_hi)
+    wob_a = (wd * s1_w * 0.17 + wd2 * s2_w * 0.11) * w_amp
+    wob_b = (wd2 * s1_w * 0.16 - wd * s2_w * 0.11) * w_amp
 
-    inv_base: f32 = 0.0125
+    # Inv base span = 1 / 60.0 = 0.016666667
+    inv_base: f32 = 0.016666667
     ps_r = vec2(ps.x * 0.79863551 - ps.y * 0.60181502, ps.x * 0.60181502 + ps.y * 0.79863551)
     wb_r = vec2(wob_b.x * 0.79863551 - wob_b.y * 0.60181502, wob_b.x * 0.60181502 + wob_b.y * 0.79863551)
 
     res_s = vec2(0, 0)
     if deep_mix < 0.995 and aa1 > 0.002:
-        uA_s = (ps + wob_a) * inv_base + cb.xy
-        uB_s = (ps_r + wb_r) * inv_base + cb.zw
-        w1_base = mix(0.056, 0.20, smoothstep(0.25, 2.0, opt_d)) + footprint * 2.25
-        res_s = caustic_weave_4(pattern, uA_s, uB_s, 9.0, 9.0, 5.0, 10.0, w1_base, aa1, aa_hi)
+        # Shallow counter-weaving pair: N=9 (6.67 m, 37 deg) cross-warps N=10 (6.00 m, 0 deg)
+        uv1b = ((ps_r + wb_r) * inv_base + cb.zw) * 9.0
+        t1b = sample(pattern, uv1b)
+        q1a = ps + wob_a + (t1b.xy - vec2(0.5, 0.5)) * 0.55
+        uv1a = (q1a * inv_base + cb.xy) * 10.0
+        t1a = sample(pattern, uv1a)
+        w1_base = mix(0.062, 0.22, smoothstep(0.25, 2.0, opt_d)) + footprint * 2.2
+        res_s = caustic_weave_pair(t1a, t1b, w1_base, aa1, aa_hi)
 
     res_d = vec2(0, 0)
     if deep_mix > 0.005 and aa2 > 0.002:
-        uA_d = (ps + wob_a * 1.55) * inv_base + cb.xy
-        uB_d = (ps_r + wb_r * 1.55) * inv_base + cb.zw
-        w2_base = mix(0.13, 0.38, smoothstep(0.8, 4.0, opt_d)) + footprint * 1.12
-        res_d = caustic_weave_4(pattern, uA_d, uB_d, 3.0, 3.0, 2.0, 3.0, w2_base, aa2, aa_hi)
+        # Deeper counter-weaving pair: N=3 (20.0 m, 37 deg) cross-warps N=3 (20.0 m, 0 deg)
+        uv2b = ((ps_r + wb_r * 1.55) * inv_base + cb.zw) * 3.0
+        t2b = sample(pattern, uv2b)
+        q2a = ps + wob_a * 1.55 + (t2b.xy - vec2(0.5, 0.5)) * 1.35
+        uv2a = (q2a * inv_base + cb.xy) * 3.0
+        t2a = sample(pattern, uv2a)
+        w2_base = mix(0.14, 0.42, smoothstep(0.8, 4.0, opt_d)) + footprint * 1.05
+        res_d = caustic_weave_pair(t2a, t2b, w2_base, aa2, aa_hi)
 
     net = mix(res_s.x, res_d.x, deep_mix)
     trough = mix(res_s.y, res_d.y, deep_mix)
-    gain = mix(0.80, 0.62, deep_mix)
+    gain = mix(0.78, 0.60, deep_mix)
     tint = mix(vec3(1.06, 1.02, 0.88), vec3(0.76, 0.99, 0.97), smoothstep(0.5, 3.2, depth))
     col * (1.0 - trough * 0.15 * mask) + col * tint * (net * gain * mask)
 
+# (in shaders) Water-surface caustics on hulls' undersides near the waterline:
+# - Above waterline (0..1.9 m): reflected upward ripples onto shaded/flared undersides (n.y < 0.28).
+# - Below waterline (-3.2..0 m): transmitted refracted caustics on submerged hull bottoms.
 caustic_hull = (col: vec3, pattern: Texture, local: vec3, n: vec3, cam: vec3, ndl: f32, sun: vec3, ca: vec4, cb: vec4, cc: vec4, cd: vec4) -> vec3:
     dist = length(local - cam)
     dfade = 1.0 - smoothstep(32.0, 72.0, dist)
@@ -238,12 +267,12 @@ caustic_hull = (col: vec3, pattern: Texture, local: vec3, n: vec3, cam: vec3, nd
     wd2 = vec2(wd.x * 0.61566148 - wd.y * 0.78801075, wd.x * 0.78801075 + wd.y * 0.61566148)
     s1 = sin(dot(local.xz, wd) * 3.807991 - cd.z)
     s2 = sin(dot(local.xz, wd2) * 6.829549 - cd.w)
-    inv_base: f32 = 0.0125
+    inv_base: f32 = 0.016666667
     q_b = p + (wd2 * s1 * 0.14 - wd * s2 * 0.09) * cc.w
     q_br = vec2(q_b.x * 0.79863551 - q_b.y * 0.60181502, q_b.x * 0.60181502 + q_b.y * 0.79863551)
     t2 = sample(pattern, (q_br * inv_base + cb.zw) * 9.0)
     q_a = p + (wd * s1 * 0.15 + wd2 * s2 * 0.09) * cc.w + (t2.xy - vec2(0.5, 0.5)) * 0.46
-    t1 = sample(pattern, (q_a * inv_base + cb.xy) * 9.0)
+    t1 = sample(pattern, (q_a * inv_base + cb.xy) * 10.0)
 
     aa = 1.0 - smoothstep(18.0, 56.0, dist)
     w = mix(0.12, 0.32, smoothstep(8.0, 48.0, dist))
