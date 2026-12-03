@@ -106,13 +106,17 @@ def main():
         assert who[ended + 30]["held"] == "false"
         print(f"walked off: clear to 15 m, the talk over at {gaps[-1]:.1f} m, called after: {called.replace('_', ' ')}")
 
-        # ---- come along: given a load a minute in, they say so and set off, the talk still open
-        probe, who, talk = run(work, "come-along", 900, "1:mouse=5x5", AEGEAN_TALK="1")
+        # ---- come along: given a load a minute in, it is held until the greeting turn ends,
+        # then they say so and set off, the talk still open
+        finish_greet = key(255, "n1")
+        probe, who, talk = run(work, "come-along", 1100, "1:mouse=5x5 " + finish_greet, AEGEAN_TALK="1")
         first = min(who)
         start = who[first]
         assert talk[first + 30]["walking"] == "false" and who[first + 30]["held"] == "true"
+        # Minute 1 (f=240) must NOT interrupt the active reply menu before the player chooses at f=255
+        assert talk[248]["walking"] == "false" and who[248]["held"] == "true", f"minute-1 errand interrupted reply menu: {talk[248]}"
         called = next((f for f in sorted(talk) if talk[f]["walking"] == "true"), None)
-        assert called is not None, "nothing gave them somewhere to be in the first minutes"
+        assert called is not None and called > 255, f"nothing gave them somewhere to be after greeting: {called}"
         line = talk[called + 1]["line"]
         assert any(w in line for w in WALK_WORDS), f"set off without asking him along: {line}"
         for f in range(first, called): assert moved(who[f], start) < 0.01, f"frame {f}: gone before saying so"
@@ -131,7 +135,7 @@ def main():
         print(f"come along: '{line.replace('_', ' ')}', {gone:.1f} m on in ten seconds at {steady:.2f} m/s, still talking")
 
         # ---- walking along: the pilot beside them, the talk goes on as far as they go
-        probe, who, talk = run(work, "along", called + 900, "1:mouse=5x5", AEGEAN_TALK="1", AEGEAN_TALK_FOLLOW="1")
+        probe, who, talk = run(work, "along", called + 900, "1:mouse=5x5 " + finish_greet, AEGEAN_TALK="1", AEGEAN_TALK_FOLLOW="1")
         end = called + 840
         far = moved(who[end], start)
         went = moved(who[end], start, "me_")
@@ -142,7 +146,7 @@ def main():
 
         # ---- answering "All right." to "Come along." walks the pilot alongside automatically
         ready_after = next((f for f in sorted(talk) if f > called + 20 and talk[f]["ready"] == "true" and talk[f]["boxes"] != ""), called + 120)
-        probe, who, talk = run(work, "reply-walk", called + 840, key(ready_after + 10, "n1"), AEGEAN_TALK="1")
+        probe, who, talk = run(work, "reply-walk", called + 840, "1:mouse=5x5 " + finish_greet + " " + key(ready_after + 10, "n1"), AEGEAN_TALK="1")
         end2 = called + 780
         far2 = moved(who[end2], start)
         went2 = moved(who[end2], start, "me_")

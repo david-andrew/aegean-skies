@@ -187,12 +187,19 @@ def main():
         assert probe[at + 296]["ui"] == "talk" and probe[at + 306]["ui"] == "none", "B did not end it"
         print("a controller: the d-pad reached a reply, a bumper turned the set, A said it, B left")
 
+        # ---- pressing a number key while a line is streaming finishes the line instead of being dropped
+        probe, talk = run(work, "num-skip", first + 60, "1:mouse=5x5 " + key(first + 30, "n1"))
+        assert talk[first + 29]["done"] == "false" and talk[first + 33]["done"] == "true", f"n1 while streaming was dropped: {talk[first + 33]}"
+        assert talk[first + 35]["ready"] == "true" and boxes(talk[first + 45]), "replies did not appear after n1 finished the line"
+        print("number while streaming: 1 finished the line instead of being dropped")
+
         # ---- moving scene: speaker walking, pilot walking, camera rotating -> menu never moves,
         # and neither the speaker's nor the pilot's speech bubble ever overlaps the open menu
-        # (AEGEAN_TALK=1 opens a talk with someone who soon gets a load and walks off; we also walk
-        # and rotate the camera with Q and D while the reply fan is open)
-        move_script = "1:mouse=5x5 300:q+ 480:q- 360:d+ 450:d-"
-        probe, talk = run(work, "moving", 720, move_script, AEGEAN_TALK="1", AEGEAN_TALK_FOLLOW="1", AEGEAN_CAPTURE_MINUTES="0")
+        # (AEGEAN_TALK=1 opens a talk with someone who soon gets a load and walks off after the
+        # greeting turn ends; we also walk and rotate the camera with Q and D while the reply fan is open)
+        greet_done = key(200, "space") + " " + key(220, "n1")
+        move_script = f"1:mouse=5x5 {greet_done} 420:q+ 600:q- 480:d+ 570:d-"
+        probe, talk = run(work, "moving", 960, move_script, AEGEAN_TALK="1", AEGEAN_TALK_FOLLOW="1", AEGEAN_CAPTURE_MINUTES="0")
         # Check every contiguous open run of the menu (same option count and set): zero drift after first frame.
         open_runs = 0
         run_boxes = None
@@ -237,7 +244,7 @@ def main():
         called = next(f for f in sorted(talk) if talk[f]["walking"] == "true")
         ready_walk = next(f for f in sorted(talk) if f > called + 20 and talk[f]["ready"] == "true" and boxes(talk[f]))
         press_at = ready_walk + 30
-        probe, talk = run(work, "walk-clear", press_at + 380, "1:mouse=5x5 " + key(press_at, "n1"), AEGEAN_TALK="1", AEGEAN_CAPTURE_MINUTES="0")
+        probe, talk = run(work, "walk-clear", press_at + 380, f"1:mouse=5x5 {greet_done} " + key(press_at, "n1"), AEGEAN_TALK="1", AEGEAN_CAPTURE_MINUTES="0")
         checked_both = 0
         checked_speaker = 0
         run_boxes = None
