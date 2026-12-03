@@ -31,7 +31,7 @@ Warehouse stock rendering is a bounded view of the actual district inventory; pu
 
 Presentation remains coordinator-owned under `common.md`. Integration points for existing panels:
 
-- `near_port_board(pos)` returns the registry ID or -1. Read that district's real `recent_news`/stock/prices and available funded work; do not pass this ID to the six-port board/job APIs.
+- Space on a generated quay or landing board walks the pilot to its notices. The nearby board action opens the same panel. The board uses its registry place ID to list local funded freight. Signing at the board records the agreement in the notebook while the goods stay at their counter.
 - `port_market_spot(w,id)` returns the accessible warehouse door.
 - Use the existing goods rows with district prices/stock, `port_sale_quantity` for physically present sale goods, and `port_trade` for commands. `craft` direct-trade options should remain disabled: goods travel through the standard carry/load actions.
 - Far people already use persistent person identities and ordinary talk; merchants' UI eligibility should accept their `far_place` and use the sparse market path.
