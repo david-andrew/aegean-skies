@@ -70,15 +70,20 @@ struct MinuteRun:
     active = false
     unit = 0
     economy_due = false
+    coarse = 0                    # 0: full minute; 1: sleep 5-min core tick; 2: sleep skip-through
+    economy_on = true             # when coarse > 0: whether to run far_economy_place for this bucket
     index = 0                     # cursor inside a split phase
     ids: int[]                    # that phase's journeys or due vehicles
     scope: WorldGuard
     checking = false              # the far check of far_economy_begin, under way
     far_check: FarCheck
 
-minute_run_begin = (w: mut World) -> MinuteRun:
+minute_run_begin = (w: mut World, coarse: int = 0, economy_on: bool = true) -> MinuteRun:
     if guard_blocked(): return MinuteRun()
-    MinuteRun(active=true,scope=guard_begin(w))
+    if not living_strict() and coarse >= 2 and not economy_on:
+        if w.far.populated and w.far.last_minute < w.minute: w.far.last_minute = w.minute
+        return MinuteRun()
+    MinuteRun(active=true,coarse=coarse,economy_on=economy_on,scope=guard_begin(w))
 
 # Work on the minute for about budget_ms (at least one unit); true once it is complete.
 minute_run_step = (w: mut World, run: mut MinuteRun, budget_ms: f64) -> bool:
@@ -90,6 +95,18 @@ minute_run_step = (w: mut World, run: mut MinuteRun, budget_ms: f64) -> bool:
             guard_finish(w,run.scope); run.active=false
             return true
         if (time()-started)*1000>=budget_ms: return false
+
+# Work on the minute for at most max_units units (deterministic for fixed-step runs); true once complete.
+minute_run_step_units = (w: mut World, run: mut MinuteRun, max_units: int) -> bool:
+    if not run.active: return true
+    done=0
+    loop done<max(1,max_units):
+        more=_minute_unit(w,run)
+        done+=1
+        if not more or guard_blocked():
+            guard_finish(w,run.scope); run.active=false
+            return true
+    false
 
 # (this minute's share of the rolling far check: false when it found a fault, which the
 # minute's checkpoint then undoes, the economy skipped as when the per-minute check refused)
@@ -121,20 +138,31 @@ _guarded_minute_rules = (w: mut World):
 _minute_unit = (w: mut World, run: mut MinuteRun) -> bool:
     k=run.unit; run.unit+=1
     if k==0:
-        if not (money_balances(w) and goods_balance(w)):
-            living_fault("minute_rules.preexisting_balance",guard_context(w)+" goods={stock_totals(w)} expected={[loop g in 0..GOOD_COUNT: w.goods_ledger.opening[g]+w.goods_ledger.created[g]-w.goods_ledger.consumed[g]]}")
-            return false
-        war_error=validate_war(w)
-        if war_error!="":
-            living_fault("war.minute_state",guard_context(w)+" "+war_error); return false
+        if living_strict() or run.coarse==0:
+            if not (money_balances(w) and goods_balance(w)):
+                living_fault("minute_rules.preexisting_balance",guard_context(w)+" goods={stock_totals(w)} expected={[loop g in 0..GOOD_COUNT: w.goods_ledger.opening[g]+w.goods_ledger.created[g]-w.goods_ledger.consumed[g]]}")
+                return false
+            war_error=validate_war(w)
+            if war_error!="":
+                living_fault("war.minute_state",guard_context(w)+" "+war_error); return false
         run.economy_due=w.far.populated and w.far.last_minute<w.minute
         return true
     if k==1:
         # far_economy_minute, a place at a time. Its begin (far_economy_begin) is a far check,
         # itself run a few districts, vehicles or journeys at a time: the same checks in the
         # same order on a World nothing writes meanwhile, so the same verdict.
-        if not w.far.populated or w.far.last_minute>=w.minute: run.unit=3; return true
+        if not w.far.populated or w.far.last_minute>=w.minute:
+            if not living_strict() and run.coarse>=2: return false
+            run.unit=3; return true
         if not living_strict():
+            if run.coarse>0:
+                if not run.economy_on:
+                    w.far.last_minute=w.minute
+                    if run.coarse>=2: return false
+                    run.unit=7
+                    return true
+                run.index=w.minute%60
+                return true
             if not _far_rolling_minute(w,run): run.unit=3
             else: run.index=w.minute%60
             return true
@@ -151,21 +179,28 @@ _minute_unit = (w: mut World, run: mut MinuteRun) -> bool:
     if k==2:
         if run.index<w.far.place_ids.len():
             far_economy_place(w,run.index)
-            if not living_strict() and run.index<w.far.place_ids.len():
+            if not living_strict() and run.coarse==0 and run.index<w.far.place_ids.len():
                 error=far_record_error(w,district=w.far.place_ids[run.index])
                 if error!="": living_fault("far.economy_place",guard_context(w)+" "+error)
             run.index+=60; run.unit=2
-        else: w.far.last_minute=w.minute
+        else:
+            w.far.last_minute=w.minute
+            if not living_strict() and run.coarse>=2: return false
         return true
     if k==3:
         # Standing border charters buy existing local hulls before their first merchant sailing.
         if w.war.last_hour<0: war_minute(w)
+        # During off-screen coarse sleep minutes, defer far transport to checkpoint minutes (and
+        # the wake minute), where far_advance_journey catches up the exact elapsed ticks.
+        if not living_strict() and run.coarse>0:
+            run.unit=7
+            return true
         # far_transport_minute: journeys a few at a time, meals, then each due departure
         if far_transport_begin(w,run.economy_due): run.ids=far_advance_ids(w); run.index=0
         else: run.unit=7
         return true
     if k==4:
-        last=min(run.index+16,run.ids.len())
+        last=min(run.index+8,run.ids.len())
         loop i in run.index..last: far_advance_journey(w,run.ids[i],w.tick)
         run.index=last
         if run.index<run.ids.len(): run.unit=4
@@ -234,7 +269,7 @@ _minute_unit = (w: mut World, run: mut MinuteRun) -> bool:
         if local_minute(w.minute) == 0:
             scratch = PresentationState()
             prune_history(w,scratch)
-        if not (money_balances(w) and goods_balance(w)):
+        if (living_strict() or run.coarse==0) and not (money_balances(w) and goods_balance(w)):
             living_fault("living_sim.minute_rules.0",guard_context(w)+" goods={stock_totals(w)} expected={[loop g in 0..GOOD_COUNT: w.goods_ledger.opening[g]+w.goods_ledger.created[g]-w.goods_ledger.consumed[g]]}")
         return false
     false
