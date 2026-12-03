@@ -1,0 +1,212 @@
+# The ordinary fare command, scene clock, chart and save slots. Film skips only the flight.
+build:
+    name = "Passenger journey"
+    js = "../src/web_compat.js"
+
+import '../aegean.jo' as game
+import '../src/living_jobs.jo' as jobs
+import '../src/passenger_scene.jo' as fares
+import '../src/living_scene.jo' as scene
+import '../src/living_types.jo' as data
+use '../src/objects.jo'
+use '../src/world_point.jo'
+use '../src/settlements.jo'
+use '../src/approach_anchors.jo'
+from '../src/flight.jo' import unmoor
+from '../src/townsfolk.jo' import add_folk_now
+from '../src/living_delivery.jo' import deliver_job
+
+finish_settlement_registry()
+base_update: (f64)->void = game.update
+base_draw: ()->void = game.draw
+case = env("PASSENGER_CASE") ?? "trip"
+film = case == "film"
+frame_limit = to_int(env("SLOPPY_FRAMES") ?? "") ?? 6002
+person = 5
+let job = -1
+phase = 0
+since = 0
+seen_chart = false
+seen_climb = false
+seen_alight = false
+let start = vec3(0,0,0)
+dock = vec3(0,0,0)
+original_due = 0
+first_at = 0
+leg = 0
+last_stage = ""
+arrival_camera: game.JudgeView?
+
+# Place the witness camera on the quay. It stays put while the passenger moves.
+camera_at = (place: int, quay: vec3, craft: vec3):
+    toward = normalize(vec3(craft.x-quay.x,0,craft.z-quay.z)+vec3(0.0001,0,0))
+    side = vec3(-toward.z,0,toward.x)
+    aim = quay + toward*1.1 + vec3(0,1.25,0)
+    eye = quay - toward*2.8 + side*8.0 + vec3(0,2.3,0)
+    game.judge_camera = game.JudgeView(eye,aim,"Passenger at {place}")
+    game.judge_origin = game.pc.state.position
+
+set_up = ():
+    global job,start
+    pc = game.pc.state.position
+    quay = approach_craft_anchors(game.towns,game.me.pos,pc,game.mooring_anchor())[0]
+    ray = normalize(vec3(pc.x-quay.x,0,pc.z-quay.z))
+    side = vec3(-ray.z,0,ray.x)
+    # Start a few paces along the same quay. Keep the person on the clear side of its edge.
+    starts = approach_anchors(game.towns,quay,quay-side*6.0-ray*0.65,vec2(0,0),[1.0,2.0])
+    assert(starts.len() > 0)
+    start = starts[0]
+    k = add_folk_now(game.folks,game.living_world,person)
+    game.folks[k].shown = true; game.folks[k].pos = start
+    data.place_pose(game.living_world.people[person].pose,world_point(start))
+    job = jobs.post_job(game.living_world,1,1,.none,-1,1,2000,game.living_world.minute+600,person)
+    assert(job >= 0,"post passenger job")
+    result = game.agree_cargo_job(job,.automatic)
+    assert(person in game.living_world.fares,"fare claim: {result}")
+    assert(game.living_world.fares[person].pos == start)
+    assert(not game.living_world.jobs[job].loaded and not game.living_world.aircraft[0].passengers.contains(person))
+
+skip_flight = ():
+    global dock, arrival_camera
+    assert(scene.scene_player_departure(game.living_world) >= 0)
+    game.me.mode = .aboard
+    unmoor(game.pc.state)
+    d = -1
+    loop k in 0..game.towns[1].docks.len():
+        if not any(game.living_world.aircraft,(a): a.place == 1 and a.dock == k): d = k; break
+    assert(d >= 0)
+    dock = game.towns[1].docks[d]
+    game.pc.state.position = dock; game.pc.state.precise_ready = false
+    assert(game.make_fast(dock),"arrival at {dock}")
+    assert(game.living_world.aircraft[0].passengers == [person] and game.living_world.jobs[job].paid_cents == 0)
+    if film:
+        q = approach_craft_anchors(game.towns,dock,dock,game.mooring_anchor())[0]
+        camera_at(1,q,dock)
+        arrival_camera = game.judge_camera
+
+receipt = (stage: str):
+    f = game.living_world.fares[person]
+    print("FARE_RECEIPT {stage} {person} {f.job} {hash(to_text(f))} {game.living_world.jobs[f.job].paid_cents} {game.living_world.aircraft[f.craft].passengers.len()}")
+
+passed = ():
+    print("PASS passenger {case}")
+    if not film: exit(0)
+
+update = (dt: f64):
+    global phase, since, seen_chart, seen_climb, seen_alight, job, first_at, leg, last_stage, original_due
+    n = frame_number()
+    base_update(dt)
+    if phase == 9: return
+    assert(film or n < frame_limit-1,"{case} stalled in {phase} at {n}: {game.living_world.fares}")
+    if game.game_saves.busy or game.game_save_command != "" or game.game_slot_views.len() != 3 or not game.living_world.far.populated: return
+    assert(game.game_saves.error == "",game.game_saves.error)
+    if phase == 0:
+        if case == "load-walk" or case == "load-seat":
+            slot = if case == "load-walk": 1 else: 2
+            assert(game.game_slot_views[slot].exists and game.request_game_load(slot))
+            phase = 5
+            return
+        if film and first_at == 0: first_at = n
+        if film and n-first_at < 180:
+            if n % 30 == 0:
+                q = approach_craft_anchors(game.towns,game.me.pos,game.pc.state.position,game.mooring_anchor())[0]
+                camera_at(0,q,game.pc.state.position)
+            return
+        set_up()
+        phase = 1; first_at = n
+        print("FARE START {n} {start} craft {game.pc.state.position}")
+    if phase == 5:
+        slot = if case == "load-walk": 1 else: 2
+        if game.game_active_slot != slot or game.game_saves.loaded != none: return
+        assert(person in game.living_world.fares)
+        f = game.living_world.fares[person]; job = f.job
+        assert(f.stage == (if case == "load-walk": data.FareStage.approaching else: data.FareStage.aboard))
+        receipt(if case == "load-walk": "walk" else: "seat")
+        game.set_paused(false)
+        if case == "load-seat": skip_flight(); phase = 2; since = n
+        else: phase = 1
+    if phase == 4:
+        slot = if case == "save-walk": 1 else: 2
+        if game.game_slot_views[slot].exists: passed()
+        return
+    if person in game.living_world.fares:
+        f = game.living_world.fares[person]
+        if "{f.stage}" != last_stage:
+            print("FARE {n} {f.stage} {f.pos}")
+            last_stage = "{f.stage}"
+    if phase == 1:
+        f = game.living_world.fares[person]
+        if game.show_chart: seen_chart = true
+        if case == "map" and seen_chart and not game.show_chart and f.stage == .aboard:
+            assert(game.living_world.aircraft[0].passengers == [person])
+            passed(); return
+        if f.stage == .approaching and f.phase > 1.5:
+            assert(not game.living_world.jobs[job].loaded)
+            if case == "expire-quay":
+                game.living_world.minute = game.living_world.jobs[job].expire_minute
+                assert(jobs.expire_job(game.living_world,job))
+                phase = 3; since = n; return
+            if case == "save-walk":
+                game.set_paused(true); receipt("walk")
+                assert(game.request_game_save(1)); phase = 4; return
+        if f.stage == .boarding:
+            seen_climb = true
+            assert(not game.living_world.jobs[job].loaded)
+        if f.stage != .aboard: return
+        assert(seen_climb and game.living_world.aircraft[0].passengers == [person])
+        if case == "map": return
+        if case == "save-walk": assert(false,"missed walking checkpoint")
+        if case == "wait":
+            game.me.mode = .aboard
+            original_due = game.living_world.jobs[job].due_minute
+            game.living_world.fares[person].waiting_since = game.living_world.minute-30
+            phase = 6
+            return
+        if case == "save-seat":
+            game.set_paused(true); receipt("seat")
+            assert(game.request_game_save(2)); phase = 4; return
+        if case == "load-walk": passed(); return
+        if case == "expire-seat":
+            game.living_world.minute = game.living_world.jobs[job].expire_minute
+            assert(jobs.expire_job(game.living_world,job))
+            assert(game.living_world.aircraft[0].passengers == [person])
+            phase = 3; since = n; return
+        if film and n-first_at < 500: return
+        skip_flight(); phase = 2; since = n
+    if phase == 6:
+        if n == 680: print("FARE conversation {game.ui} options {game.talk_option_labels}")
+        if game.living_world.fares[person].extended:
+            assert(game.ui == .talk and game.folks[game.ui_folk].person == person)
+            assert(game.living_world.jobs[job].due_minute == original_due+60 and game.living_world.fares[person].asked)
+            passed()
+        assert(n < 1800,"wait conversation unavailable: {game.ui} {game.talk_option_labels} {game.ui_line}")
+    if phase == 2:
+        if n-since < (if film: 180 else: 4): return
+        assert(game.living_world.fares[person].stage == .aboard)
+        game.step_ashore(dock)
+        assert(game.living_world.jobs[job].paid_cents == 0 and game.living_world.fares[person].stage == .alighting)
+        phase = 3; since = n
+    if phase == 3:
+        if person in game.living_world.fares:
+            f = game.living_world.fares[person]
+            if f.stage == .alighting: seen_alight = true
+            if f.stage != .walking_off: return
+            if case != "expire-quay": assert(seen_alight)
+            assert(not game.living_world.aircraft[0].passengers.contains(person))
+            if f.phase > 0 and f.route.len() > 0 and leg == 0: leg = n
+            if film:
+                camera = arrival_camera!
+                follow = (f.pos-f.quay)*0.7
+                game.judge_camera = game.JudgeView(camera.eye+follow,camera.target+follow,"Walking off the quay")
+            if film and leg > 0 and n-leg >= 330: phase = 9; passed()
+            return
+        assert(leg > 0,"passenger never walked away")
+        if case == "expire-seat" or case == "expire-quay":
+            assert(game.living_world.jobs[job].paid_cents == 0 and game.living_world.people[person].place == 0)
+        else:
+            assert(game.living_world.jobs[job].state == .delivered and game.living_world.jobs[job].paid_cents == 2000)
+            assert(game.living_world.people[person].place == 1 and not deliver_job(game.living_world,job,game.living_world.player))
+        phase = 9; passed()
+
+draw = ():
+    if film or (case == "wait" and game.ui == .talk): base_draw()
