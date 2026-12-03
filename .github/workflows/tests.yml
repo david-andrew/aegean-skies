@@ -18,7 +18,7 @@ concurrency:
 env:
   # keep in sync with SLOPPY_VERSION in .github/workflows/pages.yml
   SLOPPY_VERSION: v0.45.1
-  SHARDS: 6
+  SHARDS: 8
   CI_SLOW: ${{ inputs.slow && '1' || '0' }}
 jobs:
   guard:
@@ -34,37 +34,197 @@ jobs:
           python3 tools/check_tracked_files.py
           git fetch --no-tags origin main
           python3 tools/check_tracked_files.py --range origin/main..HEAD
+
+  prepare:
+    if: github.ref != 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      bake: ${{ steps.keys.outputs.bake }}
+      far: ${{ steps.keys.outputs.far }}
+      bins: ${{ steps.binkey.outputs.bins }}
+      pyver: ${{ steps.keys.outputs.pyver }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: sloppy-cache
+        with:
+          path: ~/.sloppy
+          key: sloppy-${{ runner.os }}-${{ env.SLOPPY_VERSION }}
+      - name: Install Sloppy
+        if: steps.sloppy-cache.outputs.cache-hit != 'true'
+        run: curl -fsSL https://sloppy-lang.org/install | bash -s "$SLOPPY_VERSION"
+      - name: Add Sloppy to PATH
+        run: echo "$HOME/.sloppy/bin" >> "$GITHUB_PATH"
+      - name: Compute cache keys
+        id: keys
+        run: |
+          PYVER=$(python3 -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')
+          BAKE_KEY=$(python3 tools/ci_cache_key.py --sloppy-version "$SLOPPY_VERSION" --exclude-generated tools/bake.jo)
+          FAR_KEY=$(python3 tools/ci_cache_key.py --sloppy-version "$SLOPPY_VERSION" --exclude-generated --extra "$BAKE_KEY" tools/bake_far_opening.jo)
+          echo "pyver=$PYVER" >> "$GITHUB_OUTPUT"
+          echo "bake=$BAKE_KEY" >> "$GITHUB_OUTPUT"
+          echo "far=$FAR_KEY" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: venv-cache
+        with:
+          path: ~/.ci-venv
+          key: ci-venv-${{ runner.os }}-py${{ steps.keys.outputs.pyver }}-pillow-numpy-scipy-mido-v1
+      - name: Build Python test venv
+        if: steps.venv-cache.outputs.cache-hit != 'true'
+        run: |
+          python3 -m venv ~/.ci-venv
+          ~/.ci-venv/bin/pip install --no-cache-dir Pillow numpy scipy mido
+      - uses: actions/cache@v4
+        id: bake-cache
+        with:
+          path: |
+            assets/terrain.bin
+            assets/terrain_lod.bin
+            assets/world.bin
+            assets/clouds.png
+            assets/river_material.png
+            assets/baked/coast-pattern-*.png
+            assets/baked/canopy-sheet-*.png
+            assets/baked/canal-layout-*.bin
+            assets/baked/settlement-registry-*.bin
+            assets/baked/sea-depth-*.png
+            assets/baked/sea-depth-*.key
+          key: bake-world-v2-${{ runner.os }}-${{ steps.keys.outputs.bake }}
+      - name: Bake the land, clouds and registries
+        if: steps.bake-cache.outputs.cache-hit != 'true'
+        run: sloppy --release tools/bake.jo
+      # Bake and roundtrip-check the far economy and strait openings once, then share them with all shards.
+      - uses: actions/cache@v4
+        id: far-cache
+        with:
+          path: |
+            assets/baked/far-opening-*.bin
+            assets/baked/far-opening-*.key
+            assets/baked/strait-opening-*.bin
+            assets/baked/strait-opening-*.key
+          key: bake-far-${{ runner.os }}-${{ steps.keys.outputs.far }}
+      - name: Bake and check the far economy's opening
+        if: steps.far-cache.outputs.cache-hit != 'true'
+        run: |
+          env -u DISPLAY -u WAYLAND_DISPLAY AEGEAN_TITLE=1 SLOPPY_SOFTWARE=1 SLOPPY_NO_AUDIO=1 SLOPPY_JOYSTICK=0 \
+            SLOPPY_FRAMES=1 SLOPPY_SCREENSHOT="$RUNNER_TEMP/far-bake.png" SLOPPY_SAVE_DIR="$RUNNER_TEMP/far-bake-save" \
+            sloppy --release tools/bake_far_opening.jo
+      - name: Compute shared binary cache key
+        id: binkey
+        run: |
+          BINS_KEY=$(python3 tools/ci_cache_key.py --sloppy-version "$SLOPPY_VERSION" \
+            aegean.jo tools/panel_probe.jo tools/gamepad_probe.jo tools/playtest_probe.jo)
+          echo "bins=$BINS_KEY" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: bins-cache
+        with:
+          path: ci-bins
+          key: ci-bins-${{ runner.os }}-${{ steps.binkey.outputs.bins }}
+      - name: Build shared release binaries in parallel
+        if: steps.bins-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ci-bins
+          pids=()
+          env -u DISPLAY -u WAYLAND_DISPLAY SLOPPY_THREADS=1 SLOPPY_NO_AUDIO=1 SLOPPY_JOYSTICK=0 \
+            sloppy build --release aegean.jo -o ci-bins/aegean & pids+=($!)
+          env -u DISPLAY -u WAYLAND_DISPLAY SLOPPY_THREADS=1 SLOPPY_NO_AUDIO=1 SLOPPY_JOYSTICK=0 \
+            sloppy build --release tools/panel_probe.jo -o ci-bins/panel_probe & pids+=($!)
+          env -u DISPLAY -u WAYLAND_DISPLAY SLOPPY_THREADS=1 SLOPPY_NO_AUDIO=1 SLOPPY_JOYSTICK=0 \
+            sloppy build --release tools/gamepad_probe.jo -o ci-bins/gamepad_probe & pids+=($!)
+          env -u DISPLAY -u WAYLAND_DISPLAY SLOPPY_THREADS=1 SLOPPY_NO_AUDIO=1 SLOPPY_JOYSTICK=0 \
+            sloppy build --release tools/playtest_probe.jo -o ci-bins/playtest_probe & pids+=($!)
+          status=0
+          for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+          exit "$status"
+
   shards:
-    needs: guard
+    needs: [guard, prepare]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v4
-      - name: Install Sloppy
+      - uses: actions/cache/restore@v4
+        id: sloppy-cache
+        with:
+          path: ~/.sloppy
+          key: sloppy-${{ runner.os }}-${{ env.SLOPPY_VERSION }}
+      - name: Install Sloppy (cache miss fallback)
+        if: steps.sloppy-cache.outputs.cache-hit != 'true'
+        run: curl -fsSL https://sloppy-lang.org/install | bash -s "$SLOPPY_VERSION"
+      - uses: actions/cache/restore@v4
+        id: venv-cache
+        with:
+          path: ~/.ci-venv
+          key: ci-venv-${{ runner.os }}-py${{ needs.prepare.outputs.pyver }}-pillow-numpy-scipy-mido-v1
+      - name: Python test dependencies (cache miss fallback)
+        if: steps.venv-cache.outputs.cache-hit != 'true'
         run: |
-          curl -fsSL https://sloppy-lang.org/install | bash -s "$SLOPPY_VERSION"
+          python3 -m venv ~/.ci-venv
+          ~/.ci-venv/bin/pip install --no-cache-dir Pillow numpy scipy mido
+      - name: Configure PATH
+        run: |
           echo "$HOME/.sloppy/bin" >> "$GITHUB_PATH"
-      - name: Python test dependencies
-        run: python3 -m pip install Pillow numpy scipy mido
-      - name: Bake the land, clouds and registries
+          echo "$HOME/.ci-venv/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache/restore@v4
+        id: bake-cache
+        with:
+          path: |
+            assets/terrain.bin
+            assets/terrain_lod.bin
+            assets/world.bin
+            assets/clouds.png
+            assets/river_material.png
+            assets/baked/coast-pattern-*.png
+            assets/baked/canopy-sheet-*.png
+            assets/baked/canal-layout-*.bin
+            assets/baked/settlement-registry-*.bin
+            assets/baked/sea-depth-*.png
+            assets/baked/sea-depth-*.key
+          key: bake-world-v2-${{ runner.os }}-${{ needs.prepare.outputs.bake }}
+      - name: Bake the land, clouds and registries (cache miss fallback)
+        if: steps.bake-cache.outputs.cache-hit != 'true'
         run: sloppy --release tools/bake.jo
-      # (one shard: the far economy's opening baked and read back as the game takes it, which
-      # fails unless the bake is the opening this code makes; the other shards compute it)
-      - name: Bake and check the far economy's opening
-        if: matrix.shard == 0
-        run: AEGEAN_TITLE=1 SLOPPY_SOFTWARE=1 SLOPPY_NO_AUDIO=1 SLOPPY_FRAMES=1 SLOPPY_SCREENSHOT=far-bake.png sloppy --release tools/bake_far_opening.jo
+      - uses: actions/cache/restore@v4
+        id: far-cache
+        with:
+          path: |
+            assets/baked/far-opening-*.bin
+            assets/baked/far-opening-*.key
+            assets/baked/strait-opening-*.bin
+            assets/baked/strait-opening-*.key
+          key: bake-far-${{ runner.os }}-${{ needs.prepare.outputs.far }}
+      - name: Bake far opening (cache miss fallback)
+        if: steps.far-cache.outputs.cache-hit != 'true'
+        run: |
+          env -u DISPLAY -u WAYLAND_DISPLAY AEGEAN_TITLE=1 SLOPPY_SOFTWARE=1 SLOPPY_NO_AUDIO=1 SLOPPY_JOYSTICK=0 \
+            SLOPPY_FRAMES=1 SLOPPY_SCREENSHOT="$RUNNER_TEMP/far-bake.png" SLOPPY_SAVE_DIR="$RUNNER_TEMP/far-bake-save" \
+            sloppy --release tools/bake_far_opening.jo
+      - uses: actions/cache/restore@v4
+        id: bins-cache
+        with:
+          path: ci-bins
+          key: ci-bins-${{ runner.os }}-${{ needs.prepare.outputs.bins }}
       - name: Test shard ${{ matrix.shard }}
-        run: python3 tools/ci_test_shard.py --shard ${{ matrix.shard }} --shards "$SHARDS" --workers 4
+        env:
+          AEGEAN_GAME_BIN: ${{ github.workspace }}/ci-bins/aegean
+          AEGEAN_PANEL_PROBE_BIN: ${{ github.workspace }}/ci-bins/panel_probe
+          AEGEAN_GAMEPAD_PROBE_BIN: ${{ github.workspace }}/ci-bins/gamepad_probe
+          AEGEAN_PLAYTEST_PROBE_BIN: ${{ github.workspace }}/ci-bins/playtest_probe
+        run: |
+          if [ -d ci-bins ]; then chmod +x ci-bins/*; fi
+          python3 tools/ci_test_shard.py --shard ${{ matrix.shard }} --shards "$SHARDS" --workers 4
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: timings-${{ matrix.shard }}
           path: ci-results/
           if-no-files-found: ignore
+
   summary:
     needs: [guard, shards]
     if: always() && needs.guard.result == 'success'
@@ -83,7 +243,7 @@ jobs:
           items, walls = {}, []
           for f in sorted(glob.glob('all-timings/shard-*.json')):
               d = json.load(open(f)); walls.append((d['shard'], d['wall'])); items.update(d['items'])
-          print('## Test run: %d files, slowest shard %.0f s' % (len(items), max([w for _, w in walls] or [0])))
+          print('## Test run: %d items, slowest shard %.0f s' % (len(items), max([w for _, w in walls] or [0])))
           print('Shard wall seconds: ' + ', '.join('%d: %.0f' % w for w in walls))
           json.dump(dict(sorted(items.items())), open('all-timings/weights.json', 'w'), indent=1)
           PY
