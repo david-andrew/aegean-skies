@@ -25,7 +25,7 @@ AGIOS_BERTH = (4898.567, 0.0, -4942.499)
 
 # The exceptions name the corresponding findings in the dee8d063 game audit.
 # Removing an exception makes its continuity check an ordinary failure.
-EXPECTED = {"boarding": 1, "mooring": 1, "step ashore": 1, "handover": 5}
+EXPECTED = {"boarding": 1, "mooring": 1, "step ashore": 1}
 LAST_FRAME = 16200
 
 
@@ -241,10 +241,9 @@ def await_receipt(receipt: Receipt, ashore: Frame) -> None:
                                        f"offers {f['offers']}",
                              after=ashore.n, within=7200)
     accepted = receipt.reach("request unload", lambda f: int(f["handover"]) == MEDICINE_JOB or f.yes("collected"),
-                             "the receiver accepted the request", after=receiver.n, within=300)
-    receipt.seam("handover", accepted,
-                 f"notebook logged the handover before collection; lot {accepted['cargo']}"
-                 if accepted.yes("noted") and not accepted.yes("collected") else "")
+                             "Maria has the fetch task", after=receiver.n, within=300)
+    receipt.reach("acknowledgement", lambda f: f.yes("fetching") and int(f["handover"]) == MEDICINE_JOB,
+                  "Maria agrees to fetch the medicine", after=accepted.n, within=1)
     lot_id = receipt.frames[0]["cargo"].split(":", 1)[0]
     picked_up = receipt.reach("Maria takes the lot", lambda f: f["rcarrying"] == lot_id,
                               f"the original lot {lot_id} is in Maria's hands",
@@ -253,6 +252,13 @@ def await_receipt(receipt: Receipt, ashore: Frame) -> None:
                          and f["received"] == f["quantity"] and int(f["paid"]) == REWARD and f["escrow"] == "0",
                          lambda f: f"Maria received {int(f['received']) / 1000:g} packages; paid {f['paid']} lepta once",
                          after=picked_up.n, within=600)
+    early = next((f for f in receipt.frames if f["receipts"] != "0" and not f.yes("collected")), None)
+    receipt.seam("handover", early or picked_up,
+                 f"notebook logged the handover before collection; lot {early['cargo']}" if early else "")
+    receipt.reach("notebook receipt", lambda f: f["receipts"] == "1", "one entry for Maria's medicine",
+                  after=paid.n, within=0)
+    if duplicate_note := next((f for f in receipt.frames if int(f["receipts"]) > 1), None):
+        receipt.record("FAIL", "notebook receipt", duplicate_note, "duplicate entry for the same cargo")
     before_unload = next(f for f in receipt.frames if f.n == accepted.n - 1)
     if int(paid["purse"]) - int(before_unload["purse"]) != REWARD:
         receipt.record("FAIL", "single receipt", paid, "the purse change differs from the escrow payment")
@@ -264,8 +270,14 @@ def await_receipt(receipt: Receipt, ashore: Frame) -> None:
         receipt.record("FAIL", "single receipt", duplicate, "payment changed after final receipt")
 
 
-def input_tape() -> str:
-    return " ".join(line.partition("#")[0] for line in TAPE.read_text().splitlines())
+def input_tape(conversation: bool = False) -> str:
+    events = []
+    for line in TAPE.read_text().splitlines():
+        keys, _, comment = line.partition("#")
+        if conversation and comment.strip().startswith("conversation input:"):
+            keys = comment.strip().removeprefix("conversation input:")
+        events.extend(keys.split())
+    return " ".join(events)
 
 
 def headless_env() -> dict[str, str]:
@@ -275,10 +287,11 @@ def headless_env() -> dict[str, str]:
     return env
 
 
-def run(probe: Path, out: Path, trace: Path, *, shots: Path | None = None, footage=()) -> list[Frame]:
+def run(probe: Path, out: Path, trace: Path, *, shots: Path | None = None, footage=(),
+        conversation: bool = False) -> list[Frame]:
     env = headless_env()
     env.update(SLOPPY_FIXED_STEP="1", SLOPPY_SEED="5", SLOPPY_WINDOW="640x360", AEGEAN_QUALITY="low",
-               SLOPPY_INPUT=input_tape(), SLOPPY_FRAMES=str(LAST_FRAME))
+               SLOPPY_INPUT=input_tape(conversation), SLOPPY_FRAMES=str(LAST_FRAME))
     with tempfile.TemporaryDirectory(prefix="save-", dir=out) as save_dir, trace.open("w") as log:
         env["SLOPPY_SAVE_DIR"] = save_dir
         if shots:
@@ -289,6 +302,22 @@ def run(probe: Path, out: Path, trace: Path, *, shots: Path | None = None, foota
         subprocess.run([probe], cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
                        timeout=900, check=True)
     return read_frames(trace)
+
+
+def compare_conversation(dock: Receipt, talk: Receipt) -> None:
+    if dock.failed or talk.failed:
+        return
+    agreed = talk.events["request unload"]
+    before = next(f for f in talk.frames if f.n == agreed - 1)
+    if before["ui"] != "talk":
+        talk.record("FAIL", "conversation handover", before, "the request did not come from the conversation")
+        return
+    quay_receipt = next(f for f in dock.frames if f.n == dock.events["receipt"])
+    spoken_receipt = next(f for f in talk.frames if f.n == talk.events["receipt"])
+    fields = ("craft", "dock", "receiver", "rcarrying", "cargo", "received", "paid", "purse", "escrow", "receipts")
+    different = [key for key in fields if quay_receipt[key] != spoken_receipt[key]]
+    talk.record("FAIL" if different else "PASS", "conversation handover", spoken_receipt,
+                f"receipts differ in {', '.join(different)}" if different else "same lot, recipient, notebook and payment")
 
 
 def render_replay(probe: Path, out: Path, baseline: Receipt) -> None:
@@ -348,6 +377,8 @@ def main() -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--probe", type=Path, help="use an existing release probe in this checkout")
     parser.add_argument("--capture", action="store_true", help="replay full-world footage headlessly and encode four excerpts")
+    parser.add_argument("--compare-conversation", action="store_true",
+                        help="replay the same delivery through Maria's dialogue and compare both receipts")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -361,6 +392,12 @@ def main() -> int:
                 subprocess.run(["sloppy", "build", PROBE, "--release", "-o", probe], cwd=ROOT,
                                env=env, stdout=log, stderr=subprocess.STDOUT, timeout=600, check=True)
         receipt = validate(run(probe, out, trace))
+        if args.compare_conversation and not receipt.failed:
+            talk = validate(run(probe, out, out / "conversation-trace.log", conversation=True))
+            compare_conversation(receipt, talk)
+            (out / "conversation-receipt.txt").write_text("\n".join(talk.lines) + "\n")
+            receipt.lines.append(talk.lines[-1])
+            receipt.failed = talk.failed
     except (subprocess.SubprocessError, OSError) as exc:
         receipt = validate(read_frames(trace) if trace.exists() else [])
         receipt.lines.append(f"FAIL  process did not complete: {exc}")

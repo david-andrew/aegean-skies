@@ -24,7 +24,7 @@ actual location, injuries, other duties, existing carriage and affordability. Ea
 load has a funded fee (40 cents plus 2 cents/kg) reserved from its payer, paid exactly once at
 handover, or refunded if cancelled. An explicit porter request waits if nobody can be hired.
 Player fetching earns a funded bonus of up to 80 cents and a small relationship improvement.
-The destination conversation also allows the player to take over collection.
+At the destination the pilot can arrange collection in conversation or on the quay. The receiver names a porter if busy. The pilot can also carry the lot to the delivery address before anyone starts fetching it.
 
 On foot, F picks up a permitted load in reach. With full hands, walking is 1 m/s and boarding
 is disabled. F at the aircraft's actual quay loading point stows it; elsewhere F puts it down
@@ -72,8 +72,9 @@ aircraft, so the dock handover above applies unchanged. `World.errands` keeps wh
 - `cargo_view.cargo_position(world, lot)` resolves people/aircraft/boat references for rendering.
 - `World.people[id].name/pose/carrying/carriage` identifies the real carrier and load.
 - `World.carriage[id]` gives task phase, walking path, payer, fee, escrow and blockage.
-- `cargo_pick_up`, `cargo_person_pose`, `cargo_put_down` are the shared player hand commands;
-  `choose_collection` cancels/refunds previous handling before player takeover.
+- `cargo_pick_up`, `cargo_person_pose` and `cargo_put_down` are the shared player hand commands.
+- `request_handover` checks the selected lot, receiver and berth and returns the assigned carrier.
+  Repeating a request preserves a fetch or carry already in progress.
 - `configure_cargo_scene` adapts geometry; `step_cargo_scene` uses the shared fixed clock;
   `fold_living_scene_for_save` also folds carriage before writing a save.
 
