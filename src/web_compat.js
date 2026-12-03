@@ -433,16 +433,22 @@
       return typeof text==="string" && text.length && text.length<=8000000 ? text : "?";
     }
     async read(slot) {
-      const tx=this.db.transaction("banks","readonly"), store=tx.objectStore("banks");
-      const result=await Promise.all([0,1].map(bank=>this.request(store.get(this.key(slot,bank)))));
-      // Treat malformed records individually so their sibling can still be recovered.
-      for (const bank of result) {
-        if (!bank) continue;
-        if (typeof bank.text !== "string" || !bank.text || bank.text.length > 8000000) bank.text = "?";
-        if (!(bank.body instanceof ArrayBuffer) || bank.body.byteLength > 16000000) bank.body = new ArrayBuffer(0);
-      }
-      result.forEach((v,b)=>{const k=this.key(slot,b);if(v)this.headers.set(k,{text:v.text,generation:v.generation});else this.headers.delete(k);});
-      return result;
+      const tx=this.db.transaction(["banks","headers"],"readonly");
+      return Promise.all([0,1].map(async bank=>{
+        const key=this.key(slot,bank);
+        const [record,meta]=await Promise.all(["banks","headers"].map(name=>this.request(tx.objectStore(name).get(key))));
+        if(record===undefined && meta===undefined) {
+          this.headers.delete(key);
+          return undefined;
+        }
+        // The transaction counter belongs to the header index. A damaged bank
+        // must not prevent a compare-and-swap write from replacing that bank.
+        const generation=Number.isSafeInteger(meta?.generation) && meta.generation>=0 ? meta.generation : 0;
+        const text=typeof record?.text==="string" && record.text.length && record.text.length<=8000000 ? record.text : "?";
+        const body=record?.body instanceof ArrayBuffer && record.body.byteLength<=16000000 ? record.body : new ArrayBuffer(0);
+        this.headers.set(key,{text,generation});
+        return {text,body,generation};
+      }));
     }
     async write(slot,bank,text,body,generation,expected) {
       const key=this.key(slot,bank);
@@ -454,7 +460,8 @@
         for(let b=0;b<2;b++) {
           const r=h.get(this.key(slot,b));
           r.onsuccess=()=>{
-            current=Math.max(current,r.result?.generation||0);
+            const g=r.result?.generation;
+            if(Number.isSafeInteger(g) && g>=0)current=Math.max(current,g);
             if(++count!==2)return;
             if(current!==expected){failure=Error("Another tab changed this slot; reload it before saving.");tx.abort();return;}
             try {tx.objectStore("banks").put(value,key);h.put({text,generation},key);}
