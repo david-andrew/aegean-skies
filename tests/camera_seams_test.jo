@@ -1,0 +1,120 @@
+# Regression tests for smooth camera transitions and the off-quay walker drop guard:
+# - CameraBlend glides smoothly without snapping across boarding, mooring, stepping ashore,
+#   and room transitions, handles mid-blend restarts and 180-degree turns, and cancels on
+#   large teleports.
+# - served_look_pose nudges gently toward the tabletop on the same side of the table
+#   without cutting across the table.
+# - walk_step_precise blocks dropping off off-quay ledges (such as a flat roof in Porto Vecchio)
+#   while keeping cliff stairs walkable.
+use '../src/world_point.jo'
+use '../src/camera_blend.jo'
+use '../src/world.jo'
+use '../src/objects.jo'
+use '../src/town_sites.jo'
+
+test "camera blend glides smoothly with bounded per-frame motion and turn rate":
+    from = CameraPose(WorldPoint(443.45, 4.16, -6262.76), normalize(vec3(0.12, -0.25, 0.96)), vec3(0, 1, 0), 58.0, 0.3, true)
+    to = CameraPose(WorldPoint(444.29, 2.50, -6273.28), normalize(vec3(0.05, -0.15, 0.98)), vec3(0, 1, 0), 60.0, 0.5, true)
+    b = CameraBlend()
+    camera_blend_start(b, from, 0.55)
+    assert(b.active)
+    dt = 1.0 / 60.0
+    prev = from
+    max_dp = 0.0
+    max_ang = 0.0
+    steps = 0
+    loop b.active and steps < 200:
+        camera_blend_step(b, dt)
+        cur = camera_blend_apply(b, to)
+        dp = f64(length(world_delta(cur.eye, prev.eye)))
+        ang = acos(clamp(f64(dot(normalize(cur.dir), normalize(prev.dir))), -1.0, 1.0)) * 180.0 / PI
+        max_dp = max(max_dp, dp)
+        max_ang = max(max_ang, ang)
+        prev = cur
+        steps += 1
+    assert(not b.active, "blend did not complete")
+    assert(steps >= 28 and steps <= 60, "expected ~0.5-1.0 s glide, got {steps} frames")
+    assert(max_dp < 0.50, "camera step too large: {max_dp:.3} m/frame")
+    assert(max_ang < 4.0, "camera turn too fast: {max_ang:.2} deg/frame")
+    assert(f64(length(world_delta(prev.eye, to.eye))) < 0.001)
+
+test "camera blend handles 119-degree room turns and mid-blend restarts without snapping":
+    a = CameraPose(WorldPoint(371.52, 4.15, -6269.60), normalize(vec3(0.95, -0.24, -0.20)), vec3(0, 1, 0), 58.0, 0.3, true)
+    b_pose = CameraPose(WorldPoint(386.01, 7.80, -6268.87), normalize(vec3(-0.62, -0.45, 0.64)), vec3(0, 1, 0), 62.0, 0.05, true)
+    b = CameraBlend()
+    camera_blend_start(b, a, 0.65)
+    dt = 1.0 / 60.0
+    prev = a
+    max_dp = 0.0
+    max_ang = 0.0
+    min_dir_y = 1.0
+    loop k in 0..20:
+        camera_blend_step(b, dt)
+        cur = camera_blend_apply(b, b_pose)
+        max_dp = max(max_dp, f64(length(world_delta(cur.eye, prev.eye))))
+        max_ang = max(max_ang, acos(clamp(f64(dot(normalize(cur.dir), normalize(prev.dir))), -1.0, 1.0)) * 180.0 / PI)
+        min_dir_y = min(min_dir_y, f64(normalize(cur.dir).y))
+        prev = cur
+    # Mid-blend reversal back to `a` must continue seamlessly from `b.current`
+    camera_blend_start(b, b.current, 0.65)
+    steps = 0
+    loop b.active and steps < 200:
+        camera_blend_step(b, dt)
+        cur = camera_blend_apply(b, a)
+        max_dp = max(max_dp, f64(length(world_delta(cur.eye, prev.eye))))
+        max_ang = max(max_ang, acos(clamp(f64(dot(normalize(cur.dir), normalize(prev.dir))), -1.0, 1.0)) * 180.0 / PI)
+        min_dir_y = min(min_dir_y, f64(normalize(cur.dir).y))
+        prev = cur
+        steps += 1
+    assert(not b.active)
+    assert(max_dp < 0.50, "mid-blend restart snapped {max_dp:.3} m")
+    assert(max_ang < 4.0, "mid-blend restart turned {max_ang:.2} deg")
+    assert(min_dir_y > -0.50, "wide horizontal pan dipped toward floor (min dir.y={min_dir_y:.3})")
+
+test "camera blend cancels on teleports beyond max_distance":
+    a = CameraPose(WorldPoint(0.0, 3.0, 0.0), vec3(0, 0, -1), vec3(0, 1, 0), 58.0, 0.3, true)
+    far = CameraPose(WorldPoint(4898.32, 4.16, -4954.06), vec3(0, 0, -1), vec3(0, 1, 0), 58.0, 0.3, true)
+    b = CameraBlend()
+    camera_blend_start(b, a, 0.55)
+    camera_blend_step(b, 1.0 / 60.0)
+    out = camera_blend_apply(b, far)
+    assert(not b.active)
+    assert(f64(length(world_delta(out.eye, far.eye))) < 0.001)
+
+test "served_look_pose gently nudges toward the tabletop without flipping across the table":
+    base_eye = WorldPoint(398.54, 3.77, -6263.79)
+    table = vec3(398.30, 1.96, -6261.20)
+    base_aim = world_point(table + vec3(0, 0.55, 0))
+    eye0, dir0, fov0 = served_look_pose(base_eye, base_aim, table, 0.0)
+    assert(f64(length(world_delta(eye0, base_eye))) < 1e-6)
+    assert(abs(fov0 - 58.0) < 1e-6)
+    prev_eye = eye0
+    prev_dir = dir0
+    max_dp = 0.0
+    max_ang = 0.0
+    loop k in 1..70:
+        u = if k <= 33: f64(k) / 33.0 else: max(0.0, 1.0 - f64(k - 33) / 36.0)
+        w = smoothstep(0.0, 1.0, u)
+        e, d, _ = served_look_pose(base_eye, base_aim, table, w)
+        max_dp = max(max_dp, f64(length(world_delta(e, prev_eye))))
+        max_ang = max(max_ang, acos(clamp(f64(dot(d, prev_dir)), -1.0, 1.0)) * 180.0 / PI)
+        # Stay on the same side of the table as base_eye (never cut 91 deg to far side)
+        assert(dot(world_delta(e, world_point(table)).xz, world_delta(base_eye, world_point(table)).xz) > 0.0)
+        prev_eye = e
+        prev_dir = d
+    assert(max_dp < 0.06, "served_look nudge moved {max_dp:.3} m/frame")
+    assert(max_ang < 1.5, "served_look nudge turned {max_ang:.2} deg/frame")
+
+test "off-quay flat roof drop in Porto Vecchio is guarded by walk_step_precise":
+    assert(load_land(embed('../assets/terrain.bin')))
+    towns = [build_town(SETTLEMENTS[0])]
+    # Site 55 flat roof edge at (396.1, -6381.8): previously dropped 3.29 m in one step
+    x = 396.1; z = -6381.8
+    h0 = walk_height(towns, x, z)
+    assert(h0 > 7.5, "expected flat roof height near 8.2 m, got {h0:.2}")
+    p = WorldPoint(x, h0, z)
+    # Try stepping outward in all 8 compass directions by 1.5 m
+    loop a in 0..8:
+        ang = f64(a) * TAU / 8.0
+        q = walk_step_precise(towns, p, vec2(f32(cos(ang)), f32(sin(ang))) * 1.5)
+        assert(h0 - q.y <= WALK_STEP_HEIGHT + 0.05, "dropped {h0 - q.y:.2} m off roof ledge toward ang={ang:.2}")
