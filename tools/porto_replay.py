@@ -17,6 +17,8 @@ import subprocess
 import tempfile
 from time import monotonic
 
+from replay_fuel import fuel_accuracy
+
 ROOT = Path(__file__).resolve().parents[1]
 TAPE = ROOT / "tools/porto_replay.input"
 PROBE = ROOT / "tools/porto_replay_probe.jo"
@@ -217,6 +219,13 @@ def validate(frames: list[Frame]) -> Receipt:
         moor = receipt.reach("tied up", lambda f: f.yes("moored") and f.yes("rope")
                              and int(f["craft_place"]) == DESTINATION,
                              lambda f: f"arrived at Agios Nikolaos berth {f['dock']}", after=land.n, within=4200)
+        # Compare simulation data at signature against the later independent tank readings.
+        ok, detail = fuel_accuracy(float(claim["planned_litres"]), float(cast_off["fuel"]), float(moor["fuel"]))
+        receipt.record("PASS" if ok else "FAIL", "medicine fuel reckoning", moor, detail)
+        one_entry = all(int(f["petrol_notes"]) == int(f.n >= claim.n) for f in frames)
+        dated = one_entry and claim.yes("note_dated")
+        receipt.record("PASS" if dated else "FAIL", "dated notebook fuel entry", claim,
+                       "one entry at the time of signing" if dated else "missing, undated or duplicate entry")
         moor_start = next(f for f in frames if land.n <= f.n <= moor.n and f.yes("moored"))
         delta = horizontal(moor_start.point("plane"), by_number[moor_start.n - 1].point("plane"))
         receipt.seam("mooring", moor_start, f"aircraft snapped {delta:.2f} m sideways to the berth" if delta > 0.5 else "")

@@ -17,6 +17,8 @@ import subprocess
 import tempfile
 from time import monotonic
 
+from replay_fuel import fuel_accuracy
+
 ROOT = Path(__file__).resolve().parents[1]
 TAPE_PART1 = ROOT / "tools/evening_replay.input"
 TAPE_PART2 = ROOT / "tools/evening_replay_part2.input"
@@ -377,6 +379,8 @@ def validate(part1: list[Frame], part2: list[Frame]) -> Receipt:
             lambda f: f"moored at Porto Vecchio berth {f['dock']}",
             after=d_land.n, within=1800,
         )
+        ok, detail = fuel_accuracy(float(d_board["trip_fuel"]), float(d_cast["fuel"]), float(d_moor["fuel"]))
+        receipt.record("PASS" if ok else "FAIL", "dusk circuit fuel reckoning", 1, d_moor, detail)
         d_moor_start = next(f for f in part1 if d_land.n <= f.n <= d_moor.n and f.yes("moored"))
         mark(p1_seams, d_moor_start.n, "moor")
         delta = horizontal(d_moor_start.point("plane"), p1_by[d_moor_start.n - 1].point("plane"))
@@ -578,6 +582,8 @@ def validate(part1: list[Frame], part2: list[Frame]) -> Receipt:
             lambda f: f"climbing cleanly over the dawn sea at {f.point('plane')[1]:.1f} m",
             after=dawn_air.n, within=900,
         )
+        ok, detail = fuel_accuracy(float(dawn_board["trip_fuel"]), float(dawn_cast["fuel"]), float(part2[-1]["fuel"]))
+        receipt.record("PASS" if ok else "FAIL", "dawn departure fuel reckoning", 2, part2[-1], detail)
     except MissingStage as exc:
         receipt.lines.append(f"Later stages not reached after {exc}.")
 
