@@ -65,6 +65,25 @@ struct CheckedBank:
     header: SaveHeader
     summary: SaveSummary
 
+struct VerifyJob:
+    active = false
+    bank = 0
+    texts: str[]
+    bodies: str[]
+    stage = 0                     # 0 start bank, 1 body hash, 2 inflate, 3 raw hash, 4 decode, 5 checks
+    checked: CheckedBank
+    header: BinaryLivingSave
+    body_bytes: u8[]
+    hashed = 0
+    hash_val: u64 = 0
+    inf: Inflater = inflater([])
+    raw: u8[]
+    reader: ByteReader[World] = world_reader([])
+    game: SaveGame
+    check = 0
+    far: FarCheck
+    far_on = false
+
 struct GameSlots:
     ready = false
     phase = ""
@@ -79,6 +98,7 @@ struct GameSlots:
     pending: BinaryLivingSave
     body = ""                     # compressed bytes only, once packed
     job: SaveJob                  # while phase is "pack": the checkpoint being written
+    verify: VerifyJob             # while phase is "pack" with verify.active: read-back check spread over frames
 
 slot_prefix = (slot: int) -> str: "game-slot-{slot}"
 valid_slot = (slot: int) -> bool: slot>=0 and slot<GAME_SLOT_COUNT
@@ -177,7 +197,7 @@ list_game_slots = (state: mut GameSlots,terrain: int) -> GameSlotView[]:
 
 finish_slot_operation = (state: mut GameSlots,error: str = ""):
     state.busy=false; state.phase=""; state.error=error; state.sequence+=1
-    state.body=""; state.pending=BinaryLivingSave(valid=false); state.job=SaveJob()
+    state.body=""; state.pending=BinaryLivingSave(valid=false); state.job=SaveJob(); state.verify=VerifyJob()
     when TARGET=="wasm": aegean_slots_release()
 
 init_game_slots = (state: mut GameSlots):
@@ -262,10 +282,120 @@ _save_job_unit = (j: mut SaveJob) -> str:
         if step(j.session,0.0): j.stage=5
     ""
 
+_verify_finish_bank = (state: mut GameSlots,intact: bool,summary: SaveSummary = SaveSummary()):
+    bank=state.verify.bank
+    checked=state.verify.checked
+    checked.intact=intact
+    if intact: checked.summary=summary
+    state.banks[2*state.slot+bank]=checked
+    state.verify.texts[bank]=""; state.verify.bodies[bank]=""
+    state.verify.body_bytes=[]; state.verify.raw=[]
+    state.verify.inf=inflater([]); state.verify.reader=world_reader([])
+    state.verify.game=SaveGame(); state.verify.far=FarCheck(); state.verify.far_on=false
+    state.verify.bank+=1; state.verify.stage=0
+
+_verify_job_unit = (state: mut GameSlots) -> bool:
+    bank=state.verify.bank
+    if bank>=2: return true
+    if state.verify.stage==0:
+        text=state.verify.texts[bank]
+        if text=="":
+            state.banks[2*state.slot+bank]=CheckedBank()
+            state.verify.bank+=1
+            return false
+        state.verify.body_bytes=bytes(state.verify.bodies[bank])
+        state.verify.hashed=0; state.verify.hash_val=TEXT_HASH_START; state.verify.stage=1
+        return false
+    if state.verify.stage==1:
+        to=min(state.verify.hashed+SAVE_STEP_BYTES*16,state.verify.body_bytes.len())
+        state.verify.hash_val=text_hash_feed(state.verify.hash_val,state.verify.body_bytes,state.verify.hashed,to)
+        state.verify.hashed=to
+        if state.verify.hashed<state.verify.body_bytes.len(): return false
+        bh=text_hash_finish(state.verify.hash_val)
+        text=state.verify.texts[bank]; hh=hash(text)
+        old=state.banks[2*state.slot+bank]
+        if old.exists and old.header_hash==hh and old.body_hash==bh:
+            state.verify.texts[bank]=""; state.verify.bodies[bank]=""; state.verify.body_bytes=[]
+            state.verify.bank+=1; state.verify.stage=0
+            return false
+        state.verify.checked=CheckedBank(header_hash=hh,body_hash=bh,exists=true)
+        h=from_text[SaveHeader](text)
+        if not (h is SaveHeader): _verify_finish_bank(state,false); return false
+        state.verify.checked.header=h
+        if not h.valid or h.cargo_version!=1 or not supported_save_header(h): _verify_finish_bank(state,false); return false
+        if h.schema!=3:
+            if let g=decode_game_bank(h,text,state.verify.bodies[bank]): _verify_finish_bank(state,true,g.summary)
+            else: _verify_finish_bank(state,false)
+            return false
+        hdr=slot_header(text)
+        if not hdr.valid or hdr.schema!=3 or (hdr.encoding<2 or hdr.encoding>4) or hdr.cargo_version!=1 or hdr.world_bytes<1 or hdr.world_bytes>64000000 or hdr.packed_bytes<1 or hdr.packed_bytes>16000000 or state.verify.body_bytes.len()!=hdr.packed_bytes:
+            _verify_finish_bank(state,false); return false
+        state.verify.header=hdr; state.verify.bodies[bank]=""
+        state.verify.inf=inflater(state.verify.body_bytes); state.verify.body_bytes=[]
+        state.verify.stage=2
+        return false
+    if state.verify.stage==2:
+        if not step(state.verify.inf,0.0): return false
+        raw_opt=result(state.verify.inf); state.verify.inf=inflater([])
+        if raw_opt==none or raw_opt!.len()!=state.verify.header.world_bytes: _verify_finish_bank(state,false); return false
+        state.verify.raw=raw_opt!; state.verify.hashed=0; state.verify.hash_val=TEXT_HASH_START; state.verify.stage=3
+        return false
+    if state.verify.stage==3:
+        to=min(state.verify.hashed+SAVE_STEP_BYTES*16,state.verify.raw.len())
+        state.verify.hash_val=text_hash_feed(state.verify.hash_val,state.verify.raw,state.verify.hashed,to)
+        state.verify.hashed=to
+        if state.verify.hashed<state.verify.raw.len(): return false
+        if text_hash_finish(state.verify.hash_val)!=state.verify.header.world_hash: _verify_finish_bank(state,false); return false
+        hdr=state.verify.header
+        if hdr.encoding==4:
+            state.verify.reader=world_reader(state.verify.raw); state.verify.raw=[]; state.verify.stage=4
+            return false
+        world=from_text[World](str_from_bytes(state.verify.raw)); state.verify.raw=[]
+        if world is TextError: _verify_finish_bank(state,false); return false
+        session=unpack_save_session(hdr.session_deflate,hdr.session_bytes,hdr.session_hash)
+        if session==none: _verify_finish_bank(state,false); return false
+        pres=hdr.presentation; _=migrate_world_clock(world,pres)
+        state.verify.game=SaveGame(schema=3,valid=true,generation=hdr.generation,terrain_key=hdr.terrain_key,world=world,presentation=pres,session=session!,summary=hdr.summary)
+        state.verify.check=0; state.verify.far_on=false; state.verify.stage=5
+        return false
+    if state.verify.stage==4:
+        if not step(state.verify.reader,0.0): return false
+        world=result(state.verify.reader); state.verify.reader=world_reader([])
+        if world is TextError: _verify_finish_bank(state,false); return false
+        hdr=state.verify.header
+        session=unpack_save_session(hdr.session_deflate,hdr.session_bytes,hdr.session_hash)
+        if session==none: _verify_finish_bank(state,false); return false
+        pres=hdr.presentation; _=migrate_world_clock(world,pres)
+        state.verify.game=SaveGame(schema=3,valid=true,generation=hdr.generation,terrain_key=hdr.terrain_key,world=world,presentation=pres,session=session!,summary=hdr.summary)
+        state.verify.check=0; state.verify.far_on=false; state.verify.stage=5
+        return false
+    if state.verify.check==4:
+        if not state.verify.far_on: state.verify.far=FarCheck(); state.verify.far_on=true
+        if not far_check_step(state.verify.game.world,state.verify.far,SAVE_FAR_PIECES): return false
+        state.verify.far_on=false; state.verify.check=4+SAVE_CHECK_FAR_SLICES
+        if state.verify.far.error!="": _verify_finish_bank(state,false)
+        return false
+    if state.verify.check<save_check_count():
+        error=save_check_step(state.verify.game.world,state.verify.check); state.verify.check+=1
+        if error!="": _verify_finish_bank(state,false)
+        return false
+    ok=valid_game_session(state.verify.game)
+    _verify_finish_bank(state,ok,state.verify.game.summary)
+    false
+
 # Advance a save for about budget_ms (at least one piece), then store it once packed.
 step_game_slots = (state: mut GameSlots,budget_ms: f64):
     if state.phase!="pack": return
     started=time()
+    if state.verify.active:
+        loop not _verify_job_unit(state):
+            if (time()-started)*1000>=budget_ms: return
+        state.verify=VerifyJob()
+        best=best_game_bank(state,state.slot,state.terrain)
+        if best<0 or state.banks[state.slot*2+best].header.generation<state.pending.generation:
+            finish_slot_operation(state,"The written checkpoint could not be verified.")
+        else: finish_slot_operation(state)
+        return
     loop state.job.stage<5:
         error=_save_job_unit(state.job)
         if error!="": finish_slot_operation(state,error); return
@@ -301,20 +431,23 @@ _store_save = (state: mut GameSlots):
         text=to_text(state.pending)
         aegean_slots_release()
         aegean_slots_write(state.slot,target,state.pending.generation,expected,data(text),text.len(),data(state.body),state.body.len())
-        state.phase="save-write"
+        state.body=""; state.phase="save-write"
     else:
         name=slot_prefix(state.slot)+(if target==0: "-a" else: "-b")
         # Commit the target header last. The other bank stays loadable through either write.
         if not save_data(name+"-data",state.body): finish_slot_operation(state,"write failed: {file_error()}; previous slot retained"); return
+        state.body=""
         if not save_value(name,state.pending): finish_slot_operation(state,"header write failed: {file_error()}; previous slot retained"); return
         verify_written_slot(state)
 
 verify_written_slot = (state: mut GameSlots):
-    refresh_banks(state,state.slot)
-    best=best_game_bank(state,state.slot,state.terrain)
-    if best<0 or state.banks[state.slot*2+best].header.generation<state.pending.generation:
-        finish_slot_operation(state,"The written checkpoint could not be verified.")
-    else: finish_slot_operation(state)
+    slot=state.slot
+    t0=slot_header_text(slot,0); t1=slot_header_text(slot,1)
+    b0=if t0=="": "" else: bank_body(slot,0)
+    b1=if t1=="": "" else: bank_body(slot,1)
+    when TARGET=="wasm": aegean_slots_release()
+    state.verify=VerifyJob(active=true,bank=0,texts=[t0,t1],bodies=[b0,b1],stage=0)
+    state.phase="pack"
 
 _load_checked_slot = (state: mut GameSlots):
     slot=state.slot
