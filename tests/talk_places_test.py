@@ -116,7 +116,7 @@ def check_keeper(work):
 def main():
     scratch = Path.home() / "dev/tmp/aegean-skies/talk-places-test"
     scratch.mkdir(parents=True, exist_ok=True)
-    workers = max(1, int(os.environ.get("AEGEAN_CASE_WORKERS", "2")))
+    workers = max(1, int(os.environ.get("AEGEAN_CASE_WORKERS", "3")))
     with tempfile.TemporaryDirectory(dir=scratch) as work:
         prebuilt_or_build("AEGEAN_PANEL_PROBE_BIN", "tools/panel_probe.jo", work, "panel_probe")
         if workers > 1:
