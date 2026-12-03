@@ -2114,6 +2114,7 @@ leisure_time_step = (dt: f64):
                 me.yaw = atan2(f64(hotel.table_x.x), f64(hotel.table_x.z))
                 follow.yaw = me.yaw + PI
             if skip.after == 12: paint_berth_arrived()
+            if skip.after == 13: recovery_repaired()
             sync_folk(folks, living_world, towns)
             publish_leisure_venue(living_world, hotel.venue)
             loop shed in paint_sheds: publish_leisure_venue(living_world, paint_shed_venue(shed))
@@ -9061,6 +9062,8 @@ reset_scene_moments = ():
     homeward_call_names[IERAX_SIDE] = ""
     situation_safe_since = -1.0
     global room_booking
+    global aircraft_abandoned, repair_port
+    aircraft_abandoned=false; repair_port= -1
     room_booking = RoomBooking()
     stay = Stay(); ride = Joyride(); rider = RescuedRider(); waiter = Waiter(); clear_waiter = Waiter()
     house_waiter = Waiter(); barkeep = Waiter(); house_sc = Scullery(); patron_tables = []; spare_tables = []
@@ -9090,7 +9093,8 @@ apply_saved_game = (game: lt.SaveGame,session: GameSession) -> bool:
     living_world=game.world;presentation=game.presentation;pc=session.flyer;air_events=session.air
     band_publish(living_world, band_numbers(hotel), BAR_START, BAR_END, int(BAR_GAP * 60.0))
     traffic_scene=living_scene.SceneAdapter(accumulator=session.accumulator)
-    traffic=make_living_traffic(living_world,craft_models);assign_pilot_liveries();bind_living_player(pc,living_world,traffic_scene);landplane_ashore()
+    traffic=make_living_traffic(living_world,craft_models);assign_pilot_liveries();bind_living_player(pc,living_world,traffic_scene)
+    if not session.help.abandoned and not session.flyer.state.crashed and not session.flyer.state.capsized: landplane_ashore()
     restore_air_owners(air_events,living_world)
     vessels=fleet;battle=fight;vessel_bindings=VesselBindings();vessel_mooring=session.mooring
     restore_battle_owners(battle,living_world)
@@ -14144,6 +14148,8 @@ tender_capture_step = ():
 sos = HelpCall()
 sos_serial = 0
 sos_wreck_tilt = quat_euler(0, 0, 0)     # (a wreck towed keeps its list: its tilt off level)
+aircraft_abandoned = false
+repair_port = -1
 sos_tried: int[]                      # passing ships that could not get through, this call
 sos_skip = 0                          # minutes a wait skipped
 help_tow_at = vec3(0, 0, 0)           # the towed aircraft, following the line
@@ -14156,12 +14162,14 @@ help_need_now = () -> HelpNeed:
     need
 
 keep_help = () -> HelpCheckpoint:
-    HelpCheckpoint(call=sos, tow_at=help_tow_at, tow_heading=help_tow_h, wreck_tilt=sos_wreck_tilt,
+    HelpCheckpoint(abandoned=aircraft_abandoned, repair_port=repair_port, call=sos, tow_at=help_tow_at, tow_heading=help_tow_h, wreck_tilt=sos_wreck_tilt,
         from=help_from, in_water=help_in_water, swim_to=help_swim_to, swim_seconds=help_swim_s, tried=sos_tried)
 
 restore_help = (kept: HelpCheckpoint):
     global sos, sos_tried, sos_serial, sos_wreck_tilt, help_tow_at, help_tow_h, help_from, help_in_water, help_swim_to, help_swim_s, help_still
     global vessel_mooring
+    global aircraft_abandoned, repair_port
+    aircraft_abandoned=kept.abandoned; repair_port=kept.repair_port
     sos=kept.call; sos_tried=kept.tried; sos_wreck_tilt=kept.wreck_tilt
     help_tow_at=kept.tow_at; help_tow_h=kept.tow_heading; help_from=kept.from
     help_in_water=kept.in_water; help_swim_to=kept.swim_to; help_swim_s=kept.swim_seconds; help_still=0.0
@@ -14182,10 +14190,10 @@ restore_help = (kept: HelpCheckpoint):
 
 # If nothing can reach the pilot on a live route, wait through the same clock as a long tow.
 # Search and return time come from the distance to a harbour and an offshore vessel's speed.
-help_search = (at: vec3, need: HelpNeed):
+help_search = (at: vec3, need: HelpNeed, salvage: int = -1):
     global sos
     help_drop()
-    place=if need==.none:0 else:if need==.pickup:pickup_harbour(at) else:help_harbour(at,1e9)
+    place=if salvage>=0:salvage else:if need==.none:0 else:if need==.pickup:pickup_harbour(at) else:help_harbour(at,1e9)
     if place>=0 and place!=0:
         dock=help_dock(place,[])
         if dock==none or shore_point(towns,dock!.0)==none or (need==.fuel and refuel.fuel_pier_at(living_world,dock!.0)==none):place=0
@@ -14194,9 +14202,13 @@ help_search = (at: vec3, need: HelpNeed):
     d=f64(length(dest.xz-at.xz))
     eta=max(30,2*help_minutes(d*1.25,vessel_spec(.coastal_steamer).speed))
     name=if place==TENDER_PLACE:TENDER_NAME else:help_harbour_name(place)
-    sos=HelpCall(stage=.coming,by=.search,need=need,name="a search boat",harbour=place,harbour_name=name,alongside=at,eta=eta)
+    sos=HelpCall(stage=.coming,by=.search,need=need,salvage_port=salvage,name="a search boat",harbour=place,harbour_name=name,alongside=at,eta=eta)
 
 help_route_failed = ():
+    if sos.salvage_port >= 0:
+        if pc.state.moored: unmoor(pc.state)
+        help_search(pc.state.position, .tow, sos.salvage_port)
+        return
     if sos.need==.pickup:
         help_search(me.pos,.pickup)
         return
@@ -14261,14 +14273,14 @@ help_drop = ():
 
 # The flight first, then a passing ship or the harbour's launch. A relayed
 # call goes straight to the surface services if the airborne responder is lost.
-help_call = (flare: bool, surface_only: bool = false):
+help_call = (flare: bool, surface_only: bool = false, salvage: int = -1):
     global sos, sos_serial, sos_tried
-    need = help_need_now()
+    need = if salvage >= 0: HelpNeed.tow else: help_need_now()
     if need == .none or sos.stage != .none: return
     at = pc.state.position
     if flare: help_flare(at)
-    if offshore_only(pc.kind):
-        help_search(at,need)
+    if offshore_only(pc.kind) or (salvage >= 0 and (pc.spec.landplane or pc.state.on_ground)):
+        help_search(at,need,salvage)
         return
     # (the flight: cans for a dry tank; for a wreck, to take the pilot off and fly them back to base)
     if not flare and not surface_only and (need == .fuel or (help_wreck() and battle.homes.len() > 0)):
@@ -14297,20 +14309,20 @@ help_call = (flare: bool, surface_only: bool = false):
             sos = HelpCall(stage = .coming, by = .pilot, need = need, who = tr.craft, name = who, eta = eta, alongside = along)
             help_say(who, if need == .fuel: "I hear you. I'm not far off; I'll come down with a couple of cans, {help_eta_words(eta)}." else: "I hear you. I'm not far off; I'll come down and take you along, {help_eta_words(eta)}.")
             return
-    dest = help_harbour(at, 90000.0)
+    dest = if salvage >= 0: salvage else: help_harbour(at, 90000.0)
     # (the Ierax: her launch answers when she is nearer than any harbour's)
     tender_d = f64(length(vec3(at.x - TENDER_AT.x, 0, at.z - TENDER_AT.z)))
     tender_near = tender_d < (if flare: FLARE_REACH else: RADIO_REACH)
     if dest < 0 and not tender_near:
-        help_search(at,need)
+        help_search(at,need,salvage)
         return
     reach = if flare: FLARE_REACH else: SHIP_REACH
-    ship = help_pick_ship(living_world, at, reach)
+    ship = if salvage >= 0: -1 else: help_pick_ship(living_world, at, reach)
     if ship >= 0 and ship in sos_tried: ship = -1
-    launch_from = if flare: help_harbour(at, FLARE_REACH) else: help_harbour(at, RADIO_REACH)
-    by_tender = ship < 0 and tender_near and (launch_from < 0 or tender_d < f64(length(help_harbour_at(launch_from) - at)))
+    launch_from = if salvage >= 0: salvage else: if flare: help_harbour(at, FLARE_REACH) else: help_harbour(at, RADIO_REACH)
+    by_tender = salvage < 0 and ship < 0 and tender_near and (launch_from < 0 or tender_d < f64(length(help_harbour_at(launch_from) - at)))
     if ship < 0 and launch_from < 0 and not by_tender:
-        help_search(at,need)
+        help_search(at,need,salvage)
         return
     sos_serial += 1
     id = HELP_VESSEL + sos_serial
@@ -14336,7 +14348,7 @@ help_call = (flare: bool, surface_only: bool = false):
     else:
         berth = vessel_berth(launch_from, .canal_launch)
         if berth == none:
-            help_search(at,need)
+            help_search(at,need,salvage)
             return
         start = berth!.0
         dest = launch_from
@@ -14349,11 +14361,11 @@ help_call = (flare: bool, surface_only: bool = false):
     if lane < 0 or not spawn_vessel(vessels, Vessel(id = id, kind = kind, owner = owner, side = side, lane = lane, position = vec3(start.x, 0, start.y), yaw = yaw, status = .waiting_route)):
         if hidden >= 0: sos.hidden = hidden
         if lane>=0:retire_sea_lane(vessels,lane)
-        help_search(at,need)
+        help_search(at,need,salvage)
         return
     distance = f64(length(along.xz - start))
     eta = help_minutes(distance * 1.25, help_boat_speed(id))
-    sos = HelpCall(stage = .routing, by = if ship >= 0: HelpBy.ship else: HelpBy.launch, need = .tow, who = if ship >= 0: ship else: launch_from, name = name, kind = kind, vessel = id, lane = lane, harbour = dest, harbour_name = if dest == TENDER_PLACE: TENDER_NAME else: help_harbour_name(dest), alongside = along, flare = flare, eta = eta, hidden = hidden)
+    sos = HelpCall(salvage_port = salvage, stage = .routing, by = if ship >= 0: HelpBy.ship else: HelpBy.launch, need = .tow, who = if ship >= 0: ship else: launch_from, name = name, kind = kind, vessel = id, lane = lane, harbour = dest, harbour_name = if dest == TENDER_PLACE: TENDER_NAME else: help_harbour_name(dest), alongside = along, flare = flare, eta = eta, hidden = hidden)
     station = if by_tender: capital(TENDER_NAME) else: "{help_harbour_name(if launch_from >= 0: launch_from else: dest)} harbour"
     if flare: say_toast("{capital(name)} has seen the flare and is turning toward you.")
     else if ship >= 0: help_say(station, "{capital(name)} is nearest you; she's turning your way. {capital(help_eta_words(eta))}.")
@@ -14365,9 +14377,10 @@ pickup_harbour = (at: vec3) -> int:
     c = combat_index(battle, living_world.people[living_world.player].craft)
     if c >= 0 and active_scenario != "":
         if let h = help_base(battle.actors[c].side):
-            if active_scenario == "strait" and not pc.spec.landplane and h.place < 0 and h.name == TENDER_NAME: return TENDER_PLACE
             if h.place >= 0 and vessel_berth(h.place, .canal_launch) != none: return h.place
-    help_harbour(at, 1e9)
+    place = help_harbour(at, 1e9)
+    dock = help_dock(place, [])
+    if dock != none and shore_point(towns, dock!.0) != none: place else: 0
 
 pickup_launch = (at: vec3, search: bool) -> bool:
     global sos, sos_serial
@@ -14462,14 +14475,14 @@ help_step = (dt: f64):
     if sos.by==.search:
         if sos.need==.pickup and me.mode!=.descent:help_drop();return
         at=if me.mode==.aboard:pc.state.position else:me.pos
-        if sos.need!=.pickup and length(at.xz-sos.alongside.xz)>150.0:help_drop();return
+        if sos.salvage_port<0 and sos.need!=.pickup and length(at.xz-sos.alongside.xz)>150.0:help_drop();return
         if me.mode!=.descent and sos.stage==.coming and vpressed(.f):help_wait()
         return
     if sos.need == .pickup:
         if me.mode != .descent and not sos.aboard: help_drop()
         else: pickup_step()
         return
-    if me.mode != .aboard and not sos.aboard:
+    if me.mode != .aboard and not sos.aboard and sos.salvage_port < 0:
         help_drop()
         return
     # (taken off: the camera rides with them; F skips ahead, once under way)
@@ -14576,7 +14589,7 @@ help_step = (dt: f64):
         return
     if sos.stage == .alongside:
         # (a wreck's pilot swims across and climbs aboard first; then the line)
-        if help_wreck() and not sos.aboard and sos.since > 3.0: help_board(boat_deck_seat(v).0)
+        if sos.salvage_port < 0 and help_wreck() and not sos.aboard and sos.since > 3.0: help_board(boat_deck_seat(v).0)
         if sos.since < 5.0 or (sos.aboard and not help_aboard_done()): return
         to = if sos.harbour == TENDER_PLACE: (tender_tow_end(others_at()), true) else: vessel_berth(sos.harbour, sos.kind)
         if to == none:
@@ -14596,6 +14609,7 @@ help_step = (dt: f64):
         sos.eta = help_minutes(f64(length(to!.0 - v.position.xz)) * 1.25, help_boat_speed(sos.vessel))
         sos.stage = .towing; sos.since = 0.0
         # (the aircraft on the line: moored to the boat's stern, nosed after it; a wreck keeps its list)
+        if sos.salvage_port >= 0: rebind_player_combatant()
         level = quat_euler(0, -heading(pc.state), 0)
         sos_wreck_tilt = if pc.state.crashed or pc.state.capsized: quat_mul(quat_inverse(level), pc.state.orientation) else: quat_euler(0, 0, 0)
         # (hauled round onto the line from where it lies, not put there)
@@ -14625,6 +14639,9 @@ help_step = (dt: f64):
         help_tow_h += clamp(turn, -0.3 * dt, 0.3 * dt)
         pc.state.mooring_point = vec3(help_tow_at.x, f32(pc.spec.float_height), help_tow_at.z)
         pc.state.mooring_orientation = quat_mul(quat_euler(0, -help_tow_h, 0), sos_wreck_tilt)
+        if sos.salvage_port >= 0:
+            pc.state.position = pc.state.mooring_point
+            pc.state.orientation = pc.state.mooring_orientation
         rope.tied = true; rope.anchor = tow_stern(v)
         if (v.status == .docked or v.status == .anchored) and sos.since > 3.0:
             leisure_skip(10, "warped in to a dock", after = 6)
@@ -14754,26 +14771,20 @@ help_carried_home = ():
         return
     h = home!
     slot = h.dock + h.step * f32(max(0, battle.actors[i].pilot.home_turn))
-    out_there = pc.state.position
     _ = assist_home(battle)
-    # (a base at sea, the Ierax: her boat brings the aircraft to a mooring of hers)
-    at_tender = h.place < 0 and h.name != ""
-    place = if at_tender: -1 else: help_harbour(h.dock, 6000.0)
-    dock = if at_tender: (tender_slot(max(0, tender_free_slot(others_at()))), h.heading) else: if place >= 0: help_dock(place, others_at()) else: none
-    at = dock ?? (h.dock + h.step * 6.0, h.heading)
-    fetch_aircraft(at.0, at.1)
-    if at_tender:
-        # (no quay there: back in one's own aircraft, the mechanics' work done)
-        me.mode = .aboard
-    else:
-        me.mode = .walking
-        step_ashore(slot)
-        follow.placed = false
-    # (the harbour's boat that fetched her in is paid for it, as a tow, or it is owed)
-    fee = tow_fee(f64(length(vec3(out_there.x - at.0.x, 0, out_there.z - at.0.z))), true)
-    payee = if at_tender: (if living_world.countries.len() > 1: living_world.countries[1].treasury_account else: -1) else: launches.harbour_account(living_world, place)
-    paid = help_pay(living_world, payee, fee, "salvage", place)
-    say_toast("Back at {sos.harbour_name}. {if at_tender: "Her" else: "The harbour's"} boat brought your aircraft in after, {phoenix_text(fee)}{if paid: "" else: ", owed"}; she is at the dock, patched up.")
+    global aircraft_abandoned
+    aircraft_abandoned = true
+    if h.place < 0:
+        # The tender has no walkable quay. Its launch takes the rescued pilot
+        # the rest of the way. The abandoned aircraft is still out at sea.
+        place = pickup_harbour(h.dock)
+        minutes = help_minutes(f64(length(help_harbour_at(place).xz - h.dock.xz)), vessel_spec(.canal_launch).speed)
+        sos = HelpCall(stage=.done, by=.search, need=.pickup, harbour=place, harbour_name=help_harbour_name(place))
+        leisure_skip(max(1, minutes), "taken ashore by the tender's launch", after=6)
+        return
+    step_ashore(slot)
+    sync_walker_point()
+    say_toast("Back at {sos.harbour_name}. The quay crew can bring your aircraft in.")
     sos = HelpCall()
 
 # A pilot of the world who could come down: flying a trip, not already helping, enough in the tank
@@ -14842,21 +14853,13 @@ help_pilot_step = ():
 help_pilot_home = ():
     global pc, sos
     d = help_pilot_bound()
-    out_there = pc.state.position
     if d < 0: d = max(0, town_here(pc.state.position))
     tw = towns[d]
-    dock = free_dock(tw, others_at(), tw.docks[0]) ?? tw.docks[0]
-    h = atan2(f64(tw.out.x), -f64(tw.out.y))
-    pc = make_flyer(pc.kind, pc.model, craft_models[pc.model].contacts, dock, h)
-    pc.spec.player = true; pc.placed = false
-    rope.tied = false
-    tie_up()
-    fee = tow_fee(f64(length(vec3(out_there.x - dock.x, 0, out_there.z - dock.z))), true)
-    paid = help_pay(living_world, launches.harbour_account(living_world, d), fee, "salvage", d)
-    me.mode = .walking
-    step_ashore(dock)
-    follow.placed = false
-    say_toast("Flown on to {tw.name}. The harbour's boat brought your aircraft in after, {phoenix_text(fee)}{if paid: "" else: ", owed"}; she is at the dock, patched up.")
+    global aircraft_abandoned
+    aircraft_abandoned = true
+    step_ashore(tw.docks[0])
+    sync_walker_point()
+    say_toast("Flown on to {tw.name}. Ask the quay crew to recover your aircraft.")
     sos = HelpCall()
 
 # The card while help is on its way: who, and what to do meanwhile.
@@ -14966,19 +14969,15 @@ help_arrive = ():
         help_route_failed()
         return
     if sos.need == .pickup:
-        # The harbour recovers the abandoned aircraft separately, as in the
-        # existing carried-home help. The pilot is never put back in the wreck.
-        fetch_aircraft(dock!.0, dock!.1)
+        global aircraft_abandoned
+        aircraft_abandoned = true
         loop mut d in battle.descents:
             if d.person==living_world.player:d.released=true
-        me.mode = .aboard
-        if not at_tender:
-            step_ashore(dock!.0)
-            sync_walker_point()
-        if at_tender: me.pos = pc.state.position
+        step_ashore(dock!.0)
+        sync_walker_point()
         follow.placed = false
         mouse_lock(false)
-        say_toast("Picked up and brought safely to {sos.harbour_name}.")
+        say_toast("Safe at {sos.harbour_name}. Ask at the quay to have your aircraft brought in.")
         log_note(notebook, "Picked up after bailing out and brought to {sos.harbour_name}.", clock_text(living_world, living_world.minute))
         help_drop()
         return
@@ -14988,7 +14987,7 @@ help_arrive = ():
             step_ashore(dock!.0)
             sync_walker_point()
         else if sos.need==.tow or help_need(pc.state,pc.spec.fuel_capacity)==.tow or pc.spec.landplane or offshore_only(pc.kind):
-            fetch_aircraft(dock!.0,dock!.1)
+            fetch_aircraft(dock!.0,dock!.1,sos.harbour)
         else:
             moor(pc.state,vec3(dock!.0.x,f32(pc.spec.float_height),dock!.0.z),dock!.1)
             pc.placed=false
@@ -15000,9 +14999,9 @@ help_arrive = ():
         help_drop()
         return
     if pc.state.moored: unmoor(pc.state)
-    if help_need(pc.state,pc.spec.fuel_capacity)==.tow:
-        # (a wreck: patched up at the harbour, as the old tow home had it)
-        fetch_aircraft(dock!.0,dock!.1)
+    if sos.salvage_port >= 0 or help_need(pc.state,pc.spec.fuel_capacity)==.tow:
+        # The yard receives the aircraft with its existing damage.
+        fetch_aircraft(dock!.0,dock!.1,sos.harbour)
     else:
         moor(pc.state, vec3(dock!.0.x, f32(pc.spec.float_height), dock!.0.z), dock!.1)
     rope.tied = false
@@ -15498,33 +15497,19 @@ offer_add = (o: mut Offer[], act: str, words: str, key: Key = .f, hold: bool = f
     o.push(Offer(k, words, act, hold))
 
 # Legacy islands use negative settlement region IDs, newer islands have IDs from 32.
-shore_region = (at:vec3) -> int:
-    k=island_at(f64(at.x),f64(at.z))
-    if k>=0:return -1-k
-    land_region_at(f64(at.x),f64(at.z))
+# Services are offered by an actual quay. The settlement bins bound the
+# lookup even on a long coastline with a port on the other side of the island.
+recovery_quay = (at: vec3) -> int:
+    loop index in settlement_registry.settlement_bins.get(geography_bin(f64(at.x),f64(at.z)),[]):
+        place = settlement_registry.world_settlements[index]
+        loop dock in place.harbor:
+            if length(at-dock.at) < 45.0: return place.id
+    -1
 
-shore_help_region = -10000
-shore_help_generation = -1
-shore_help_has_port = false
-shore_help_pos = vec3(1e9, 1e9, 1e9)
-shore_help_cached_r = -10000
 isolated_shore = () -> bool:
-    global shore_help_region,shore_help_generation,shore_help_has_port,shore_help_pos,shore_help_cached_r
-    r = shore_help_cached_r
-    if me.pos.x != shore_help_pos.x or me.pos.z != shore_help_pos.z or shore_help_cached_r == -10000:
-        r = shore_region(me.pos)
-        shore_help_pos = me.pos; shore_help_cached_r = r
-    if r>=0 and r<32:return false
-    if r!=shore_help_region or shore_help_generation!=settlement_registry.settlement_generation:
-        shore_help_region=r;shore_help_generation=settlement_registry.settlement_generation
-        shore_help_has_port=false
-        loop s in settlement_registry.world_settlements:
-            if s.region==r and s.harbor.len()>0:shore_help_has_port=true;break
-    if shore_help_has_port:return false
-    st=pc.state
-    if near_own_craft() and not help_wreck():return false
-    if pc.spec.landplane and st.on_ground and not help_wreck():return shore_region(st.position)!=r
-    true
+    if near_own_craft() and not help_wreck() and not aircraft_abandoned: return false
+    if not aircraft_abandoned and not help_wreck() and game_place_at(me.pos) >= 0: return false
+    recovery_quay(me.pos) < 0
 
 hotel_desk_shut = () -> bool:
     hotel.ok and length(me.pos-hotel.desk)<2.8 and not hotel_room_paid() and not leisure_open(living_world,hotel_place)
@@ -15565,7 +15550,7 @@ _walk_offers_now = () -> Offer[]:
     if rescue_act == 2 and rescue_hold: offer_add(o, "rescue-free", "let {rescue_name} go ashore free")
     if adrift_ashore_k >= 0: offer_add(o, "adrift-ashore", "help {_first_name(living_world.adrift[adrift_ashore_k].person)} ashore")
     near_craft = near_own_craft()
-    if not held and near_craft:
+    if not held and near_craft and not aircraft_abandoned:
         offer_add(o, "aboard", "climb aboard your {CRAFT_NAMES[int(pc.kind)]}")
         if pc.state.moored and not busy: offer_add(o, "tinker", "work on the aircraft", .g)
     if not held and by_launch_dock(): offer_add(o, "launch-out", "take the harbour launch out to your {CRAFT_NAMES[int(pc.kind)]} ({phoenix_text(launches.LAUNCH_FARE)})")
@@ -15598,7 +15583,14 @@ _walk_offers_now = () -> Offer[]:
     if not held and not busy and not near_craft and pc.state.moored:
         if let a = mooring_anchor():
             if f64(length(vec2(a.x - me.pos.x, a.z - me.pos.z))) < 5.0: offer_add(o, "haul", "haul in the line", hold = true)
-    if not held and isolated_shore():offer_add(o,"shore-help","signal for a boat back to {home.name}",.r)
+    if not held and sos.stage == .none:
+        if repair_port != -1 and (near_craft or recovery_quay(me.pos) == repair_port):
+            offer_add(o, "yard-repair", "ask the fitters for running repairs ({phoenix_text(recovery_repair_cost(pc.state))})", .r)
+        else if aircraft_abandoned and recovery_quay(me.pos) >= 0:
+            offer_add(o, "salvage", "ask the quay crew to bring in your aircraft", .r)
+        else if isolated_shore(): offer_add(o,"shore-help","fire a distress flare for a search boat",.r)
+    if sos.salvage_port >= 0 and (sos.stage == .coming or sos.stage == .towing):
+        offer_add(o, "salvage-wait", "wait for the harbour launch", .r)
     o
 
 # aboard, on the water (a wreck has only R, to be towed home: its own card)
@@ -15661,20 +15653,45 @@ rebind_player_combatant = ():
     battle.actors[ci] = Combatant(previous.craft, living_world.player, previous.side, pc.spec, pc.state,
         external = true, human = true, previous = pc.state.position, model = pc.model, engagement = previous.engagement)
 
+record_recovery_condition = ():
+    c = living_world.people[living_world.player].craft
+    living_world.aircraft[c].hull = int(round((1.0-pc.state.hull_damage)*1000.0))
+    living_world.aircraft[c].engine = int(round((1.0-pc.state.engine_damage)*1000.0))
+    living_world.aircraft[c].revision += 1
+
+recovery_repair = ():
+    if repair_port == -1 or skip.active: return
+    fee = recovery_repair_cost(pc.state)
+    paid = help_pay(living_world, launches.harbour_account(living_world,repair_port), fee, "patch", repair_port)
+    leisure_skip(45, "the fitters making the aircraft serviceable"+(if paid: "" else: " on credit"), after=13)
+
+recovery_repaired = ():
+    global repair_port
+    recovery_patch(pc.state, pc.spec)
+    record_recovery_condition()
+    repair_port = -1
+    rebind_player_combatant()
+    say_toast("The fitters have finished. She's ready to go.")
+
 fetch_home = ():
     dock = free_dock(home, others_at(), home.docks[0]) ?? home.docks[0]
     fetch_aircraft(dock,along_quay)
 
-fetch_aircraft = (dock:vec3,h:f64):
-    global pc,offshore,vessel_mooring
+fetch_aircraft = (dock:vec3,h:f64,place:int = 0):
+    global pc,offshore,vessel_mooring,aircraft_abandoned,repair_port
+    damage = pc.state.damage
+    wrecked = help_wreck() or aircraft_abandoned
     c=living_world.people[living_world.player].craft
     fuel=living_world.aircraft[c].fuel_ml
     at=if pc.spec.landplane and me.mode==.aboard:pc.state.position else:dock
     pc = if pc.spec.landplane: landplane_at_airfield(pc.kind,pc.model,at,where=if fuel==0:"fuel" else:"stand") else:make_flyer(pc.kind,pc.model,craft_models[pc.model].contacts,dock,h)
     pc.spec.player = true
-    # A paid or owed recovery patches the same aircraft in the registry, as well as its scene body.
-    living_world.aircraft[c].hull=1000;living_world.aircraft[c].engine=1000
-    living_world.aircraft[c].revision+=1
+    pc.state.damage = damage
+    refresh_damage(pc.spec, pc.state)
+    pc.state.crashed = wrecked or pc.state.crashed
+    aircraft_abandoned = false
+    repair_port = if pc.state.crashed or pc.state.engine_damage > 0.7 or pc.state.hull_damage > 0.75: place else: -1
+    record_recovery_condition()
     pc.placed = false
     offshore=none;vessel_mooring=VesselMooring();rope.tied=false
     if offshore_only(pc.kind):settle_big_craft(false)
@@ -16581,7 +16598,12 @@ update_frame = (dt: f64, saves: bool = true):
               if act == "adrift-ashore": adrift_ashore()
               if act == "crate-label": crate_label_read()
               if act == "wait-desk":leisure_skip(rest_minutes(living_world,hotel_place.opens),"waiting for the hotel to open")
-              if act == "shore-help":help_search(me.pos,.none)
+              if act == "shore-help":
+                  help_flare(me.pos)
+                  help_search(me.pos,.none)
+              if act == "salvage": help_call(false, surface_only=true, salvage=recovery_quay(me.pos))
+              if act == "salvage-wait": help_wait()
+              if act == "yard-repair": recovery_repair()
               if gaze.active and vpressed(.t):
                   # (an hour goes by under the stars; the sky has turned when it has)
                   leisure_skip(60, "An hour passes under the stars")
@@ -16710,6 +16732,8 @@ update_frame = (dt: f64, saves: bool = true):
             if vpressed(.t) and not typing and not pc.state.moored and ci>=0:
                 battle.actors[ci].state=pc.state
                 if bail_combatant(battle,ci):
+                    global aircraft_abandoned
+                    aircraft_abandoned=true
                     me.mode=.descent;pc.cockpit_view=false
                     me.pos=battle.descents[battle.descents.len()-1].position;follow.placed=false
                     descent_camera=DescentCamera(look=follow_camera(distance=9.0,yaw=-heading(pc.state),pitch=0.0,height=1.9),eye=scene_camera())
@@ -16917,7 +16941,8 @@ update_frame = (dt: f64, saves: bool = true):
                     th = town_here(d)
                     if th >= 0: deliver_here(th)
                 else if pc.state.moored and vessel_mooring.vessel < 0 and shore_point(towns, pc.state.position) != none: step_ashore(pc.state.position)
-            if vpressed(.r) and (pc.state.crashed or pc.state.capsized or pc.state.beached) and not pc.spec.landplane:
+            if repair_port != -1 and vpressed(.r): recovery_repair()
+            else if vpressed(.r) and (pc.state.crashed or pc.state.capsized or pc.state.beached) and not pc.spec.landplane:
                 # (a seaplane: the R/T's call for help, a boat to tow her in)
                 if sos.stage == .none: help_call(not help_in_reach())
             else if vpressed(.r) and (pc.state.crashed or pc.state.capsized or pc.state.beached): fetch_home()
@@ -18181,6 +18206,7 @@ draw = ():
             else if judge_camera == none: draw_offers(if ctl.used: walk_offers() else: shown_offers(walk_offers()), 90.0)
         .aboard:
             if sos.stage != .none and sos.stage != .done and sos.by != .wingman: prompt_card(fonts, help_card(), 180.0)
+            else if repair_port != -1: prompt_card(fonts, "R  ask the fitters for running repairs ({phoenix_text(recovery_repair_cost(pc.state))})", 180.0)
             else if pc.state.crashed or pc.state.capsized: prompt_card(fonts, if pc.spec.landplane: "Wrecked.  R  to be towed to the aerodrome" else: "Wrecked.  R  call for help", 180.0)
             else if pc.state.beached: prompt_card(fonts, if pc.spec.landplane: "Run aground.  R  to be towed to the aerodrome" else: "Run aground.  R  call for help", 180.0)
             else if t < meet_fuel_until: prompt_card(fonts, meet_fuel_card, 180.0)
