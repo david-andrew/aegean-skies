@@ -1,0 +1,150 @@
+# A dated reckoning for the pilot's notebook. Fuel is in litres, distance in scene metres.
+# Cruise uses the aircraft's level-flight power and the steady wind through each part of the
+# course. Manoeuvring on the floats and the pilot's choice of throttle are necessarily estimates.
+use 'living_types.jo'
+from 'living_travel.jo' import route_geometry
+from 'living_conditions.jo' import weather_air
+from 'living_place_context.jo' import life_place_name
+import 'flight.jo' as fl
+
+const WATER_RUN_SECONDS = 32.0
+
+struct FuelCruise:
+    speed: f64                      # scene m/s through the air
+    throttle: f64                   # actual engine output, after the power limit
+    power: f64
+    launch_speed: f64
+    burn: f64                       # litres/s at full output
+
+fuel_cruise = (k: fl.CraftSpec, s: fl.CraftState) -> FuelCruise:
+    power = fl.engine_power(fl.part_health(s.damage, .engine))
+    scale = if fl.fdm2_active(k): fl.pure_k(k) else: k.handling_scale
+    # Start at book cruise. A tired engine can hold a slower cruise above the stall.
+    speed = fl.true_speed(k,k.cruise_speed)
+    drag = fl.damage_drag(s.hull_damage,fl.wing_lift(s.damage,.left_wing),fl.wing_lift(s.damage,.right_wing))
+    throttle_at = (v: f64) -> f64:
+        if fl.fdm2_active(k): fl.fdm2_cruise_throttle(k,v,drag)
+        else: k.arc_drag * (v*scale)^2 * drag * fl.flight_drag_scale / k.arc_thrust
+    low = k.stall_speed * 1.3
+    if throttle_at(low) > power or power <= 0: return FuelCruise()
+    high = max(low,speed)
+    if throttle_at(high) > power:
+        loop i in 0..14:
+            mid = (low+high)*0.5
+            if throttle_at(mid) <= power: low = mid
+            else: high = mid
+        high = low
+    FuelCruise(high*scale, throttle_at(high), power, k.stall_speed*fl.pure_k(k), k.fuel_burn)
+
+struct FuelLeg:
+    litres = -1.0
+    along = 0.0                     # distance-weighted tailwind on this course, m/s
+
+fuel_leg = (w: World, points: vec3[], cruise: FuelCruise, launch: bool, land: bool) -> FuelLeg:
+    if points.len()<2 or cruise.speed<=0: return FuelLeg()
+    minutes = f64(w.tick)/f64(TICKS_PER_MINUTE)
+    hour = local_hour_at_tick(w.tick)
+    # One water run, or a short application of power to go around at the destination.
+    manoeuvre = if launch: WATER_RUN_SECONDS else: 8.0
+    # The run covers ground too. Its mean water speed is about half the lift-off speed.
+    run_left = if launch: 0.5*cruise.launch_speed*manoeuvre else: 0.0
+    seconds = 0.0; distance = 0.0; tail_sum = 0.0
+    loop i in 1..points.len():
+        a = points[i-1]; b = points[i]
+        delta = b.xz-a.xz; metres = f64(length(delta))
+        if metres < 0.01: continue
+        direction = normalize(delta)
+        pieces = max(1,int(ceil(metres/5000.0)))
+        piece = metres/f64(pieces)
+        loop n in 0..pieces:
+            p = lerp(a,b,f32((f64(n)+0.5)/f64(pieces)))
+            wind = weather_air(w.weather,minutes,hour,p).wind.xz
+            along = f64(dot(wind,direction))
+            crosswind = f64(wind.x*direction.y-wind.y*direction.x)
+            if abs(crosswind)>=cruise.speed: return FuelLeg()
+            ground = sqrt(cruise.speed^2-crosswind^2)+along
+            if ground<=0: return FuelLeg()
+            covered = min(run_left,piece); run_left -= covered
+            seconds += (piece-covered)/ground
+            distance += piece; tail_sum += piece*along
+    if distance<=0: return FuelLeg()
+    # Dispatch allows twenty seconds for working in to a berth. At taxi power that is
+    # one third of rated burn. A flying diversion has only one final water arrival.
+    taxi = if land: 20.0/3.0 else: 0.0
+    FuelLeg(cruise.burn*(manoeuvre*cruise.power+seconds*cruise.throttle+taxi),tail_sum/distance)
+
+fuel_berth = (w: World, id: int) -> vec3?:
+    if id>=0 and id<w.harbors.len() and w.harbors[id].docks.len()>0: return w.harbors[id].docks[0]
+    if id in w.far.harbors and w.far.harbors[id].docks.len()>0: return w.far.harbors[id].docks[0]
+    none
+
+fuel_course = (w: World, origin: int, dest: int, start: vec3, end: vec3) -> vec3[]:
+    if origin>=0 and origin<w.harbors.len() and dest>=0 and dest<w.harbors.len():
+        points = route_geometry(w,origin,dest,start)
+        if points.len()>0: points.push(end)
+        return points
+    out = if origin in w.far.harbors: w.far.harbors[origin].buoy else: w.harbors[origin].buoy
+    approach = if dest in w.far.harbors: w.far.harbors[dest].buoy else: w.harbors[dest].buoy
+    [start,out,approach,end]
+
+struct FuelPlan:
+    leg: FuelLeg
+    alternate = -1
+    diversion: FuelLeg
+    reserve = 0.0
+    problem = ""
+
+fuel_plan = (w: World, k: fl.CraftSpec, s: fl.CraftState, origin: int, dest: int, grams: int) -> FuelPlan:
+    p = FuelPlan()
+    start = fuel_berth(w,origin); end = fuel_berth(w,dest)
+    if k.landplane or start==none or end==none:
+        p.problem = if k.landplane: "No landing field on this harbour run." else: "No landing berth charted for this run."
+        return p
+    if dest>=0 and dest<w.places.len() and w.places[dest].harbor_closed:
+        p.problem = "The destination harbour is closed."
+        return p
+    cruise = fuel_cruise(k,s)
+    if cruise.speed<=0:
+        p.problem = "Too little power for cruising."
+        return p
+    p.leg = fuel_leg(w,fuel_course(w,origin,dest,start!,end!),cruise,true,true)
+    if p.leg.litres<0:
+        p.problem = "Cannot hold the course in this wind."
+        return p
+    candidates = [loop i in 0..w.harbors.len(): i]
+    candidates.extend(w.far.harbors.keys())
+    nearest = 1e30
+    loop id in candidates:
+        if id==dest or (id>=0 and id<w.places.len() and w.places[id].harbor_closed): continue
+        if not (id>=0 and id<w.harbors.len()) and id in w.far.districts and w.far.districts[id].core>=0: continue
+        at = fuel_berth(w,id)
+        if at==none: continue
+        metres = f64(length(at!.xz-end!.xz))
+        if metres<1 or metres>nearest or (metres==nearest and id>=p.alternate): continue
+        divert = fuel_leg(w,fuel_course(w,dest,id,end!,at!),cruise,false,false)
+        if divert.litres<0: continue
+        nearest=metres; p.alternate=id; p.diversion=divert
+    # Flight uses nominal mass. Allow an extra loaded water run in proportion to hold
+    # capacity, over the dispatch reserve of five litres or one fifth of the flying fuel.
+    fraction = f64(grams)/f64(AIRFRAMES[int(k.kind)].cargo_grams)
+    p.reserve = max(5.0,(p.leg.litres+max(0.0,p.diversion.litres))/5.0) + max(0.0,fraction)*WATER_RUN_SECONDS*cruise.power*cruise.burn
+    p
+
+# Round each allowance up to a tenth before adding it, so the written figures add up.
+fuel_tenths = (litres: f64) -> int: int(ceil(litres*10.0))
+fuel_amount = (tenths: int) -> str: "{tenths/10}.{tenths%10} L"
+
+fuel_note = (w: World, origin: int, dest: int, p: FuelPlan, grams: int, aboard: f64, tank: f64) -> str:
+    place = life_place_name(w,dest)
+    if p.problem!="": return "Petrol for {place}. {p.problem}"
+    leg = fuel_tenths(p.leg.litres); alt = fuel_tenths(max(0.0,p.diversion.litres)); reserve = fuel_tenths(p.reserve)
+    total = leg+alt+reserve
+    wind = int(round(abs(p.leg.along)))
+    weather = if wind==0: "little wind along course" else: "{wind} m/s {if p.leg.along>0: "tailwind" else: "headwind"}"
+    note = "Petrol from {life_place_name(w,origin)} to {place}, {fuel_amount(leg)} ({weather}, {f64(grams)/1000.0:.1f} kg load). "
+    if p.alternate<0: return note+"No open alternate charted. Keep {fuel_amount(reserve)} in reserve."
+    note += "If diverted to {life_place_name(w,p.alternate)}, allow another {fuel_amount(alt)}. Keep {fuel_amount(reserve)} in reserve. Leave with {fuel_amount(total)}."
+    if total>int(floor(tank*10.0)): note += " Beyond the {tank:.0f} L tank."
+    else if total>int(floor(aboard*10.0)): note += " Take on {fuel_amount(total-int(floor(aboard*10.0)))}."
+    else: note += " {aboard:.1f} L aboard."
+    note
