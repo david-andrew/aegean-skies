@@ -69,20 +69,8 @@ harbors_from_towns = (towns: Town[]) -> living.HarborGeometry[]:
         result.push(data.HarborGeometry(p, center, out, tw.docks, center + out * 200.0, safe, safe))
     result
 
-# The flight model's part health is authoritative while present. Seed coarse world wear into
-# attached parts only when constructing a body; snapshots retain actual individual damage.
 # The records are per-mille physical health, including real combat loss. Applying a nonlinear
 # wear curve every frame heals damaged parts and makes scene/save projections disagree.
-_seed_condition = (state: mut CraftState, spec: CraftSpec, hull0: int, engine0: int):
-    hull = clamp(hull0,0,1000)
-    engine = clamp(engine0,0,1000)
-    engine_id = int(PartId.engine)
-    engine_share = spec.parts[engine_id].mass_share
-    structural = clamp((f64(hull) / 1000.0 - engine_share * f64(engine) / 1000.0) / max(0.01, 1.0 - engine_share), 0.0, 1.0)
-    loop i in 0..spec.parts.len():
-        state.damage.parts[i].health = if i == engine_id: f64(engine) / 1000.0 else: structural
-    state.hull_damage = 1.0 - f64(hull) / 1000.0; state.engine_damage = 1.0 - f64(engine) / 1000.0
-
 _impose_condition = (state: mut CraftState, spec: CraftSpec, hull0: int, engine0: int):
     hull = clamp(hull0,0,1000)
     engine = clamp(engine0,0,1000)
@@ -118,8 +106,12 @@ _restore_common = (tr: mut Traffic, w: living.World):
         on_water = wet, water_age = if wet: 0.0 else: 1.0)
     tr.state.precise=data.pose_point(pose);tr.state.precise.y=f64(pos.y)
     tr.state.published=pos;tr.state.precise_ready=true
-    _seed_condition(tr.state, tr.spec, hull, engine)
-    if st == .moored or st == .workshop: moor(tr.state, pos, heading(tr.state))
+    seed_airframe_condition(tr.state, tr.spec, hull, engine)
+    if st == .moored and w.aircraft[cid].berth_pose_revision == w.aircraft[cid].revision:
+        tr.state.moored = true
+        tr.state.mooring_point = pos
+        tr.state.mooring_orientation = pose.rot
+    else if st == .moored or st == .workshop: moor(tr.state, pos, heading(tr.state))
 
 traffic_projection = (tr: mut Traffic, w: living.World):
     cid = tr.craft
@@ -141,21 +133,25 @@ traffic_projection = (tr: mut Traffic, w: living.World):
     tr.materialized = w.aircraft[cid].move_owner == .scene
     if not tr.materialized: _restore_common(tr, w)
 
+registry_traffic = (w: living.World, models: CraftModel[], cid: int) -> Traffic:
+    c=w.aircraft[cid]
+    kind=Craft(int(c.kind))
+    model=if c.model_index>=0 and (c.previous_owner>=0 or c.owner==w.player): c.model_index else: if int(kind)>=4 or cid>=8: default_craft_model(kind) else: traffic_model(cid)
+    spec=craft_spec(kind,models[model].contacts)
+    spec.fuel_capacity=f64(data.AIRFRAMES[int(kind)].tank_ml)/1000.0
+    spec.fuel_burn=f64(data.AIRFRAMES[int(kind)].burn_ml_sec)/1000.0
+    tr=Traffic(craft=cid,person=c.owner,name=w.people[c.owner].name,kind=kind,model=model,spec=spec)
+    traffic_projection(tr,w)
+    tr
+
 make_living_traffic = (w: mut living.World, models: mut CraftModel[]) -> Traffic[]:
     extend_craft_models(models)
     result: Traffic[]
     loop c in w.aircraft:
-        if c.owner == w.player or w.people[c.owner].far_home>=0: continue
-        kind = Craft(int(c.kind))
-        model = if int(kind) >= 4: default_craft_model(kind) else: traffic_model(c.id)
-        spec = craft_spec(kind, models[model].contacts)
-        # One fuel unit is a litre in the adapter; use the shared economy burn/tank constants.
-        spec.fuel_capacity = f64(data.AIRFRAMES[int(c.kind)].tank_ml) / 1000.0
-        spec.fuel_burn = f64(data.AIRFRAMES[int(c.kind)].burn_ml_sec) / 1000.0
-        tr = Traffic(craft = c.id, person = c.owner, name = w.people[c.owner].name, kind = kind, model = model, spec = spec)
-        traffic_projection(tr, w)
+        if c.id == w.people[w.player].craft or w.people[c.owner].far_home>=0: continue
+        tr=registry_traffic(w,models,c.id)
+        w.aircraft[c.id].model_index=tr.model
         result.push(tr)
-    loop tr in result: w.aircraft[tr.craft].model_index = tr.model
     result
 
 # The existing Flyer is the player's one body. Bind it to the same registry and units; it
@@ -169,14 +165,15 @@ bind_living_player = (player: mut Flyer, w: mut living.World, adapter: mut scene
     player.state.published=player.state.position;player.state.precise_ready=true
     player.state.velocity = record.pose.vel; player.state.orientation = record.pose.rot
     restored=false
-    if record.scene_extension_tick == w.tick and record.scene_extension != "":
+    parked_snapshot = record.state == .moored and record.berth_pose_revision == record.revision
+    if (record.scene_extension_tick == w.tick or parked_snapshot) and record.scene_extension != "":
         snapshot = from_text[CraftState](record.scene_extension)
         if snapshot is CraftState: player.state = snapshot; restored=true
     player.spec.fuel_capacity = f64(data.AIRFRAMES[int(w.aircraft[c].kind)].tank_ml) / 1000.0
     player.spec.fuel_burn = f64(data.AIRFRAMES[int(w.aircraft[c].kind)].burn_ml_sec) / 1000.0
     if not restored:
         player.state.fuel=f64(record.fuel_ml)/1000.0
-        _seed_condition(player.state,player.spec,record.hull,record.engine)
+        seed_airframe_condition(player.state,player.spec,record.hull,record.engine)
     else:
         # Keep the exact saved integrator, part damage and fractional ml. Coarse projections
         # may differ by their documented integer rounding, never a new healing pass.

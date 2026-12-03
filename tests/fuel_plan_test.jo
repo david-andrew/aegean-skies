@@ -1,0 +1,106 @@
+use '../src/fuel_plan.jo'
+use '../src/living_types.jo'
+from '../src/air_pilot.jo' import air_waypoint_controls
+from '../src/living_seed.jo' import build_world
+from '../src/living_far_types.jo' import FarHarbor
+from '../src/living_conditions.jo' import weather_air
+import '../src/flight.jo' as fl
+import '../src/planes.jo' as planes
+
+gull = () -> fl.CraftSpec:
+    fl.set_speed_scale(3.3)
+    k = fl.craft_spec(.gull,planes.build_craft(.gull,planes.LIVERIES[0]).contacts)
+    k.player = true
+    k.fuel_burn = f64(AIRFRAMES[0].burn_ml_sec)/1000.0
+    k.fuel_capacity = f64(AIRFRAMES[0].tank_ml)/1000.0
+    k
+
+test "alternate, load allowance, and tank shortfall on the actual Porto job":
+    w = build_world(u64(5)); k = gull(); s = fl.CraftState(fuel=24.0)
+    j = w.jobs[3]; assert(j.origin==0 and j.destination!=0)
+    light = fuel_plan(w,k,s,j.origin,j.destination,0)
+    full = fuel_plan(w,k,s,j.origin,j.destination,AIRFRAMES[0].cargo_grams)
+    assert(light.problem=="" and light.alternate>=0 and light.alternate!=j.destination)
+    assert(light.leg.litres>0 and light.diversion.litres>0 and light.reserve>=5.0)
+    assert(full.leg.litres==light.leg.litres and full.reserve>light.reserve)
+    total = int(ceil(fuel_total(full)))
+    aboard = f64(total-1)
+    assert(aboard>full.leg.litres)
+    words = fuel_note(w,j.destination,full,aboard,k.fuel_capacity)
+    assert(words.contains("Leave with {total} L, so take on 1."))
+    assert(words.contains("in reserve for the heavy load"))
+    light_words = fuel_note(w,j.destination,light,k.fuel_capacity,k.fuel_capacity)
+    assert(not light_words.contains("load") and not light_words.contains("take on"))
+    w.places[light.alternate].harbor_closed=true
+    other = fuel_plan(w,k,s,j.origin,j.destination,0)
+    assert(other.alternate>=0 and other.alternate!=light.alternate)
+    loop i in 0..w.places.len(): w.places[i].harbor_closed = i!=j.destination
+    none_open = fuel_plan(w,k,s,j.origin,j.destination,0)
+    assert(none_open.alternate<0 and fuel_note(w,j.destination,none_open,24,80).contains("No open alternate"))
+
+test "notebook uses half litres and plain wind words while the plan keeps exact litres":
+    w = build_world(u64(5))
+    p = FuelPlan(leg=FuelLeg(52.46,3.0),alternate=0,diversion=FuelLeg(2.24,-2.0),reserve=11.17)
+    note = fuel_note(w,1,p,24,80)
+    assert(note.contains("53 L with a light tailwind, 2½ more if I divert to Porto Vecchio, 11 in reserve. Leave with 66 L, so take on 42."))
+    assert(abs(fuel_total(p)-65.87)<0.000001 and p.leg.litres==52.46)
+    assert(fuel_allowance(0.3)=="½" and fuel_allowance(2.0)=="2")
+    assert(course_wind_words(-8.0)=="with a fresh headwind" and course_wind_words(13.0)=="with a strong tailwind")
+    assert(course_wind_words(0.0)=="with little wind along the course")
+
+test "sparse landing berths, tank range and aircraft suitability":
+    w = World(); k = gull(); s = fl.CraftState(fuel=24.0)
+    loop id in [10001,20000,40220]:
+        x = if id==10001: 0.0 else: if id==20000: 800000.0 else: 804000.0
+        at = vec3(x,0,0)
+        w.far.harbors[id] = FarHarbor(id,vec3(0,0,1),[at],[at],at+vec3(0,0,200))
+    p = fuel_plan(w,k,s,10001,20000,75000)
+    assert(p.problem=="" and p.alternate==40220 and p.leg.litres>k.fuel_capacity)
+    assert(p.reserve>=p.leg.litres/5.0)
+    assert(fuel_note(w,20000,p,24,80).contains("The tank holds 80."))
+    assert(fuel_plan(w,k,s,10001,78900,0).problem!="")
+    k.landplane=true; assert(fuel_plan(w,k,s,10001,20000,0).problem!="")
+    k.landplane=false; s.damage.parts[int(fl.PartId.engine)].health=0.0
+    assert(fuel_plan(w,k,s,10001,20000,0).problem=="Too little power for cruising.")
+
+test "wind is sampled along the course and can rule out a crossing":
+    w = World(); k = gull(); cruise = fuel_cruise(k,fl.CraftState())
+    a = vec3(-40000,0,0); b = vec3(40000,0,0)
+    calm = fuel_leg(w,[a,b],cruise,true,true)
+    w.weather.push(Weather(kind=.wind,center=vec2(0,0),radius_m=18000,wind_milli_m_per_sec=vec2(-20000,0),expires_minute=60))
+    up = fuel_leg(w,[a,b],cruise,true,true); down = fuel_leg(w,[b,a],cruise,true,true)
+    assert(up.litres>calm.litres and up.along<calm.along)
+    assert(up.litres>down.litres and up.along<down.along)
+    cruise.speed=2.0
+    assert(fuel_leg(w,[a,b],cruise,true,true).litres<0)
+    assert(fuel_leg(w,[vec3(0,0,-8000),vec3(0,0,8000)],cruise,true,true).litres<0)
+
+test "arrival allows the taxi throttle the aircraft can actually use":
+    w = World(); k = gull(); s = fl.CraftState(fuel=24.0)
+    s.damage.parts[int(fl.PartId.engine)].health = 0.55
+    cruise = fuel_cruise(k,s)
+    route = [vec3(0,0,0),vec3(0,0,-6000)]
+    wet = fuel_leg(w,route,cruise,true,true); dry = fuel_leg(w,route,cruise,true,false)
+    taxi = fl.FlightPlan(taxi_target=vec3(0,0,-150),phase=.taxi,initialized=true)
+    c = fl.autopilot(k,s,taxi,fl.FlightEnv())
+    assert(abs(wet.litres-dry.litres - 20.0*k.fuel_burn*cruise.power*c.throttle)<0.00001)
+
+test "40 km cruise measured at the tank in opposite winds":
+    # The existing flight controller flies the course. Arrival is measured at the charted
+    # distance, independent of the reckoning's speed, duration and computed burn.
+    k = gull()
+    loop sign in [-1,1]:
+        w = World()
+        w.weather.push(Weather(kind=.wind,radius_m=10000000,wind_milli_m_per_sec=vec2(-3000,sign*15000),expires_minute=120))
+        start = vec3(0,500,0); end = vec3(0,500,-40000)
+        s = fl.CraftState(position=start,velocity=vec3(0,0,-k.cruise_speed),water_age=1.0,fuel=k.fuel_capacity)
+        plan = fuel_leg(w,[start,end],fuel_cruise(k,s),false,false)
+        loop i in 0..30000:
+            e = fl.FlightEnv(wind=weather_air(w.weather,0.0,local_hour_at_tick(0),s.position).wind)
+            c = air_waypoint_controls(k,s,e,end,500.0,k.cruise_speed)
+            fl.step(k,s,c,e,1.0/60.0)
+            if s.position.z<=end.z: break
+        burn = k.fuel_capacity-s.fuel
+        print("40 km wind {sign*15} m/s: estimated {plan.litres:.3f} L, tank used {burn:.3f} L")
+        assert(s.position.z<=end.z and not s.crashed and not s.on_water)
+        assert(abs(plan.litres-burn)<=0.15*burn)

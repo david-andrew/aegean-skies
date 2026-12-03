@@ -346,6 +346,10 @@ lift_coefficient = (spec: CraftSpec, aoa: f64) -> f64:
     if abs(cl) <= peak: return cl
     # Continuous break: separated flow retains some lift, and substantial drag.
     sign(cl) * peak * max(0.18, 1.0 - (abs(cl) - peak) / (peak * 1.4))
+engine_power = (health: f64) -> f64: if health <= 0.0: 0.0 else: 0.3 + 0.7 * health
+taxi_throttle_limit = (k: CraftSpec) -> f64: if k.foils.len() > 0: 0.5 else: 0.25
+damage_drag = (hull: f64, left: f64, right: f64, base: f64 = 1.0) -> f64: base + 0.5 * hull + 1.6 * abs(left - right)
+
 cruise_throttle = (spec: CraftSpec, speed: f64, density: f64 = 1.225) -> f64:
     # (on flight model v2, its own balance: the earlier model's drag and thrust left her some 12%
     # under her cruise there)
@@ -537,7 +541,7 @@ _fly_air = (k: CraftSpec, s: mut CraftState, c: Controls, e: FlightEnv, dt: f64)
     tail = part_health(s.damage, .tail)
     engine = if s.fuel > 0 and not s.capsized: part_health(s.damage, .engine) else: 0.0
     # (a damaged engine gives less power, more so the worse it is; dead at none)
-    power = if engine <= 0.0: 0.0 else: 0.3 + 0.7 * engine
+    power = engine_power(engine)
     s.throttle = move_toward(s.throttle, clamp(c.throttle, 0.0, 1.0) * power, dt / k.spool_time)
     s.throttle = min(s.throttle, power)
     s.fuel = max(0.0, s.fuel - k.fuel_burn * s.throttle * dt)
@@ -694,7 +698,7 @@ _fly_air = (k: CraftSpec, s: mut CraftState, c: Controls, e: FlightEnv, dt: f64)
     thin = clamp((2400.0 - f64(s.position.y)) / 800.0, 0.0, 1.0)
     # (pulling costs drag; pushing, as in holding a dive, doesn't)
     pull = max(clamp(c.pitch, -1.0, 1.0), 0.0) * auth
-    drag = k.arc_drag * (1.0 + 2.5 * clamp(c.airbrake, 0.0, 1.0)) * (1.0 + 0.5 * s.hull_damage + 1.6 * abs(left - right)) / mass
+    drag = k.arc_drag * (1.0 + 2.5 * clamp(c.airbrake, 0.0, 1.0)) * damage_drag(s.hull_damage, left, right) / mass
     # (gravity along the way it goes trades speed for height and back; pulling hard costs a little
     # more drag; with no drag, a loop or a zoom climb gives back all it took)
     # (pure scale: gravity along the way trades the true speed for height at its real rate, so a
@@ -839,7 +843,7 @@ _substep = (k: CraftSpec, s: mut CraftState, c: Controls, e: FlightEnv, dt: f64)
     s.aoa = atan2(-vu, max(vf, 0.1))
     s.stalled = speed < k.stall_speed or abs(s.aoa) > k.stall_angle or vf < 0
     engine = if s.fuel > 0 and not s.capsized: part_health(s.damage, .engine) else: 0.0
-    power = if engine <= 0.0: 0.0 else: 0.3 + 0.7 * engine
+    power = engine_power(engine)
     target_throttle = clamp(c.throttle, 0.0, 1.0) * power
     s.throttle = min(power, move_toward(s.throttle, target_throttle, dt / k.spool_time))
     s.fuel = max(0.0, s.fuel - k.fuel_burn * s.throttle * dt)
@@ -1385,16 +1389,28 @@ autopilot = (spec: CraftSpec, state: CraftState, plan: mut FlightPlan, env: Flig
         # there, a foil broaches and drops her hull into the sea at speed)
         if spec.foils.len() > 0 and state.foil.foilborne: c.yaw = 0.0
         # (a hydrofoil taxies on her small water screw, which needs more of the engine for a walk)
-        c.throttle = clamp((want - v) * 0.12 + 0.08, 0.0, if spec.foils.len() > 0: 0.5 else: 0.25)
+        c.throttle = clamp((want - v) * 0.12 + 0.08, 0.0, taxi_throttle_limit(spec))
         c.water_brake = if v > want + 0.2: 1.0 else: 0.0
         if v > 12.0: c.airbrake = 1.0
         return c
     Controls(throttle = 0.0, water_brake = 1.0, anchor = plan.phase == .done)
 
-# Combat's distant clear-air tier. Retain the same flight equations and fuel/spool handling,
-# at 60 Hz rather than two 120 Hz substeps. Contacts, debris and low flight retain full physics.
+# Rebuild the distributed part health when only the registry's two condition
+# readings survive. A live or checkpointed physical body keeps its own parts.
+seed_airframe_condition = (state: mut CraftState, spec: CraftSpec, hull0: int, engine0: int):
+    hull = clamp(hull0,0,1000)
+    engine = clamp(engine0,0,1000)
+    engine_id = int(PartId.engine)
+    engine_share = spec.parts[engine_id].mass_share
+    structural = clamp((f64(hull) / 1000.0 - engine_share * f64(engine) / 1000.0) / max(0.01, 1.0 - engine_share), 0.0, 1.0)
+    loop i in 0..spec.parts.len():
+        state.damage.parts[i].health = if i == engine_id: f64(engine) / 1000.0 else: structural
+    state.hull_damage = 1.0 - f64(hull) / 1000.0; state.engine_damage = 1.0 - f64(engine) / 1000.0
+
 refresh_damage = (k: CraftSpec, s: mut CraftState): _damage_summary(k,s)
 
+# Combat's distant clear-air tier. Retain the same flight equations and fuel/spool handling,
+# at 60 Hz rather than two 120 Hz substeps. Contacts, debris and low flight retain full physics.
 step_distant = (k: CraftSpec, s: mut CraftState, c: Controls, e: FlightEnv):
     ahead = s.position+s.velocity*3.0
     top = max(e.ground(f64(s.position.x),f64(s.position.z)),e.ground(f64(ahead.x),f64(ahead.z)))

@@ -1,3 +1,4 @@
+import 'src/aircraft_sales.jo' as sales
 use 'src/runtime_options.jo'
 use 'src/build_slice.jo'
 use 'src/canal_render.jo'
@@ -75,6 +76,7 @@ use 'src/cloud_depth.jo'
 use 'src/cloud_transparency.jo'
 use 'src/cloud_shadow.jo'
 use 'src/weather_scene.jo'
+use 'src/flight_weather.jo'
 from 'src/living_weather.jo' import player_wreck_cargo
 use 'src/rain.jo'
 use 'src/storm_render.jo'
@@ -313,6 +315,9 @@ import 'src/cargo_view.jo' as cargo_view
 import 'src/life_view.jo' as life_view
 import 'src/life_audio.jo' as life_audio
 import 'src/living_portage.jo' as portage
+import 'src/fuel_plan.jo' as petrol
+from 'src/living_money.jo' import craft_grams
+from 'src/living_commissions.jo' import commission_mass
 import 'src/living_claims.jo' as claims
 import 'src/living_types.jo' as lt
 import 'src/life_types.jo' as social
@@ -1241,7 +1246,7 @@ struct TimeSkip:
     visible = false             # (a stay's: the room seen while time passes, no dark card)
     rate = 15                   # (minutes passed a frame)
     visual_start = 0.0          # starting world minute of a visible timelapse
-    visual_min = 0.0            # displayed world minute (advances smoothly with sun and room clock)
+    visual_min = 0.0            # target minute for the budgeted sleep advance
     visual_elapsed = 0.0        # wall seconds elapsed in the visible timelapse
     visual_duration = 0.0       # target wall seconds for the full visible timelapse
     visual_last_t = 0.0         # wall clock timestamp of previous visible timelapse frame
@@ -1263,8 +1268,8 @@ leisure_place = (key: str) -> LeisurePlace: if key == "coffee": coffee_place els
 leisure_items = (key: str) -> MenuItem[]: if key == "coffee": coffee_menu else: hotel_menu
 leisure_keeper = (key: str) -> str: split(living_world.people[leisure_place(key).keeper].name, " ")[0]
 
-# the hour by the world's clock (the bar room opens by it)
-room_hour = () -> f64: f64(lt.local_minute(living_world.minute)) / 60.0
+# Local civil time, including the fractional minute at this simulation tick.
+live_hour = () -> f64: lt.local_hour_at_tick(living_world.tick)
 
 # where one sits (or, at the bar, stands) and which way one faces
 # (at the bar: the second stool, the figure raised to its seat)
@@ -1286,7 +1291,7 @@ guest_yaw = 0.0
 leisure_sit = (key: str, chosen: HouseSeat? = none):
     global ui, leisure_ui, leisure_at, leisure_spent, leisure_had, me, follow, waiter, taking
     # (sitting down at the hotel is a cut: its places, terrace or bar room, as they should be now)
-    if key != "coffee": room_go_in(hotel, room_hour(), weather_here.rain, weather_here.storm)
+    if key != "coffee": room_go_in(hotel, live_hour(), weather_here.rain, weather_here.storm)
     if let chair = chosen:
         if key == "hotel": hotel_restore_seat(hotel, chair)
     seat = leisure_seat(key)
@@ -1680,7 +1685,7 @@ _foot_things_now = () -> FootThing[]:
             out.push(_thing("", "", "paint-shop", "The paint shop", shed.bench - vec3(0, 0.9, 0), vec3(2.5, 0, 0.55), 2.3, shed.stand))
     # (and the town's crowd, each by the name they will give: over to them, and they become one of
     # the world's people where they stand, crowd_meet)
-    loop k in ambient_near(me.pos, 18.0, t, hour):
+    loop k in ambient_near(me.pos, 18.0, t, live_hour()):
         if crowd_known(k): continue
         at = ambient_pose(k, t).at
         th = _thing("talk", "", "", split(crowd_name(k), " ")[0], at, vec3(0.32, 0, 0.32), 1.85, at)
@@ -2332,7 +2337,7 @@ draw_foot_label = ():
 # time passing: the screen darkens, the scene's people and craft are folded back into the world,
 # the world's clock runs on in steps, and the screen comes back
 leisure_time_step = (dt: f64):
-    global skip, skip_run, hour, me, folk_sync_t, follow
+    global skip, skip_run, me, folk_sync_t, follow
     bar_music_stop(bar_music)
     hush_audio(audio)
     ambience_hush(world_ambience.sound)
@@ -2356,10 +2361,8 @@ leisure_time_step = (dt: f64):
             fold_living_scene_for_save(traffic,pc,living_world,traffic_scene,keep_player=aircraft_abandoned() or sos.aboard)
             skip.folded = true
         if skip.visible:
-            # Decouple the visible timelapse (sun, light, room clock) from the budgeted simulation:
-            # the sky sweeps smoothly over skip.visual_duration (real wall seconds in live play,
-            # deterministic dt under fixed-step tests) while out-of-sight far transport steps
-            # coarsely and catches up on checkpoints and before wake.
+            # Pace the simulation across the sleep animation. The sky and room clock
+            # follow the minutes actually advanced, including a wake before the alarm.
             now_t = time()
             wall_dt = if MINUTE_SPREAD and skip.visual_last_t > 0.0: clamp(now_t - skip.visual_last_t, 0.001, 0.1) else: min(dt, 0.05)
             skip.visual_last_t = now_t
@@ -2393,6 +2396,7 @@ leisure_time_step = (dt: f64):
                     finished = living.minute_run_step_units(living_world, skip_run, units_left)
                     units_left = if finished: units_left - 16 else: 0
                 if finished:
+                    patrol_wait_minute()
                     if living_world.minute % SLEEP_CORE_STEP == 0 or skip.left <= 1: did_core = true
                     skip.left -= 1
                 else:
@@ -2403,15 +2407,14 @@ leisure_time_step = (dt: f64):
                 sync_folk(folks, living_world, towns, scene_camera(), ear_forward, sight_aware = true)
             if skip.waking and skip.left == 0:
                 skip.visual_min = f64(living_world.minute)
-            vm_i = int(floor(skip.visual_min))
-            vm_f = skip.visual_min - f64(vm_i)
-            hour = ((f64(lt.local_minute(vm_i)) + vm_f) % 1440.0) / 60.0
             # Keep townsfolk walking smoothly outside the window (and bar-room placement consistent).
             update_folk(folks, living_world, towns, stay_eye(), dt, scene_camera(), ear_forward, sight_aware = true, timelapse = true)
             room_place_folk(folks, hotel)
         else:
             step = min(skip.left, skip.rate)
-            living.advance_minutes(living_world, step)
+            loop _ in 0..step:
+                living.advance_minutes(living_world,1)
+                patrol_wait_minute()
             if skip.after == 5 and step > 0: advance_help_passage(step)
             if skip.after == 13 and pc.state.moored and salvage_draft() < pc.spec.float_height:
                 # The fitters rig replacement floats during the paid work.
@@ -2419,11 +2422,9 @@ leisure_time_step = (dt: f64):
                 pc.state.mooring_point.y += f32((water + pc.spec.float_height - pc.state.mooring_point.y)*f64(step)/f64(skip.left))
                 publish_moored_pose()
             skip.left -= step
-            hour = f64(lt.local_minute(living_world.minute)) / 60.0
         done_now = skip.left == 0 and (not skip.visible or skip.waking or skip.visual_elapsed >= skip.visual_duration)
         if done_now:
             reset_skip_run()
-            hour = f64(lt.local_minute(living_world.minute)) / 60.0
             if skip.after == 2: finish_launch()
             if skip.after == 8: tender_repaired()
             if skip.after == 6: help_arrive()
@@ -2653,7 +2654,7 @@ gaze = Gaze()
 # somewhere to lie back at night: a hilltop (high and open), or the end of the hotel's pier
 stargaze_here = () -> bool:
     if me.mode != .walking or swim.active or gaze.active or holding_cargo() >= 0 or ui != .none: return false
-    if star_night(hour) < 0.5: return false
+    if star_night(live_hour()) < 0.5: return false
     # (out past the bar's awning, which reaches 0.5 m beyond the counter: under it there are no stars)
     out = if hotel.ok: f64(dot(me.pos - hotel.built.counter, hotel.table_z)) else: 0.0
     on_pier = hotel.ok and out > 2.5 and f64(length(me.pos - (hotel.built.counter + hotel.table_z * 8.0))) < 8.0
@@ -2686,7 +2687,8 @@ draw_gaze_sky = ():
     if not gaze.active: return
     global gaze
     sw = f64(screen_width()); sh = f64(screen_height())
-    night = star_night(hour)
+    shown_hour = sky_hour()
+    night = star_night(shown_hour)
     f = gaze_dir(gaze)
     r = normalize(cross(f, vec3(0, 1, 0))); u = cross(r, f)
     tn = tan(GAZE_FOV * PI / 360.0); aspect = sw / sh
@@ -2706,7 +2708,7 @@ draw_gaze_sky = ():
         set_font()
     days = f64(living_world.minute) / 1440.0
     loop s in SKY_NAMES:
-        d = sky_star(s.ra, s.dec, hour)
+        d = sky_star(s.ra, s.dec, shown_hour)
         if d.y < 0.02: continue
         if let p = on_screen(d):
             if not s.group:
@@ -2715,13 +2717,13 @@ draw_gaze_sky = ():
             a = name_alpha(f, d, s.group) * night
             label(p, a, s.greek, s.english, s.group)
             if a > 0.6 and not (s.english in gaze.seen): gaze.seen.push(s.english)
-    planets = sky_planets(hour, days)
+    planets = sky_planets(shown_hour, days)
     loop k in 0..4:
         d = normalize(planets[k].xyz)
         if d.y < 0.02 or planets[k].w <= 0.0: continue
         if let p = on_screen(d):
             label(p, name_alpha(f, d, false) * night, split(PLANET_NAMES[k], " (")[0], split(PLANET_NAMES[k], " (")[1].replace(")", ""), false)
-    m = sky_moon(hour, days)
+    m = sky_moon(shown_hour, days)
     if m.y > 0.02:
         if let p = on_screen(m): label(p + vec2(0, 18), name_alpha(f, m, false) * night, "Selene", "the Moon", false)
     if pad.on:
@@ -2913,7 +2915,7 @@ const STREET_HEARD = 70.0           # (metres: as far as src/life_audio.jo plays
 # Drawn over the scene, under the cards: none when the option is off.
 draw_music_cues = ():
     if not options.music_notes or stay.active: return
-    night = 1.0 - smoothstep(-0.06, 0.1, f64(sky_sun(hour).y))
+    night = 1.0 - smoothstep(-0.06, 0.1, f64(sky_sun(sky_hour()).y))
     draw_note_cue(band_cue, t, note_heard_alpha(band_heard.distance, band_heard.occlusion), night)
     if street_player >= 0 and street_player < folks.len():
         d = f64(length(folks[street_player].pos - scene_camera()))
@@ -4097,7 +4099,7 @@ draw_stay_talk = ():
     draw_room_label()
     if stay.stage == .asleep:
         # (a small clock while the time passes: no dark card, the room is there to see)
-        clock = lt.local_minute(if skip.active and skip.visible: int(floor(skip.visual_min)) else: living_world.minute)
+        clock = lt.local_minute(living_world.minute)
         tc = "{clock / 60:02}:{clock % 60:02}"
         set_font(fonts.ui)
         w = ptext_width(tc, 22) + 32.0
@@ -5419,7 +5421,7 @@ rain_move_step = (dt: f64):
     near = f64(length(scene_camera() - hotel.origin)) < 70.0
     if rain_move.stage == 0:
         if bar_room.level != 0 or not near or not leisure_open(w, hotel_place): return
-        if room_level(room_hour(), weather_here.rain, weather_here.storm, 0) != 2: return
+        if room_level(live_hour(), weather_here.rain, weather_here.storm, 0) != 2: return
         # (rain: who is sat on the terrace gets up to go in; the band's next breath)
         rain_move = RainMove(stage = 1, since = t, began = t)
         rain_move.tables = [-1, -1, -1, -1]
@@ -5530,7 +5532,7 @@ count_step = ():
 
 draw_count_marks = ():
     if count_marks.len() == 0 or not hotel.ok: return
-    night = 1.0 - smoothstep(-0.06, 0.1, f64(sky_sun(hour).y))
+    night = 1.0 - smoothstep(-0.06, 0.1, f64(sky_sun(sky_hour()).y))
     ink = vec4(0.16, 0.12, 0.09, 1) * f32(1.0 - night) + vec4(1.0, 0.95, 0.82, 1) * f32(night)
     heard = note_heard_alpha(f64(length(hotel.stage - scene_camera())), 0.0)
     c = NoteCue()
@@ -6479,14 +6481,13 @@ listen_step = (dt: f64):
 leisure_capture = env("AEGEAN_LEISURE") ?? ""
 if leisure_capture != "": print("HOTEL at {hotel.origin} seat {hotel.seat} stage {hotel.stage} desk {hotel.desk} coffee {coffee.seat}")
 leisure_capture_step = ():
-    global leisure_capture, listen_run, hour, ui, leisure_ui, leisure_host, leisure_line, leisure_at, me, follow, fish, walker_point, walker_published
+    global leisure_capture, listen_run, ui, leisure_ui, leisure_host, leisure_line, leisure_at, me, follow, fish, walker_point, walker_published
     if frame_number() < 3: return
     stage = leisure_capture
     leisure_capture = ""
     loop id in [2, 6, 8, 9, 11, 21]:
         pp = living_world.people[id]
         if let intent = living.daily_intent(living_world, id): print("LEISURE {pp.name} place {pp.place} trip {pp.trip} venue {intent.venue} anchor {intent.anchor} arrived {intent.arrived} at {pp.pose.pos} target {intent.target} act {intent.activity}")
-    hour = f64(lt.local_minute(living_world.minute)) / 60.0
     pick = (name: str) -> MenuItem:
         loop d in hotel_menu:
             if d.name == name: return d
@@ -6958,13 +6959,12 @@ leisure_capture_step = ():
                     if g > bh and slope_at(f64(p.x), f64(p.z)) < 0.35: bh = g; best = vec3(p.x, f32(g), p.z)
             me.pos = best
             print("STARS hill at {best}")
-        hour = f64(lt.local_minute(living_world.minute)) / 60.0
         gaze_begin()
         # (looking toward the Lyre)
-        d = sky_star(18.616, 38.78, hour)
+        d = sky_star(18.616, 38.78, sky_hour())
         global gaze
         gaze.yaw = atan2(f64(d.x), f64(d.z)) + 0.04 + (to_float(env("AEGEAN_GAZE_TURN") ?? "0") ?? 0.0); gaze.pitch = asin(f64(d.y)) - 0.03; gaze.drift = 0.0
-        print("STARS night {star_night(hour):.2} vega {d}")
+        print("STARS night {star_night(sky_hour()):.2} vega {d}")
     if stage.starts_with("swim"):
         # (the beach at Porto Vecchio's harbour edge, or the end of the hotel's terrace)
         global swim_tread
@@ -7364,7 +7364,7 @@ _face = (p: vec3):
 
 # A frame of the job: the current leg walked, climbed or worked.
 plane_job_step = (dt: f64):
-    global job, me, hour, leisure_ui, leisure_line, follow, pc, follow_steady
+    global job, me, leisure_ui, leisure_line, follow, pc, follow_steady
     if not job.active: return
     frame = pc_at()
     # (the camera keeps a three-quarter view from behind, a little farther out)
@@ -7473,8 +7473,6 @@ plane_job_step = (dt: f64):
             if job.task == .polish:
                 hub = craft_models[pc.model].prop_at
                 pc.prop_angle = atan2(-f64(g.target.x - hub.x), f64(g.target.y - hub.y))
-            # (the sun moves as he works; the world's clock catches up when the work is done)
-            hour = (hour + dt * f64(job.minutes) / 60.0 / job.work_total + 24.0) % 24.0
             if job.clock >= g.seconds:
                 last = true
                 loop k in job.leg + 1..job.legs.len():
@@ -7857,10 +7855,18 @@ descent_camera = DescentCamera()
 follow.yaw = me.yaw + PI
 free = fly_camera(vec3(2600, 380, 2600), 0.8, -0.18)
 free.speed = 120.0
-hour = to_float(env("AEGEAN_HOUR") ?? "9.5") ?? 9.5
+capture_sky_start = to_float(env("AEGEAN_HOUR") ?? "")
+if capture_sky_start==none and env("AEGEAN_HOUR_RATE")!=none: capture_sky_start=live_hour()
+debug_sky_preview: f64?
 # AEGEAN_HOUR_RATE: hours of the day per second (captures: a dusk in seconds); by default 1/240 (one game hour per four real minutes)
 hour_rate = to_float(env("AEGEAN_HOUR_RATE") ?? "") ?? (1.0 / f64(lt.TICKS_PER_MINUTE))
 t = 0.0
+# The World page previews the light while paused. Capture clocks also stay outside the save.
+sky_hour = () -> f64:
+    if let preview=debug_sky_preview: return preview
+    if let start=capture_sky_start: return ((start+t*hour_rate)%24.0+24.0)%24.0
+    live_hour()
+
 show_chart = env("AEGEAN_CHART") != none
 # (captures and the pause menu: every edition on the counters handed over at once)
 if env("AEGEAN_MAPS") == "all": _ = living.grant_every_map(living_world,living_world.player)
@@ -7882,7 +7888,7 @@ if let v = env("AEGEAN_VIEW"):
         free.pos = vec3(f32(to_float(w[0]) ?? 0.0), f32(to_float(w[1]) ?? 0.0), f32(to_float(w[2]) ?? 0.0))
         free.yaw = to_float(w[3]) ?? 0.0
         free.pitch = to_float(w[4]) ?? 0.0
-        hour = to_float(w[5]) ?? 15.0
+        capture_sky_start = to_float(w[5]) ?? 15.0
         me.mode = .free
 # AEGEAN_VIEW_GLIDE="vx vy vz" (captures, with AEGEAN_VIEW): the free camera moves at that
 # velocity (m/s), its look held, for fly-in clips
@@ -7921,7 +7927,7 @@ if let name = env("AEGEAN_WEATHER"):
         fields = split(v," ")
         if fields.len() >= 2: anchor = vec3(f32(to_float(fields[0]) ?? 0.0),0,f32(to_float(fields[1]) ?? 0.0))
     weather_fixture(living_world,name,anchor)
-weather_scene_step(living_world,if me.mode == .free: free.pos else: me.pos,hour,0.0)
+weather_scene_step(living_world,if me.mode == .free: free.pos else: me.pos,live_hour(),0.0)
 trace = env("AEGEAN_TRACE") != none
 # AEGEAN_AMBIENCE_TRACE: what the ambience is playing, every two seconds (captures)
 ambience_trace = env("AEGEAN_AMBIENCE_TRACE") != none
@@ -7957,7 +7963,7 @@ if let v = env("AEGEAN_FLYING"):
     # (AEGEAN_CAPTURE_SHADOW_VIEW=1, captures only: a free camera behind and above, looking between
     # the aircraft and its shadow, so the shadow is in frame however high she is)
     if env("AEGEAN_CAPTURE_SHADOW_VIEW") != none:
-        sd = normalize(light_at(hour).sun_dir)
+        sd = normalize(light_at(sky_hour()).sun_dir)
         ground = max(surface_height(f64(pc.state.position.x), f64(pc.state.position.z)), 0.0)
         shade = pc.state.position - sd * f32((f64(pc.state.position.y) - ground) / max(f64(sd.y), 0.2))
         look = (pc.state.position + shade) * 0.5
@@ -7977,7 +7983,7 @@ if let v = env("AEGEAN_FLYING"):
         if env("AEGEAN_WEATHER_CENTER") == none: weather_fixture(living_world,name,pc.state.position)
     # (the speed is through the air: the wind where it starts is added, so a storm's wind from
     # behind doesn't start it below its stall)
-    weather_scene_step(living_world,pc.state.position,hour,0.0)
+    weather_scene_step(living_world,pc.state.position,live_hour(),0.0)
     pc.state.velocity += weather_at_point(pc.state.position).wind
 if let v = env("AEGEAN_WIND"):
     w = split(v, " ")
@@ -8153,7 +8159,7 @@ _smooth_walker_y = (cur_y: f32, target_y: f64, dt: f64) -> f32:
 
 update_walkers = (dt: f64):
     fn = frame_number()
-    share = ambient_density(hour) * ambient_tier_share()
+    share = ambient_density(live_hour()) * ambient_tier_share()
     loop k in 0.. and mut w in walkers:
         if w.met: continue
         dp = w.pos - me.pos
@@ -8252,7 +8258,7 @@ update_walk_around = (dt:f64):
         walk_offer(people,server_walk_subject(waiter,WALK_CLEAR_SERVER),observer)
     else if clear_waiter.ready and left_key=="coffee" and left_key!=leisure.sitting:
         walk_offer(people,server_walk_subject(clear_waiter,WALK_CLEAR_SERVER),observer)
-    ambient_walk_subjects(people,observer,t,hour)
+    ambient_walk_subjects(people,observer,t,live_hour())
     life_view.child_walk_subjects(people,living_world,life_meshes,observer,t)
     walk_update_presentations(towns,people,pilot,dt)
     # Carried objects follow exactly the position used for the drawn resident.
@@ -8273,7 +8279,7 @@ wild_trace = env("AEGEAN_WILD_TRACE") != none
 wild_env = () -> WildEnv:
     WildEnv(ground = (x: f64, z: f64) -> f64: walk_surface(x, z), water = wild_world_water,
         built = (x: f64, z: f64) -> bool: geography_enabled and settlement_registry.settlement_urban(vec2(f32(x), f32(z))),
-        wind = wind_now_vec(), hour = hour, day = lt.day_index(living_world.minute))
+        wind = wind_now_vec(), hour = live_hour(), day = lt.day_index(living_world.minute))
 # what they keep away from: the player's aircraft or the player on foot, and the other aircraft near
 wild_threats = () -> WildThreat[]:
     out: WildThreat[]
@@ -8539,6 +8545,11 @@ craft_in_reach = () -> bool:
     true
 
 rope: Rope
+struct RegistryBerthLine:
+    place = -1
+    dock = -1
+    line: Rope
+registry_berth_lines: {int: RegistryBerthLine}
 was_moored = false
 talk_at_start = env("AEGEAN_TALK") != none
 talk_follow_capture = env("AEGEAN_TALK_FOLLOW") != none
@@ -8548,14 +8559,17 @@ talk_follow_best = 1.0e9
 talk_follow_since = 0.0
 radio_card_until = -1.0             # (while the radio's card shows, after tuning)
 radio_volume_card_until = -1.0      # (and while it shows the volume, after the knob turns)
+radio_tuner_until = -1.0            # (on touch: while the direct - / + / Off tuner strip is open)
 radio_hit_rect: Rect? = none        # (where the radio was drawn last frame, in the cockpit)
 
 # The radio's volume knob, turned by a drag on the radio (the mouse, free of the view, or a finger:
-# up is louder), the wheel over it, [ and ], or the gamepad's Radio button held with the look
-# stick. While it turns, the level is the knob's own; the options keep it when it stops.
+# up/down is volume, across is fine-tuning), the wheel over it, [ and ], or the gamepad's Radio
+# button held with the look stick. While it turns, the level is the knob's own; the options keep it
+# when it stops.
 struct RadioKnob:
     level = -1.0                    # (-1: not being turned; the options' level is the one)
     turning = 0                     # 0 still, 1 the mouse, 2 a finger, 3 the gamepad
+    axis = 0                        # 0 undecided, 1 vertical (volume), 2 horizontal (fine-tune)
     from = vec2(0, 0)
     start = 0.5
     moved = false
@@ -8619,16 +8633,31 @@ radio_knob_step = (dt: f64, now: f64):
     if radio_knob.turning == 1 or radio_knob.turning == 2:
         if let p = at:
             rise = f64(radio_knob.from.y - p.y)
-            if abs(rise) > 6.0 or radio_knob.moved:
-                if not radio_knob.moved: radio_knob.from = p          # (the drag starts where it was taken up)
-                radio_knob.moved = true
+            across = f64(p.x - radio_knob.from.x)
+            if radio_knob.axis == 0:
+                if radio_knob.turning == 2 and abs(across) > 6.0 and abs(across) > abs(rise):
+                    radio_knob.axis = 2; radio_knob.from = p; radio_knob.moved = true
+                else if abs(rise) > 6.0:
+                    radio_knob.axis = 1; radio_knob.from = p; radio_knob.moved = true
+            if radio_knob.axis == 1:
                 radio_knob_set(radio_knob.start + f64(radio_knob.from.y - p.y) / span, now)
+            else if radio_knob.axis == 2:
+                dir = if across > 12.0: 1 else: if across < -12.0: -1 else: 0
+                if dir != 0 and radio.radio_hold_tune(cockpit_radio, dir, dt) and cockpit_radio.muted: radio.radio_mute(cockpit_radio, false)
+                radio_card_until = now + 2.5
+                global radio_tuner_until
+                radio_tuner_until = now + 6.0
+                pilot_radio_player_touched(pilot_radio)
     if radio_knob.turning != 0 and not held:
         if not radio_knob.moved:
             radio_next_station()
             radio_card_until = now + 2.5
+            if pad.on:
+                global radio_tuner_until
+                radio_tuner_until = now + 6.0
             pilot_radio_player_touched(pilot_radio)
         radio_knob.turning = 0
+        radio_knob.axis = 0
         radio_knob.idle = 0.0
     # the wheel over the radio, and [ ]
     step = 0.0
@@ -8769,9 +8798,29 @@ job_refusal_words = (id: int) -> str:
         "late": "You couldn't get it to {dest} in time."
         _: "That one can't be done just now."
 
+departure_fuel_plan = (craft: int, origin: int, dest: int, promised: int) -> petrol.FuelPlan:
+    grams = craft_grams(living_world,craft)+promised
+    petrol.fuel_plan(living_world,pc.spec,pc.state,origin,dest,grams)
+
+pencil_fuel = (origin: int, dest: int, promised: int):
+    w = living_world
+    craft = w.people[w.player].craft
+    if craft<0: return
+    plan = departure_fuel_plan(craft,origin,dest,promised)
+    # A wet charter may have put petrol in the tank in this same transaction.
+    aboard = f64(w.aircraft[craft].fuel_ml)/1000.0
+    tank = f64(lt.AIRFRAMES[int(w.aircraft[craft].kind)].tank_ml)/1000.0
+    log_note(notebook,petrol.fuel_note(w,dest,plan,aboard,tank),clock_text(w,w.minute))
+
+pencil_job_fuel = (j: lt.Job):
+    if j.delivery_mode!=.aircraft: return
+    pencil_fuel(j.origin,j.destination,claims.job_load_grams(living_world,j))
+
 agree_port_freight = (place: int, id: int, choice: lt.CarriageChoice) -> str:
     if not living.claim_commission(living_world, id, living_world.player, choice, board_place = place):
         return "You cannot sign for this load just now."
+    c = living_world.far.commissions[id]
+    pencil_fuel(c.origin,c.destination,commission_mass(living_world,c))
     n = port_freight_notice(living_world, id)
     log_note(notebook, "Agreed at {living.place_name(living_world, place)} to carry {n.title} for {n.poster}. {phoenix_text(n.pay)}, {n.due}.", clock_text(living_world, living_world.minute))
     "Agreed. The sender will see to the loading."
@@ -8801,11 +8850,13 @@ agree_cargo_job = (id: int, choice: lt.CarriageChoice) -> str:
     if j.passenger >= 0:
         words = "Fly {job_cargo(id)} to {dest}"
         pin_notice(notebook,id,j.poster,words,"By {clock_text(living_world,due)}, {phoenix_text(j.reward_cents)}.",clock_text(living_world,living_world.minute))
+        pencil_job_fuel(j)
         log_note(notebook,"Agreed to fly {job_cargo(id)} to {dest}.",clock_text(living_world,living_world.minute))
         return portage.cargo_status(living_world,id)
     rcv = living_world.people[portage.cargo_receiver(living_world,id)].name
     status = portage.cargo_status(living_world,id)
     pin_notice(notebook,id,j.poster,"{job_cargo(id)} to {rcv} at {dest}","To {dest} by {clock_text(living_world,due)}; {phoenix_text(living_world.jobs[id].reward_cents)}. From {living_world.people[j.poster].name}.",clock_text(living_world,living_world.minute))
+    pencil_job_fuel(j)
     log_note(notebook,"Agreed to {if j.delivery_mode == .foot: "carry" else: "fly"} {job_cargo(id)} for {rcv} at {dest}. {status}",clock_text(living_world,living_world.minute))
     status
 
@@ -8963,6 +9014,75 @@ plunge_v = 0.0
 slap_t = -1.0                       # (the last weak float slap that threw spray)
 MUZZLES: vec3[] = [vec3(-2.7, 1.7, -1.3), vec3(2.7, 1.7, -1.3)]
 
+can_exchange_aircraft = (old: int, next: int) -> bool:
+    if me.mode != .walking or not pc.state.moored or sos.stage != .none or paint_job.active: return false
+    loop id in [old,next]:
+        ci = combat_index(battle,id)
+        if ci >= 0 and battle.actors[ci].engagement >= 0: return false
+    loop tr in traffic:
+        if tr.craft == next: return tr.visible and tr.state.moored
+    false
+
+# Each hull keeps the physical pose seen at its own mooring. A registry arrival
+# can retain its last approach pitch even after the moored traffic body has settled.
+exchange_player_flyer = (old: int):
+    global pc, traffic, player_paint, paint_dirty, was_moored, rope
+    cid = living_world.people[living_world.player].craft
+    record = living_world.aircraft[cid]
+    slot = 0
+    loop traffic[slot].craft != cid: slot += 1
+    berth = traffic[slot]
+    traffic.remove_at(slot)
+    previous = registry_traffic(living_world,craft_models,old)
+    previous.state = pc.state
+    previous.model = pc.model
+    living_world.aircraft[old].pose = lt.Pose(pos=pc.state.position,vel=pc.state.velocity,rot=pc.state.orientation)
+    lt.place_pose(living_world.aircraft[old].pose,craft_point(pc.state))
+    living_world.aircraft[old].scene_extension = to_text(pc.state)
+    living_world.aircraft[old].scene_extension_tick = living_world.tick
+    _ = living_scene.release_scene(living_world,traffic_scene,old)
+    living_world.aircraft[old].berth_pose_revision = living_world.aircraft[old].revision
+    previous.materialized = false
+    traffic.push(previous)
+    ci = combat_index(battle,old)
+    if ci >= 0:
+        battle.actors[ci].human = false
+        battle.actors[ci].person = living_world.aircraft[old].owner
+        battle.actors[ci].side = 100+max(0,living_world.people[battle.actors[ci].person].faction)
+
+    # Traffic may be drawn with a transient painted mesh. The flyer keeps the
+    # registry model ID across processes, with the same paint on top of it.
+    model = record.model_index
+    pc = make_flyer(berth.kind,model,craft_models[model].contacts,record.pose.pos,heading(berth.state))
+    pc.spec.player = true
+    living_world.aircraft[cid].pose.rot = berth.state.orientation
+    lt.place_pose(living_world.aircraft[cid].pose,craft_point(berth.state))
+    bind_living_player(pc,living_world,traffic_scene)
+    if berth.materialized: pc.state = berth.state
+    pc.state.position = berth.state.position
+    pc.state.orientation = berth.state.orientation
+    pc.state.mooring_point = berth.state.mooring_point
+    pc.state.mooring_orientation = berth.state.mooring_orientation
+    former = living_world.aircraft[old]
+    registry_berth_lines[old] = RegistryBerthLine(former.place,former.dock,rope)
+    rope = registry_berth_lines.get(cid,RegistryBerthLine()).line
+    registry_berth_lines.remove(cid)
+    was_moored = true
+    if not rope.tied: tie_up()
+    player_paint = paint_from_record(record.paint); paint_dirty = true
+    ci = register_combat_body(battle,living_world,cid,pc.spec,pc.state,true)
+    if ci >= 0:
+        battle.actors[ci].person = living_world.player
+        battle.actors[ci].human = true; battle.actors[ci].external = true
+        battle.actors[ci].side = 0; battle.actors[ci].model = pc.model
+        battle.actors[ci].state = pc.state; battle.actors[ci].previous = pc.state.position
+
+other_owned_at_quay = () -> int:
+    active=living_world.people[living_world.player].craft
+    loop c in living_world.aircraft:
+        if c.owner==living_world.player and c.id!=active and sales.sale_berth(living_world,c.id) and length(me.pos-sales.sale_quay(living_world,c.place,c.dock))<4: return c.id
+    -1
+
 # a new aircraft of another kind for the player, where the old one is (moored where it was moored)
 change_craft = (kind: Craft, model: int):
     global pc, paint_dirty
@@ -9018,7 +9138,8 @@ change_craft = (kind: Craft, model: int):
 
 # paused (or not): the pause menu is the debugging panel
 set_paused = (on: bool):
-    global paused, show_chart
+    global paused, show_chart, debug_sky_preview
+    if not on: debug_sky_preview=none
     paused = on
     dbg.open = on
     if dbg.picking: show_chart = false
@@ -9065,7 +9186,7 @@ eye_on_folk = ():
     if best < 0: return
     eye_on_folk_done = true
     f = folks[best]
-    s = normalize(sky_sun(hour))
+    s = normalize(sky_sun(sky_hour()))
     flat = normalize(vec3(s.x, 0, s.z) + vec3(0.0001, 0, 0))
     side = vec3(-flat.z, 0, flat.x)
     # (AEGEAN_EYE_ON_FOLK_SIDE=1: from the side instead, the sun to the left of the picture)
@@ -9091,7 +9212,7 @@ eclipse_debug_set = (choice: int, minute: f64, at: vec3):
     if choice < 0: eclipse_force_off()
     else if choice < ECLIPSE_PHASES.len(): eclipse_force_phase(ECLIPSE_PHASES[choice], minute, x, z)
     else: eclipse_force_row(max(eclipse_next_row(minute), 0), 40.0, minute, x, z)
-eclipse_world_minute = () -> f64: eclipse_minute(living_world.minute, hour, lt.local_minute(living_world.minute))
+eclipse_world_minute = () -> f64: eclipse_minute(living_world.minute, sky_hour(), lt.local_minute(living_world.minute))
 # the gazetteer the newspaper's and people's eclipse talk names places from: the home places and
 # the map's towns, once the town registry is ready
 eclipse_places_filled = -1
@@ -9150,7 +9271,7 @@ debug_view = () -> DebugView:
     if c >= 0:
         v.hull_wear = 1.0 - f64(living_world.aircraft[c].hull) / 1000.0
         v.engine_wear = 1.0 - f64(living_world.aircraft[c].engine) / 1000.0
-    v.hour = hour
+    v.hour = sky_hour()
     v.wind = wind_bias
     v.wind_now = wind_now.speed
     v.phoenixes = player_cents() / 100
@@ -9297,7 +9418,7 @@ load_scenario = (key: str, given: ScenarioState? = none, prepared_folks: Folk[]?
     global living_world,pc,me,battle,traffic,traffic_scene,folks,folk_sync_t,air_events,all_air_traffic,view_target,target_scan
     global vessels,vessel_bindings,vessel_view,vessel_mooring,combat_visual,air_visual,homeward
     global ui,ui_folk,ui_place,ui_line,ui_news,ui_turn,ui_job,my_jobs,toast,toast_until,notebook,battle_card,war_chart,presentation,ui_mission
-    global t,hour,wind_bias,wind_now,follow,descent_camera,free,show_chart,chart_local
+    global t,wind_bias,wind_now,follow,descent_camera,free,show_chart,chart_local
     global rope,was_moored,wakes,vapor_trails,pc_wing_vapour,guns,splashes,last_shots,plunge,plunge_v,launch,buoys_at,offshore,lighter,lighter_phase,swing_rate,sos
     global world_ambience,cockpit_radio,radio_bulletin,radio_card_until,talk_at_start,pad_talk,click_took_mouse
     global active_scenario,judge_camera,scenario_templates,walkers,judge_ready,dbg
@@ -9390,13 +9511,14 @@ load_scenario = (key: str, given: ScenarioState? = none, prepared_folks: Folk[]?
     leisure=LeisureState();leisure_spent=0;leisure_had=[];skip=TimeSkip();reset_skip_run();clear_queued_world_actions();bar_music_stop(bar_music)
     fish=FishHold();fish_throws=[];fish_rings=[]
     talk_at_start=false;pad_talk=false;click_took_mouse=true
-    t=0;hour=next.hour;wind_bias=0;wind_now=Wind()
+    global flight_cloud_wind,debug_sky_preview
+    t=0;debug_sky_preview=none;wind_bias=0;wind_now=Wind();flight_cloud_wind=Wind()
     follow=follow_camera(distance=5.5,pitch=next.camera_pitch,height=1.6);follow.yaw=next.camera_yaw
     descent_camera=DescentCamera();free=fly_camera(next.position,next.camera_yaw,next.camera_pitch)
     # A battle replaces its weather, not the user's weapon/debug choices. Fresh-start
     # already rebuilt Debug above, including those defaults and their handling globals.
     dbg.weather_choice=-1
-    weather_scene_step(living_world,next.position,hour,0)
+    weather_scene_step(living_world,next.position,live_hour(),0)
     chase(pc,1.0/60.0)
     if me.mode!=.aboard: update_player_follow(1.0/60.0,input=false)
     active_scenario=(if fresh:"" else:key);judge_camera=none
@@ -9407,7 +9529,7 @@ load_scenario = (key: str, given: ScenarioState? = none, prepared_folks: Folk[]?
         mouse_lock(true)
         pc.mouse_mode=true
     if env("AEGEAN_SCENARIO_TIMING")!=none:print("SCENARIO_LOAD_MS {(time()-load_started)*1000.0:.3}")
-    if env("AEGEAN_CAPTURE_TRACE")!=none:print("SCENARIO_STATE {living.canonical_hash(living_world)} {hash(to_text(battle))} {hour} {pc.throttle}")
+    if env("AEGEAN_CAPTURE_TRACE")!=none:print("SCENARIO_STATE {living.canonical_hash(living_world)} {hash(to_text(battle))} {live_hour()} {pc.throttle}")
     if startup_aegean_runtime_trace!=none:print("SCENARIO_FEEL player={pc.spec.player} scale={pc.spec.handling_scale} pure={dbg.tweaks.pure_scale} external={battle.actors[combat_index(battle,living_world.people[living_world.player].craft)].external}")
     print("SCENARIO {key}: {battle.actors.len()} aircraft, player {pc.state.position}, weather {living_world.weather.len()}")
     true
@@ -9493,9 +9615,9 @@ capture_running_game = () -> lt.SaveGame | save_types.LivingSaveError:
         kept_pos,kept_yaw=stay_exit()
         kept_point=world_point(kept_pos)
     session=GameSession(player_mode=int(me.mode),player_position=kept_pos,player_point=kept_point,player_yaw=kept_yaw,player_phase=me.phase,
-        booking=room_booking,hotel_visit=keep_hotel_visit(),boat_help=adrift_help,skipper_transfer=keep_skipper_transfer(),skipper_tender=if rider.person >= 0 and tender_xfer.skipper == rider.person: tender_xfer else: TenderTransfer(),skipper_on_deck=tender_way_on and tender_xfer.skipper == rider.person,flyer=pc,air=air_events,notes=notebook.notes,world_time=t,hour=hour,wind_bias=wind_bias,accumulator=traffic_scene.accumulator,
+        booking=room_booking,hotel_visit=keep_hotel_visit(),boat_help=adrift_help,skipper_transfer=keep_skipper_transfer(),skipper_tender=if rider.person >= 0 and tender_xfer.skipper == rider.person: tender_xfer else: TenderTransfer(),skipper_on_deck=tender_way_on and tender_xfer.skipper == rider.person,flyer=pc,air=air_events,notes=notebook.notes,world_time=t,wind_bias=wind_bias,accumulator=traffic_scene.accumulator,
         rope_anchor=rope.anchor,rope_loose=rope.loose,rope_tied=rope.tied,mooring=vessel_mooring,speed=speed_scale,lift=lift_scale,bullets=bullet_scale,
-        wind=wind_now,feel=dbg.tweaks,follow=follow,free=free,leisure=leisure,house=keep_house(),leisure_at=leisure_at,leisure_spent=leisure_spent,leisure_had=leisure_had,served_look_until=served_look_until,mustache=pilot_mustache,fish=fish,paint=player_paint,paint_job=paint_job,help=keep_help(),purse=purse_hold,patrol=patrol,hoist=derrick,homeward=homeward.log)
+        wind=wind_now,cloud_drift=wind_drift(flight_cloud_wind),feel=dbg.tweaks,follow=follow,free=free,leisure=leisure,house=keep_house(),leisure_at=leisure_at,leisure_spent=leisure_spent,leisure_had=leisure_had,served_look_until=served_look_until,mustache=pilot_mustache,fish=fish,paint=player_paint,paint_job=paint_job,help=keep_help(),purse=purse_hold,patrol=patrol,hoist=derrick,homeward=homeward.log)
     # (the folded checkpoint only; its whole-World checks run in the save's own steps)
     capture_game_snapshot(living_world,presentation,session,traffic,traffic_scene,vessels,battle,terrain_key(),summary)
 
@@ -9588,7 +9710,7 @@ reset_scene_moments = ():
 
 apply_saved_game = (game: lt.SaveGame,session: GameSession) -> bool:
     global living_world,presentation,pc,me,traffic,traffic_scene,air_events,all_air_traffic,vessels,battle,vessel_bindings,vessel_mooring,sos
-    global walker_point,walker_published,folks,folk_sync_t,notebook,my_jobs,t,hour,wind_bias,wind_now,follow,follow_frame,free,descent_camera
+    global walker_point,walker_published,folks,folk_sync_t,notebook,my_jobs,t,wind_bias,wind_now,follow,follow_frame,free,descent_camera
     global ui,ui_folk,ui_place,ui_line,ui_news,ui_turn,ui_job,ui_mission,battle_card,war_chart,view_target,target_scan,rope,was_moored,rt,rt_watch
     global wakes,vapor_trails,pc_wing_vapour,splashes,last_shots,plunge,plunge_v,active_scenario,judge_camera,talk_at_start,cat_scene,combat_visual,air_visual,guns
     global launch,buoys_at,offshore,lighter,lighter_phase,swing_rate
@@ -9626,7 +9748,9 @@ apply_saved_game = (game: lt.SaveGame,session: GameSession) -> bool:
             print("WALK checkpoint recovered from {walker_point.x:.2},{walker_point.y:.2},{walker_point.z:.2} to {fixed.x:.2},{fixed.y:.2},{fixed.z:.2}")
             walker_point = fixed
             me.pos = world_vec(walker_point); walker_published = me.pos
-    t=session.world_time;hour=session.hour;wind_bias=session.wind_bias;wind_now=session.wind
+    global flight_cloud_wind,debug_sky_preview
+    t=session.world_time;debug_sky_preview=none;wind_bias=session.wind_bias;wind_now=session.wind
+    flight_cloud_wind=Wind(drift_point=session.cloud_drift ?? wind_drift(session.wind))
     follow=session.follow;follow_frame=FollowFrame();free=session.free;descent_camera=DescentCamera()
     global cam_last, served_look_t
     camera_blend_cancel(cam_blend); cam_last = CameraPose(); served_look_t = 0.0
@@ -9680,6 +9804,7 @@ apply_saved_game = (game: lt.SaveGame,session: GameSession) -> bool:
     restore_house(session.house)
     global patrol, derrick, homeward, homeward_call_names
     patrol=session.patrol; derrick=session.hoist; homeward.log=session.homeward
+    patrol_restore(patrol,battle,session.world_time)
     if patrol.stage==.none: patrol=resume_legacy_patrol(battle,lt.day_index(living_world.minute))
     if patrol.stage != .none: homeward_call_names[IERAX_SIDE] = "Ierax"
     if leisure.sitting!="":ui=.leisure
@@ -9697,7 +9822,7 @@ apply_saved_game = (game: lt.SaveGame,session: GameSession) -> bool:
     restore_help(session.help)
     global purse_hold
     purse_hold = session.purse
-    weather_scene_step(living_world,if me.mode==.aboard:pc.state.position else:me.pos,hour,0)
+    weather_scene_step(living_world,if me.mode==.aboard:pc.state.position else:me.pos,live_hour(),0)
     update_player_follow(0,input=false)
     mouse_lock(false)
     true
@@ -9736,6 +9861,9 @@ process_game_saves = () -> bool:
             n=game_saves.slot+1
             if game_saves.operation=="save" and game_save_auto:
                 if game_saves.error=="":saved_toast_at=t
+                else:
+                    game_ui_note="Autosave failed for slot {n}. {game_saves.error}"
+                    say_toast(game_ui_note)
             else if game_saves.error!="":game_ui_note=game_saves.error
             else if game_saves.operation=="save":game_ui_note="Saved in slot {n}."
             else if game_saves.operation=="delete":game_ui_note="Slot {n} deleted."
@@ -10085,7 +10213,7 @@ title_open_world_step = (until: f64) -> bool:
         sync_folk(folks, living_world, towns)
         folk_sync_t = t
         print("TITLE world prepared in {(time() - began) * 1000.0:.0} ms (far economy populated: {living_world.far.populated})")
-        title_start = ScenarioState(world = living_world, flyer = pc, battle = battle, mode = .walking, position = me.pos, yaw = me.yaw, hour = hour,
+        title_start = ScenarioState(world = living_world, flyer = pc, battle = battle, mode = .walking, position = me.pos, yaw = me.yaw, hour = live_hour(),
             camera_yaw = follow.yaw, camera_pitch = follow.pitch, vessels = vessels)
         if not living_world.far.populated and daily_far_deferred():
             far_opening_begin(living_world)
@@ -10485,7 +10613,7 @@ debug_apply = (was: DebugView, v: DebugView, r: DebugResult):
         set_corona_forced(if r.corona_choice >= 0 and r.corona_choice < corona_kinds.len(): corona_kinds[r.corona_choice] else: none)
     if r.eclipse_changed: eclipse_debug_set(r.eclipse_choice, eclipse_world_minute(), weather_anchor)
     if r.disc_changed: set_sky_disc_degrees(r.disc_degrees)
-    global hour, wind_bias
+    global wind_bias
     c = living_world.people[living_world.player].craft
     if v.craft != was.craft:
         kind = Craft(clamp(v.craft, 0, CRAFT_NAMES.len() - 1))
@@ -10510,10 +10638,11 @@ debug_apply = (was: DebugView, v: DebugView, r: DebugResult):
     if c >= 0:
         if abs(v.hull_wear - was.hull_wear) > 0.0001: living_world.aircraft[c].hull = int((1.0 - v.hull_wear) * 1000.0 + 0.5)
         if abs(v.engine_wear - was.engine_wear) > 0.0001: living_world.aircraft[c].engine = int((1.0 - v.engine_wear) * 1000.0 + 0.5)
-    if abs(v.hour - was.hour) > 0.0001: hour = v.hour % 24.0
-    if r.weather >= 0 or abs(v.hour-was.hour) > 0.0001:
+    global debug_sky_preview
+    if abs(v.hour - was.hour) > 0.0001: debug_sky_preview = v.hour % 24.0
+    if r.weather >= 0:
         # Preview the chosen weather/light while paused without advancing time.
-        weather_scene_step(living_world,weather_anchor,hour,0.0)
+        weather_scene_step(living_world,weather_anchor,live_hour(),0.0)
     wind_bias = v.wind
     if abs(v.speed_scale - was.speed_scale) > 0.0001: apply_speed_scale(max(1.0, v.speed_scale))
     if abs(v.lift_scale - was.lift_scale) > 0.0001: set_lift_scale(v.lift_scale)
@@ -10701,9 +10830,26 @@ player_moorings = (p: vec3) -> OffshoreMooring[]:
     offshore_moorings(h, swing_radius(pc.kind))
 
 # where the line is made fast on the aircraft: the bow
-rope_bow = () -> vec3:
-    if big_boat(pc.kind): return vec3(0, 0.4, f32(-aircraft_profile(pc.kind).length * 0.48))
+rope_bow = (kind: Craft) -> vec3:
+    if big_boat(kind): return vec3(0, 0.4, f32(-aircraft_profile(kind).length * 0.48))
     vec3(1.4, -1.9, -2.6)
+
+# A tied aircraft already has its line before it is advertised or changes hands.
+draw_registry_berth_lines = (L: Light, time: f64):
+    eye = scene_camera()
+    loop tr in traffic:
+        if not tr.visible or not tr.state.moored or length(tr.state.position-eye)>180: continue
+        c = living_world.aircraft[tr.craft]
+        if c.state!=.moored or c.place<0 or c.dock<0: continue
+        if not (c.id in registry_berth_lines): registry_berth_lines[c.id]=RegistryBerthLine()
+        if registry_berth_lines[c.id].place!=c.place or registry_berth_lines[c.id].dock!=c.dock:
+            registry_berth_lines[c.id].place=c.place
+            registry_berth_lines[c.id].dock=c.dock
+            bollard=nearest_bollard(towns,tr.state.position)
+            registry_berth_lines[c.id].line.tied=bollard!=none
+            if let at=bollard: registry_berth_lines[c.id].line.anchor=at
+        transform=afloat_transform(translation(tr.state.position)*quat_to_mat4(tr.state.orientation),time)
+        draw_rope(registry_berth_lines[c.id].line,true,transform_point(transform,rope_bow(tr.kind)),L,time)
 
 # Make the aircraft fast and bind its line before the caller steps ashore or opens a service.
 make_fast = (berth: PlayerBerth) -> bool:
@@ -11442,7 +11588,7 @@ picnic_basket_hit = (p: vec2) -> bool:
 # Each frame on the blanket: settling, the world's clock, a bite now and then, the view, and the
 # ways to pack up. True while it has the walking to itself.
 picnic_step = (dt: f64) -> bool:
-    global picnic, me, walker_point, walker_published, follow, follow_frame, picnic_credit, hour
+    global picnic, me, walker_point, walker_published, follow, follow_frame, picnic_credit
     if not picnic.active: return false
     if picnic.since < 0.0:
         picnic.settle -= dt / 0.9
@@ -11457,7 +11603,6 @@ picnic_step = (dt: f64) -> bool:
         if picnic_credit >= 1.0:
             picnic_credit -= 1.0
             living.advance_minutes(living_world, 1)
-            hour = f64(lt.local_minute(living_world.minute)) / 60.0
         if picnic_bite_due(picnic, t): picnic.bites += 1; picnic.next_bite = t + PICNIC_BITE_EVERY
         # (the basket tapped or used with Space, Escape, or walking off: pack up)
         tapped = (pad.tapped and picnic_basket_hit(pad.tap_at)) or (vpressed(.space) and picnic_basket_hit(foot_aim()))
@@ -11743,7 +11888,7 @@ thermal_leave=():
     thermal_credit=0
 
 thermal_walk=(dt:f64)->bool:
-    global me,walker_point,walker_published,follow,follow_frame,presentation,living_world,hour,thermal_credit,thermal_old_view
+    global me,walker_point,walker_published,follow,follow_frame,presentation,living_world,thermal_credit,thermal_old_view
     if not presentation.thermal.active:
         nearby=near_thermal()
         if nearby.0<0 or holding_cargo()>=0 or cat_busy(cat_scene) or not vpressed(.f):return false
@@ -11790,8 +11935,8 @@ thermal_walk=(dt:f64)->bool:
         thermal_credit=min(thermal_credit+dt*(if gentle:BATH_MINUTES_A_SECOND else:30.0),2.0)
         if thermal_credit>=1:
             # At most one simulated minute per frame; no overnight blocking loop.
-            elapsed=thermal_life.thermal_advance(living_world,presentation.thermal,1)
-            hour=(hour+f64(elapsed)/60.0)%24.0;thermal_credit-=1.0
+            _=thermal_life.thermal_advance(living_world,presentation.thermal,1)
+            thermal_credit-=1.0
     thermal_life.thermal_recover(living_world,presentation.thermal)
     if visit.sleeping and living_world.minute>=presentation.thermal.until:
         thermal_leave();say_toast("Morning at the inn.");return true
@@ -11848,7 +11993,7 @@ stress_frame_dt=to_float(env("AEGEAN_STRESS_FRAME_DT") ?? "0") ?? 0.0
 if let recipe=env("AEGEAN_CAPTURE"):
     judge_camera=judge_view(recipe,towns,pc.state.position,pc.spec.span)
     if recipe!="flight":free.pos=judge_camera!.eye;me.pos=free.pos;me.mode=.free
-    print("CAPTURE {judge_camera!.label}; eye {judge_camera!.eye}; target {judge_camera!.target}; hour {hour}")
+    print("CAPTURE {judge_camera!.label}; eye {judge_camera!.eye}; target {judge_camera!.target}; hour {sky_hour()}")
 # A lived-in judging capture must publish the canonical far catalogue before
 # advancing its clock; otherwise the lazy island registry can still be warming
 # when the requested screenshot is taken. Ordinary startup remains incremental.
@@ -11888,7 +12033,7 @@ if let attitude=env("AEGEAN_CAPTURE_ATTITUDE"):
 
 if let scenario=env("AEGEAN_SCENARIO"):assert(load_scenario(scenario),"Unknown scenario")
 # (AEGEAN_HOUR also overrides a scenario's own hour, for captures at another time of day)
-if env("AEGEAN_SCENARIO")!=none and env("AEGEAN_HOUR")!=none:hour=to_float(env("AEGEAN_HOUR") ?? "") ?? hour
+if env("AEGEAN_SCENARIO")!=none and env("AEGEAN_HOUR")!=none: capture_sky_start=to_float(env("AEGEAN_HOUR") ?? "")
 # AEGEAN_SEA_STUDY="x y z tx ty tz [minutes [wind]]" (after any scenario loads): the free camera
 # at x y z looking at tx ty tz, the living world first run on that many minutes (its weather with
 # it), the wind setting's bias set to `wind` m/s over the weather's, and a SEASTUDY line every
@@ -11914,7 +12059,7 @@ if let v = env("AEGEAN_SEA_STUDY"):
 sea_study_step = ():
     if not sea_study or frame_number() % 60 != 1: return
     st = sea_state_of_now()
-    print("SEASTUDY f {frame_number()} t {t:.3} minute {living_world.minute} hour {hour:.3} wind {wind_now.speed:.2} dir {wind_now.dir.x:.3} {wind_now.dir.y:.3} storm {st.storm:.3} amp {st.amp:.5} height {st.height:.3} lengths {st.lengths} gains {st.gains} rain {weather_here.rain:.3} deck {weather_here.deck:.3} depth {max(-surface_height(f64(free.pos.x), f64(free.pos.z)), 0.0):.2} cam {free.pos} fwd {forward(free)}")
+    print("SEASTUDY f {frame_number()} t {t:.3} minute {living_world.minute} hour {sky_hour():.3} wind {wind_now.speed:.2} dir {wind_now.dir.x:.3} {wind_now.dir.y:.3} storm {st.storm:.3} amp {st.amp:.5} height {st.height:.3} lengths {st.lengths} gains {st.gains} rain {weather_here.rain:.3} deck {weather_here.deck:.3} depth {max(-surface_height(f64(free.pos.x), f64(free.pos.z)), 0.0):.2} cam {free.pos} fwd {forward(free)}")
 # The same close orbit used in play, without browser pointer-lock permission in captures.
 if let orbit=env("AEGEAN_CAPTURE_ORBIT"):
     words=split(orbit," ");assert(words.len()==3,"orbit capture: distance yaw pitch")
@@ -12665,7 +12810,7 @@ _errand_cap_folk = (person: int) -> int:
         if folks[i].shown and folks[i].person == person: return i
     -1
 stage_capture_errand = (stage: str):
-    global errand_stage_frame, errand_cap_job, errand_cap_folk, hour
+    global errand_stage_frame, errand_cap_job, errand_cap_folk
     if errand_stage_frame < 0:
         if frame_number() < 3 or not living_world.far.populated: return
         errand_stage_frame = frame_number()
@@ -12699,7 +12844,6 @@ stage_capture_errand = (stage: str):
             print("ERRAND departed {gone}: trip {living_world.aircraft[cr].trip} place {living_world.aircraft[cr].place} state {living_world.aircraft[cr].state}")
             living.advance_minutes(living_world, 35)
         sync_folk(folks, living_world, towns)
-        hour = f64(lt.local_minute(living_world.minute)) / 60.0
         if stage == "offer":
             k = _errand_cap_folk(j.poster)
             print("ERRAND poster folk {k}")
@@ -13162,6 +13306,13 @@ meet_remarked: {int: int}
 # (the remark goes after what they say, before any question they ask)
 with_meet_remark = (speaker: int, turn: social.ConversationTurn) -> str:
     global meet_remarked
+    viewing = sales.sale_meeting(living_world,speaker)
+    if viewing >= 0:
+        ad = living_world.aircraft_sales.listings[viewing]
+        at = sales.sale_quay(living_world,ad.place,ad.dock)
+        if length(me.pos-at) <= 5 and length(living_world.people[speaker].pose.pos-at) <= 4:
+            hull = living_world.aircraft[ad.craft]
+            return "Here she is. Number {hull.id}, {hull.flight_minutes/60} hours and {hull.flight_minutes%60} minutes in the log. The papers are ready."
     day = lt.day_index(living_world.minute)
     if meet_remarked.get(speaker, -1) == day or turn.exhausted: return turn_text(turn)
     remark = air_meet_remark(air_events, living_world, speaker, me.pos)
@@ -13896,11 +14047,11 @@ rt_flight = () -> int:
     if me_i < 0 or not battle.enabled: return 0
     n = 0
     loop a in battle.actors:
-        if a.side == battle.actors[me_i].side and not a.human and a.status == .flying and a.present: n += 1
+        if a.side == battle.actors[me_i].side and a.engagement==battle.actors[me_i].engagement and not a.human and a.status == .flying and a.present: n += 1
     n
 
-# The words on the R/T just now: down on the sea in trouble, the call for help first (a flare when
-# no one is in the R/T's reach); help coming by boat, waiting for it; then the flight's words.
+# The words on the R/T just now: one availability rule for keyboard, gamepad and touch
+# (touch shows the R/T button only when rt_can_open()).
 rt_lines = () -> int[]:
     out: int[]
     if sos.stage != .none:
@@ -13908,9 +14059,14 @@ rt_lines = () -> int[]:
     else if help_need_now() != .none: out.push(if help_in_reach(): RT_HELP else: RT_FLARE)
     if rt_flight() > 0:
         loop k in 0..5: out.push(k)
-    # (the Ierax within the R/T's reach, in the war: what is going)
-    if active_scenario == "" and (patrol_at_war(living_world) or patrol_capture != "") and f64(length(vec3(pc.state.position.x - TENDER_AT.x, 0, pc.state.position.z - TENDER_AT.z))) < RADIO_REACH: out.push(RT_IERAX)
+    if active_scenario=="" and patrol.joined>=0: out.push(RT_PATROL_LEAVE)
+    if active_scenario=="" and patrol_heard() and (patrol.orders.hostile or patrol_active() or patrol_capture!=""):
+        out.push(RT_IERAX)
+        i=combat_index(battle,living_world.people[living_world.player].craft)
+        if i>=0 and battle.actors[i].engagement<0 and (patrol.stage==.launching or patrol.stage==.out or patrol.stage==.fighting): out.push(RT_PATROL_JOIN)
     out
+
+rt_can_open = () -> bool: rt_lines().len() > 0
 
 rt_tick = ():
     global rt
@@ -13923,7 +14079,7 @@ rt_tick = ():
                 rt.took_mouse = is_mouse_locked()
                 if rt.took_mouse: mouse_lock(false)
         return
-    number = if vpressed(.n1): 1 else: if vpressed(.n2): 2 else: if vpressed(.n3): 3 else: if vpressed(.n4): 4 else: if vpressed(.n5): 5 else: 0
+    number = if vpressed(.n1): 1 else: if vpressed(.n2): 2 else: if vpressed(.n3): 3 else: if vpressed(.n4): 4 else: if vpressed(.n5): 5 else: if vpressed(.n6): 6 else: if vpressed(.n7): 7 else: 0
     esc = vpressed(.escape)
     if esc: take_escape()
     chosen = rt_keys(rt, vpressed(.y), vpressed(.f) or vpressed(.enter), number, esc, t)
@@ -13932,12 +14088,23 @@ rt_tick = ():
 
 # Sends the chosen word: the battle's order, a wingman's answer on the radio; or the call for help.
 rt_send = (k: int):
+    global homeward
     if k == RT_HELP or k == RT_FLARE:
         help_call(k == RT_FLARE)
         if rt.took_mouse and not pad.on: mouse_lock(true); rt.took_mouse = false
         return
     if k == RT_WAIT:
         help_wait()
+        return
+    if k==RT_PATROL_JOIN:
+        if patrol_heard() and patrol_join(patrol,battle,living_world.people[living_world.player].craft):
+            homeward.log.sortie=true
+            help_say("Ierax 1","We have you. Take station on our wing.")
+        return
+    if k==RT_PATROL_LEAVE:
+        patrol_leave(patrol,battle)
+        homeward=HomewardView()
+        help_say("Ierax 1","Understood. Good passage.")
         return
     if k == RT_IERAX:
         help_say("Ierax", patrol_answer())
@@ -13966,7 +14133,7 @@ rt_send = (k: int):
 # A word from one of the flight on the R/T: on the radio's line where the flight has one (the one
 # answering in sight of the player answers by hand or lamp: src/flight_signals.jo), else a toast.
 rt_heard = (side: int, reply: RtReply):
-    if scenario_engagement(battle) or patrol.stage != .none: radio_say(homeward, "rt{battle.tick}", call_sign(living_world, side, max(1, reply.number)), reply.words, reply.craft)
+    if scenario_engagement(battle) or patrol.joined>=0: radio_say(homeward, "rt{battle.tick}", call_sign(living_world, side, max(1, reply.number)), reply.words, reply.craft)
     else: say_toast(reply.words)
 
 # The leader's later word on a lead-me-home (in sight of the player now: "follow me"; lost them).
@@ -13991,161 +14158,45 @@ patrol_actor = (craft: int) -> int: combat_index(battle, craft)
 
 patrol_active = () -> bool: patrol.stage == .launching or patrol.stage == .out or patrol.stage == .fighting or patrol.stage == .home
 
-# The flight's base and Orenthia's, in the free-play battle (the Ierax for the player's side).
-patrol_homes = ():
-    has0 = false; has2 = false
-    loop h in battle.homes:
-        if h.side == IERAX_SIDE: has0 = true
-        if h.side == ORENTHIA_SIDE: has2 = true
-    if not has0: battle.homes.push(tender_home(IERAX_SIDE))
-    if not has2:
-        loop h in strait_homes(living_world):
-            if h.side == ORENTHIA_SIDE: battle.homes.push(h)
+patrol_heard = () -> bool:
+    if me.mode!=.aboard: return false
+    if length(pc.state.position.xz-TENDER_AT.xz)<RADIO_REACH: return true
+    loop id in patrol.flight:
+        i=patrol_actor(id)
+        if i>=0 and battle.actors[i].present and length(pc.state.position-battle.actors[i].state.position)<RADIO_REACH: return true
+    false
 
-patrol_foe_home = () -> BattleHome?:
-    loop h in battle.homes:
-        if h.side == ORENTHIA_SIDE: return h
-    none
-
-# The Ierax's three on her booms, Orenthia's three at their harbour on the strait: registered once,
-# put in the free-play battle (side 0 and 2, the sortie's engagement), moored.
-patrol_spawn = () -> bool:
+patrol_available = () -> bool:
     global patrol
-    patrol_homes()
-    flight = patrol_register(living_world, 1, "ierax-patrol", PATROL_SIZE, TENDER_AT)
-    foes = patrol_register(living_world, 2, "orenthia-patrol", PATROL_SIZE, none)
-    if flight.len() == 0: return false
-    deck_h = atan2(f64(tender_forward().x), -f64(tender_forward().z))
-    loop k in 0..flight.len():
-        if patrol_actor(flight[k]) < 0: battle.actors.push(patrol_combatant(living_world, flight[k], IERAX_SIDE, k, flight[0], tender_slot(k), deck_h, IERAX_MODEL, craft_models))
-    if let fh = patrol_foe_home():
-        loop k in 0..foes.len():
-            if patrol_actor(foes[k]) < 0: battle.actors.push(patrol_combatant(living_world, foes[k], ORENTHIA_SIDE, k, foes[0], fh.dock + fh.step * f32(k), fh.heading, ORENTHIA_MODEL, craft_models))
-    patrol.flight = flight; patrol.foes = foes
-    homeward_call_names[IERAX_SIDE] = "Ierax"
-    print("PATROL spawned: the Ierax's {flight.len()}, Orenthia's {foes.len()}")
-    true
+    if active_scenario!="" or scenario_flight_out(battle) or not living_world.far.populated: return false
+    if patrol.station<0:
+        homes=battle_homes(living_world,STRAIT_CENTER,supplied_yard=true)
+        if homes.len()<2: homes=strait_homes(living_world)
+        patrol_setup(living_world,battle,patrol,homes,craft_models)
+        homeward_call_names[IERAX_SIDE]="Ierax"
+    patrol.station>=0
 
-patrol_say = (key: str, words: str):
-    if me.mode == .aboard: radio_say(homeward, "patrol-{patrol.day}-{key}", call_sign(living_world, IERAX_SIDE, 1), words)
+# The ordinary frame and time spent ashore share the same dispatch and physical bodies.
+patrol_wait_minute = ():
+    if not patrol_available(): return
+    if patrol_active():
+        patrol_elapsed(battle,patrol,flight_env(t,TENDER_AT),me.pos,lt.TICKS_PER_MINUTE)
+        commit_scenario_aircraft(living_world,battle,SORTIE_ENGAGEMENT)
+    patrol_schedule(living_world,battle,patrol)
 
-# Flying, there, in the fight: an actor of the sortie still in it.
-patrol_up = (i: int) -> bool: i >= 0 and battle.actors[i].status == .flying and battle.actors[i].present and not battle.actors[i].state.on_water
-
-# Each frame (free play): spawned near the Ierax at war; out at dawn; the beats flown; contact,
-# the fight, home.
 patrol_step = (dt: f64):
-    global patrol, homeward
-    if active_scenario != "" or world_held() or scenario_flight_out(battle): return
-    war = patrol_at_war(living_world) or patrol_capture != ""
-    near = f64(length(vec3(pc.state.position.x - TENDER_AT.x, 0, pc.state.position.z - TENDER_AT.z))) < 15000.0
-    if patrol.stage == .none:
-        if war and near and patrol_spawn(): patrol.stage = .ready
-        return
-    # (the patrol's own leader sends it home: seen off, beaten or its beat flown)
-    battle.managed[IERAX_SIDE] = true; battle.managed[ORENTHIA_SIDE] = true
-    day = lt.day_index(living_world.minute)
-    # (the player flies with them while it is out: the enemy's to fight as theirs)
-    pci = combat_index(battle, living_world.people[living_world.player].craft)
-    if pci >= 0:
-        battle.actors[pci].side = IERAX_SIDE
-        battle.actors[pci].engagement = if patrol_active(): SORTIE_ENGAGEMENT else: -1
-    homeward.log.sortie = true
-    # (a soft ceiling under the thrust's fade while it is out, as over the strait; none else)
-    battle.ceiling = if patrol_active(): PATROL_CEILING else: 1e9
-    if patrol.stage == .ready or patrol.stage == .done:
-        forced = patrol_capture == "launch" and patrol.day < 0
-        if forced or patrol_due(war, lt.local_minute(living_world.minute), day, patrol.day):
-            patrol.stage = .launching; patrol.launched = t; patrol.day = day
-            patrol.leg = 0; patrol.foe_leg = 0; patrol.contact = false; patrol.quiet = 0.0; patrol.foe_home = false
-            battle.home_since[IERAX_SIDE] = -1; battle.formed[IERAX_SIDE] = -1
-            # (yesterday's word on the R/T does not hold the new patrol)
-            battle.orders[IERAX_SIDE] = FlightOrder()
-            battle.home_since[ORENTHIA_SIDE] = -1; battle.formed[ORENTHIA_SIDE] = -1
-            # (the radio from the last time they came home, or from lying moored, not said over again
-            # as they go out: what is said on the way home is said fresh)
-            homeward = HomewardView(); homeward.log.sortie = true
-            print("PATROL out: day {day}")
-        return
-    if patrol.stage == .launching:
-        wind = wind_now_vec()
-        launch_ground = flight_env(t, TENDER_AT).ground
-        up = 0
-        loop k in 0..patrol.flight.len():
-            i = patrol_actor(patrol.flight[k])
-            if i < 0: continue
-            if battle.actors[i].pilot.home_done and t - patrol.launched >= f64(k) * PATROL_LAUNCH_GAP:
-                a = battle.actors[i]; way = atan2(f64(IERAX_BEAT[0].x - a.state.position.x), -f64(IERAX_BEAT[0].z - a.state.position.z)); patrol_launch(a, patrol_takeoff_heading(a.state.position, wind, way, launch_ground), way); battle.actors[i] = a
-            if not battle.actors[i].pilot.launching and not battle.actors[i].pilot.home_done: up += 1
-        loop k in 0..patrol.foes.len():
-            i = patrol_actor(patrol.foes[k])
-            if i >= 0 and battle.actors[i].pilot.home_done and t - patrol.launched >= f64(k) * PATROL_LAUNCH_GAP:
-                a = battle.actors[i]; way = atan2(f64(ORENTHIA_BEAT[0].x - a.state.position.x), -f64(ORENTHIA_BEAT[0].z - a.state.position.z)); take = patrol_takeoff_heading(a.state.position, wind, way, launch_ground); patrol_launch(a, take, way); battle.actors[i] = a
-                if patrol_capture != "": print("PATROL launch: craft {a.craft} side {a.side} from {a.state.position.x:.0},{a.state.position.z:.0} taking off on {take:.2} (the wind's {atan2(-f64(wind.x), f64(wind.z)):.2}), ground there {launch_ground(f64(a.state.position.x), f64(a.state.position.z)):.1}")
-        if up >= patrol.flight.len():
-            patrol.stage = .out
-            patrol_say("out", "The dawn patrol: up the coast, and down the strait. Form on me.")
-        return
-    # (the leaders on their beats: the formations' heading eased onto the next leg)
-    if patrol.stage == .out:
-        patrol.leg = patrol_beat(patrol.flight, IERAX_BEAT, patrol.leg, dt)
-        if patrol.leg >= IERAX_BEAT.len():
-            patrol_say("beat", "That's the beat. Home to the Ierax.")
-            send_home(battle, IERAX_SIDE, false, false, SORTIE_ENGAGEMENT); patrol.stage = .home
-    if not patrol.foe_home and not patrol.contact:
-        patrol.foe_leg = patrol_beat(patrol.foes, ORENTHIA_BEAT, patrol.foe_leg, dt)
-        if patrol.foe_leg >= ORENTHIA_BEAT.len(): patrol_foe_go(false)
-    # (seen: both break and go for each other)
-    if not patrol.contact and patrol.stage == .out:
-        near_d = 1e18; seen_at = vec3(0, 0, 0); from = vec3(0, 0, 0)
-        loop c in patrol.flight:
-            i = patrol_actor(c)
-            if not patrol_up(i) or battle.actors[i].pilot.launching: continue
-            loop f in patrol.foes:
-                j = patrol_actor(f)
-                if not patrol_up(j) or battle.actors[j].pilot.launching: continue
-                d = f64(length(battle.actors[j].state.position - battle.actors[i].state.position))
-                if d < near_d: near_d = d; seen_at = battle.actors[j].state.position; from = battle.actors[i].state.position
-        if near_d < PATROL_SIGHT:
-            patrol.contact = true; patrol.stage = .fighting
-            loop c in patrol.flight + patrol.foes:
-                i = patrol_actor(c)
-                if i >= 0: battle.actors[i].pilot.formation = false
-            patrol_say("contact", "Machines to the {compass_word(seen_at - from)}! Orenthians. Go for them!")
-            print("PATROL contact at {seen_at.x:.0},{seen_at.z:.0}, {near_d:.0} m")
-    if patrol.stage == .fighting:
-        # (the Orenthians seen off: none of them still fighting within eight kilometres for half a minute)
-        touch = false; lost = 0; foes_lost = 0
-        loop c in patrol.flight:
-            i = patrol_actor(c)
-            if i < 0 or battle.actors[i].status != .flying: lost += 1
-        loop f in patrol.foes:
-            j = patrol_actor(f)
-            if j < 0 or battle.actors[j].status != .flying: foes_lost += 1; continue
-            if battle.actors[j].pilot.mode == .homeward or battle.actors[j].pilot.mode == .withdrawing: continue
-            loop c in patrol.flight:
-                i = patrol_actor(c)
-                if patrol_up(i) and f64(length(battle.actors[j].state.position - battle.actors[i].state.position)) < 8000.0: touch = true
-        patrol.quiet = if touch: 0.0 else: patrol.quiet + dt
-        if not patrol.foe_home and foes_lost * 2 >= max(1, patrol.foes.len()): patrol_foe_go(true)
-        if lost * 3 >= patrol.flight.len() * 2:
-            patrol_say("beaten", "Break off! Home to the Ierax, low and together.")
-            send_home(battle, IERAX_SIDE, true, false, SORTIE_ENGAGEMENT); patrol.stage = .home
-            patrol_foe_go(false)
-        else if patrol.quiet > 30.0:
-            patrol_say("seen-off", "That's them off. Rally on me, then home to the Ierax.")
-            send_home(battle, IERAX_SIDE, false, false, SORTIE_ENGAGEMENT); patrol.stage = .home
-            patrol_foe_go(false)
-    if patrol.stage == .home:
-        flying = 0; moored = 0
-        loop c in patrol.flight:
-            i = patrol_actor(c)
-            if i >= 0 and battle.actors[i].status == .flying:
-                flying += 1
-                if battle.actors[i].pilot.home_done: moored += 1
-        if moored >= flying:
-            patrol.stage = .done
-            print("PATROL done: {moored} moored at the Ierax")
+    if world_held() or not patrol_available(): return
+    forced=patrol_capture=="launch" and patrol.day<0
+    if patrol.checked_minute!=living_world.minute or forced:
+        was_out=patrol_active() and patrol.orders.hostile
+        patrol_schedule(living_world,battle,patrol,forced,patrol_capture!="")
+        if was_out and not patrol.orders.hostile and patrol_heard():
+            help_say("Ierax 1","Ceasefire received. Returning to the tender.")
+    if not patrol_active(): return
+    # Check local wind and water for the direction of each actual take-off.
+    e=if patrol.stage==.launching or patrol.foe_launching: flight_env(t,TENDER_AT) else: FlightEnv()
+    words=patrol_fly(battle,patrol,e,dt)
+    if words!="" and patrol_heard(): help_say("Ierax 1",words)
 
 # (captures) at war; the player up in the air; the patrols where the stage wants them.
 patrol_capture_stage = ():
@@ -14167,6 +14218,7 @@ patrol_capture_stage = ():
         debug_fuel_ml(living_world.people[living_world.player].craft, int(pc.spec.fuel_capacity * 1000.0))
         print("PATROL capture {patrol_capture}: at war, the player up over the Ierax")
     if f == 30 and patrol.stage == .ready and (patrol_capture == "contact" or patrol_capture == "home"):
+        patrol_schedule(living_world,battle,patrol,true,true)
         # (the flight already out: in formation where the stage wants it, its pilots launched)
         day = lt.day_index(living_world.minute)
         patrol.day = day; patrol.stage = .out; patrol.launched = t
@@ -14222,7 +14274,7 @@ patrol_capture_controls = (e: FlightEnv) -> Controls:
         mid = vec3(0, 0, 0); n = 0
         loop c in patrol.flight + patrol.foes:
             i = patrol_actor(c)
-            if patrol_up(i): mid += battle.actors[i].state.position; n += 1
+            if patrol_up(battle,i): mid += battle.actors[i].state.position; n += 1
         if n > 0:
             mid = mid / f32(n)
             out = pc.state.position - mid; out.y = 0
@@ -14240,8 +14292,9 @@ patrol_capture_controls = (e: FlightEnv) -> Controls:
 
 # What the Ierax says of her patrol, asked on the R/T or of her duty officer.
 patrol_answer = () -> str:
-    if not patrol_at_war(living_world) and patrol_capture == "": return "Nothing doing. The peace holds, for now."
+    if not patrol.orders.hostile and (not patrol_active() or patrol.flight.len()==0) and patrol_capture=="": return "No orders to fly today."
     today = patrol.day == lt.day_index(living_world.minute)
+    if today and patrol.flight.len()==0: return "No serviceable machine with fuel to fly the beat today."
     match patrol.stage:
         .launching: "They're taking off now. Keep with Ierax 1 if you're coming."
         .out:
@@ -14252,35 +14305,7 @@ patrol_answer = () -> str:
             else: "The patrol's up. Join Ierax 1 if you're coming."
         .fighting: "They're in a fight, over the strait."
         .home: "They're on their way in."
-        _: if today: "The patrol's in. Six tomorrow, if you're coming." else: "Dawn patrol at six: three machines, up the coast and down the strait. Come along if you like; keep with Ierax 1."
-
-# Orenthia's patrol turns for its harbour (beaten: its losses).
-patrol_foe_go = (beaten: bool):
-    global patrol
-    if patrol.foe_home: return
-    patrol.foe_home = true
-    send_home(battle, ORENTHIA_SIDE, beaten, false, SORTIE_ENGAGEMENT)
-
-# A formation on its beat: its pilots' heading eased toward the leg's end; the leg done within
-# 1500 m of it. Returns the leg now.
-patrol_beat = (crafts: int[], beat: vec3[], leg: int, dt: f64) -> int:
-    if crafts.len() == 0 or leg >= beat.len(): return leg
-    lead = patrol_actor(crafts[0])
-    # (the leader down or gone: the next of them leads)
-    loop c in crafts:
-        if lead < 0 or not patrol_up(lead): lead = patrol_actor(c)
-    if not patrol_up(lead): return leg
-    l = battle.actors[lead]
-    if l.pilot.launching or not l.pilot.formation: return leg
-    at = l.state.position
-    if f64(length(vec3(beat[leg].x - at.x, 0, beat[leg].z - at.z))) < 1500.0: return leg + 1
-    h = patrol_steer(l.pilot.formation_heading, at, beat[leg], dt)
-    loop c in crafts:
-        i = patrol_actor(c)
-        if i >= 0 and battle.actors[i].pilot.formation:
-            battle.actors[i].pilot.formation_heading = h
-            if c != battle.actors[lead].craft: battle.actors[i].pilot.leader = battle.actors[lead].craft
-    leg
+        _: if today: "The patrol's in. Six tomorrow, if you're coming." else: "Dawn patrol at six, stores permitting. Call Ierax 1 if you want to fly escort."
 
 # ---- the Ierax, the Kalyran seaplane tender (src/tender.jo) ----
 derrick = TenderHoist()
@@ -15135,7 +15160,7 @@ pickup_launch = (at: vec3, search: bool) -> bool:
     sos = HelpCall(stage = .routing, by = .launch, need = .pickup, name = name, kind = kind, vessel = id, lane = lane,
         harbour = dest, harbour_name = if tender: TENDER_NAME else: help_harbour_name(dest), alongside = vec3(end.x, at.y, end.y),
         nearby_pickup = nearby)
-    say_toast("{capital(name)} is coming for you.")
+    say_toast("{capital(name)} is coming.")
     true
 
 capital = (s: str) -> str: if s.len() == 0: s else: s[0..1].upper() + s[1..]
@@ -15669,7 +15694,7 @@ help_pilot_step = ():
     first = split(sos.name, " ")[0]
     if sos.stage == .coming:
         rough = sea_state_of_now().storm > 0.85
-        if tr.assist_plan.phase != .taxi and not tr.state.on_water and (rough or light_at(hour).sun_dir.y < -0.06):
+        if tr.assist_plan.phase != .taxi and not tr.state.on_water and (rough or light_at(live_hour()).sun_dir.y < -0.06):
             relay_pilot_help(if rough: "It's too rough to put down." else: "It's too dark to see the water.")
             return
         if tr.assist_plan.phase == .failed or sos.since > max(180.0,f64(sos.eta)*60.0):
@@ -15736,7 +15761,10 @@ help_card = () -> str:
     match sos.stage:
         .routing: "{capital(sos.name)} is putting out."
         .coming: if sos.by == .pilot and sos.need == .pickup: "{sos.name} is coming for you." else: if sos.need == .pickup: "{capital(sos.name)} is coming." else: "{capital(sos.name)} is coming.   Y  R/T"
-        .alongside: "{capital(sos.name)} is alongside."
+        .alongside:
+            if sos.need == .pickup and sos.by == .launch and length(me.pos.xz-help_seat_pose().0.xz) > vessel_spec(sos.kind).beam*0.5+1.0:
+                "{capital(sos.name)} is holding for you."
+            else: "{capital(sos.name)} is alongside."
         .warping: "The yard crew are hauling the aircraft into her berth."
         .towing: if sos.aboard: "F  skip the tow to {sos.harbour_name}" else: "Under tow to {sos.harbour_name}.   Y  R/T"
         .carrying: if sos.need == .pickup and sos.by != .pilot: "F  skip the ride to {sos.harbour_name}" else: if help_carrier_up(): "F  skip the flight to {sos.harbour_name}" else: "In {sos.name}'s second seat."
@@ -16185,8 +16213,6 @@ stage_capture_adrift = (stage: str):
         if stage == "heard":
             living.advance_minutes(living_world, 110)
             sync_folk(folks, living_world, towns)
-            global hour
-            hour = f64(lt.local_minute(living_world.minute)) / 60.0
             # (whoever is near in the town who has heard: he's stopped to talk to them)
             best = -1; bd = 1e9
             loop k in 0..folks.len():
@@ -16505,6 +16531,8 @@ _walk_offers_now = () -> Offer[]:
     held = holding_cargo() >= 0
     busy = fish_hands_busy()
     if not held and sos.stage == .none:
+        other=other_owned_at_quay()
+        if other>=0: offer_add(o,"choose-owned","take the papers for your {living_world.aircraft[other].kind}")
         if fitters_here(): offer_add(o,"yard-repair","ask the fitters for running repairs ({phoenix_text(recovery_repair_cost(pc.state))})",.r)
         else if aircraft_abandoned():
             if recovery_quay(me.pos)>=0: offer_add(o,"salvage","ask the harbour crew to bring in your aircraft",.r)
@@ -16833,7 +16861,7 @@ shader_audit_check = (label: str):
             shader_audit_linked.push(__glp_state[shader_audit_linked.len()] == 0)
 
 _shader_tour_apply = (idx: int):
-    global shader_tour_label, hour, me, pc, follow, free, stay, ui, leisure_ui, weather_strike, weather_strike_light
+    global shader_tour_label, debug_sky_preview, me, pc, follow, free, stay, ui, leisure_ui, weather_strike, weather_strike_light
     if stay.active: stay_end()
     camera_blend_cancel(cam_blend)
     eclipse_force_off()
@@ -16841,10 +16869,11 @@ _shader_tour_apply = (idx: int):
     weather_strike_light = 0.0
     fly_at = (p: vec3, w: int, h: f64):
         me.mode = .aboard
-        hour = h
+        global debug_sky_preview
+        debug_sky_preview = h
         pc.state = CraftState(position = p, velocity = vec3(0, 0, -45), orientation = quat_euler(0, 0, 0), fuel = pc.spec.fuel_capacity, water_age = 1.0, throttle = 0.85)
         weather_choose(living_world, w, p)
-        weather_scene_step(living_world, p, hour, 0.0)
+        weather_scene_step(living_world, p,live_hour(), 0.0)
     match idx:
         0: shader_tour_label = "weather_fair"; fly_at(vec3(900, 90, -5600), 0, 11.5)
         1: shader_tour_label = "weather_towers"; fly_at(vec3(900, 90, -5600), 1, 12.0)
@@ -16867,17 +16896,17 @@ _shader_tour_apply = (idx: int):
             eclipse_force_phase("totality", eclipse_world_minute(), f64(pc.state.position.x) / 1000.0, f64(pc.state.position.z) / 1000.0)
         12:
             shader_tour_label = "bar_room_evening"
-            me.mode = .walking; hour = 19.5
+            me.mode = .walking; debug_sky_preview = 19.5
             me.pos = hotel.origin + vec3(0, 1.2, 6); follow.yaw = 0.0
-            weather_choose(living_world, 0, me.pos); weather_scene_step(living_world, me.pos, hour, 0.0)
+            weather_choose(living_world, 0, me.pos); weather_scene_step(living_world, me.pos,live_hour(), 0.0)
         13:
             shader_tour_label = "bar_room_day"
-            me.mode = .walking; hour = 12.0
+            me.mode = .walking; debug_sky_preview = 12.0
             me.pos = hotel.origin + vec3(0, 1.2, 6); follow.yaw = 0.0
-            weather_choose(living_world, 0, me.pos); weather_scene_step(living_world, me.pos, hour, 0.0)
+            weather_choose(living_world, 0, me.pos); weather_scene_step(living_world, me.pos,live_hour(), 0.0)
         14:
             shader_tour_label = "hotel_stay_room"
-            hour = 20.0
+            debug_sky_preview = 20.0
             stay_begin_hotel()
         15:
             shader_tour_label = "far_port_kalyrassa"
@@ -16887,10 +16916,10 @@ _shader_tour_apply = (idx: int):
             fly_at(canal_origin + vec3(0, 70, 0), 0, 14.0)
         _:
             shader_tour_label = "ashore_cat_dock"
-            me.mode = .walking; hour = 15.0
+            me.mode = .walking; debug_sky_preview = 15.0
             me.pos = home.docks[0] + vec3(home.out.x, 0, home.out.y) * 4.0
             me.pos.y = f32(walk_height(towns, f64(me.pos.x), f64(me.pos.z)))
-            weather_choose(living_world, 0, me.pos); weather_scene_step(living_world, me.pos, hour, 0.0)
+            weather_choose(living_world, 0, me.pos); weather_scene_step(living_world, me.pos,live_hour(), 0.0)
 
 shader_tour_step = ():
     global shader_tour_idx
@@ -16948,7 +16977,7 @@ update = (dt: f64):
 update_frame = (dt: f64, saves: bool = true):
     if saves and process_game_saves(): return
     global air_visual,air_events,all_air_traffic,view_target,target_scan
-    global t, hour, show_chart, chart_local, pc, ui, ui_folk, ui_line, ui_news, ui_place, paused, descent_camera, vessel_mooring, was_moored
+    global t, show_chart, chart_local, pc, ui, ui_folk, ui_line, ui_news, ui_place, paused, descent_camera, vessel_mooring, was_moored
     # (the touch screen's stick and buttons, read as keys below; mode: 0 flying, 1 on the water,
     # 2 on foot, 3 a panel open)
     # (AEGEAN_TALK: a conversation with the nearest person opens at the start, for looking at it)
@@ -17178,20 +17207,31 @@ update_frame = (dt: f64, saves: bool = true):
     looking = (seat_view() or (stay.active and ui == .leisure and leisure_ui == 15)) and not paused and not notebook.open and not show_chart and not title.open
     # (a conversation on foot is no menu: the Walk button and the stick stay his feet)
     talk_on_foot = ui == .talk and me.mode == .walking and leisure.sitting == ""
-    pad_mode = if looking: 4 else if title.open or paused or (ui != .none and not talk_on_foot) or notebook.open or show_chart: 3 else if me.mode == .aboard: (if pc.state.on_water or pc.state.moored: 1 else: 0) else: 2
+    descent_phase = DescentPhase.falling
+    if me.mode == .descent:
+        loop d in battle.descents:
+            if d.person == living_world.player and not d.released:
+                descent_phase = d.phase
+                break
+    pad_mode = if looking: PAD_SEATED else if title.open or paused or (ui != .none and not talk_on_foot) or notebook.open or show_chart: PAD_PANEL else if me.mode == .aboard: (if pc.state.on_water or pc.state.moored: PAD_WATER else if pc.state.on_ground: PAD_GROUND else: PAD_AIR) else if me.mode == .descent: (if descent_phase == .falling: PAD_FALLING else if descent_phase == .canopy: PAD_CANOPY else: PAD_SWIM) else if me.mode == .walking and swim.active: PAD_SWIM else: PAD_WALK
     lay_out_screen()                # (upright or on its side, a phone gets its own units)
     wheel_zoom_step(dt, menus_open() or title.open)     # (the wheel's zoom, read once a frame)
-    # (the touch screen's X: the P.7's hand clutch while it is still on the screw, the Albatross's gear)
-    pad_lever = if pc.kind==.piaggio_p7 and not pc.state.foil.engaged: "Clutch" else: if pc.kind==.albatross: "Gear" else: ""
+    # (the touch screen's X: the P.7's hand clutch while it is still on the screw, an amphibian's wheels)
+    pad_lever = if pc.kind==.piaggio_p7 and not pc.state.foil.engaged: "Clutch" else: if pc.spec.gear_contacts.len() > 0 and not pc.spec.landplane: "Gear" else: ""
     set_pad_charts_open(ui == .none or show_chart or notebook.open)
-    update_pad(pad_mode, not pc.slow, pc.throttle, dt, pad_lever)
+    aboard_hud_free = me.mode == .aboard and not rt.open and ui == .none and not notebook.open and not show_chart and not paused
+    pad_rt_open = me.mode == .aboard and rt.open and ui == .none and not notebook.open and not show_chart and not paused
+    pad_rt_avail = aboard_hud_free and rt_can_open()
+    pad_wireless_open = aboard_hud_free and t < radio_tuner_until
+    update_pad(pad_mode, not pc.slow, pc.throttle, dt, pad_lever, pad_rt_avail, pad_wireless_open, cockpit_radio.muted, pad_rt_open)
     # (a touch screen never keeps the pointer locked: its first finger is also the mouse, and a
     # locked mouse turns the view by that finger's jump from where the last touch lifted to where
     # the next lands; the touch pad turns it instead)
     if pad.on and is_mouse_locked(): mouse_lock(false)
     # (a gamepad or a flight stick: its axes and its buttons as the game's keys, src/controller.jo)
-    # (coming down under a parachute is the air's: its button opens the canopy)
-    update_controller(if pad_mode == 4: 3 else if me.mode == .descent and pad_mode != 3: 0 else: pad_mode, dt, dbg.opts.controls)
+    # (coming down under a parachute is the air's: its button opens the canopy; ground taxi shares water's)
+    ctl_mode = if pad_is_overlay(pad_mode): 3 else if me.mode == .descent: 0 else if pad_mode == PAD_GROUND: 1 else if pad_mode == PAD_SWIM: 2 else: pad_mode
+    update_controller(ctl_mode, dt, dbg.opts.controls)
     # P (or F1) stops the world and its sounds, and opens the pause menu (the debugging panel)
     if frame_number()==capture_pause_frame: set_paused(true)
     if frame_number()==capture_lose_frame and capture_lose_part >= 0 and me.mode == .aboard:
@@ -17289,7 +17329,8 @@ update_frame = (dt: f64, saves: bool = true):
     tip_thanks_step()
     music_cues_step()
     count_step()
-    weather_scene_step(living_world,if me.mode == .free: free.pos else: if me.mode == .aboard: pc.state.position else: me.pos,hour,dt)
+    flight_at=if me.mode == .aboard or me.mode == .free: pc.state.position else: me.pos
+    weather_scene_step(living_world,if me.mode == .free: free.pos else: flight_at,live_hour(),dt,flight_at)
     # (captures: AEGEAN_RAIN_AT=<seconds> holds it dry until then, and rain after: the hotel going in)
     if rain_forced_at >= 0.0:
         weather_here.rain = if t >= rain_forced_at: 0.85 else: 0.0
@@ -17299,7 +17340,6 @@ update_frame = (dt: f64, saves: bool = true):
     # (the wind setting's bias, before anything steps: the floats ride the same sea that is drawn)
     wind_now.speed = max(0.0, wind_now.speed + wind_bias)
     weather_shaders_near(if me.mode == .free: free.pos else: if me.mode == .aboard: pc.state.position else: me.pos)
-    hour = (hour + dt * hour_rate + 24.0) % 24.0      # an hour of the day: four minutes
     typing = ui_typing() or debug_typing() or leisure_typing()
     # The radio: , and . tune it (Shift: to the next station on the air), / switches it on and off,
     # and on a touch screen the Radio button steps through the stations and off. Tuning switches it
@@ -17317,12 +17357,19 @@ update_frame = (dt: f64, saves: bool = true):
         if vpressed(.slash):
             radio.radio_mute(cockpit_radio,not cockpit_radio.muted)
             tuned = true
+            if pad.on:
+                global radio_tuner_until
+                radio_tuner_until = t + (if cockpit_radio.muted: 1.8 else: 6.0)
         if vpressed(.f9):
             radio_next_station()
             tuned = true
+            if pad.on:
+                global radio_tuner_until
+                radio_tuner_until = t + 6.0
         if tuned:
-            global radio_card_until
+            global radio_card_until, radio_tuner_until
             radio_card_until = t + 2.5
+            if pad.on and (vdown(.comma) or vdown(.period)): radio_tuner_until = t + 6.0
             pilot_radio_player_touched(pilot_radio)
             if pilot_radio_trace: print("PILOT_RADIO frame={frame_number()} player_touched muted={cockpit_radio.muted} khz={cockpit_radio.khz:.0}")
         radio_knob_step(dt, t)
@@ -17334,7 +17381,7 @@ update_frame = (dt: f64, saves: bool = true):
     # The pilot's wireless habit: switches on after take-off and picks among liked stations unless
     # the player touched the wireless this flight or an important radio call is active.
     if not paused and not title.open and not skip.active:
-        radio_busy = sos.stage != .none or adrift_help.stage != .none or rt.open or t < homeward.log.until or homeward.log.queue.len() > 0 or active_scenario == "strait" or (battle.enabled and not battle.finished and (battle_radio.voice >= 0 or battle_radio.cue >= 0 or patrol.stage != .none)) or pc.state.crashed or pc.state.capsized
+        radio_busy = sos.stage != .none or adrift_help.stage != .none or rt.open or t < homeward.log.until or homeward.log.queue.len() > 0 or active_scenario == "strait" or (battle.enabled and not battle.finished and (battle_radio.voice >= 0 or battle_radio.cue >= 0 or patrol.joined>=0)) or pc.state.crashed or pc.state.capsized
         airborne_now = me.mode == .aboard and not pc.state.moored and not pc.state.on_water and not pc.state.on_ground
         pr_act = pilot_radio_step(pilot_radio, dt, options.pilot_radio, me.mode == .aboard, airborne_now, radio_busy, cockpit_radio.muted, cockpit_radio.khz, cockpit_radio.stations, living_world.minute, pc.state.position)
         if pr_act.event != .none:
@@ -17348,11 +17395,6 @@ update_frame = (dt: f64, saves: bool = true):
         global radio_saved_khz
         radio_saved_khz = cockpit_radio.khz
         _ = save_value("radio-khz", radio_saved_khz)
-    # (1 and 2 wind the hour only with no panel open: in a conversation, a board or the workshop
-    # they choose what to say or do)
-    hour_keys = not typing and ui == .none and not notebook.open and not show_chart and not rt.open
-    if vdown(.n1) and hour_keys: hour = (hour - dt * 2.0 + 24.0) % 24.0
-    if vdown(.n2) and hour_keys: hour = (hour + dt * 2.0) % 24.0
     if vpressed(.escape): mouse_lock(false)
     # (a click takes the mouse for the camera only when no panel is open to be clicked)
     # (on foot: the thing the view looks at (foot_look), lit; Space uses it, the mouse
@@ -17719,6 +17761,10 @@ update_frame = (dt: f64, saves: bool = true):
                   if not pc.state.moored and not (landplane_parked() and airfield_at(pc.state.position.xz)>=0): leave_aircraft_for_recovery()
                   help_flare(me.pos)
                   help_search(me.pos,.none)
+              if act=="choose-owned":
+                  other=other_owned_at_quay();old=living_world.people[living_world.player].craft
+                  if other>=0 and can_exchange_aircraft(old,other) and sales.sale_unladen(living_world,old):
+                      living_world.people[living_world.player].craft=other;exchange_player_flyer(old)
               if act == "salvage": help_call(false, surface_only=true, salvage=recovery_quay(me.pos))
               if act == "salvage-wait" or act == "search-wait": help_wait()
               if act == "yard-repair": recovery_repair()
@@ -17804,7 +17850,12 @@ update_frame = (dt: f64, saves: bool = true):
             loop mut d in battle.descents:
                 if d.person!=living_world.player or d.released:continue
                 move=input_axis()
-                d.steering=flat_forward(descent_camera.look)*-move.y+flat_right(descent_camera.look)*move.x
+                steer=flat_forward(descent_camera.look)*-move.y+flat_right(descent_camera.look)*move.x
+                if pad.walking:
+                    bear=pad.walk_side*0.9
+                    steer=flat_forward(descent_camera.look)*f32(cos(bear))+flat_right(descent_camera.look)*f32(sin(bear))
+                    if abs(pad.walk_side)>0.15 and length(pad.orbit)<0.5: descent_camera.look.yaw-=pad.walk_side*1.4*dt
+                d.steering=steer
                 d.open_requested=vpressed(.t)
                 me.pos=d.position
                 if d.phase == .swimming:
@@ -17994,7 +18045,7 @@ update_frame = (dt: f64, saves: bool = true):
             if trace and floor(t) != floor(t - dt):
                 st = pc.state
                 f = quat_rotate(st.orientation, vec3(0, 0, -1))
-                print("t {t:.0} spd {length(st.velocity):.1} alt {st.position.y:.1} pitch {asin(f64(f.y)) * 57.3:.0} aoa {st.aoa * 57.3:.0} thr {st.throttle:.2} water {st.on_water} stall {st.stalled} crash {st.crashed} cap {st.capsized} hull {st.hull_damage:.2} rough {weather_turbulence(st.position):.2} bodies {weather_bodies.len()}")
+                print("t {t:.0} spd {length(st.velocity):.1} alt {st.position.y:.1} pitch {asin(f64(f.y)) * 57.3:.0} aoa {st.aoa * 57.3:.0} thr {st.throttle:.2} water {st.on_water} stall {st.stalled} crash {st.crashed} cap {st.capsized} hull {st.hull_damage:.2} rough {weather_turbulence(st.position):.2}")
             chase(pc, dt)
             spray(pc, craft_models, spray_ps, dt)
             # what the aircraft hit: a splash, a crunch, parts tearing away; seen, heard and felt
@@ -18016,10 +18067,10 @@ update_frame = (dt: f64, saves: bool = true):
                 impact_sound(audio, ev.position, crunch, hard)
                 # (the camera feels it: a jolt in its spring)
                 pc.cam_ev += normalize(ev.impulse + vec3(0, 0.001, 0)) * f32(-3.0 * hard)
-            vapor(pc, vapor_trails, hour, t)
+            vapor(pc, vapor_trails, live_hour(), t)
             # (the trial: vapour over the wings in the hardest pulls in damp air)
             global pc_wing_vapour
-            sheet_now = if tweaks.wing_vapour and not pc.state.on_water and pc.load > 5.0 and pc.feedback.speed > 38.0: wing_vapour_strength(pc.feedback.speed, pc.load, vapor_damp(pc, hour, t)) else: 0.0
+            sheet_now = if tweaks.wing_vapour and not pc.state.on_water and pc.load > 5.0 and pc.feedback.speed > 38.0: wing_vapour_strength(pc.feedback.speed, pc.load, vapor_damp(pc, live_hour(), t)) else: 0.0
             wing_vapour_step(pc_wing_vapour, sheet_now, t)
             act = if typing: "" else: offer_pressed(aboard_offers())
             if world_held() and act != "":
@@ -18114,6 +18165,14 @@ update_frame = (dt: f64, saves: bool = true):
         crowd_check_met()
         crowd_hold_step(dt)
     notebook.live = [loop id in my_jobs.keys(): if id in living_world.jobs and living_world.jobs[id].state == .claimed: "{job_cargo(id)} for {SETTLEMENTS[living_world.jobs[id].destination].name}: {portage.cargo_status(living_world,id)}"]
+    loop note in living_world.aircraft_sales.notes: notebook.live.push(sales.sale_note_text(living_world,note))
+    meeting=sales.sale_ad_index(living_world,living_world.aircraft_sales.appointment)
+    if meeting>=0:
+        ad=living_world.aircraft_sales.listings[meeting]
+        if ad.agent>=0:
+            notebook.live.push("Meet {living_world.people[ad.agent].name} at {living.place_name(living_world,ad.place)}, berth {ad.dock+1}, to see the {living_world.aircraft[ad.craft].kind}.")
+        else:
+            notebook.live.push("Viewing of {living_world.aircraft[ad.craft].kind} at {living.place_name(living_world,ad.place)}, berth {ad.dock+1}. Waiting for someone with the papers.")
     loop id in rescue_aboard(living_world): notebook.live.push("{rescue_aboard_name(living_world, id)}: aboard, to be set ashore at a harbour")
     if ride.person >= 0:
         lift_line = ride_live_line(ride, split(living_world.people[ride.person].name, " ")[0])
@@ -18182,6 +18241,9 @@ update_frame = (dt: f64, saves: bool = true):
             if d.person!=living_world.player or d.released:continue
             # Follow the pose that this frame draws, once the combat clock has advanced.
             held=descent_camera.look.distance
+            if pad.on and descent_camera.ready and not menus_open():
+                descent_camera.look.yaw -= f64(pad.orbit.x) * touch_look_gain()
+                descent_camera.look.pitch = clamp(descent_camera.look.pitch + f64(pad.orbit.y) * touch_look_gain() * TOUCH_LOOK_PITCH, descent_camera.look.min_pitch, descent_camera.look.max_pitch)
             update_descent_camera(descent_camera,descent_render_pose(d,battle.render_alpha),dt,input=descent_camera.ready,ground=surface_height)
             descent_camera.look.distance=wheel_kept(descent_camera.look.distance,held,menus_open())
             if d.phase==.canopy:d.yaw=descent_camera.look.yaw
@@ -18224,7 +18286,7 @@ update_frame = (dt: f64, saves: bool = true):
         morse_captions.battle_sent = battle_radio.sent
         if battle_radio.sent > 0 and options.morse_subtitles: morse_cue_start(morse_captions, "R/T", BATTLE_RADIO_CUES[battle_radio.cue], t, BATTLE_RADIO_UNIT, BATTLE_RADIO_LEAD)
     # (the strait's and the canal's radio, and the Ierax's patrol's)
-    if (fight or patrol.stage != .none) and not world_held():
+    if (fight or patrol.joined>=0) and not world_held():
         hci=combat_index(battle,living_world.people[living_world.player].craft)
         update_homeward(homeward,battle,living_world,hci,pc.state.position,pc.state.on_water or pc.state.moored,t,dt,audio_enabled and me.mode==.aboard)
         # (a line just come from the flight: its Morse cue's subtitle, or its lamp's word as flashed)
@@ -18239,7 +18301,7 @@ update_frame = (dt: f64, saves: bool = true):
     if eye_on_folk_frame > 0 and frame_number() >= eye_on_folk_frame: eye_on_folk()
     # (the hotel's bar room: its places moved in out of sight, and the terrace's people drawn there)
     rain_move_step(dt)
-    room_step(hotel, room_hour(), weather_here.rain, weather_here.storm, leisure.sitting == "hotel" or leisure.sitting == "bar" or leisure.sitting == "guest", scene_camera())
+    room_step(hotel, live_hour(), weather_here.rain, weather_here.storm, leisure.sitting == "hotel" or leisure.sitting == "bar" or leisure.sitting == "guest", scene_camera())
     room_place_folk(folks, hotel)
     rain_move_place()
     update_walk_around(dt)
@@ -18716,11 +18778,10 @@ draw_world = (L: Light):
     if legacy_clouds: cloud_frame_list = []
     else if render_quality.tier == 2 or frame_number()%3 == 0 or cloud_frame_list.len() == 0:
         cloud_cull = cloud_frame_cull(L)
-        cloud_frame_list = world_clouds(scene_camera(),WorldPoint(wind_drift(wind_now).x*0.35,0,wind_drift(wind_now).z*0.35))
+        cloud_frame_list = world_clouds(scene_camera(),WorldPoint(wind_drift(wind_now).x*0.35,0,wind_drift(wind_now).z*0.35),if title.open: weather_hour_now else: sky_hour())
         # (the title's vista: its tower, standing where the shot put it)
         if title.open:
             if let tower = title_tower: cloud_frame_list.push(tower)
-        cloud_weather_bodies(cloud_frame_list,scene_camera())
     frame_clouds = cloud_frame_list
     draw_custom(():
         render_cloud_shadows(frame_clouds,L)
@@ -18731,8 +18792,9 @@ draw_world = (L: Light):
         # The salvage bridle is made fast to the forward fuselage. The float's
         # normal mooring eye may have gone down with the floats.
         at_yard = repair_port >= 0 and pc.state.moored and salvage_draft() < pc.spec.float_height
-        eye = if tow or at_yard: vec3(0,profile.width*0.80,-profile.length*0.22) else: rope_bow()
+        eye = if tow or at_yard: vec3(0,profile.width*0.80,-profile.length*0.22) else: rope_bow(pc.kind)
         bow = transform_point(afloat_transform(craft_transform(pc),t), eye)
+        draw_registry_berth_lines(L,t)
         draw_rope(rope, pc.state.moored, bow, L, t, taut=tow)
         launches.draw_launch(launch_view, launch, L, t)
         launches.draw_lighter(launch_view, lighter, L, t)
@@ -18764,7 +18826,7 @@ draw_world = (L: Light):
         draw_world_towns(towns, L, t, 1)
         if geography_enabled:
             zone("ambient crowd")
-            ambient_draw(scene_camera(), L, t, hour)
+            ambient_draw(scene_camera(), L, t, if title.open: title_now.hour else: sky_hour())
             zone_end()
         if not (stay.active and stay.kind == .hotel):
             draw_hotel(hotel, leisure_light(L, hotel), t)
@@ -19132,7 +19194,7 @@ _corner_purse = ""
 _corner_purse_w = 0.0
 corner_w = () -> f64:
     global _corner_clock, _corner_cents, _corner_size, _corner_w_val, _corner_clock_w, _corner_purse, _corner_purse_w
-    clock_words = "{int(hour):02}:{int((hour - floor(hour)) * 60.0):02}"
+    clock_words = lt.local_clock_text(living_world.minute)
     cents = player_cents()
     sz = readable(22.0)
     if clock_words != _corner_clock or cents != _corner_cents or sz != _corner_size:
@@ -19144,18 +19206,16 @@ corner_w = () -> f64:
     _corner_w_val
 
 draw = ():
-    global render_eye_low,hour
+    global render_eye_low
     if frames_only and not frame_kept(): return
     if title.open and title_prep < 2:
         draw_title_prep()
         quality_next_frame()
         return
     render_eye_low=vec3(0,0,0)
-    # (behind the title: the reel's shot, in its own light; the world's own hour is put back
-    # after the frame)
-    world_hour=hour
-    if title.open: hour=title_now.hour
-    L = weather_light(light_at(hour,sky_days_override ?? f64(living_world.minute)/1440.0),if title.open: title_now.eye else: if me.mode == .free: free.pos else: if me.mode == .aboard: pc.state.position else: me.pos)
+    # The reel has its own light.
+    light_hour=if title.open: title_now.hour else: sky_hour()
+    L = weather_light(light_at(light_hour,sky_days_override ?? f64(living_world.minute)/1440.0),if title.open: title_now.eye else: if me.mode == .free: free.pos else: if me.mode == .aboard: pc.state.position else: me.pos)
     # (the day's air, sunset palette, vividness, aureole, flash, Bishop's ring and corona: src/day_air.jo)
     sky = sky_day_now()
     L = sunset_light(L,sky.air,sky.palette,sky.flash,sky.vivid,sky.aureole,sky.ring,sky.corona)
@@ -19333,7 +19393,6 @@ draw = ():
         if let directory=title_frames:
             if frame_number()%title_frame_step==0:save_png("{directory}/{title_shot.kind}-{frame_number():05}.png",screenshot())
         if capture_audio: capture_audio_frame()
-        hour=world_hour
         quality_next_frame()
         return
     if capture_clean:
@@ -19353,7 +19412,7 @@ draw = ():
     # (the clock and the purse in the top right corner: not while the pause menu covers it)
     set_font(fonts.ui)
     clock_size = readable(22.0)
-    clock_words = "{int(hour):02}:{int((hour - floor(hour)) * 60.0):02}"
+    clock_words = lt.local_clock_text(living_world.minute)
     cw = corner_w()
     # (a soft dark plate behind the clock and the purse: cream on a bright sky was about 2:1, on
     # the plate about 4.5:1)
@@ -19425,7 +19484,8 @@ draw = ():
             else: draw_offers(aboard_offers(), 196.0)
         .descent:
             if not skip.active:
-                if sos.stage != .none and sos.by!=.search: prompt_card(fonts, help_card(), 150.0)
+                dup_help_toast = (sos.stage == .routing or sos.stage == .coming) and t < toast_until and toast.starts_with(capital(sos.name))
+                if sos.stage != .none and sos.by!=.search and not dup_help_toast: prompt_card(fonts, help_card(), 150.0)
                 draw_offers(descent_offers(), 90.0)
         .free:
             if launch.active:
@@ -19434,17 +19494,6 @@ draw = ():
                 if not skip.active and help_card() != "": prompt_card(fonts, help_card(), 90.0)
             else: text("{free.pos.x:.0} {free.pos.y:.0} {free.pos.z:.0}", vec2(16, 16), 18, rgba(1, 1, 1, 0.7))
     if (scenario_engagement(battle) or patrol.stage != .none) and (me.mode == .aboard or me.mode == .walking): draw_homeward(homeward,fonts,t)
-    if me.mode == .aboard and rt.open:
-        chosen = draw_rt_pad(rt, fonts, t, pad.on)
-        if chosen >= 0: rt_send(chosen)
-    # (the R/T plate: by the radio in the cockpit, at the left otherwise, while there is a flight to hear)
-    if me.mode == .aboard and not rt.open and pad.on and (rt_flight() > 0 or help_need_now() != .none or sos.stage != .none):
-        # (beside the throttle's top, clear of its label and handle)
-        tr = throttle_track()
-        plate = if let r = radio_hit_rect: Rect(r.x, r.y - 42, 76, 36) else: Rect(tr.x + tr.w + 24, tr.y, 76, 36)
-        rect_rounded(f64(plate.x), f64(plate.y), f64(plate.w), f64(plate.h), 5, rgba(0.05, 0.07, 0.10, 0.7))
-        text_centered("R/T", vec2(plate.x + plate.w * 0.5, plate.y + plate.h * 0.5), 17, rgba(1, 0.97, 0.9, 0.9))
-        tap_card(plate, .y)
     draw_welcome()
     global radio_hit_rect
     radio_hit_rect = none
@@ -19468,6 +19517,9 @@ draw = ():
     if me.mode == .aboard and not show_chart and ui == .none and not notebook.open:
         if pc.kind == .albatross: gear_plate(fonts, f64(pc.state.gear), pc.gear_down)
         if not paused: trim_indicator(fonts, pc.trim_state.pitch, pc.trim_state.roll, pc.trim_state.yaw, trim_indicator_alpha(pc.trim_state))
+    if me.mode == .aboard and rt.open and not paused and not show_chart and ui == .none and not notebook.open:
+        chosen = draw_rt_pad(rt, fonts, t, pad.on)
+        if chosen >= 0: rt_send(chosen)
     if (me.mode == .aboard or me.mode == .walking) and not show_chart and ui == .none and not notebook.open:
         race_k = race_shown(air_events, living_world)
         if race_k >= 0: draw_race_hud(fonts, air_events, living_world, race_k, if me.mode == .aboard: pc.state.position else: me.pos, me.mode == .aboard, pc.spec.span)
@@ -19503,7 +19555,7 @@ draw = ():
     hud_nav(false)
     if stay.active: draw_stay_talk()
     if skip.active:
-        disp_m = lt.local_minute(if skip.visible: int(floor(skip.visual_min)) else: living_world.minute)
+        disp_m = lt.local_minute(living_world.minute)
         time_card(fonts, skip.doing, "{disp_m / 60:02}:{disp_m % 60:02}", skip.fade)
     if paused and not dbg.picking: rect(0, 0, f64(screen_width()), f64(screen_height()), rgba(0.03, 0.05, 0.08, 0.25))
     if strait_pending: strait_loading_cue()
@@ -19526,7 +19578,7 @@ draw = ():
         draw_morse_strip(fonts, morse_showing(morse_captions, t), t, corner, not pc.cockpit_view and not show_chart)
     if show_chart:
         facing = if me.mode == .aboard: heading(pc.state) else: PI - me.yaw
-        draw_chart(the_chart(), towns, if me.mode == .aboard: pc.state.position else: me.pos, facing, hour,
+        draw_chart(the_chart(), towns, if me.mode == .aboard: pc.state.position else: me.pos, facing, lt.local_clock_text(living_world.minute),
             [loop tr in traffic: vec4(tr.state.position.x, tr.state.position.y, tr.state.position.z, f32(heading(tr.state)))],vessels.ships,vessels.lanes,if me.mode==.aboard:craft_point(pc.state) else:if me.mode==.walking:walker_point else:world_point(me.pos),[loop tr in traffic:craft_point(tr.state)],chart_fields(),[loop m in buoys_near: m.at.xz])
         cr = chart_rect()
         if chart_sheets != none:
@@ -19659,7 +19711,7 @@ draw = ():
     if let directory = startup_aegean_leisure_frames:
         if job.active and frame_number() % 30 == 0:
             save_png("{directory}/{frame_number()}.png", screenshot())
-            if job.leg < job.legs.len(): print("JOB frame {frame_number()} leg {job.leg}/{job.legs.len()} {job.legs[job.leg].kind} pose {job.pose} aboard {job.aboard} at {me.pos} hour {hour:.2}")
+            if job.leg < job.legs.len(): print("JOB frame {frame_number()} leg {job.leg}/{job.legs.len()} {job.legs[job.leg].kind} pose {job.pose} aboard {job.aboard} at {me.pos} hour {live_hour():.2}")
     if capture_audio: capture_audio_frame()
     if thermal_capture_id>=0 and frame_number() in [300,900,1800]:
         print("THERMAL_STATE frame={frame_number()} minute={living_world.minute} active={presentation.thermal.active} sleeping={presentation.thermal.sleeping} fatigue={living_world.people[living_world.player].fatigue} cash={player_cents()} until={presentation.thermal.until}")
@@ -19684,7 +19736,7 @@ draw = ():
     if crowd_trace and frame_number() == _env_crowd_dump:
         loop k in 0..ambient_town.figures.len():
             pz = ambient_pose(k, t)
-            print("CROWDFIG {k} {ambient_town.figures[k].kind} {pz.at.x:.1} {pz.at.y:.1} {pz.at.z:.1} yaw {pz.yaw:.2} shown {ambient_shown(ambient_town.figures[k], hour)}")
+            print("CROWDFIG {k} {ambient_town.figures[k].kind} {pz.at.x:.1} {pz.at.y:.1} {pz.at.z:.1} yaw {pz.yaw:.2} shown {ambient_shown(ambient_town.figures[k], live_hour())}")
         loop st in ambient_town.stalls: print("CROWDSTALL {st.x:.1} {st.y:.1} {st.z:.1} {st.w:.2}")
         loop p in ambient_town.paths: print("CROWDPATH {p.pts[0].x:.1} {p.pts[0].z:.1} -> {p.pts[p.pts.len() - 1].x:.1} {p.pts[p.pts.len() - 1].z:.1} len {p.length:.0}")
     # AEGEAN_SHOTS="dir 120 300 600": those frames saved, each with a line of where the player is
@@ -20020,6 +20072,25 @@ draw_ui = ():
             way_offer = not ui_turn.exhausted and town_way_places(f.place, f.person).len() > 0
             way_k = answers.len() - ntop - work_k
             if way_offer: answers.push("Where is...?")
+            sale_start=answers.len()
+            sale_opts: int[]
+            sale_id= -1
+            viewing=sales.sale_meeting(living_world,f.person)
+            if viewing>=0 and me.mode==.walking:
+                ad=living_world.aircraft_sales.listings[viewing]
+                sale_id=ad.id
+                at=sales.sale_quay(living_world,ad.place,ad.dock)
+                if length(me.pos-at)<=5 and length(living_world.people[f.person].pose.pos-at)<=4:
+                    credit=sales.sale_trade_value(living_world,ad)
+                    loop option in 0..4:
+                        trade=option>=2; loan=option%2==1
+                        if trade and credit<=0 or loan and not sales.sale_credit_clear(living_world): continue
+                        total=ad.price-(if trade: credit else: 0)
+                        down=min(total,sales.sale_deposit(ad.price))
+                        if loan and down==total: continue
+                        terms=if loan: "{phoenix_text(down)} down and {phoenix_text(sales.sale_instalment(total-down))} weekly (one phoenix for a missed payment)" else: "{phoenix_text(total)} cash"
+                        answers.push("I'll buy the {living_world.aircraft[ad.craft].kind} for {terms}{if trade: ", trading in my aircraft" else: ""}.")
+                        sale_opts.push(option)
             answers.push("Goodbye.")
             # (no panel: what he can say is in small bubbles beside his head, each as he would
             # say it; their line is over their own head, draw_talk_bubbles. They come once the
@@ -20039,22 +20110,39 @@ draw_ui = ():
             strength = [loop k in 0..says.len(): (if k >= nerr and k < nrep: reply_strength(since) else: 1.0)]
             if nrep > nerr and since > REPLY_WAIT: ui_turn.replies = []
             global talk_options, talk_option_labels
-            talk_options = says.len()
-            talk_option_labels = says
-            c = reply_bubbles(fonts, mine, says, "Goodbye.", said_fade(heard), heard.ready, their_x, keep_off, strength, pin_key = "talk:{f.person}")
+            # The viewing was arranged beforehand. Put its offers in the first
+            # group of replies while retaining each answer's conversation action.
+            shown = says
+            opacity = strength
+            display_order: int[]
+            if sale_opts.len() > 0:
+                display_order = [loop i in sale_start..says.len(): i] + [loop i in 0..sale_start: i]
+                shown = [loop i in display_order: says[i]]
+                opacity = [loop i in display_order: strength[i]]
+            talk_options = shown.len()
+            talk_option_labels = shown
+            c = reply_bubbles(fonts, mine, shown, "Goodbye.", said_fade(heard), heard.ready, their_x, keep_off, opacity, pin_key = "talk:{f.person}")
+            if c >= 0 and c < display_order.len(): c = display_order[c]
             if vpressed(.escape) or ctl_talk(.escape):
                 if scene_guiding(f.person):
                     ui = .none
                     return
                 c = answers.len() - 1
             if world_held() and c >= 0:
-                if c == wait_at:
+                if c>=sale_start and c<sale_start+sale_opts.len():
+                    queue_ui_act(QueuedUiAction(active=true,kind="sign aircraft",i0=f.person,i1=sale_id,i2=sale_opts[c-sale_start]))
+                else if c == wait_at:
                     queue_ui_act(QueuedUiAction(active=true,kind="fare wait",i0=f.person,i1=wait_job))
                 else if c >= offers.len() and c < nerr:
                     at = c - offers.len()
                     queue_ui_act(QueuedUiAction(active = true, kind = "talk cargo", i0 = f.person, i1 = int(handover_choices[at]), target = handovers[at]))
                 else: queue_ui_act(QueuedUiAction(active = true, kind = "talk", i0 = f.person, i1 = c))
                 c = -1
+            else if not world_held() and queued_ui_act.active and queued_ui_act.kind=="sign aircraft":
+                if c<0 and queued_ui_act.i0==f.person and queued_ui_act.i1==sale_id:
+                    loop k in 0..sale_opts.len():
+                        if sale_opts[k]==queued_ui_act.i2: c=sale_start+k
+                clear_ui_act()
             else if not world_held() and queued_ui_act.active and queued_ui_act.kind == "fare wait":
                 if c < 0 and queued_ui_act.i0 == f.person and queued_ui_act.i1 == wait_job: c = wait_at
                 clear_ui_act()
@@ -20076,7 +20164,17 @@ draw_ui = ():
                 else if c < offers.len() and offer_choices[c] == .automatic: words = "I'll take it."
                 else if c >= nrep and c < ntop: words = pilot_asks(topics[c - nrep].topic)
                 if not (way_offer and c == ntop + work_k + way_k): talk_bubbles_pilot(talk_bubbles, words, t)
-            if c >= 0 and c < offers.len():
+            if c>=sale_start and c<sale_start+sale_opts.len():
+                ad=living_world.aircraft_sales.listings[viewing]
+                option=sale_opts[c-sale_start]
+                old=living_world.people[living_world.player].craft
+                if can_exchange_aircraft(old,ad.craft) and sales.sale_sign(living_world,sale_id,f.person,me.pos,option%2==1,option>=2):
+                    exchange_player_flyer(old)
+                    ui_line=said_by(p.name,"Here are her papers. She's yours.")
+                    bills=living_world.aircraft_sales.bills
+                    log_note(notebook,sales.sale_receipt_text(living_world,bills[bills.len()-1]),clock_text(living_world,living_world.minute))
+                else: ui_line=said_by(p.name,"We need the money and clear papers for both aircraft before I can sign.")
+            else if c >= 0 and c < offers.len():
                 id = offers[c]
                 choice = offer_choices[c]
                 ui_line = said_by(p.name,agree_cargo_job(id,choice))
@@ -20229,7 +20327,30 @@ draw_ui = ():
                     if l != "": yesterday.push(l)
                 district = core_district(living_world, ui_place)
                 notices = military_notices(living_world, district, living_world.player, presentation.declined_missions, (m: int) -> str: clock_text(living_world, m)) + job_notices(living_world, ui_place) + air_meet_notices(air_events, living_world, me.pos, (m: int) -> str: clock_text(living_world, m), reach = player_meet_reach(), pier_sells = ui_place < living_world.harbors.len() and fuel_pier_here(living_world, living_world.harbors[ui_place].center) != none)
+            ads: Notice[]
+            loop ad in living_world.aircraft_sales.listings:
+                if ad.place==ui_place:
+                    ads.push(Notice(1000000000+ad.id,living_world.people[ad.seller].name,"Secondhand {living_world.aircraft[ad.craft].kind}",sales.sale_ad_text(living_world,ad),ad.price,"Berth {ad.dock+1}",pay_text="Arrange a viewing"))
+            notices=ads+notices
             res = notice_board(fonts, living.place_name(living_world, ui_place), notices, yesterday)
+            if world_held() and res.take>=1000000000:
+                queue_ui_act(QueuedUiAction(active=true,kind="view aircraft",i0=ui_place,i1=res.take))
+                res.take= -1
+            else if not world_held() and queued_ui_act.active and queued_ui_act.kind=="view aircraft":
+                if queued_ui_act.i0==ui_place: res.take=queued_ui_act.i1
+                clear_ui_act()
+            if res.take>=1000000000:
+                id=res.take-1000000000
+                agent=sales.sale_viewing(living_world,id)
+                if agent>=0:
+                    ad=living_world.aircraft_sales.listings[sales.sale_ad_index(living_world,id)]
+                    set_life_destination(living_world,agent,life_daily_goal(living_world,agent))
+                    msg="Meet {living_world.people[agent].name} at berth {ad.dock+1}. {sales.sale_ad_text(living_world,ad)}"
+                    log_note(notebook,msg,clock_text(living_world,living_world.minute))
+                    say_toast("Meet {living_world.people[agent].name} at berth {ad.dock+1}.")
+                else: say_toast("Nobody is free to show the aircraft just now.")
+                ui=.none
+                return
             if mission_of_notice(res.take) >= 0:
                 ui_mission = mission_of_notice(res.take)
                 if let m = find_mission(living_world, ui_mission): ui_line = "{m.why} Due {clock_text(living_world, m.deadline)}. {contract_status(living_world, m)}"
