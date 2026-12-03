@@ -25,6 +25,7 @@ def main():
         for case, frames, keys, expected in [
             ("commands", 12, "7:page_down+ 8:page_down- 10:f+ 11:f-",
              "PASS Page Down then F uses an eighth offer"),
+            ("quay", 167, "", "PASS Porto shop shortcuts"),
             ("terrace", 1500, "", "PASS terrace 22 seats"),
             ("rain", 1500, "", "PASS rain 22 seats"),
             ("film", 850, "210:space+ 212:space- 600:space+ 602:space-", "PASS film 2 seats"),
