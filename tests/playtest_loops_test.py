@@ -36,7 +36,8 @@ GROUPS = {
     ],
     "situations": [
         ("tow", 6000, dict(AEGEAN_FLYING="60")),
-        ("strait-home", 9000, dict(AEGEAN_SCENARIO="strait", AEGEAN_CAPTURE_STRAIT_AFTER="arrive", PLAYTEST_COME_IN="3000")),
+        ("strait-home", 18000, dict(AEGEAN_SCENARIO="strait", AEGEAN_CAPTURE_STRAIT_AFTER="arrive")),
+        ("patrol-save", 3000, dict(AEGEAN_CAPTURE_PATROL="home")),
         ("strait-lose", 28000, dict(AEGEAN_SCENARIO="strait")),
         ("canal", 9000, dict(AEGEAN_SCENARIO="canal", AEGEAN_CAPTURE_CANAL_RUN="1", PLAYTEST_COME_IN="3600")),
     ],
@@ -57,7 +58,18 @@ def main(group="flying"):
         env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY") and not k.startswith("AEGEAN_")}
         env.update(PLAYTEST_DIR=str(scratch), PLAYTEST_BIN=str(probe), PLAYTEST_FRAMES=str(frames), PLAYTEST_NO_DRAW="1", **extra)
         out = subprocess.run(["sh", "tools/playtest.sh", case], cwd=ROOT, env=env, capture_output=True, text=True, timeout=1800)
-        return case, out.returncode == 0 and f"PLAYTEST PASS {case}" in out.stdout, out
+        passed = out.returncode == 0 and f"PLAYTEST PASS {case}" in out.stdout
+        if passed and case in ("strait-home", "patrol-save"):
+            resume = "strait-resume" if case == "strait-home" else "patrol-resume"
+            directory = scratch / case
+            fresh = {k: v for k, v in env.items() if not k.startswith("AEGEAN_")}
+            resume_frames = 18000 if case == "strait-home" else 3000
+            fresh.update(PLAYTEST_CASE=resume, PLAYTEST_FRAMES=str(resume_frames), SLOPPY_FRAMES=str(resume_frames + 20),
+                         SLOPPY_NO_DRAW="1", SLOPPY_FIXED_STEP="1", SLOPPY_NO_AUDIO="1",
+                         SLOPPY_JOYSTICK="0", SLOPPY_THREADS="1", SLOPPY_SAVE_DIR=str(directory / "save"))
+            out = subprocess.run([str(probe)], cwd=ROOT, env=fresh, capture_output=True, text=True, timeout=900)
+            passed = out.returncode == 0 and f"PLAYTEST PASS {resume}" in out.stdout
+        return case, passed, out
 
     failed = []
     with cf.ThreadPoolExecutor(max_workers=2) as pool:

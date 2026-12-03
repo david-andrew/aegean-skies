@@ -1,6 +1,6 @@
 # Repeatable situations
 
-Pause (P/F1), select **Scenarios**, then **Battle over the strait**. The button replaces the current situation and resumes immediately. P opens the ordinary pause menu again; all normal flight, weapons, bailout, weather and debug controls remain available. No restart, mission mode, victory screen or automatic return timer is involved. This does not overwrite a living-world save. Scenario notebook edits use a separate save key.
+Pause (P/F1), select **Scenarios**, then **Battle over the strait**. On the first selection, the current view stays on screen with a small loading cue while the strait is prepared. Play resumes when the new situation is ready. P opens the ordinary pause menu again; all normal flight, weapons, bailout, weather and debug controls remain available. No restart, mission mode, victory screen or automatic return timer is involved. This does not overwrite a living-world save. Scenario notebook edits use a separate save key.
 
 Each side's pilots have a skill, aggression and caution by formation slot (`STRAIT_PILOTS` in
 `src/scenarios.jo`), and pairs fly on each other's wing: Orenthia brings a reckless ace at the
@@ -12,14 +12,12 @@ The first situation starts at 09:30 on day zero. Kalyra's blue-and-white Gull fl
 **How the strait ends.** A side breaks off when it has lost half its aircraft and is outnumbered
 two to one by those still fighting; a side with no enemy left fighting turns for home too. Pilots
 going home, or withdrawing hurt, no longer hold the fight open (`Battle.finished`). Each side's base
-is its country's harbour nearest the strait (`strait_homes`: Kalyra to Ardevanti, 89 km;
-Orenthia to Lyravanoria, 4 km). Scattered by the fight, they first regroup at a rally point
+is the Kalyran tender Ierax or the Orenthian harbour at Lyravanoria. Scattered by the fight, they first regroup at a rally point
 under the cloud (over the fight for the winners, 5 km toward home for the beaten): each flies to
 it and circles, calling in on the radio, for at least a minute and at most two and a half (a
 straggler waited for). Then its pilots form on the leader in their own slots, the player's slot
 left open and marked with a faint ring; the leader flies the autopilot's approach and the rest
-circle the bay, stacked, and land in turn 25 s apart, each taxiing to its own mooring along the
-quay, where its pilot stands afterwards. The radio's words show over each Morse cue
+start their approaches at 12-second intervals and taxi to their own moorings. The player can land at any time. The remaining flight keeps flying, calling in and publishing its position after the player comes ashore or reloads a save. The radio's words show over each Morse cue
 (`src/homeward_view.jo`). Flying 40 s in the slot and landing at the base records
 `flew_home_in_formation`; going 7 km from the fight while it is on records `left_the_fight`.
 
