@@ -19,6 +19,8 @@ import re
 import subprocess
 import tempfile
 
+from _prebuilt import prebuilt_or_build
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -30,6 +32,7 @@ def run(work, name, frames, script, **extra):
         env.pop(k, None)
     env.update(
         SLOPPY_NO_AUDIO="1",
+        SLOPPY_JOYSTICK="0",
         SLOPPY_THREADS=env.get("SLOPPY_THREADS", "1"),
         SLOPPY_FRAMES=str(frames),
         SLOPPY_INPUT=script,
@@ -41,7 +44,8 @@ def run(work, name, frames, script, **extra):
         SLOPPY_SCREENSHOT=str(Path(work) / f"{name}.png"),
     )
     env.update(extra)
-    out = subprocess.run(["sloppy", "--release", "tools/panel_probe.jo"], cwd=ROOT, env=env,
+    binary = prebuilt_or_build("AEGEAN_PANEL_PROBE_BIN", "tools/panel_probe.jo", work, "panel_probe")
+    out = subprocess.run([str(binary)], cwd=ROOT, env=env,
                          capture_output=True, text=True, timeout=1200)
     assert out.returncode == 0, f"{name}: exit {out.returncode}\n{out.stderr[-3000:]}"
     lines = out.stdout.splitlines()

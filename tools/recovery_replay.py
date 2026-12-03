@@ -8,6 +8,7 @@ Bake the game assets, then run python3 tools/recovery_replay.py --out DIR.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import shutil
 import subprocess
@@ -99,6 +100,7 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--probe", type=Path, help="use an existing release probe")
     parser.add_argument("--capture", action="store_true", help="record and verify four full-world excerpts")
+    parser.add_argument("--workers", type=int, default=1, help="parallel branch runs (default 1)")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -113,8 +115,13 @@ def main():
                 subprocess.run(["sloppy", "build", PROBE, "--release", "-o", probe], cwd=ROOT,
                                env=dict(headless_env(), TMPDIR=str(out)), stdout=log, stderr=subprocess.STDOUT,
                                timeout=600, check=True)
-        for branch in LAST:
-            r = run(probe, out, branch)
+        branches = list(LAST)
+        if args.workers > 1:
+            with ThreadPoolExecutor(max_workers=min(args.workers, len(branches))) as pool:
+                results = list(pool.map(lambda b: run(probe, out, b), branches))
+        else:
+            results = [run(probe, out, b) for b in branches]
+        for branch, r in zip(branches, results):
             lines.extend([f"\n{branch.upper()}", *r.lines])
             failed |= r.failed
         if args.capture and not failed:

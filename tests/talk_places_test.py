@@ -17,6 +17,8 @@ import re
 import subprocess
 import tempfile
 
+from _prebuilt import prebuilt_or_build
+
 ROOT = Path(__file__).resolve().parents[1]
 CLEAR = ("AEGEAN_TITLE", "AEGEAN_CAPTURE_PANEL", "AEGEAN_LEISURE", "AEGEAN_TALK", "SLOPPY_TOUCH", "AEGEAN_TOUCH",
          "AEGEAN_CAPTURE_MINUTES", "AEGEAN_TALK_FOLLOW", "AEGEAN_CAPTURE_WORKSHOP", "AEGEAN_BATH_ARRIVE", "AEGEAN_FOOT_GO",
@@ -25,10 +27,11 @@ CLEAR = ("AEGEAN_TITLE", "AEGEAN_CAPTURE_PANEL", "AEGEAN_LEISURE", "AEGEAN_TALK"
 
 def run(work, name, frames, script, **extra):
     env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY") and k not in CLEAR}
-    env.update(SLOPPY_NO_AUDIO="1", SLOPPY_THREADS=env.get("SLOPPY_THREADS", "1"), SLOPPY_FRAMES=str(frames),
+    env.update(SLOPPY_NO_AUDIO="1", SLOPPY_JOYSTICK="0", SLOPPY_THREADS=env.get("SLOPPY_THREADS", "1"), SLOPPY_FRAMES=str(frames),
                SLOPPY_INPUT=script, SLOPPY_SAVE_DIR=str(Path(work) / name), SLOPPY_WINDOW="1280x720",
                SLOPPY_FIXED_STEP="1", AEGEAN_NO_WORLD="1", SLOPPY_SCREENSHOT=str(Path(work) / f"{name}.png"), **extra)
-    out = subprocess.run(["sloppy", "--release", "tools/panel_probe.jo"], cwd=ROOT, env=env,
+    binary = prebuilt_or_build("AEGEAN_PANEL_PROBE_BIN", "tools/panel_probe.jo", work, "panel_probe")
+    out = subprocess.run([str(binary)], cwd=ROOT, env=env,
                          capture_output=True, text=True, timeout=1200)
     assert out.returncode == 0, f"{name}: exit {out.returncode}\n{out.stderr[-3000:]}"
     lines = out.stdout.splitlines()

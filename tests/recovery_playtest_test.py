@@ -4,6 +4,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from _prebuilt import prebuilt_or_build
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -22,8 +24,7 @@ def play(binary, saves, case, frames, **fixture):
 def main():
     with tempfile.TemporaryDirectory(prefix="recovery-playtest-") as directory:
         root = Path(directory)
-        binary = root / "probe"
-        subprocess.run(["sloppy", "build", "tools/playtest_probe.jo", "--release", "-o", binary], cwd=ROOT, check=True)
+        binary = prebuilt_or_build("AEGEAN_PLAYTEST_PROBE_BIN", "tools/playtest_probe.jo", root, "playtest_probe")
         play(binary, root / "room", "room", 3000, AEGEAN_LEISURE="stay-hotel-window")
         play(binary, root / "room", "room-resume", 3000)
         play(binary, root / "fuel", "fuel-passenger", 3000)

@@ -83,20 +83,11 @@ def check_smooth(name, rows, f_lo, f_hi, max_dp_lim=0.55, max_ang_lim=6.0):
     return max_dp, max_ang
 
 
+from _prebuilt import prebuilt_or_build
+
 def main():
     with tempfile.TemporaryDirectory(dir=os.environ.get("AEGEAN_TEST_TMP")) as work:
-        binary = Path(work) / "aegean_cam_test"
-        build_env = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in ("DISPLAY", "WAYLAND_DISPLAY")
-        }
-        build_env.update(SLOPPY_NO_AUDIO="1", SLOPPY_JOYSTICK="0", SLOPPY_THREADS=build_env.get("SLOPPY_THREADS", "1"))
-        b = subprocess.run(
-            ["sloppy", "build", "--release", "aegean.jo", "-o", str(binary)],
-            cwd=ROOT, env=build_env, capture_output=True, text=True, timeout=600,
-        )
-        assert b.returncode == 0, f"build failed:\n{b.stderr[-2000:]}"
+        binary = prebuilt_or_build("AEGEAN_GAME_BIN", "aegean.jo", work, "aegean_cam_test")
 
         # 1. Step ashore at Agios Nikolaos: no world-origin flash, continuous glide
         rows = run_trace(
