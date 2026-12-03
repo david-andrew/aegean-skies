@@ -63,7 +63,8 @@ def main(group="flying"):
             resume = "strait-resume" if case == "strait-home" else "patrol-resume"
             directory = scratch / case
             fresh = {k: v for k, v in env.items() if not k.startswith("AEGEAN_")}
-            fresh.update(PLAYTEST_CASE=resume, PLAYTEST_FRAMES="3000", SLOPPY_FRAMES="3020",
+            resume_frames = 18000 if case == "strait-home" else 3000
+            fresh.update(PLAYTEST_CASE=resume, PLAYTEST_FRAMES=str(resume_frames), SLOPPY_FRAMES=str(resume_frames + 20),
                          SLOPPY_NO_DRAW="1", SLOPPY_FIXED_STEP="1", SLOPPY_NO_AUDIO="1",
                          SLOPPY_JOYSTICK="0", SLOPPY_THREADS="1", SLOPPY_SAVE_DIR=str(directory / "save"))
             out = subprocess.run([str(probe)], cwd=ROOT, env=fresh, capture_output=True, text=True, timeout=900)
