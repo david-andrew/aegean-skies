@@ -7,6 +7,7 @@ Verifies:
 2. Blocked approach from Hotel Ancora side -> terrace table routes cleanly around the walls.
 3. Market-stall vendor in Kalyrassa (Pavel behind stall) routes around the stall and opens talk.
 4. Truly unreachable enclosed target cancels cleanly with a visible pilot refusal bubble (never silent).
+5. Kalyrassa's notice board opens from the quay and a funded local freight agreement appears in the notebook.
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ CASES = [
     ("porto-desk", 70, 1800, "REACHED"),
     ("porto-table", 70, 1500, "REACHED"),
     ("kalyrassa-vendor", 110, 1400, "REACHED"),
-    ("port-board", 360, 1020, "SIGNED"),
+    ("port-board", 360, 1190, "SIGNED"),
     ("unreachable-refusal", 70, 450, "REFUSED"),
 ]
 
@@ -81,7 +82,7 @@ def main() -> None:
             )
             if case == "port-board":
                 run_env["SLOPPY_WINDOW"] = "960x540"
-                run_env["SLOPPY_INPUT"] += " 680:n1+ 682:n1- 780:n1+ 782:n1- 850:escape+ 852:escape- 880:escape+ 882:escape- 910:j+ 912:j-"
+                run_env["SLOPPY_INPUT"] = " ".join((ROOT / "tools/port_board.input").read_text().split())
             proc = subprocess.run(
                 [str(binary)],
                 cwd=ROOT,
