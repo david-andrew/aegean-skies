@@ -2392,6 +2392,7 @@ leisure_time_step = (dt: f64):
                     finished = living.minute_run_step_units(living_world, skip_run, units_left)
                     units_left = if finished: units_left - 16 else: 0
                 if finished:
+                    patrol_wait_minute()
                     if living_world.minute % SLEEP_CORE_STEP == 0 or skip.left <= 1: did_core = true
                     skip.left -= 1
                 else:
@@ -2407,7 +2408,9 @@ leisure_time_step = (dt: f64):
             room_place_folk(folks, hotel)
         else:
             step = min(skip.left, skip.rate)
-            living.advance_minutes(living_world, step)
+            loop _ in 0..step:
+                living.advance_minutes(living_world,1)
+                patrol_wait_minute()
             if skip.after == 5 and step > 0: advance_help_passage(step)
             if skip.after == 13 and pc.state.moored and salvage_draft() < pc.spec.float_height:
                 # The fitters rig replacement floats during the paid work.
@@ -9683,6 +9686,7 @@ apply_saved_game = (game: lt.SaveGame,session: GameSession) -> bool:
     restore_house(session.house)
     global patrol, derrick, homeward, homeward_call_names
     patrol=session.patrol; derrick=session.hoist; homeward.log=session.homeward
+    patrol_restore(patrol,battle,session.world_time)
     if patrol.stage==.none: patrol=resume_legacy_patrol(battle,lt.day_index(living_world.minute))
     if patrol.stage != .none: homeward_call_names[IERAX_SIDE] = "Ierax"
     if leisure.sitting!="":ui=.leisure
@@ -13901,7 +13905,7 @@ rt_flight = () -> int:
     if me_i < 0 or not battle.enabled: return 0
     n = 0
     loop a in battle.actors:
-        if a.side == battle.actors[me_i].side and not a.human and a.status == .flying and a.present: n += 1
+        if a.side == battle.actors[me_i].side and a.engagement==battle.actors[me_i].engagement and not a.human and a.status == .flying and a.present: n += 1
     n
 
 # The words on the R/T just now: down on the sea in trouble, the call for help first (a flare when
@@ -13913,8 +13917,11 @@ rt_lines = () -> int[]:
     else if help_need_now() != .none: out.push(if help_in_reach(): RT_HELP else: RT_FLARE)
     if rt_flight() > 0:
         loop k in 0..5: out.push(k)
-    # (the Ierax within the R/T's reach, in the war: what is going)
-    if active_scenario == "" and (patrol_at_war(living_world) or patrol_capture != "") and f64(length(vec3(pc.state.position.x - TENDER_AT.x, 0, pc.state.position.z - TENDER_AT.z))) < RADIO_REACH: out.push(RT_IERAX)
+    if active_scenario=="" and patrol.joined>=0: out.push(RT_PATROL_LEAVE)
+    if active_scenario=="" and patrol_heard() and (patrol.orders.hostile or patrol_active() or patrol_capture!=""):
+        out.push(RT_IERAX)
+        i=combat_index(battle,living_world.people[living_world.player].craft)
+        if i>=0 and battle.actors[i].engagement<0 and (patrol.stage==.launching or patrol.stage==.out or patrol.stage==.fighting): out.push(RT_PATROL_JOIN)
     out
 
 rt_tick = ():
@@ -13937,12 +13944,23 @@ rt_tick = ():
 
 # Sends the chosen word: the battle's order, a wingman's answer on the radio; or the call for help.
 rt_send = (k: int):
+    global homeward
     if k == RT_HELP or k == RT_FLARE:
         help_call(k == RT_FLARE)
         if rt.took_mouse and not pad.on: mouse_lock(true); rt.took_mouse = false
         return
     if k == RT_WAIT:
         help_wait()
+        return
+    if k==RT_PATROL_JOIN:
+        if patrol_heard() and patrol_join(patrol,battle,living_world.people[living_world.player].craft):
+            homeward.log.sortie=true
+            help_say("Ierax 1","We have you. Take station on our wing.")
+        return
+    if k==RT_PATROL_LEAVE:
+        patrol_leave(patrol,battle)
+        homeward=HomewardView()
+        help_say("Ierax 1","Understood. Good passage.")
         return
     if k == RT_IERAX:
         help_say("Ierax", patrol_answer())
@@ -13971,7 +13989,7 @@ rt_send = (k: int):
 # A word from one of the flight on the R/T: on the radio's line where the flight has one (the one
 # answering in sight of the player answers by hand or lamp: src/flight_signals.jo), else a toast.
 rt_heard = (side: int, reply: RtReply):
-    if scenario_engagement(battle) or patrol.stage != .none: radio_say(homeward, "rt{battle.tick}", call_sign(living_world, side, max(1, reply.number)), reply.words, reply.craft)
+    if scenario_engagement(battle) or patrol.joined>=0: radio_say(homeward, "rt{battle.tick}", call_sign(living_world, side, max(1, reply.number)), reply.words, reply.craft)
     else: say_toast(reply.words)
 
 # The leader's later word on a lead-me-home (in sight of the player now: "follow me"; lost them).
@@ -13996,161 +14014,45 @@ patrol_actor = (craft: int) -> int: combat_index(battle, craft)
 
 patrol_active = () -> bool: patrol.stage == .launching or patrol.stage == .out or patrol.stage == .fighting or patrol.stage == .home
 
-# The flight's base and Orenthia's, in the free-play battle (the Ierax for the player's side).
-patrol_homes = ():
-    has0 = false; has2 = false
-    loop h in battle.homes:
-        if h.side == IERAX_SIDE: has0 = true
-        if h.side == ORENTHIA_SIDE: has2 = true
-    if not has0: battle.homes.push(tender_home(IERAX_SIDE))
-    if not has2:
-        loop h in strait_homes(living_world):
-            if h.side == ORENTHIA_SIDE: battle.homes.push(h)
+patrol_heard = () -> bool:
+    if me.mode!=.aboard: return false
+    if length(pc.state.position.xz-TENDER_AT.xz)<RADIO_REACH: return true
+    loop id in patrol.flight:
+        i=patrol_actor(id)
+        if i>=0 and battle.actors[i].present and length(pc.state.position-battle.actors[i].state.position)<RADIO_REACH: return true
+    false
 
-patrol_foe_home = () -> BattleHome?:
-    loop h in battle.homes:
-        if h.side == ORENTHIA_SIDE: return h
-    none
-
-# The Ierax's three on her booms, Orenthia's three at their harbour on the strait: registered once,
-# put in the free-play battle (side 0 and 2, the sortie's engagement), moored.
-patrol_spawn = () -> bool:
+patrol_available = () -> bool:
     global patrol
-    patrol_homes()
-    flight = patrol_register(living_world, 1, "ierax-patrol", PATROL_SIZE, TENDER_AT)
-    foes = patrol_register(living_world, 2, "orenthia-patrol", PATROL_SIZE, none)
-    if flight.len() == 0: return false
-    deck_h = atan2(f64(tender_forward().x), -f64(tender_forward().z))
-    loop k in 0..flight.len():
-        if patrol_actor(flight[k]) < 0: battle.actors.push(patrol_combatant(living_world, flight[k], IERAX_SIDE, k, flight[0], tender_slot(k), deck_h, IERAX_MODEL, craft_models))
-    if let fh = patrol_foe_home():
-        loop k in 0..foes.len():
-            if patrol_actor(foes[k]) < 0: battle.actors.push(patrol_combatant(living_world, foes[k], ORENTHIA_SIDE, k, foes[0], fh.dock + fh.step * f32(k), fh.heading, ORENTHIA_MODEL, craft_models))
-    patrol.flight = flight; patrol.foes = foes
-    homeward_call_names[IERAX_SIDE] = "Ierax"
-    print("PATROL spawned: the Ierax's {flight.len()}, Orenthia's {foes.len()}")
-    true
+    if active_scenario!="" or scenario_flight_out(battle) or not living_world.far.populated: return false
+    if patrol.station<0:
+        homes=battle_homes(living_world,STRAIT_CENTER,supplied_yard=true)
+        if homes.len()<2: homes=strait_homes(living_world)
+        patrol_setup(living_world,battle,patrol,homes,craft_models)
+        homeward_call_names[IERAX_SIDE]="Ierax"
+    patrol.station>=0
 
-patrol_say = (key: str, words: str):
-    if me.mode == .aboard: radio_say(homeward, "patrol-{patrol.day}-{key}", call_sign(living_world, IERAX_SIDE, 1), words)
+# The ordinary frame and time spent ashore share the same dispatch and physical bodies.
+patrol_wait_minute = ():
+    if not patrol_available(): return
+    if patrol_active():
+        patrol_elapsed(battle,patrol,flight_env(t,TENDER_AT),me.pos,lt.TICKS_PER_MINUTE)
+        commit_scenario_aircraft(living_world,battle,SORTIE_ENGAGEMENT)
+    patrol_schedule(living_world,battle,patrol)
 
-# Flying, there, in the fight: an actor of the sortie still in it.
-patrol_up = (i: int) -> bool: i >= 0 and battle.actors[i].status == .flying and battle.actors[i].present and not battle.actors[i].state.on_water
-
-# Each frame (free play): spawned near the Ierax at war; out at dawn; the beats flown; contact,
-# the fight, home.
 patrol_step = (dt: f64):
-    global patrol, homeward
-    if active_scenario != "" or world_held() or scenario_flight_out(battle): return
-    war = patrol_at_war(living_world) or patrol_capture != ""
-    near = f64(length(vec3(pc.state.position.x - TENDER_AT.x, 0, pc.state.position.z - TENDER_AT.z))) < 15000.0
-    if patrol.stage == .none:
-        if war and near and patrol_spawn(): patrol.stage = .ready
-        return
-    # (the patrol's own leader sends it home: seen off, beaten or its beat flown)
-    battle.managed[IERAX_SIDE] = true; battle.managed[ORENTHIA_SIDE] = true
-    day = lt.day_index(living_world.minute)
-    # (the player flies with them while it is out: the enemy's to fight as theirs)
-    pci = combat_index(battle, living_world.people[living_world.player].craft)
-    if pci >= 0:
-        battle.actors[pci].side = IERAX_SIDE
-        battle.actors[pci].engagement = if patrol_active(): SORTIE_ENGAGEMENT else: -1
-    homeward.log.sortie = true
-    # (a soft ceiling under the thrust's fade while it is out, as over the strait; none else)
-    battle.ceiling = if patrol_active(): PATROL_CEILING else: 1e9
-    if patrol.stage == .ready or patrol.stage == .done:
-        forced = patrol_capture == "launch" and patrol.day < 0
-        if forced or patrol_due(war, lt.local_minute(living_world.minute), day, patrol.day):
-            patrol.stage = .launching; patrol.launched = t; patrol.day = day
-            patrol.leg = 0; patrol.foe_leg = 0; patrol.contact = false; patrol.quiet = 0.0; patrol.foe_home = false
-            battle.home_since[IERAX_SIDE] = -1; battle.formed[IERAX_SIDE] = -1
-            # (yesterday's word on the R/T does not hold the new patrol)
-            battle.orders[IERAX_SIDE] = FlightOrder()
-            battle.home_since[ORENTHIA_SIDE] = -1; battle.formed[ORENTHIA_SIDE] = -1
-            # (the radio from the last time they came home, or from lying moored, not said over again
-            # as they go out: what is said on the way home is said fresh)
-            homeward = HomewardView(); homeward.log.sortie = true
-            print("PATROL out: day {day}")
-        return
-    if patrol.stage == .launching:
-        wind = wind_now_vec()
-        launch_ground = flight_env(t, TENDER_AT).ground
-        up = 0
-        loop k in 0..patrol.flight.len():
-            i = patrol_actor(patrol.flight[k])
-            if i < 0: continue
-            if battle.actors[i].pilot.home_done and t - patrol.launched >= f64(k) * PATROL_LAUNCH_GAP:
-                a = battle.actors[i]; way = atan2(f64(IERAX_BEAT[0].x - a.state.position.x), -f64(IERAX_BEAT[0].z - a.state.position.z)); patrol_launch(a, patrol_takeoff_heading(a.state.position, wind, way, launch_ground), way); battle.actors[i] = a
-            if not battle.actors[i].pilot.launching and not battle.actors[i].pilot.home_done: up += 1
-        loop k in 0..patrol.foes.len():
-            i = patrol_actor(patrol.foes[k])
-            if i >= 0 and battle.actors[i].pilot.home_done and t - patrol.launched >= f64(k) * PATROL_LAUNCH_GAP:
-                a = battle.actors[i]; way = atan2(f64(ORENTHIA_BEAT[0].x - a.state.position.x), -f64(ORENTHIA_BEAT[0].z - a.state.position.z)); take = patrol_takeoff_heading(a.state.position, wind, way, launch_ground); patrol_launch(a, take, way); battle.actors[i] = a
-                if patrol_capture != "": print("PATROL launch: craft {a.craft} side {a.side} from {a.state.position.x:.0},{a.state.position.z:.0} taking off on {take:.2} (the wind's {atan2(-f64(wind.x), f64(wind.z)):.2}), ground there {launch_ground(f64(a.state.position.x), f64(a.state.position.z)):.1}")
-        if up >= patrol.flight.len():
-            patrol.stage = .out
-            patrol_say("out", "The dawn patrol: up the coast, and down the strait. Form on me.")
-        return
-    # (the leaders on their beats: the formations' heading eased onto the next leg)
-    if patrol.stage == .out:
-        patrol.leg = patrol_beat(patrol.flight, IERAX_BEAT, patrol.leg, dt)
-        if patrol.leg >= IERAX_BEAT.len():
-            patrol_say("beat", "That's the beat. Home to the Ierax.")
-            send_home(battle, IERAX_SIDE, false, false, SORTIE_ENGAGEMENT); patrol.stage = .home
-    if not patrol.foe_home and not patrol.contact:
-        patrol.foe_leg = patrol_beat(patrol.foes, ORENTHIA_BEAT, patrol.foe_leg, dt)
-        if patrol.foe_leg >= ORENTHIA_BEAT.len(): patrol_foe_go(false)
-    # (seen: both break and go for each other)
-    if not patrol.contact and patrol.stage == .out:
-        near_d = 1e18; seen_at = vec3(0, 0, 0); from = vec3(0, 0, 0)
-        loop c in patrol.flight:
-            i = patrol_actor(c)
-            if not patrol_up(i) or battle.actors[i].pilot.launching: continue
-            loop f in patrol.foes:
-                j = patrol_actor(f)
-                if not patrol_up(j) or battle.actors[j].pilot.launching: continue
-                d = f64(length(battle.actors[j].state.position - battle.actors[i].state.position))
-                if d < near_d: near_d = d; seen_at = battle.actors[j].state.position; from = battle.actors[i].state.position
-        if near_d < PATROL_SIGHT:
-            patrol.contact = true; patrol.stage = .fighting
-            loop c in patrol.flight + patrol.foes:
-                i = patrol_actor(c)
-                if i >= 0: battle.actors[i].pilot.formation = false
-            patrol_say("contact", "Machines to the {compass_word(seen_at - from)}! Orenthians. Go for them!")
-            print("PATROL contact at {seen_at.x:.0},{seen_at.z:.0}, {near_d:.0} m")
-    if patrol.stage == .fighting:
-        # (the Orenthians seen off: none of them still fighting within eight kilometres for half a minute)
-        touch = false; lost = 0; foes_lost = 0
-        loop c in patrol.flight:
-            i = patrol_actor(c)
-            if i < 0 or battle.actors[i].status != .flying: lost += 1
-        loop f in patrol.foes:
-            j = patrol_actor(f)
-            if j < 0 or battle.actors[j].status != .flying: foes_lost += 1; continue
-            if battle.actors[j].pilot.mode == .homeward or battle.actors[j].pilot.mode == .withdrawing: continue
-            loop c in patrol.flight:
-                i = patrol_actor(c)
-                if patrol_up(i) and f64(length(battle.actors[j].state.position - battle.actors[i].state.position)) < 8000.0: touch = true
-        patrol.quiet = if touch: 0.0 else: patrol.quiet + dt
-        if not patrol.foe_home and foes_lost * 2 >= max(1, patrol.foes.len()): patrol_foe_go(true)
-        if lost * 3 >= patrol.flight.len() * 2:
-            patrol_say("beaten", "Break off! Home to the Ierax, low and together.")
-            send_home(battle, IERAX_SIDE, true, false, SORTIE_ENGAGEMENT); patrol.stage = .home
-            patrol_foe_go(false)
-        else if patrol.quiet > 30.0:
-            patrol_say("seen-off", "That's them off. Rally on me, then home to the Ierax.")
-            send_home(battle, IERAX_SIDE, false, false, SORTIE_ENGAGEMENT); patrol.stage = .home
-            patrol_foe_go(false)
-    if patrol.stage == .home:
-        flying = 0; moored = 0
-        loop c in patrol.flight:
-            i = patrol_actor(c)
-            if i >= 0 and battle.actors[i].status == .flying:
-                flying += 1
-                if battle.actors[i].pilot.home_done: moored += 1
-        if moored >= flying:
-            patrol.stage = .done
-            print("PATROL done: {moored} moored at the Ierax")
+    if world_held() or not patrol_available(): return
+    forced=patrol_capture=="launch" and patrol.day<0
+    if patrol.checked_minute!=living_world.minute or forced:
+        was_out=patrol_active() and patrol.orders.hostile
+        patrol_schedule(living_world,battle,patrol,forced,patrol_capture!="")
+        if was_out and not patrol.orders.hostile and patrol_heard():
+            help_say("Ierax 1","Ceasefire received. Returning to the tender.")
+    if not patrol_active(): return
+    # Check local wind and water for the direction of each actual take-off.
+    e=if patrol.stage==.launching or patrol.foe_launching: flight_env(t,TENDER_AT) else: FlightEnv()
+    words=patrol_fly(battle,patrol,e,dt)
+    if words!="" and patrol_heard(): help_say("Ierax 1",words)
 
 # (captures) at war; the player up in the air; the patrols where the stage wants them.
 patrol_capture_stage = ():
@@ -14172,6 +14074,7 @@ patrol_capture_stage = ():
         debug_fuel_ml(living_world.people[living_world.player].craft, int(pc.spec.fuel_capacity * 1000.0))
         print("PATROL capture {patrol_capture}: at war, the player up over the Ierax")
     if f == 30 and patrol.stage == .ready and (patrol_capture == "contact" or patrol_capture == "home"):
+        patrol_schedule(living_world,battle,patrol,true,true)
         # (the flight already out: in formation where the stage wants it, its pilots launched)
         day = lt.day_index(living_world.minute)
         patrol.day = day; patrol.stage = .out; patrol.launched = t
@@ -14227,7 +14130,7 @@ patrol_capture_controls = (e: FlightEnv) -> Controls:
         mid = vec3(0, 0, 0); n = 0
         loop c in patrol.flight + patrol.foes:
             i = patrol_actor(c)
-            if patrol_up(i): mid += battle.actors[i].state.position; n += 1
+            if patrol_up(battle,i): mid += battle.actors[i].state.position; n += 1
         if n > 0:
             mid = mid / f32(n)
             out = pc.state.position - mid; out.y = 0
@@ -14245,8 +14148,9 @@ patrol_capture_controls = (e: FlightEnv) -> Controls:
 
 # What the Ierax says of her patrol, asked on the R/T or of her duty officer.
 patrol_answer = () -> str:
-    if not patrol_at_war(living_world) and patrol_capture == "": return "Nothing doing. The peace holds, for now."
+    if not patrol.orders.hostile and (not patrol_active() or patrol.flight.len()==0) and patrol_capture=="": return "No orders to fly today."
     today = patrol.day == lt.day_index(living_world.minute)
+    if today and patrol.flight.len()==0: return "No serviceable machine with fuel to fly the beat today."
     match patrol.stage:
         .launching: "They're taking off now. Keep with Ierax 1 if you're coming."
         .out:
@@ -14257,35 +14161,7 @@ patrol_answer = () -> str:
             else: "The patrol's up. Join Ierax 1 if you're coming."
         .fighting: "They're in a fight, over the strait."
         .home: "They're on their way in."
-        _: if today: "The patrol's in. Six tomorrow, if you're coming." else: "Dawn patrol at six: three machines, up the coast and down the strait. Come along if you like; keep with Ierax 1."
-
-# Orenthia's patrol turns for its harbour (beaten: its losses).
-patrol_foe_go = (beaten: bool):
-    global patrol
-    if patrol.foe_home: return
-    patrol.foe_home = true
-    send_home(battle, ORENTHIA_SIDE, beaten, false, SORTIE_ENGAGEMENT)
-
-# A formation on its beat: its pilots' heading eased toward the leg's end; the leg done within
-# 1500 m of it. Returns the leg now.
-patrol_beat = (crafts: int[], beat: vec3[], leg: int, dt: f64) -> int:
-    if crafts.len() == 0 or leg >= beat.len(): return leg
-    lead = patrol_actor(crafts[0])
-    # (the leader down or gone: the next of them leads)
-    loop c in crafts:
-        if lead < 0 or not patrol_up(lead): lead = patrol_actor(c)
-    if not patrol_up(lead): return leg
-    l = battle.actors[lead]
-    if l.pilot.launching or not l.pilot.formation: return leg
-    at = l.state.position
-    if f64(length(vec3(beat[leg].x - at.x, 0, beat[leg].z - at.z))) < 1500.0: return leg + 1
-    h = patrol_steer(l.pilot.formation_heading, at, beat[leg], dt)
-    loop c in crafts:
-        i = patrol_actor(c)
-        if i >= 0 and battle.actors[i].pilot.formation:
-            battle.actors[i].pilot.formation_heading = h
-            if c != battle.actors[lead].craft: battle.actors[i].pilot.leader = battle.actors[lead].craft
-    leg
+        _: if today: "The patrol's in. Six tomorrow, if you're coming." else: "Dawn patrol at six, stores permitting. Call Ierax 1 if you want to fly escort."
 
 # ---- the Ierax, the Kalyran seaplane tender (src/tender.jo) ----
 derrick = TenderHoist()
@@ -15741,7 +15617,10 @@ help_card = () -> str:
     match sos.stage:
         .routing: "{capital(sos.name)} is putting out."
         .coming: if sos.by == .pilot and sos.need == .pickup: "{sos.name} is coming for you." else: if sos.need == .pickup: "{capital(sos.name)} is coming." else: "{capital(sos.name)} is coming.   Y  R/T"
-        .alongside: "{capital(sos.name)} is alongside."
+        .alongside:
+            if sos.need == .pickup and sos.by == .launch and length(me.pos.xz-help_seat_pose().0.xz) > vessel_spec(sos.kind).beam*0.5+1.0:
+                "{capital(sos.name)} is holding for you."
+            else: "{capital(sos.name)} is alongside."
         .warping: "The yard crew are hauling the aircraft into her berth."
         .towing: if sos.aboard: "F  skip the tow to {sos.harbour_name}" else: "Under tow to {sos.harbour_name}.   Y  R/T"
         .carrying: if sos.need == .pickup and sos.by != .pilot: "F  skip the ride to {sos.harbour_name}" else: if help_carrier_up(): "F  skip the flight to {sos.harbour_name}" else: "In {sos.name}'s second seat."
@@ -17345,7 +17224,7 @@ update_frame = (dt: f64, saves: bool = true):
     # The pilot's wireless habit: switches on after take-off and picks among liked stations unless
     # the player touched the wireless this flight or an important radio call is active.
     if not paused and not title.open and not skip.active:
-        radio_busy = sos.stage != .none or adrift_help.stage != .none or rt.open or t < homeward.log.until or homeward.log.queue.len() > 0 or active_scenario == "strait" or (battle.enabled and not battle.finished and (battle_radio.voice >= 0 or battle_radio.cue >= 0 or patrol.stage != .none)) or pc.state.crashed or pc.state.capsized
+        radio_busy = sos.stage != .none or adrift_help.stage != .none or rt.open or t < homeward.log.until or homeward.log.queue.len() > 0 or active_scenario == "strait" or (battle.enabled and not battle.finished and (battle_radio.voice >= 0 or battle_radio.cue >= 0 or patrol.joined>=0)) or pc.state.crashed or pc.state.capsized
         airborne_now = me.mode == .aboard and not pc.state.moored and not pc.state.on_water and not pc.state.on_ground
         pr_act = pilot_radio_step(pilot_radio, dt, options.pilot_radio, me.mode == .aboard, airborne_now, radio_busy, cockpit_radio.muted, cockpit_radio.khz, cockpit_radio.stations, living_world.minute, pc.state.position)
         if pr_act.event != .none:
@@ -18238,7 +18117,7 @@ update_frame = (dt: f64, saves: bool = true):
         morse_captions.battle_sent = battle_radio.sent
         if battle_radio.sent > 0 and options.morse_subtitles: morse_cue_start(morse_captions, "R/T", BATTLE_RADIO_CUES[battle_radio.cue], t, BATTLE_RADIO_UNIT, BATTLE_RADIO_LEAD)
     # (the strait's and the canal's radio, and the Ierax's patrol's)
-    if (fight or patrol.stage != .none) and not world_held():
+    if (fight or patrol.joined>=0) and not world_held():
         hci=combat_index(battle,living_world.people[living_world.player].craft)
         update_homeward(homeward,battle,living_world,hci,pc.state.position,pc.state.on_water or pc.state.moored,t,dt,audio_enabled and me.mode==.aboard)
         # (a line just come from the flight: its Morse cue's subtitle, or its lamp's word as flashed)
