@@ -1,6 +1,6 @@
 # Repeatable situations
 
-Pause (P/F1), select **Scenarios**, then **Battle over the strait**. The button replaces the current situation and resumes immediately. P opens the ordinary pause menu again; all normal flight, weapons, bailout, weather and debug controls remain available. No restart, mission mode, victory screen or automatic return timer is involved. This does not overwrite a living-world save. Scenario notebook edits use a separate save key.
+Pause (P/F1), select **Scenarios**, then **Battle over the strait**. On the first selection, the current view stays on screen with a small loading cue while the strait is prepared. Play resumes when the new situation is ready. P opens the ordinary pause menu again; all normal flight, weapons, bailout, weather and debug controls remain available. No restart, mission mode, victory screen or automatic return timer is involved. This does not overwrite a living-world save. Scenario notebook edits use a separate save key.
 
 Each side's pilots have a skill, aggression and caution by formation slot (`STRAIT_PILOTS` in
 `src/scenarios.jo`), and pairs fly on each other's wing: Orenthia brings a reckless ace at the
