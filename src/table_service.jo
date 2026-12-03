@@ -30,6 +30,8 @@ struct Waiter:
                                     # house's scullery takes it, src/house_service.jo)
     table = -1                      # physical destination of the current house trip
     asks = true                     # (whether he asks "Finished with this?" at this table)
+    walk_goal: vec3? = none
+    way: vec3[]                     # intermediate points when a trip crosses the hotel doorway
 
 const WAITER_SPEED = 1.25           # m/s
 const SET_DOWN = 0.7                # seconds to set one thing down (or pick one up)
@@ -67,10 +69,18 @@ table_spot = (sp: ServiceSpots, seat: int) -> vec3:
     s = SERVE_SPOTS[seat % SERVE_SPOTS.len()]
     sp.table + sp.ax * s.x + sp.az * s.y
 
-_walk_to = (wt: mut Waiter, goal: vec3, dt: f64) -> bool:
-    d = vec3(goal.x - wt.pos.x, 0, goal.z - wt.pos.z)
+direct_service_walk = (from: vec3, to: vec3) -> vec3[]: []
+
+waiter_walk_to = (wt: mut Waiter, goal: vec3, dt: f64, via: (vec3, vec3) -> vec3[] = direct_service_walk) -> bool:
+    if wt.walk_goal != goal:
+        wt.walk_goal = goal; wt.way = via(wt.pos, goal)
+    next = if wt.way.len() > 0: wt.way[0] else: goal
+    d = vec3(next.x - wt.pos.x, 0, next.z - wt.pos.z)
     l = f64(length(d))
-    if l < 0.05: return true
+    if l < 0.05:
+        if wt.way.len() == 0: return true
+        wt.way.remove_at(0)
+        return false
     step = min(l, WAITER_SPEED * dt)
     wt.pos = wt.pos + d / f32(l) * f32(step)
     wt.yaw = atan2(f64(d.x), f64(d.z))
@@ -92,7 +102,7 @@ _ready_count = (wt: Waiter, most: int) -> int:
 
 # One step of the waiter's round. Things he sets down are added to `served`; empties he picks up
 # are taken from it. `now` is the world's clock in seconds (for how long an empty has stood).
-waiter_step = (wt: mut Waiter, sp: ServiceSpots, served: mut Served[], dt: f64, height: (f64, f64) -> f64, can_clear: bool = true):
+waiter_step = (wt: mut Waiter, sp: ServiceSpots, served: mut Served[], dt: f64, height: (f64, f64) -> f64, can_clear: bool = true, keep_patrons: bool = false, via: (vec3, vec3) -> vec3[] = direct_service_walk):
     if not wt.ready:
         wt.pos = sp.station; wt.ready = true
     wt.clock += dt
@@ -109,13 +119,13 @@ waiter_step = (wt: mut Waiter, sp: ServiceSpots, served: mut Served[], dt: f64, 
                 wt.pending = wt.pending[n..wt.pending.len()]
                 wt.prep = wt.prep[n..wt.prep.len()]
                 wt.stage = 1; wt.clock = 0.0
-            else if can_clear and (_empty_ready(served) or (wt.clear_all and _any_left(served))):
+            else if can_clear and (_empty_ready(served) or (wt.clear_all and _any_left(served, keep_patrons))):
                 wt.stage = 4; wt.clock = 0.0
             else if not wt.clear_all and wt.asks and waiter_ask_ready(served) >= 0:
                 wt.asking = waiter_ask_ready(served)
                 wt.stage = 6; wt.clock = 0.0
         1:
-            if _walk_to(wt, sp.serve, dt):
+            if waiter_walk_to(wt, sp.serve, dt, via):
                 wt.stage = 2; wt.clock = 0.0; wt.placed = 0
                 wt.yaw = atan2(f64(sp.table.x - wt.pos.x), f64(sp.table.z - wt.pos.z))
         2:
@@ -134,7 +144,7 @@ waiter_step = (wt: mut Waiter, sp: ServiceSpots, served: mut Served[], dt: f64, 
                     wt.tray = taken
                     wt.stage = 3
         3:
-            if _walk_to(wt, sp.station, dt):
+            if waiter_walk_to(wt, sp.station, dt, via):
                 # (back at the pass: what he brought back is set down there, one thing at a time,
                 # for the bar to wash or the kitchen to take in; nothing is just gone)
                 wt.stage = if wt.tray.len() > 0: 8 else: 0
@@ -147,21 +157,22 @@ waiter_step = (wt: mut Waiter, sp: ServiceSpots, served: mut Served[], dt: f64, 
                     wt.tray.remove_at(0)
                 if wt.tray.len() == 0: wt.stage = 0
         4:
-            if _walk_to(wt, sp.serve, dt):
+            if waiter_walk_to(wt, sp.serve, dt, via):
                 wt.stage = 5; wt.clock = 0.0
                 wt.yaw = atan2(f64(sp.table.x - wt.pos.x), f64(sp.table.z - wt.pos.z))
         5:
             if wt.clock >= SET_DOWN:
-                if can_clear: wt.tray = if wt.clear_all: _take_all(served, 3) else: _take_empties(served, 3)
+                if can_clear: wt.tray = if wt.clear_all: _take_all(served, 3, keep_patrons) else: _take_empties(served, 3)
                 wt.stage = 3; wt.clock = 0.0
         6:
-            if _walk_to(wt, sp.serve, dt):
+            if waiter_walk_to(wt, sp.serve, dt, via):
                 wt.stage = 7; wt.clock = 0.0
                 wt.yaw = atan2(f64(sp.table.x - wt.pos.x), f64(sp.table.z - wt.pos.z))
         7:
             # (asking: he waits for the answer, waiter_answer; if the pilot has gone, it's cleared)
-            if wt.clear_all:
-                wt.stage = 5; wt.clock = 0.0; wt.asking = -1
+            if wt.clear_all or not wt.asks:
+                wt.stage = if wt.clear_all and can_clear: 5 else: 3
+                wt.clock = 0.0; wt.asking = -1
         else:
             # (from 10 on he is about the bar's own work: src/house_service.jo)
             if wt.stage < 10: wt.stage = 0
@@ -180,17 +191,17 @@ waiter_ask_ready = (served: Served[]) -> int:
         if not s.patron and s.amount > 0.0 and not s.held and s.still >= longest: best = s.seat; longest = s.still
     best
 
-_any_left = (served: Served[]) -> bool:
+_any_left = (served: Served[], keep_patrons: bool) -> bool:
     loop s in served:
-        if not s.held: return true
+        if not s.held and not (keep_patrons and s.patron): return true
     false
 
 # The pilot gone: everything on the table (but what is in hand), a trayful at a time.
-_take_all = (served: mut Served[], most: int) -> Served[]:
+_take_all = (served: mut Served[], most: int, keep_patrons: bool) -> Served[]:
     out: Served[]
     i = 0
     loop i < served.len():
-        if out.len() < most and not served[i].held:
+        if out.len() < most and not served[i].held and not (keep_patrons and served[i].patron):
             out.push(served[i]); served.remove_at(i)
         else: i += 1
     out
@@ -300,6 +311,3 @@ take_label = (s: Served) -> str:
     name = if s.item.name.len() > 22: s.item.name[0..21] + "." else: s.item.name
     # (its plain name: the button's bar shows how much is left)
     name
-
-# (walking him toward a point; true once there: for the house's own rounds)
-waiter_walk_to = (wt: mut Waiter, goal: vec3, dt: f64) -> bool: _walk_to(wt, goal, dt)
