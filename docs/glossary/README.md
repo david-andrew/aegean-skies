@@ -4284,8 +4284,9 @@ of it. There are no needs meters and no penalties, ever (`docs/leisure.md`).
   the box's outline for everything (for measuring what the shape costs). It goes
   by where the camera looks, not where he faces: a ray from the camera through the middle of the
   screen, or a thing within about three and a half degrees of it, the one nearest the ray first,
-  then the nearest one. His own body never counts. With the mouse free, a thing under the pointer
-  is lit instead (`foot_pick`, `foot_pointed`). Space uses the lit thing, whether the mouse is
+  then the nearest one. His own body never counts. With the mouse free, a thing the pointer is
+  moved onto is lit instead, while the pointer stays on it (`foot_pick`, `foot_pointer_lit`); a
+  pointer lying still lights nothing that the view carries under it. Space uses the lit thing, whether the mouse is
   locked to the view or not. A click uses it too: with the mouse free, only a click on the thing
   itself (a click anywhere else takes the mouse for the view); with the mouse locked, the lit thing
   in the middle of the view. On touch input, a tap on any thing goes to it (gated on actual

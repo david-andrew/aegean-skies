@@ -4,7 +4,7 @@ fitter's bench at the shed are each used the same three ways, from a few steps o
   - Space uses what is highlighted;
   - a click on it, with the mouse free, does the same;
   - a touch tap on it does the same (without SLOPPY_TOUCH=1).
-The board opens the board; the chart seller turns to talk, with their maps to ask about; the bench
+The board opens the board; the chart seller (Eleni) turns to talk, with their maps to ask about; the bench
 walks the pilot to the shed, where the mechanic is asked, with repairs among the answers.
 Run serially: python3 tests/use_things_test.py.
 """
@@ -33,8 +33,10 @@ def main():
     with tempfile.TemporaryDirectory(dir=scratch) as work:
         for stage in ("foot-board", "foot-maps", "foot-shed"):
             for way, script in WAYS.items():
+                # (the shed an hour on, its mechanic in from the morning's walk)
+                extra = {"AEGEAN_CAPTURE_MINUTES": "60"} if stage == "foot-shed" else {}
                 probe, talk, _, err = run(work, f"{stage}-{way}", 900, script(),
-                                          AEGEAN_LEISURE=stage, AEGEAN_LOOK_TRACE="1")
+                                          AEGEAN_LEISURE=stage, AEGEAN_LOOK_TRACE="1", **extra)
                 looks = [l for l in err if l.startswith("LOOK ")]
                 frame = used(stage, probe, talk, err)
                 assert frame is not None, f"{stage}: {way} did not use it (looks={looks[:4]}, ui={[probe[f]['ui'] for f in (60, 200, 400, 890) if f in probe]})"
