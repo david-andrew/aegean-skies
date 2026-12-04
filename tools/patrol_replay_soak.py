@@ -70,7 +70,10 @@ def main():
         elif event == "SOAK_PRESS":
             press[data["subject"]] = day
     assert first is not None and last is not None, "No complete thirty-day watch before the input deadline"
-    assert set(range(first, last + 1)) <= days and min(map(len, flights.values())) >= 2 and contacts, (days, flights, contacts)
+    window = set(range(first, last + 1))
+    flights = {side: observed & window for side, observed in flights.items()}
+    contacts &= window
+    assert window <= days and all(first in dates and len(dates) >= 2 for dates in flights.values()) and contacts, (days, flights, contacts)
     assert deliveries, "No batch from the Orenthian refinery reached the naval port"
     assert len(identities) == len(set(identities.values())) == 6, identities
     assert crude[last] < crude[first], "No Orenthian crude was refined during the watch"
