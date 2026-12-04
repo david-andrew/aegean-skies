@@ -22,10 +22,10 @@ PROBE = ROOT / "tools/recovery_replay_probe.jo"
 # Source frames at 60 Hz. Keep the rescue swimmer in view until aboard. The
 # fourth excerpt accelerates only the long water run between repair and flight.
 EXCERPTS = (
-    ("Engine failure", ((2580, 2760, 2),)),
-    ("Ditching and R/T", ((2780, 2890, 2),)),
-    ("Fishing boat arrives", ((4970, 5920, 2),)),
-    ("Repair and take-off", ((14000, 14650, 2), (14652, 16510, 12), (16512, 17000, 2))),
+    ("Engine failure", ((2840, 3020, 2),)),
+    ("Ditching and R/T", ((3040, 3150, 2),)),
+    ("Fishing boat arrives", ((5230, 6180, 2),)),
+    ("Repair and take-off", ((14400, 16400, 2), (16402, 18300, 12), (18302, 18790, 2))),
 )
 
 

@@ -38,13 +38,7 @@ STUCK_WAIT_LIMIT = 900  # 15 s motionless without an explicit visible reason
 EXPECTED_SEAMS: dict[str, str] = {
     "hotel room entry": "audit-1202-sol finding 9",
     "hotel room exit": "audit-1202-sol finding 9",
-    "boarding to refuel": "audit-1202-sol finding 1",
-    "step ashore after refuelling": "audit-1202-sol finding 1",
     "terrace chair": "audit-1202-sol finding 11",
-    "boarding for dawn departure": "audit-1202-sol finding 1",
-    "mooring (Lyravanoria)": "audit-1202-sol finding 1",
-    "step ashore (Lyravanoria)": "audit-1202-sol finding 1",
-    "far-harbour step-ashore placement": "new seam: port_landing skips non-remote far harbours; shore_point places pilot 5 m seaward over water",
 }
 
 
@@ -556,9 +550,11 @@ def validate(frames: list[Frame], *, check_camera: bool = True) -> Receipt:
         mark_seam("mooring (Lyravanoria)", moored, kind="moor")
         mark_seam("step ashore (Lyravanoria)", moored, kind="ashore")
         # Lyravanoria dock 0 faces east (out=(0.99, 0.16)); stepping ashore eastward (x > dock.x + 1) lands over open water.
-        px, py, pz = moored.point("pilot")
+        # The pilot climbs out and across from the moored frame: judge where they stand at the end of the tape.
+        landed = receipt.frames[-1]
+        px, py, pz = landed.point("pilot")
         receipt.seam(
-            "far-harbour step-ashore placement", moored,
+            "far-harbour step-ashore placement", landed,
             f"pilot placed seaward at ({px:.2f},{py:.2f},{pz:.2f}), {px - LYRAVANORIA_DOCK[0]:+.2f} m east of dock 0"
             if px > LYRAVANORIA_DOCK[0] + 1.0 else "",
         )
