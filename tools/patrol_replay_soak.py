@@ -35,7 +35,7 @@ def main():
         subprocess.run([probe], cwd=ROOT, env=dict(env, SLOPPY_SAVE_DIR=save),
                        stdout=log, stderr=subprocess.STDOUT, timeout=2400, check=True)
     days, flights, contacts, roster = set(), {1: set(), 2: set()}, set(), {}
-    identities = {}
+    billets = {}
     first = last = None
     deliveries = []
     crude = {}
@@ -48,7 +48,12 @@ def main():
         event, *columns = line.split()
         data = dict(c.split("=", 1) for c in columns)
         day = int(data["day"])
-        if event == "SOAK_DAY":
+        if event == "SOAK_POSTING":
+            billet = (int(data["side"]), int(data["slot"]))
+            assert billets.get(billet, ("-1", "-1")) == (data["old"], data["previous_pilot"]), line
+            assert data["predecessor"] == data["relief"] == "true", line
+            billets[billet] = (data["craft"], data["pilot"])
+        elif event == "SOAK_DAY":
             days.add(day)
             crude[day] = int(data["crude"])
             fuel[day] = tuple(int(data[k]) for k in ("fuel_ml", "created_ml", "consumed_ml"))
@@ -56,11 +61,12 @@ def main():
             assert int(data["fuel_ml"]) == int(data["opened_ml"]) + int(data["created_ml"]) - int(data["consumed_ml"]), line
             ids = {side: set(data[field].split(",")) for side, field in [(1, "kalyran"), (2, "orenthian")]}
             assert len(ids[1] | ids[2]) == 6 and len(ids[1]) == len(ids[2]) == 3, line
-            assert not roster or roster == ids, line
+            assert all(ids[side] == {craft for (s, _), (craft, _) in billets.items() if s == side}
+                       for side in ids), line
             roster = ids
         elif event == "SOAK_FLIGHT":
             side, craft, pilot = int(data["side"]), data["craft"], data["pilot"]
-            assert craft in roster[side] and identities.setdefault(craft, pilot) == pilot, line
+            assert (craft, pilot) in {pair for (s, _), pair in billets.items() if s == side}, line
             flights[side].add(day)
         elif event == "SOAK_WINDOW":
             first, last = int(data["first"]), day
@@ -80,8 +86,8 @@ def main():
     contacts &= window
     assert window <= days and all(first in dates and len(dates) >= 2 for dates in flights.values()) and contacts, (days, flights, contacts)
     assert deliveries, "No batch from the Orenthian refinery reached the naval port"
-    assert len(identities) == len(set(identities.values())) == 6, identities
-    assert closing.keys() == identities.keys(), f"Incomplete closing roster: {closing.keys()}"
+    assert len(billets) == len({pilot for _, pilot in billets.values()}) == 6, billets
+    assert closing.keys() == {craft for craft, _ in billets.values()}, f"Incomplete closing roster: {closing.keys()}"
     assert crude[last] < crude[first], "No Orenthian crude was refined during the watch"
     assert press.keys() == {"war", "patrol"}, f"Missing Porto newspaper dispatch: {press}"
     print(f"Orenthian refinery processed {(crude[first]-crude[last])/100:.1f} L over the watch.")
