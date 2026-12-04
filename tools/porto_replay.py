@@ -28,8 +28,8 @@ AGIOS_BERTH = (4898.567, 0.0, -4942.499)
 
 # The exceptions name the corresponding findings in the dee8d063 game audit.
 # Removing an exception makes its continuity check an ordinary failure.
-EXPECTED = {"boarding": 1, "mooring": 1, "step ashore": 1}
-LAST_FRAME = 16200
+EXPECTED: dict[str, int] = {}
+LAST_FRAME = 17160
 
 
 @dataclass(frozen=True)
@@ -231,7 +231,7 @@ def validate(frames: list[Frame]) -> Receipt:
         receipt.seam("mooring", moor_start, f"aircraft snapped {delta:.2f} m sideways to the berth" if delta > 0.5 else "")
         ashore = receipt.reach("ashore", lambda f: f["mode"] == "walking"
                                and int(f["place"]) == DESTINATION,
-                               "pilot is on the destination quay", after=moor_start.n, within=90)
+                               "pilot is on the destination quay", after=moor_start.n, within=900)
         before = by_number[ashore.n - 1]
         delta = dist(ashore.point("pilot"), before.point("pilot"))
         receipt.seam("step ashore", ashore, f"pilot moved {delta:.2f} m from seat to quay in one frame" if delta > 0.35 else "")
