@@ -547,14 +547,15 @@ def validate(frames: list[Frame], *, check_camera: bool = True) -> Receipt:
         )
         mark_seam("mooring (Lyravanoria)", moored, kind="moor")
         mark_seam("step ashore (Lyravanoria)", moored, kind="ashore")
-        # Lyravanoria dock 0 faces east (out=(0.99, 0.16)); stepping ashore eastward (x > dock.x + 1) lands over open water.
-        # The pilot climbs out and across from the moored frame: judge where they stand at the end of the tape.
+        # Stepped ashore, the pilot stands on the harbour's walk surface (its quays and piers), well
+        # above the water, not on a fallback point over the sea. Judged where they stand at the end.
         landed = receipt.frames[-1]
         px, py, pz = landed.point("pilot")
+        walk, water = float(landed["pwalk"]), float(landed["pwater"])
         receipt.seam(
             "far-harbour step-ashore placement", landed,
-            f"pilot placed seaward at ({px:.2f},{py:.2f},{pz:.2f}), {px - LYRAVANORIA_DOCK[0]:+.2f} m east of dock 0"
-            if px > LYRAVANORIA_DOCK[0] + 1.0 else "",
+            f"pilot at ({px:.2f},{py:.2f},{pz:.2f}) not on the harbour's walk surface (walk {walk:.2f} m, water {water:.2f} m)"
+            if landed["mode"] != "walking" or walk < water + 0.5 or abs(py - walk) > 0.3 else "",
         )
         # Also silence the 1-frame camera jump on mooring/step-ashore since both occur on the same frame.
     except MissingStage as exc:
