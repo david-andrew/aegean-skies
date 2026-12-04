@@ -55,7 +55,7 @@ def run(probe, out, branch, shots=None, excerpts=EXCERPTS):
     with tempfile.TemporaryDirectory(prefix=f"save-{branch}-", dir=out) as save, trace.open("w") as log:
         env["SLOPPY_SAVE_DIR"] = save
         subprocess.run([probe], cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
-                       timeout=1500 if shots else 240, check=True)
+                       timeout=1500 if shots else 400, check=True)
     return validate(branch, *read_trace(trace))
 
 

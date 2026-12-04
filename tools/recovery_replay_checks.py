@@ -374,6 +374,9 @@ def passage_seconds(prev, f):
 def check_aircraft_motion(r):
     yard = r.events.get("wreck received by yard")
     tie = r.events.get("make fast and step ashore")
+    # (she is made fast first, hauled in on her line; the pilot steps ashore after)
+    unmoor = r.events.get("test repaired Gull at berth")
+    made_fast = next((f for f in r.frames[unmoor.n:tie.n + 1] if f.yes("moored")), None) if tie and unmoor else None
     drift = None
     for prev, f in zip(r.frames, r.frames[1:]):
         step = dist(f.point("plane"), prev.point("plane"))
@@ -389,11 +392,12 @@ def check_aircraft_motion(r):
             if f["stage"] == "warping":
                 r.require(f, horizontal(f.point("line_anchor"), yard.point("plane")) < 18,
                           "the yard line is not secured to the quay")
-            r.require(f, prev.yes("rope") and (f.yes("rope") or yard and f.n == yard.n)
+            # (the first towing frame is when the line is made fast: before it, none need be out)
+            r.require(f, (prev.yes("rope") or prev["stage"] not in ("towing", "warping")) and (f.yes("rope") or yard and f.n == yard.n)
                       and horizontal(pos, f.point("plane")) < 65, "wreck separated from its tow")
             r.require(f, step <= (1.8 + 1.2) * (elapsed + 1/HZ) + .03,
                       f"wreck moved {step:.2f} m faster than its tow")
-        elif tie and f.n == tie.n:
+        elif made_fast and f.n == made_fast.n:
             r.require(f, step < 22 and f.yes("moored") and not prev.yes("moored"), "mooring outside dock reach")
             r.require(f, step <= plane_limit, f"aircraft snapped {step:.2f} m to berth")
         else:
