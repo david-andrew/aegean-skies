@@ -1,0 +1,405 @@
+# Read-only breadcrumb discovery observer and live-engine chain margins probe.
+# Never mutates game state, world state, clock, purse, fuel, or aircraft.
+build:
+    name = "Aegean wanderer probe"
+    js = "../src/web_compat.js"
+
+import '../aegean.jo' as game
+import '../src/living_refuel.jo' as refuel
+import '../src/aircraft_sales.jo' as sales
+use '../src/living_types.jo'
+use '../src/flight.jo'
+use '../src/fuel_plan.jo'
+use '../src/radio.jo'
+use '../src/radio_content.jo'
+use '../src/radio_help.jo'
+use '../src/rt_pad.jo'
+use '../src/sortie.jo'
+use '../src/tender.jo'
+use '../src/newspaper.jo'
+use '../src/rescue_scene.jo'
+use '../src/living_content.jo'
+use '../src/world.jo'
+
+base_update: (f64) -> void = game.update
+base_draw: () -> void = game.draw
+
+margins_mode = (env("WANDER_MARGINS") ?? "") == "1"
+margins_done = false
+
+clean_word = (s: str) -> str:
+    replace(replace(replace(replace(s, " ", "_"), "|", "/"), "=", ":"), "\n", "_")
+
+found_keys: {str: bool}
+last_day_logged = -1
+last_ui_talk_line = ""
+last_paper_frame = -100
+last_board_frame = -100
+war_first_minute = -1
+war_radio_checked = false
+
+record_found = (kind: str, channel: str, detail: str):
+    key = "{kind}:{channel}"
+    if key in found_keys: return
+    found_keys[key] = true
+    w = game.living_world
+    d = day_index(w.minute)
+    lm = local_minute(w.minute)
+    place = w.people[w.player].place
+    print("WANDER_FOUND kind={kind} channel={channel} day={d} minute={w.minute} lmin={lm} frame={frame_number()} place={place} detail={clean_word(detail)}")
+
+paper_has = (p: Paper, needle: str) -> bool:
+    low = lower(needle)
+    if let lead = p.lead:
+        if lower(lead.head).contains(low) or lower(lead.body).contains(low): return true
+    loop item in p.pieces:
+        if lower(item.head).contains(low) or lower(item.body).contains(low): return true
+    false
+
+paper_has_war = (p: Paper) -> bool:
+    paper_has(p, "war declared") or paper_has(p, "declared war") or paper_has(p, "armistice") or paper_has(p, "hostilities") or (paper_has(p, "orenthia") and paper_has(p, "kalyra"))
+
+paper_has_patrol = (p: Paper) -> bool:
+    paper_has(p, "ierax") or paper_has(p, "dawn patrol")
+
+paper_has_fitters = (p: Paper) -> bool:
+    paper_has(p, "engines serviced") or paper_has(p, "fitters") or paper_has(p, "mechanic")
+
+paper_has_market = (p: Paper) -> bool:
+    paper_has(p, "for sale") or paper_has(p, "secondhand")
+
+paper_has_hotel = (p: Paper) -> bool:
+    paper_has(p, "hotel ancora") or paper_has(p, "rooms on the sea side")
+
+paper_has_newsreel = (p: Paper) -> bool:
+    paper_has(p, "newsreel") or paper_has(p, "film unit") or paper_has(p, "film company") or paper_has(p, "cameraman")
+
+count_owned_maps = (w: World) -> int:
+    n = 0
+    loop copy in w.maps.copies.values():
+        if copy.holder == .person and copy.person == w.player: n += 1
+    n
+
+count_porto_jobs = (w: World) -> (int, int):
+    open_n = 0; taken_n = 0
+    loop j in w.jobs.values():
+        if j.origin == 0 and j.destination != 0:
+            if j.state == .open: open_n += 1
+            else if j.state == .claimed: taken_n += 1
+    (open_n, taken_n)
+
+count_active_ads = (w: World) -> (int, int):
+    total = 0; porto = 0
+    loop ad in w.aircraft_sales.listings:
+        if sales.sale_current(w, ad):
+            total += 1
+            if ad.place == 0: porto += 1
+    (total, porto)
+
+observe_frame = ():
+    global last_day_logged, last_ui_talk_line, last_paper_frame, last_board_frame, war_first_minute
+    w = game.living_world
+    p = w.people[w.player]
+    c = p.craft
+    day = day_index(w.minute)
+    n = frame_number()
+
+    if war_first_minute < 0 and patrol_at_war(w):
+        war_first_minute = w.minute
+        print("WANDER_EVENT kind=war_declared day={day} minute={w.minute} lmin={local_minute(w.minute)} frame={n}")
+
+    # Daily ground-truth world snapshot
+    if day != last_day_logged:
+        last_day_logged = day
+        jobs = count_porto_jobs(w)
+        ads = count_active_ads(w)
+        p_paper = newspaper(w, 0, [])
+        hull = if c >= 0: w.aircraft[c].hull else: -1
+        eng = if c >= 0: w.aircraft[c].engine else: -1
+        cents = w.accounts[p.account].cents
+        b_war = radio_public_news(w, radio_stations()[2])
+        orn_war = lower(b_war.text).contains("declared war") or (lower(b_war.text).contains("kalyra") and lower(b_war.text).contains("orenthia"))
+        print("WANDER_DAY day={day} minute={w.minute} lmin={local_minute(w.minute)} frame={n} place={p.place} mode={game.me.mode} cents={cents} fuel={game.pc.state.fuel:.2f} hull={hull} eng={eng} war={patrol_at_war(w)} orn_radio_war={orn_war} porto_paper_war={paper_has_war(p_paper)} porto_paper_patrol={paper_has_patrol(p_paper)} open_off_porto={jobs.0} taken_off_porto={jobs.1} ads_total={ads.0} ads_porto={ads.1} owned_maps={count_owned_maps(w)} radio_st={game.cockpit_radio.station} radio_muted={game.cockpit_radio.muted}")
+
+    # 1. Cockpit wireless observations (only when aboard, unmuted, with signal)
+    if game.me.mode == .aboard:
+        r = game.cockpit_radio
+        if not r.muted and r.station >= 0 and r.strength > 0.05 and r.content.text != "":
+            low = lower(r.content.text)
+            if r.programme == .news and (low.contains("declared war") or low.contains("hostilities") or low.contains("armistice") or (low.contains("war") and (low.contains("kalyra") or low.contains("orenthia")))):
+                record_found("war_news", "radio", "st={r.station} khz={r.khz:.0f} {r.content.title}")
+                if patrol_at_war(w) and (low.contains("declared war") or (low.contains("kalyra") and low.contains("orenthia"))):
+                    record_found("war_day12_radio", "radio", "st={r.station} khz={r.khz:.0f} fresh={w.minute - war_first_minute}")
+            if low.contains("ierax") or low.contains("dawn patrol") or low.contains("northern strait"):
+                record_found("patrol", "radio", "st={r.station} {r.content.title}")
+
+    # 2. Newspaper observations (only when player actually opened the paper)
+    if game.ui == .leisure and game.leisure_ui == 9 and n > last_paper_frame + 5:
+        last_paper_frame = n
+        pt = game.paper_today
+        if paper_has_war(pt):
+            record_found("war_news", "paper", pt.dateline)
+        if paper_has_patrol(pt):
+            record_found("patrol", "paper", pt.dateline)
+        if paper_has_fitters(pt):
+            record_found("fitters", "paper_ad", pt.dateline)
+        if paper_has_market(pt):
+            record_found("aircraft_market", "paper", pt.dateline)
+        if paper_has_hotel(pt):
+            record_found("hotel", "paper_ad", pt.dateline)
+        if paper_has_newsreel(pt):
+            record_found("newsreel", "paper", pt.dateline)
+
+    # 3. Conversation observations (only what was actually spoken in ui_line)
+    if game.ui == .talk and game.ui_line != "" and game.ui_line != last_ui_talk_line:
+        last_ui_talk_line = game.ui_line
+        low = lower(game.ui_line)
+        who_id = if game.ui_folk >= 0 and game.ui_folk < game.folks.len(): game.folks[game.ui_folk].person else: -1
+        who_name = if who_id >= 0 and who_id < w.people.len(): w.people[who_id].name else: "unknown"
+        if who_id >= 0 and who_id < w.people.len() and w.people[who_id].occupation == .mechanic:
+            record_found("fitters", "mechanic_talk", who_name)
+        if low.contains("declared war") or low.contains("at war") or low.contains("armistice") or low.contains("hostilities") or ((low.contains("kalyra") or low.contains("orenthia")) and (low.contains("war") or low.contains("blockade") or low.contains("mobilis"))):
+            record_found("war_news", "talk", who_name)
+        if low.contains("ierax") or low.contains("dawn patrol") or low.contains("seaplane tender") or low.contains("northern strait"):
+            record_found("patrol", "talk", who_name)
+        if low.contains("ancora") or low.contains("hotel"):
+            record_found("hotel", "talk_mention", who_name)
+        if low.contains("for sale") or (low.contains("selling") and (low.contains("gull") or low.contains("heron") or low.contains("aircraft") or low.contains("machine"))):
+            record_found("aircraft_market", "talk", who_name)
+        if low.contains("newsreel") or low.contains("film unit") or low.contains("film company") or low.contains("cameraman"):
+            record_found("newsreel", "talk", who_name)
+
+    # 4. Notice board observations (only when player opened the board)
+    if game.ui == .board and n > last_board_frame + 5:
+        last_board_frame = n
+        if game.ui_place == 0:
+            jobs = count_porto_jobs(w)
+            if jobs.0 > 0:
+                record_found("board_off_porto", "seen_open", "open={jobs.0}")
+            else if jobs.1 > 0:
+                record_found("board_off_porto", "seen_taken", "taken={jobs.1}")
+        loop ad in w.aircraft_sales.listings:
+            if ad.place == game.ui_place and sales.sale_current(w, ad):
+                record_found("aircraft_market", "board", "place={game.ui_place} craft={ad.craft} price={ad.price}")
+                break
+
+    # 5. Claimed / delivered off-Porto jobs
+    loop j in w.jobs.values():
+        if j.carrier == w.player and j.origin == 0 and j.destination != 0:
+            if j.state == .claimed or j.state == .delivered:
+                record_found("board_off_porto", "claimed", "job={j.id} dest={j.destination}")
+            if j.state == .delivered:
+                record_found("board_off_porto", "delivered", "job={j.id} dest={j.destination}")
+
+    # 6. Walk / aboard / descent offer card observations
+    if game.me.mode == .walking:
+        loop o in game.observed_walk_offers():
+            low = lower(o.words)
+            if o.act == "leisure" or o.act == "wait-desk":
+                if low.contains("hotel") or low.contains("ancora") or low.contains("terrace") or low.contains("desk") or low.contains("room"):
+                    record_found("hotel", "seen_offer", o.words)
+            if o.act == "yard-repair":
+                record_found("fitters", "yard_repair_offer", o.words)
+            if o.act == "workshop":
+                record_found("fitters", "workshop_offer", o.words)
+            if o.act == "shore-help":
+                record_found("radio_help", "distress_offer", o.words)
+    else if game.me.mode == .aboard:
+        loop o in game.aboard_offers():
+            if o.act == "yard-repair":
+                record_found("fitters", "yard_repair_offer", o.words)
+            if o.act == "tender-repair":
+                record_found("fitters", "tender_repair_offer", o.words)
+            if o.act == "tender-duty":
+                record_found("patrol", "tender_duty", o.words)
+            if o.act == "wreck-call":
+                record_found("radio_help", "distress_offer", o.words)
+        lines = game.rt_lines()
+        if lines.contains(RT_HELP) or lines.contains(RT_FLARE):
+            record_found("radio_help", "rt_help_available", "lines={lines.len()}")
+        if lines.contains(RT_IERAX) or lines.contains(RT_PATROL_JOIN):
+            record_found("patrol", "rt_ierax", "tdist={f64(length((game.pc.state.position - TENDER_AT).xz)):.0f}")
+        if f64(length((game.pc.state.position - TENDER_AT).xz)) < 12000.0:
+            record_found("patrol", "visual_tender", "tdist={f64(length((game.pc.state.position - TENDER_AT).xz)):.0f}")
+    else if game.me.mode == .descent:
+        loop o in game.descent_offers():
+            if o.act == "pickup-flare" or o.act == "pickup-boat":
+                record_found("radio_help", "distress_offer", o.words)
+
+    # 7. Hotel seated / booked / slept, tinkering, R/T opened, help called
+    if game.leisure.sitting.contains("hotel"):
+        record_found("hotel", "seated", game.leisure.sitting)
+    if game.hotel_room_paid():
+        record_found("hotel", "room_booked", "until={game.room_booking.until}")
+    if game.stay.active and game.stay.kind == .hotel:
+        record_found("hotel", "slept", "stay")
+    if game.ui == .leisure and game.leisure_ui == 3:
+        record_found("fitters", "tinker_menu", "moored")
+    if game.rt.open:
+        record_found("radio_help", "rt_opened", "lines={game.rt.lines.len()}")
+    if game.sos.stage != .none:
+        record_found("radio_help", "help_called", "by={game.sos.by} need={game.sos.need}")
+    if game.reel.active:
+        record_found("newsreel", "active", "take={game.reel.take}")
+
+# ---------------- Live-engine margins calculator ----------------
+# Pure read-only measurement using the engine's own fuel_plan, fuel_leg, fuel_quote,
+# tow_fee, and recovery_repair_cost math.
+leg_dist_m = (pts: vec3[]) -> f64:
+    total = 0.0
+    loop i in 1..pts.len():
+        total += f64(length((pts[i] - pts[i - 1]).xz))
+    total
+
+scaled_leg_litres = (w: World, pts: vec3[], cruise: FuelCruise, mult: f64, launch: bool, land: bool) -> f64:
+    # Build a path of length mult * direct by zigzagging along the route at the same wind field
+    if pts.len() < 2 or cruise.speed <= 0: return -1.0
+    if mult <= 1.0001: return fuel_leg(w, pts, cruise, launch, land).litres
+    # Exact scaling of cruise fuel + fixed launch/taxi allowance from engine fuel_leg:
+    base = fuel_leg(w, pts, cruise, launch, land).litres
+    zero_cruise = fuel_leg(w, [pts[0], pts[0] + vec3(1.0, 0, 0)], cruise, launch, land).litres
+    cruise_only = max(0.0, base - zero_cruise)
+    zero_cruise + cruise_only * mult
+
+run_margins = ():
+    global margins_done
+    if margins_done: return
+    margins_done = true
+    w = game.living_world
+    p = w.people[w.player]
+    c = p.craft
+    spec = game.pc.spec
+    st_worn = game.pc.state
+    # Fresh Gull comparison (100% hull & engine)
+    st_fresh = st_worn
+    loop mut part in st_fresh.damage.parts:
+        part.attached = true
+        part.health = 1.0
+    st_fresh.hull_damage = 0.0
+    st_fresh.engine_damage = 0.0
+
+    cr_worn = fuel_cruise(spec, st_worn)
+    cr_fresh = fuel_cruise(spec, st_fresh)
+    tank_l = f64(AIRFRAMES[int(w.aircraft[c].kind)].tank_ml) / 1000.0
+    start_fuel_l = f64(w.aircraft[c].fuel_ml) / 1000.0
+    start_cents = w.accounts[p.account].cents
+
+    # Fuel quote at Porto pier (starting 24 L -> full 80 L = 56 L)
+    porto_dock = w.harbors[0].docks[0]
+    pier_opt = refuel.fuel_pier_at(w, porto_dock, 80.0)
+    fuel_price_10l = if let pr = pier_opt: refuel.fuel_price(w, pr) else: 0
+    fill_quote = if let pr = pier_opt: refuel.fuel_quote(w, pr, w.player, AIRFRAMES[int(w.aircraft[c].kind)].tank_ml, partial = true) else: refuel.FuelQuote()
+
+    print("MARGIN_SPEC craft={w.aircraft[c].kind} tank_l={tank_l:.1f} start_fuel_l={start_fuel_l:.1f} start_cents={start_cents} hull={w.aircraft[c].hull} eng={w.aircraft[c].engine} worn_speed={cr_worn.speed:.2f} worn_thr={cr_worn.throttle:.3f} worn_burn={cr_worn.burn:.4f} fresh_speed={cr_fresh.speed:.2f} fresh_thr={cr_fresh.throttle:.3f} porto_10l_cents={fuel_price_10l} fill_ml={fill_quote.ml} fill_cents={fill_quote.cents} fill_dues={fill_quote.dues}")
+
+    # Chain 1: PORTO (Porto 0 -> Agios Nikolaos 2 [Job 3] and Porto 0 -> Mikra 3 [Job 4], plus return)
+    loop dest_id in [2, 3]:
+        s0 = fuel_berth(w, 0, porto_dock)!
+        s1 = fuel_berth(w, dest_id)!
+        pts_out = fuel_course(w, 0, dest_id, s0, s1)
+        pts_back = fuel_course(w, dest_id, 0, s1, s0)
+        dist_out = leg_dist_m(pts_out)
+        dist_back = leg_dist_m(pts_back)
+        f10 = scaled_leg_litres(w, pts_out, cr_worn, 1.0, true, true)
+        f15 = scaled_leg_litres(w, pts_out, cr_worn, 1.5, true, true)
+        f20 = scaled_leg_litres(w, pts_out, cr_worn, 2.0, true, true)
+        rt10 = f10 + scaled_leg_litres(w, pts_back, cr_worn, 1.0, true, true)
+        rt15 = f15 + scaled_leg_litres(w, pts_back, cr_worn, 1.5, true, true)
+        rt20 = f20 + scaled_leg_litres(w, pts_back, cr_worn, 2.0, true, true)
+        fp = fuel_plan(w, spec, st_worn, 0, dest_id, 2000)
+        # Find seeded job details
+        j_rew = 0; j_due = 0; j_exp = 0; j_npc = 0
+        loop j in w.jobs.values():
+            if j.origin == 0 and j.destination == dest_id:
+                j_rew = j.reward_cents; j_due = j.due_minute - w.minute; j_exp = j.expire_minute - w.minute; j_npc = j.npc_claim_after - w.minute
+                break
+        print("MARGIN_CHAIN chain=porto dest={dest_id} dest_name={clean_word(SETTLEMENTS[dest_id].name)} dist_km={dist_out/1000.0:.2f} back_km={dist_back/1000.0:.2f} oneway_1x={f10:.2f} oneway_1.5x={f15:.2f} oneway_2x={f20:.2f} roundtrip_1x={rt10:.2f} roundtrip_1.5x={rt15:.2f} roundtrip_2x={rt20:.2f} plan_total={fuel_total(fp):.2f} reward={j_rew} due_min={j_due} exp_min={j_exp} npc_claim_min={j_npc}")
+
+    # Chain 2: EVENING (local Porto dusk flight ~10 km circuit + landing, terrace drink, Hotel Ancora ¤6.00, mooring rent ¤12.00)
+    circuit_r = 3500.0
+    p0 = porto_dock
+    p1 = porto_dock + vec3(f32(circuit_r), 0, f32(-circuit_r))
+    p2 = porto_dock + vec3(f32(circuit_r * 1.4), 0, f32(circuit_r * 0.4))
+    ev_pts = [p0, p1, p2, p0]
+    ev_km = leg_dist_m(ev_pts) / 1000.0
+    ev10 = scaled_leg_litres(w, ev_pts, cr_worn, 1.0, true, true)
+    ev15 = scaled_leg_litres(w, ev_pts, cr_worn, 1.5, true, true)
+    ev20 = scaled_leg_litres(w, ev_pts, cr_worn, 2.0, true, true)
+    print("MARGIN_CHAIN chain=evening dist_km={ev_km:.2f} oneway_1x={ev10:.2f} oneway_1.5x={ev15:.2f} oneway_2x={ev20:.2f} room_cents=600 mooring_rent=1200 hotel_open=420 hotel_close=120 checkout=660")
+
+    # Chain 3: RECOVERY (ditch at 2, 5, 10, 25, 40 km from Porto; tow fee + fitters repair cost)
+    st_dead = st_worn
+    if st_dead.damage.parts.len() > 1: st_dead.damage.parts[1].health = 0.0
+    st_dead.engine_damage = 1.0
+    st_wreck = st_dead
+    loop mut part in st_wreck.damage.parts:
+        part.health = 0.0
+    st_wreck.hull_damage = 1.0
+    patch_eng = recovery_repair_cost(st_dead)
+    patch_all = recovery_repair_cost(st_wreck)
+    loop km in [2, 5, 10, 25, 40]:
+        d_m = f64(km) * 1000.0
+        r_pts = [porto_dock, porto_dock + vec3(f32(d_m), 0, 0)]
+        rf10 = scaled_leg_litres(w, r_pts, cr_worn, 1.0, true, false)
+        rf15 = scaled_leg_litres(w, r_pts, cr_worn, 1.5, true, false)
+        rf20 = scaled_leg_litres(w, r_pts, cr_worn, 2.0, true, false)
+        t_launch = tow_fee(d_m, true)
+        t_ship = tow_fee(d_m, false)
+        print("MARGIN_CHAIN chain=recovery km={km} fuel_1x={rf10:.2f} fuel_1.5x={rf15:.2f} fuel_2x={rf20:.2f} tow_launch={t_launch} tow_ship={t_ship} patch_eng={patch_eng} patch_all={patch_all} total_eng={t_launch+patch_eng} total_all={t_launch+patch_all} radio_reach_km={RADIO_REACH/1000.0:.1f}")
+
+    # Chain 4: PATROL (Porto 0 -> Ierax TENDER_AT, plus 40 km sortie escort, plus nearest harbour / return)
+    t_pts = [porto_dock, TENDER_AT]
+    t_km = leg_dist_m(t_pts) / 1000.0
+    p10 = scaled_leg_litres(w, t_pts, cr_worn, 1.0, true, true)
+    p15 = scaled_leg_litres(w, t_pts, cr_worn, 1.5, true, true)
+    p20 = scaled_leg_litres(w, t_pts, cr_worn, 2.0, true, true)
+    pf10 = scaled_leg_litres(w, t_pts, cr_fresh, 1.0, true, true)
+    pf15 = scaled_leg_litres(w, t_pts, cr_fresh, 1.5, true, true)
+    pf20 = scaled_leg_litres(w, t_pts, cr_fresh, 2.0, true, true)
+    # 40 km sortie escort around Ierax (no launch/land, just airborne escort)
+    esc_pts = [TENDER_AT, TENDER_AT + vec3(20000.0, 0, 0), TENDER_AT]
+    esc_l = scaled_leg_litres(w, esc_pts, cr_worn, 1.0, false, false)
+    # Nearest refuel harbour along or near Ierax
+    near_id = -1; near_d = 1e30; near_name = ""
+    loop id, h in w.far.harbors:
+        if h.docks.len() == 0: continue
+        d = f64(length((h.docks[0] - TENDER_AT).xz))
+        if d < near_d:
+            near_d = d; near_id = id
+            near_name = if id in w.place_contexts: w.place_contexts[id].name else: "far_{id}"
+    # Max range of worn and fresh Gull on full 80 L tank and starting 24 L tank
+    unit_pts = [porto_dock, porto_dock + vec3(10000.0, 0, 0)]
+    zero_l = fuel_leg(w, [porto_dock, porto_dock + vec3(1.0, 0, 0)], cr_worn, true, true).litres
+    ten_l = fuel_leg(w, unit_pts, cr_worn, true, true).litres - zero_l
+    l_per_km_worn = ten_l / 10.0
+    zero_f = fuel_leg(w, [porto_dock, porto_dock + vec3(1.0, 0, 0)], cr_fresh, true, true).litres
+    ten_f = fuel_leg(w, unit_pts, cr_fresh, true, true).litres - zero_f
+    l_per_km_fresh = ten_f / 10.0
+    max_km_80_worn = (tank_l - zero_l) / max(0.0001, l_per_km_worn)
+    max_km_24_worn = (start_fuel_l - zero_l) / max(0.0001, l_per_km_worn)
+    max_km_80_fresh = (tank_l - zero_f) / max(0.0001, l_per_km_fresh)
+    print("MARGIN_CHAIN chain=patrol dist_km={t_km:.2f} worn_1x={p10:.2f} worn_1.5x={p15:.2f} worn_2x={p20:.2f} fresh_1x={pf10:.2f} fresh_1.5x={pf15:.2f} fresh_2x={pf20:.2f} escort_40km={esc_l:.2f} nearest_harbor={near_id} nearest_name={clean_word(near_name)} nearest_km={near_d/1000.0:.2f} l_per_km_worn={l_per_km_worn:.4f} l_per_km_fresh={l_per_km_fresh:.4f} max_km_80_worn={max_km_80_worn:.1f} max_km_24_worn={max_km_24_worn:.1f} max_km_80_fresh={max_km_80_fresh:.1f} patrol_start_min={PATROL_MINUTE} patrol_win_min={PATROL_WINDOW}")
+
+    # Aircraft market affordability check (prices of all NPC aircraft in the world)
+    min_price = 999999999; max_price = 0; min_dep = 999999999; count_ac = 0
+    loop ac in w.aircraft:
+        if ac.owner == w.player: continue
+        pr = sales.sale_price(ac)
+        dp = sales.sale_deposit(pr)
+        if pr < min_price: min_price = pr
+        if pr > max_price: max_price = pr
+        if dp < min_dep: min_dep = dp
+        count_ac += 1
+    print("MARGIN_MARKET npc_aircraft={count_ac} min_price={min_price} max_price={max_price} min_deposit={min_dep} start_cents={start_cents}")
+    exit(0)
+
+update = (dt: f64):
+    base_update(dt)
+    if margins_mode and frame_number() >= 2:
+        run_margins()
+        return
+    observe_frame()
+
+draw = ():
+    if (game.ui != .none or game.rt.open or game.stay.active or game.title.open or frame_number() < 4) and not game.skip.active:
+        base_draw()

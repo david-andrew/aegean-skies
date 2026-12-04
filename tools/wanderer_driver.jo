@@ -1,0 +1,1128 @@
+# Seeded, randomized, ordinary-input player bot (the wanderer).
+# Drives the game exclusively through SLOPPY_INPUT keyboard/stick events (__script.push).
+# Never writes to game state, world state, clock, purse, fuel, or aircraft.
+# Tracks ONLY what the game has shown or told the player (no omniscient world coordinates).
+import '../aegean.jo' as game
+use '../src/pilot.jo'
+use '../src/flight.jo'
+use '../src/living_types.jo'
+use '../src/rt_pad.jo'
+use '../src/radio.jo'
+use '../src/sortie.jo'
+use '../src/tender.jo'
+use '../src/living_content.jo'
+use '../src/rescue_scene.jo'
+use '../src/player_berth.jo'
+use '../src/berth_transfer.jo'
+use '../src/mooring.jo'
+
+# ---------------- Config & Deterministic PRNG ----------------
+seed_val = to_int(env("WANDER_SEED") ?? "1") ?? 1
+target_days = to_int(env("WANDER_DAYS") ?? "20") ?? 20
+max_frames = to_int(env("WANDER_MAX_FRAMES") ?? "140000") ?? 140000
+verbose = (env("WANDER_TRACE") ?? "") == "1"
+
+rng_state: int = if seed_val == 0: 2463534242 else: abs(seed_val * 1103515245 + 12345) % 2147483647
+if rng_state == 0: rng_state = 1337
+
+rng_u31 = () -> int:
+    global rng_state
+    rng_state = (rng_state * 1103515245 + 12345) % 2147483647
+    if rng_state < 0: rng_state = -rng_state
+    rng_state
+
+rng_f64 = () -> f64: f64(rng_u31()) / 2147483647.0
+rng_int = (lo: int, hi: int) -> int:
+    if hi <= lo: return lo
+    lo + (rng_u31() % (hi - lo + 1))
+
+# Per-seed player personality (ordinary player variation across seeds)
+walk_curiosity = 0.40 + 0.45 * rng_f64()       # how long to stroll harbours
+radio_fiddle = 0.20 + 0.65 * rng_f64()         # chance to fiddle with wireless dial in flight
+cafe_habit = 0.35 + 0.55 * rng_f64()           # tendency to sit at cafe / buy paper / wait
+hotel_habit = 0.30 + 0.55 * rng_f64()          # tendency to book hotel room at evening
+fly_roam_bias = 0.30 + 0.50 * rng_f64()        # tendency to fly random bearing vs known harbour
+refuel_floor = 16.0 + 28.0 * rng_f64()         # litres below which pilot wants fuel at pier
+wait_hours_pref = rng_int(10, 18)              # preferred daily terrace/cafe rest hours
+
+# ---------------- Ordinary Input Queue ----------------
+held: {int: bool}
+last_stick = vec2(0, 0)
+input_cooldown = 0
+finish = -1
+
+key_event = (frame: int, key: Key, down: bool):
+    __script.push((frame, int(key), down, vec2(f32(frame), 0)))
+
+set_key = (frame: int, key: Key, down: bool):
+    k = int(key)
+    was = held.get(k, false)
+    if was == down: return
+    held[k] = down
+    key_event(frame, key, down)
+
+release_all = (frame: int):
+    loop k in [Key.w, Key.a, Key.s, Key.d, Key.shift, Key.z, Key.q, Key.e, Key.space]:
+        set_key(frame, k, false)
+    move_stick(frame, 0.0, 0.0)
+
+press = (frame: int, key: Key, duration: int = 2):
+    key_event(frame, key, true)
+    key_event(frame + duration, key, false)
+
+press_shift_key = (frame: int, key: Key):
+    held[int(Key.shift)] = false
+    key_event(frame, Key.shift, true)
+    key_event(frame + 1, key, true)
+    key_event(frame + 3, key, false)
+    key_event(frame + 4, Key.shift, false)
+
+stick_axis = (v: f64) -> f64:
+    if abs(v) < 0.006: return 0.0
+    sign(v) * (0.12 + 0.88 * pow(min(abs(v), 1.0), 1.0 / 1.6))
+
+move_stick = (n: int, x: f64, y: f64):
+    global last_stick
+    stick = vec2(f32(round(x * 100.0) / 100.0), f32(round(y * 100.0) / 100.0))
+    if stick == last_stick: return
+    last_stick = stick
+    __script.push((n + 1, -400, false, stick))
+
+# ---------------- Player Knowledge (Strictly Non-Omniscient) ----------------
+# Only records places the player has visited, seen on an owned chart, or visually spotted from altitude.
+known_harbors: {int: vec3}
+known_seaward: {int: vec3}
+visited_harbors: {int: bool}
+remembered_craft = vec3(0, 0, 0)
+has_remembered_craft = false
+
+# Local harbour walking grid (8m cells around current stroll) & walked footstep trail
+visited_cells: {str: int}
+walk_trail: vec3[]
+seat_trail: vec3[]
+remembered_seat = vec3(0, 0, 0)
+has_remembered_seat = false
+remembered_seat_place = -1
+init_walk_a = rng_f64() * TAU
+walk_dir = vec2(f32(cos(init_walk_a)), f32(sin(init_walk_a)))
+walk_last_pos = vec3(0, 0, 0)
+walk_last_desired = vec2(f32(cos(init_walk_a)), f32(sin(init_walk_a)))
+walk_stuck_frames = 0
+walk_heading_frames = 0
+walk_turn_sign = if rng_f64() < 0.5: 1.0 else: -1.0
+walk_target = vec3(0, 0, 0)
+walk_target_until = 0
+
+# Daily / session memory
+talked_day: {int: int}
+board_day: {int: int}
+paper_day = -1
+hotel_book_day = -1
+terrace_sit_day = -1
+terrace_waits_today = 0
+stood_up_day = 0
+flew_day = -1
+day_last = -1
+
+# Activity state machine
+enum Goal: explore, go_craft, sit_wait, hotel_door, preflight, takeoff, cruise, approach, landing, taxi_moor, distress
+goal = Goal.explore
+goal_since = 0
+stroll_budget = rng_int(700, 1400)
+flight_target = vec3(0, 0, 0)
+flight_seaward = vec3(0, 0, 1)
+flight_target_id = -1
+flight_bearing = 0.0
+flight_cruise_until = 0
+flight_alt = 240.0
+takeoff_dir = vec2(0.0, 1.0)
+last_mode = ""
+talk_steps = 0
+board_tried_claim = false
+ui_panel_tries = 0
+fuel_ordered = false
+room_steps = 0
+radio_next_tune = 0
+moor_tries = 0
+moor_base = vec3(0, 0, 0)
+
+# Stats
+stat_talks = 0
+stat_boards = 0
+stat_papers = 0
+stat_hotel_books = 0
+stat_hotel_sleeps = 0
+stat_flights = 0
+stat_landings = 0
+stat_refuels = 0
+stat_radio_tunes = 0
+stat_distress = 0
+stat_waits = 0
+stat_flown_m = 0.0
+prev_air_pos = vec3(0, 0, 0)
+prev_air_valid = false
+
+cell_key = (p: vec3) -> str:
+    cx = int(floor(f64(p.x) / 8.0))
+    cz = int(floor(f64(p.z) / 8.0))
+    "{cx},{cz}"
+
+harbor_seaward = (w: World, id: int, dock: vec3) -> vec3:
+    if id >= 0 and id < w.harbors.len():
+        v = vec3(w.harbors[id].out.x, 0, w.harbors[id].out.z)
+        if f64(length(v)) > 0.01: return normalize(v)
+    if id in w.far.harbors:
+        v = vec3(w.far.harbors[id].buoy.x - dock.x, 0, w.far.harbors[id].buoy.z - dock.z)
+        if f64(length(v)) > 0.01: return normalize(v)
+    vec3(0, 0, 1)
+
+update_player_knowledge = ():
+    global remembered_craft, has_remembered_craft
+    w = game.living_world
+    me_pos = game.me.pos
+    pl = w.people[w.player]
+
+    # Record current harbour if standing/moored at one
+    if pl.place >= 0:
+        visited_harbors[pl.place] = true
+        if not (pl.place in known_harbors):
+            at = if game.me.mode == .aboard or (game.pc.state.moored and f64(length((game.pc.state.position - me_pos).xz)) < 40.0): game.pc.state.position else: me_pos
+            known_harbors[pl.place] = at
+            known_seaward[pl.place] = harbor_seaward(w, pl.place, at)
+
+    # Remember own craft position when moored aboard or standing right beside it on the quay
+    if (game.me.mode == .aboard and game.pc.state.moored) or (game.pc.state.moored and f64(length((game.pc.state.position - me_pos).xz)) < 25.0):
+        remembered_craft = game.pc.state.position
+        has_remembered_craft = true
+    else if game.me.mode == .walking and not has_remembered_craft:
+        remembered_craft = me_pos
+        has_remembered_craft = true
+
+    # Visually spot harbours (and the open-water sea side of their bay) when airborne (> 40 m) within 14 km sight
+    if game.me.mode == .aboard and not game.pc.state.on_water and game.pc.state.position.y > 40.0:
+        ap = game.pc.state.position
+        loop i in 0..w.harbors.len():
+            if i in known_harbors or w.harbors[i].docks.len() == 0: continue
+            d = f64(length((w.harbors[i].docks[0] - ap).xz))
+            if d < 14000.0:
+                known_harbors[i] = w.harbors[i].docks[0]
+                known_seaward[i] = harbor_seaward(w, i, w.harbors[i].docks[0])
+        loop id, h in w.far.harbors:
+            if id in known_harbors or h.docks.len() == 0: continue
+            d = f64(length((h.docks[0] - ap).xz))
+            if d < 14000.0:
+                known_harbors[id] = h.docks[0]
+                known_seaward[id] = harbor_seaward(w, id, h.docks[0])
+
+    # Harbours covered by maps the player actually owns (e.g. bought or rewarded charts)
+    loop copy in w.maps.copies.values():
+        if copy.holder != .person or copy.person != w.player: continue
+        if not (copy.edition in w.maps.editions): continue
+        b = w.maps.editions[copy.edition].bounds
+        loop i in 0..w.harbors.len():
+            if i in known_harbors or w.harbors[i].docks.len() == 0: continue
+            at = w.harbors[i].docks[0]
+            if f64(at.x) >= b.west and f64(at.x) <= b.east and f64(at.z) >= b.north and f64(at.z) <= b.south:
+                known_harbors[i] = at
+                known_seaward[i] = harbor_seaward(w, i, at)
+
+find_offer = (offers: Offer[], act: str) -> Offer?:
+    loop o in offers:
+        if o.act == act: return o
+    none
+
+walk_toward_dir = (n: int, dir_xz: vec2, run: bool):
+    l = f64(length(dir_xz))
+    if l < 0.01:
+        set_key(n + 1, .w, false); set_key(n + 1, .s, false)
+        set_key(n + 1, .a, false); set_key(n + 1, .d, false)
+        set_key(n + 1, .shift, false)
+        return
+    d = vec3(dir_xz.x / f32(l), 0, dir_xz.y / f32(l))
+    fwd = flat_forward(game.follow)
+    rgt = flat_right(game.follow)
+    f_dot = f64(dot(d, fwd))
+    r_dot = f64(dot(d, rgt))
+    set_key(n + 1, .w, f_dot > 0.25)
+    set_key(n + 1, .s, f_dot < -0.25)
+    set_key(n + 1, .d, r_dot > 0.25)
+    set_key(n + 1, .a, r_dot < -0.25)
+    set_key(n + 1, .shift, run)
+
+pick_unvisited_walk_dir = (pos: vec3) -> vec2:
+    # Score 8 compass directions by least-visited local cells (purely from own walking memory)
+    best_a = rng_f64() * TAU
+    best_score = 1e9
+    loop k in 0..8:
+        a = f64(k) * (TAU / 8.0) + (rng_f64() - 0.5) * 0.30
+        probe = pos + vec3(f32(cos(a) * 15.0), 0, f32(sin(a) * 15.0))
+        probe2 = pos + vec3(f32(cos(a) * 35.0), 0, f32(sin(a) * 35.0))
+        v1 = visited_cells.get(cell_key(probe), 0)
+        v2 = visited_cells.get(cell_key(probe2), 0)
+        # Keep stroll within ~210 m of remembered craft so pilot explores the harbour town without hiking into mountains
+        anchor_pen = if has_remembered_craft and f64(length((probe2 - remembered_craft).xz)) > 210.0: 50.0 else: 0.0
+        sc = f64(v1) * 2.5 + f64(v2) * 1.5 + anchor_pen + rng_f64() * 1.2
+        if sc < best_score:
+            best_score = sc; best_a = a
+    vec2(f32(cos(best_a)), f32(sin(best_a)))
+
+pick_visible_interest = (pos: vec3, day: int, lmin: int) -> vec3?:
+    # Look ONLY at things visibly highlighted to the player on foot (aegean.jo foot_things(), <= 44 m sight)
+    best_p: vec3? = none
+    best_score = -1e9
+    w = game.living_world
+    pl = w.people[w.player]
+    loop th in game.foot_things():
+        d = f64(length((th.stand - pos).xz))
+        if d > 44.0 or d < 1.1: continue
+        low = lower(th.label)
+        sub = lower(th.sub)
+        sc = -100.0
+        if th.act == "notices" and board_day.get(pl.place, -1) < day:
+            sc = 105.0 - d
+        else if th.act == "leisure" and game.hotel_room_paid() and (sub == "your room" or low.contains("room")):
+            sc = 130.0 - d
+        else if th.act == "leisure" and sub == "coffee" and paper_day < day and cafe_habit > 0.35:
+            sc = 102.0 - d
+        else if th.act == "leisure" and sub == "desk" and hotel_book_day < day and (lmin >= 840 or lmin < 120) and hotel_habit > 0.35:
+            sc = 98.0 - d
+        else if th.act == "leisure" and (sub == "sit at a table" or sub == "coffee" or sub == "order at the bar") and (terrace_waits_today < wait_hours_pref or lmin >= 840 or lmin < 420):
+            sc = 86.0 - d
+        else if th.act == "talk" and th.folk >= 0 and th.folk < game.folks.len() and talked_day.get(game.folks[th.folk].person, -1) < day:
+            sc = 74.0 - d
+        if sc > 0.0 and sc > best_score:
+            best_score = sc; best_p = th.stand
+    best_p
+
+# ---------------- UI Handlers (Ordinary Key Presses) ----------------
+handle_ui = (n: int) -> bool:
+    global input_cooldown, talk_steps, board_tried_claim, ui_panel_tries, fuel_ordered, room_steps
+    global paper_day, hotel_book_day, terrace_sit_day, terrace_waits_today, stood_up_day, remembered_seat, has_remembered_seat, remembered_seat_place, seat_trail
+    global stat_talks, stat_boards, stat_papers, stat_hotel_books, stat_hotel_sleeps, stat_refuels, stat_waits
+    global goal, goal_since
+    w = game.living_world
+    day = day_index(w.minute)
+    lmin = local_minute(w.minute)
+
+    if game.skip.active:
+        release_all(n + 1)
+        return true
+
+    if game.title.open:
+        release_all(n + 1)
+        if n >= input_cooldown:
+            press(n + 1, .enter)
+            input_cooldown = n + 30
+        return true
+
+    # Hotel room stay (ordinary keys: right + enter to sleep, enter to exit)
+    if game.stay.active:
+        release_all(n + 1)
+        if n < input_cooldown: return true
+        if room_steps == 0:
+            press(n + 1, .right); room_steps = 1; input_cooldown = n + 30
+        else if room_steps == 1:
+            press(n + 1, .enter); room_steps = 2; stat_hotel_sleeps += 1; input_cooldown = n + 140
+        else if room_steps < 7:
+            press(n + 1, .enter); room_steps += 1; input_cooldown = n + 90
+        else:
+            press(n + 1, .escape); room_steps = 0; input_cooldown = n + 40
+        return true
+
+    # R/T pad open
+    if game.rt.open:
+        release_all(n + 1)
+        if n < input_cooldown: return true
+        keys: Key[] = [.n1, .n2, .n3, .n4, .n5, .n6, .n7, .n8, .n9]
+        picked = false
+        loop i in 0..min(keys.len(), game.rt.lines.len()):
+            if game.rt.lines[i] == RT_HELP or game.rt.lines[i] == RT_FLARE or game.rt.lines[i] == RT_WAIT or game.rt.lines[i] == RT_PATROL_JOIN:
+                press(n + 1, keys[i]); picked = true; break
+        if not picked: press(n + 1, .escape)
+        input_cooldown = n + 45
+        return true
+
+    if game.ui == .none:
+        ui_panel_tries = 0
+        return false
+
+    release_all(n + 1)
+    if n < input_cooldown: return true
+
+    match game.ui:
+        .talk:
+            # Ask 3-4 varied topics spanning n1..n7 (replies, weather, news, lodging, work), then close cleanly
+            if talk_steps == 0: stat_talks += 1
+            if talk_steps < 4:
+                pick_k: Key[] = [.n1, .n2, .n3, .n4, .n5, .n6, .n7]
+                idx = if talk_steps == 0: rng_int(0, 1) else: if talk_steps == 1: rng_int(2, 4) else: rng_int(3, 6)
+                press(n + 1, pick_k[idx])
+                talk_steps += 1
+                input_cooldown = n + 16
+            else:
+                press(n + 1, .escape)
+                talk_steps = 0
+                input_cooldown = n + 18
+        .board:
+            if not board_tried_claim:
+                stat_boards += 1
+                board_day[game.ui_place] = day
+                board_tried_claim = true
+                # Curious player inspects/claims an open notice on 65% of board reads
+                if rng_f64() < 0.65:
+                    pick_k: Key[] = [.n1, .n2, .n3, .n4]
+                    press(n + 1, pick_k[rng_int(0, 2)])
+                    input_cooldown = n + 20
+                else:
+                    press(n + 1, .escape)
+                    board_tried_claim = false
+                    input_cooldown = n + 20
+            else:
+                press(n + 1, .escape)
+                board_tried_claim = false
+                input_cooldown = n + 20
+        .handling:
+            # Agree to job ("Arrange the carrying with the sender" = n1) once, then escape if refused
+            if ui_panel_tries == 0 and rng_f64() < 0.75:
+                ui_panel_tries += 1
+                press(n + 1, .n1)
+            else:
+                ui_panel_tries = 0
+                press(n + 1, .escape)
+            input_cooldown = n + 22
+        .contract:
+            # Try accepting once (n1); if unaffordable/ineligible (e.g. aircraft sale deposit), close with Escape!
+            if ui_panel_tries == 0:
+                ui_panel_tries += 1
+                press(n + 1, .n1)
+            else:
+                ui_panel_tries = 0
+                press(n + 1, .escape)
+            input_cooldown = n + 22
+        .fuel:
+            if game.refueling():
+                input_cooldown = n + 25
+                return true
+            if not fuel_ordered:
+                fuel_ordered = true
+                stat_refuels += 1
+                # Select Fill Up (first option: down + enter, same as patrol_replay)
+                press(n + 1, .down)
+                press(n + 8, .enter)
+                input_cooldown = n + 40
+            else:
+                press(n + 1, .escape)
+                fuel_ordered = false
+                input_cooldown = n + 25
+        .leisure:
+            match game.leisure_ui:
+                0:
+                    # Seated at coffee house or hotel terrace! Remember this cafe/terrace & harbour for future evenings
+                    if not has_remembered_seat or game.leisure.sitting.contains("hotel"):
+                        remembered_seat = game.me.pos
+                        has_remembered_seat = true
+                        remembered_seat_place = w.people[w.player].place
+                    sitting = game.leisure.sitting
+                    if sitting == "coffee" and paper_day < day and cafe_habit > 0.35 and lmin >= 360:
+                        press(n + 1, .p)
+                        input_cooldown = n + 30
+                        return true
+                    # If at hotel terrace in afternoon/evening and haven't booked room yet
+                    cents = w.accounts[w.people[w.player].account].cents
+                    if sitting.contains("hotel") and hotel_book_day < day and (lmin >= 840 or lmin < 120) and cents >= 1200 and rng_f64() < hotel_habit:
+                        hotel_book_day = day
+                        press(n + 1, .r)
+                        input_cooldown = n + 25
+                        return true
+                    # Stand up ONCE each morning (07:00-11:30); on any later sit-down the same day, wait cleanly through to tomorrow morning
+                    morning_ready = lmin >= 420 and lmin < 690 and stood_up_day < day
+                    if not morning_ready:
+                        press(n + 1, .w)
+                        terrace_waits_today += 1
+                        stat_waits += 1
+                        input_cooldown = n + 8
+                        return true
+                    # Morning has arrived: stand up and either fly (if haven't flown today) or stroll town!
+                    stood_up_day = day
+                    seat_trail = []
+                    press(n + 1, .escape)
+                    goal = if flew_day < day and rng_f64() < 0.22: Goal.go_craft else: Goal.explore
+                    goal_since = n
+                    input_cooldown = n + 20
+                9:
+                    # Newspaper open! Read for a moment then close
+                    if paper_day < day:
+                        paper_day = day
+                        stat_papers += 1
+                    press(n + 1, .escape)
+                    input_cooldown = n + 20
+                23:
+                    # Server at hotel terrace: option 2 is "A room for the night?"
+                    press(n + 1, .n2)
+                    input_cooldown = n + 25
+                2:
+                    # Hotel room booking prompt: n1 = "Take the room"
+                    hotel_book_day = day
+                    cents = w.accounts[w.people[w.player].account].cents
+                    if cents >= 1000:
+                        press(n + 1, .n1)
+                        stat_hotel_books += 1
+                        room_steps = 0
+                        goal = Goal.hotel_door
+                        goal_since = n
+                    else:
+                        press(n + 1, .n2)
+                    input_cooldown = n + 30
+                14, 18, 19:
+                    # Companion / waiter / ride bubble: accept or answer n1
+                    press(n + 1, .n1)
+                    input_cooldown = n + 25
+                else:
+                    press(n + 1, .escape)
+                    input_cooldown = n + 20
+        else:
+            press(n + 1, .escape)
+            input_cooldown = n + 20
+    true
+
+# ---------------- On-Foot Harbour Wandering ----------------
+tick_walking = (n: int):
+    global walk_dir, walk_last_pos, walk_last_desired, walk_stuck_frames, walk_heading_frames, walk_turn_sign, walk_target, walk_target_until, walk_trail, seat_trail
+    global goal, goal_since, stroll_budget, input_cooldown, talk_steps, board_tried_claim, room_steps, flew_day
+    w = game.living_world
+    day = day_index(w.minute)
+    lmin = local_minute(w.minute)
+    pos = game.me.pos
+    pl = w.people[w.player]
+
+    # Guard: if an aboard goal leaked while still on foot, reset to exploring
+    if goal != .explore and goal != .go_craft and goal != .sit_wait and goal != .hotel_door:
+        goal = .explore; goal_since = n
+
+    # Mark local walking cell visited and record loop-pruned footstep trails from dock & seat
+    ck = cell_key(pos)
+    visited_cells[ck] = visited_cells.get(ck, 0) + 1
+    if goal != .go_craft:
+        pruned = false
+        loop i in 0..walk_trail.len():
+            if f64(length((pos - walk_trail[i]).xz)) < 5.0:
+                if i + 1 < walk_trail.len(): walk_trail = walk_trail[0..i + 1]
+                pruned = true; break
+        if not pruned and (walk_trail.len() == 0 or f64(length((pos - walk_trail[walk_trail.len() - 1]).xz)) > 6.0):
+            walk_trail.push(pos)
+    if has_remembered_seat and remembered_seat_place == pl.place and goal != .sit_wait:
+        pruned_s = false
+        loop i in 0..seat_trail.len():
+            if f64(length((pos - seat_trail[i]).xz)) < 5.0:
+                if i + 1 < seat_trail.len(): seat_trail = seat_trail[0..i + 1]
+                pruned_s = true; break
+        if not pruned_s and (seat_trail.len() == 0 or f64(length((pos - seat_trail[seat_trail.len() - 1]).xz)) > 6.0):
+            seat_trail.push(pos)
+
+    # Check current offer cards (purely what the game shows on screen)
+    offers = game.observed_walk_offers()
+    if n >= input_cooldown:
+        # Urgent / high-value offers first
+        if let o = find_offer(offers, "yard-repair"):
+            release_all(n + 1); press(n + 1, o.key); input_cooldown = n + 40; return
+        if let o = find_offer(offers, "salvage"):
+            release_all(n + 1); press(n + 1, o.key); input_cooldown = n + 40; return
+        if let o = find_offer(offers, "shore-help"):
+            release_all(n + 1); press(n + 1, o.key); input_cooldown = n + 40; return
+        if let o = find_offer(offers, "salvage-wait"):
+            release_all(n + 1); press(n + 1, o.key); input_cooldown = n + 60; return
+        if let o = find_offer(offers, "handover"):
+            release_all(n + 1); press(n + 1, o.key); input_cooldown = n + 30; return
+        if let o = find_offer(offers, "cargo"):
+            release_all(n + 1); press(n + 1, o.key); input_cooldown = n + 30; return
+
+        # Notice board (once per day per harbour)
+        if let o = find_offer(offers, "notices"):
+            if board_day.get(pl.place, -1) < day:
+                release_all(n + 1); board_tried_claim = false
+                press(n + 1, o.key); input_cooldown = n + 25; return
+
+        # Hotel door if we booked a room!
+        if game.hotel_room_paid():
+            if let o = find_offer(offers, "leisure"):
+                low = lower(o.words)
+                if low.contains("room") or low.contains("upstairs") or low.contains("door"):
+                    release_all(n + 1); room_steps = 0
+                    press(n + 1, o.key); input_cooldown = n + 40; return
+
+        # Wait at closed hotel desk until 07:00 opening (ordinary offer, aegean.jo:14914)
+        if let o = find_offer(offers, "wait-desk"):
+            release_all(n + 1); press(n + 1, o.key); input_cooldown = n + 80; return
+
+        # Coffee house / Hotel terrace / Hotel desk
+        if let o = find_offer(offers, "leisure"):
+            low = lower(o.words)
+            wants_paper = (low.contains("coffee") or low.contains("kafeneio") or low.contains("paper")) and paper_day < day
+            wants_desk = (low.contains("desk") or low.contains("ask") and low.contains("room")) and hotel_book_day < day and (lmin >= 900 or lmin < 120) and rng_f64() < hotel_habit
+            wants_sit = (low.contains("sit") or low.contains("terrace") or low.contains("table") or low.contains("coffee") or low.contains("the bar")) and not low.contains("barber") and (goal == .sit_wait or terrace_waits_today < wait_hours_pref or lmin >= 840 or lmin < 400) and (goal == .sit_wait or n - goal_since > 180 or flew_day >= day or lmin >= 840)
+            if wants_paper or wants_desk or wants_sit:
+                release_all(n + 1); press(n + 1, o.key); input_cooldown = n + 35; return
+
+        # Talk to nearby person (if not yet talked to today)
+        if let o = find_offer(offers, "talk"):
+            k = nearest_folk_local(pos, 3.8)
+            if k >= 0 and talked_day.get(game.folks[k].person, -1) < day:
+                talked_day[game.folks[k].person] = day
+                talk_steps = 0
+                release_all(n + 1); press(n + 1, o.key); input_cooldown = n + 25; return
+
+        # Map shop (peek occasionally)
+        if let o = find_offer(offers, "map-shop"):
+            if rng_f64() < 0.15 and n - goal_since > 200:
+                release_all(n + 1); press(n + 1, o.key); input_cooldown = n + 30; return
+
+        # Board own aircraft when goal is go_craft (let mode transition set goal = .preflight)
+        if goal == .go_craft:
+            if let o = find_offer(offers, "aboard"):
+                release_all(n + 1); press(n + 1, o.key)
+                input_cooldown = n + 35; return
+            if let o = find_offer(offers, "launch-out"):
+                release_all(n + 1); press(n + 1, o.key)
+                input_cooldown = n + 60; return
+
+    # Transition from strolling -> fly (~35% of days in Porto before 15:00, or return from a quiet outer harbour) or sit to pass evening
+    if goal == .explore and n - goal_since > stroll_budget:
+        can_fly_now = lmin >= 390 and lmin < 900 and not w.places[clamp(pl.place, 0, w.places.len() - 1)].harbor_closed
+        seat_open = lmin >= 360 and lmin < 1300
+        at_seat_port = has_remembered_seat and remembered_seat_place == pl.place and seat_open
+        if can_fly_now and ((pl.place != 0 and not at_seat_port) or (flew_day < day and rng_f64() < 0.22)):
+            goal = .go_craft; goal_since = n
+        else:
+            if flew_day < day: flew_day = day
+            if at_seat_port:
+                goal = .sit_wait; goal_since = n
+            else:
+                goal_since = n; stroll_budget = rng_int(700, 1300)
+
+    # If stuck walking toward craft, seat, or door for too long, revert to exploring
+    if (goal == .go_craft or goal == .hotel_door or goal == .sit_wait) and n - goal_since > 2600:
+        goal = .explore; goal_since = n; stroll_budget = rng_int(900, 1500)
+
+    # Detect walking stall (hit wall/water edge) and steer around the ACTUAL blocked direction
+    if n % 20 == 0:
+        moved = f64(length((pos - walk_last_pos).xz))
+        walk_last_pos = pos
+        if moved < 0.45:
+            walk_stuck_frames += 20
+        else:
+            walk_stuck_frames = 0
+
+    # Choose local walk target (strictly visible/remembered — ZERO omniscient coordinates!)
+    desired = walk_dir
+    if walk_stuck_frames >= 35:
+        # Turn away from the ACTUAL blocked direction for 150 frames (~10 m) to clear building corners
+        cur_a = atan2(f64(walk_last_desired.y), f64(walk_last_desired.x))
+        if rng_f64() < 0.20: walk_turn_sign = -walk_turn_sign
+        turn = walk_turn_sign * (1.05 + rng_f64() * 0.90)
+        walk_dir = vec2(f32(cos(cur_a + turn)), f32(sin(cur_a + turn)))
+        walk_stuck_frames = 0
+        walk_heading_frames = 150
+        walk_target_until = 0
+        desired = walk_dir
+    else if walk_heading_frames > 0:
+        walk_heading_frames -= 1
+        desired = walk_dir
+    else if goal == .hotel_door and game.way_mark.active:
+        delta = (game.way_mark.pos - pos).xz
+        if f64(length(delta)) > 1.5: desired = delta
+        else: desired = pick_unvisited_walk_dir(pos)
+    else if goal == .sit_wait and has_remembered_seat and remembered_seat_place == pl.place:
+        # Retrace our own walked footsteps back to the cafe/terrace (non-omniscient street following!)
+        loop seat_trail.len() > 0 and f64(length((seat_trail[seat_trail.len() - 1] - pos).xz)) < 5.0:
+            seat_trail.remove_at(seat_trail.len() - 1)
+        target_s = if seat_trail.len() > 0 and f64(length((remembered_seat - pos).xz)) > 12.0: seat_trail[seat_trail.len() - 1] else: remembered_seat
+        delta = (target_s - pos).xz
+        if f64(length(delta)) > 2.2: desired = delta
+        else: desired = pick_unvisited_walk_dir(pos)
+    else if goal == .go_craft and has_remembered_craft:
+        # Retrace our own walked footsteps back to the quay (non-omniscient street following!)
+        loop walk_trail.len() > 0 and f64(length((walk_trail[walk_trail.len() - 1] - pos).xz)) < 5.0:
+            walk_trail.remove_at(walk_trail.len() - 1)
+        target_p = if walk_trail.len() > 0 and f64(length((remembered_craft - pos).xz)) > 14.0: walk_trail[walk_trail.len() - 1] else: remembered_craft
+        delta = (target_p - pos).xz
+        if f64(length(delta)) > 2.2: desired = delta
+        else: desired = pick_unvisited_walk_dir(pos)
+    else:
+        if n >= walk_target_until or f64(length((walk_target - pos).xz)) < 1.8:
+            if let sight = pick_visible_interest(pos, day, lmin):
+                walk_target = sight
+                walk_target_until = n + 360
+            else:
+                walk_target_until = 0
+        if n < walk_target_until:
+            desired = (walk_target - pos).xz
+        else if game.way_mark.active and rng_f64() < 0.75:
+            desired = (game.way_mark.pos - pos).xz
+        else if n % 120 == 0 or f64(length(walk_dir)) < 0.1:
+            walk_dir = pick_unvisited_walk_dir(pos)
+            desired = walk_dir
+
+    walk_last_desired = desired
+    walk_toward_dir(n, desired, true)
+
+nearest_folk_local = (pos: vec3, reach: f64) -> int:
+    best = -1; bd = reach
+    loop k in 0..game.folks.len():
+        if not game.folks[k].shown: continue
+        d = f64(length((game.folks[k].pos - pos).xz))
+        if d < bd: bd = d; best = k
+    best
+
+nearest_untalked_folk = (pos: vec3, day: int, reach: f64) -> int:
+    best = -1; bd = reach
+    loop k in 0..game.folks.len():
+        if not game.folks[k].shown: continue
+        if talked_day.get(game.folks[k].person, -1) >= day: continue
+        d = f64(length((game.folks[k].pos - pos).xz))
+        if d < bd: bd = d; best = k
+    best
+
+# ---------------- Flight Controls (Ordinary Stick & Throttle) ----------------
+throttle_to = (n: int, target: f64):
+    if n % 15 != 0: return
+    change = clamp(target, -1.0, 1.0) - game.pc.throttle
+    if abs(change) >= 0.032:
+        press(n + 1, if change > 0.0: Key.shift else: Key.z, min(13, max(1, int(round(abs(change) * 100.0)))))
+
+steer_air = (n: int, course: f64, altitude: f64, look: f64 = 1800.0, grade: f64 = 0.12):
+    if n % 15 != 0: return
+    f = game.pc
+    climb = atan2(clamp(altitude - f64(f.state.position.y), -look * grade, look * grade), look)
+    view = if f.screen_ready: normalize(f.screen_view) else: aim_dir(f)
+    up = if f.screen_ready: normalize(f.screen_up) else: vec3(0, 1, 0)
+    right = normalize(cross(view, up)); up = normalize(cross(right, view))
+    yaw = clamp(angle_delta(course, f.aim_heading), -0.32, 0.32)
+    pitch = clamp(climb - f.aim_climb, -0.10, 0.10)
+    h = f.aim_heading; a = f.aim_climb
+    tangent = vec3(f32(cos(h)), 0, f32(sin(h))) * f32(yaw) + vec3(f32(-sin(h) * sin(a)), f32(cos(a)), f32(cos(h) * sin(a))) * f32(pitch)
+    move_stick(n, stick_axis(f64(dot(tangent, right)) / 0.36), stick_axis(f64(dot(tangent, up)) / 0.36))
+
+pick_flight_plan = (n: int):
+    global flight_target, flight_target_id, flight_bearing, flight_cruise_until, flight_alt
+    w = game.living_world
+    cur_pos = game.pc.state.position
+    cur_place = w.people[w.player].place
+    flight_target_id = -1
+    flight_alt = 180.0 + 180.0 * rng_f64()
+
+    # 1. If we have an active claimed job AND we know its destination's position (from chart/visit), fly there!
+    loop j in w.jobs.values():
+        if j.carrier == w.player and j.state == .claimed and j.destination != cur_place:
+            if j.destination in known_harbors:
+                flight_target_id = j.destination
+                flight_target = known_harbors[j.destination]
+                flight_cruise_until = n + 24000
+                return
+
+    # 2. If departing an outer harbour without a hotel/cafe, return to Porto Vecchio (home berth)
+    if cur_place != 0 and (0 in known_harbors) and (local_minute(w.minute) >= 660 or rng_f64() < 0.90):
+        flight_target_id = 0
+        flight_target = known_harbors[0]
+        flight_cruise_until = n + 20000
+        return
+
+    # 3. Otherwise either pick another known harbour (1 - fly_roam_bias) or pick a random compass heading!
+    others: int[]
+    loop id in known_harbors.keys():
+        if id != cur_place and f64(length((known_harbors[id] - cur_pos).xz)) > 1500.0:
+            others.push(id)
+    if others.len() > 0 and rng_f64() > fly_roam_bias:
+        pick = others[rng_int(0, others.len() - 1)]
+        flight_target_id = pick
+        flight_target = known_harbors[pick]
+        flight_cruise_until = n + 20000
+    else:
+        # Random compass exploration! (Could head east, south, north, west — pure meandering)
+        flight_bearing = rng_f64() * TAU
+        flight_alt = 260.0 + 140.0 * rng_f64()
+        # Most roaming hops are 20-46s (~4-10 km); 25% of flights venture further (55-95s, ~12-21 km)
+        flight_cruise_until = n + (if rng_f64() < 0.25: rng_int(3300, 5700) else: rng_int(1200, 2800))
+
+harbor_free_dock = (w: World, id: int, others: vec3[]) -> vec3?:
+    if id >= 0 and id < w.harbors.len():
+        loop dk in w.harbors[id].docks:
+            if not dock_taken(dk, others): return dk
+        return none
+    if id in known_harbors: return known_harbors[id]
+    none
+
+nearest_known_harbor = (pos: vec3) -> (int, vec3):
+    w = game.living_world
+    others = game.others_at()
+    best_id = -1; best_d = 1e30; best_p = remembered_craft
+    # First pass: prefer a known harbour with a visibly free dock
+    loop id, at in known_harbors:
+        if let fd = harbor_free_dock(w, id, others):
+            d = f64(length((fd - pos).xz))
+            if d < best_d: best_d = d; best_id = id; best_p = fd
+    if best_id >= 0: return (best_id, best_p)
+    # Fallback: Porto Vecchio (home berth) or nearest known harbour
+    if 0 in known_harbors: return (0, known_harbors[0])
+    loop id, at in known_harbors:
+        d = f64(length((at - pos).xz))
+        if d < best_d: best_d = d; best_id = id; best_p = at
+    (best_id, best_p)
+
+tick_aboard = (n: int):
+    global goal, goal_since, input_cooldown, fuel_ordered, radio_next_tune, flight_target, flight_seaward, flight_target_id, stroll_budget, flew_day, moor_tries, moor_base, takeoff_dir
+    global stat_flights, stat_landings, stat_radio_tunes, stat_distress, stat_flown_m, prev_air_pos, prev_air_valid
+    w = game.living_world
+    st = game.pc.state
+    offers = game.aboard_offers()
+    lmin = local_minute(w.minute)
+    day = day_index(w.minute)
+
+    # Track flight distance
+    if not st.on_water:
+        if prev_air_valid: stat_flown_m += f64(length((st.position - prev_air_pos).xz))
+        prev_air_pos = st.position; prev_air_valid = true
+    else:
+        prev_air_valid = false
+
+    # If rescue/tow is already underway: F skips once aboard; aegean.jo auto-skips .coming after 20s (use Y only as 40s fallback)
+    if game.sos.stage != .none:
+        release_all(n + 1)
+        if goal != .taxi_moor:
+            goal = .taxi_moor; goal_since = n
+        if n >= input_cooldown:
+            if game.sos.aboard:
+                press(n + 1, .f)
+                input_cooldown = n + 70
+            else if n - goal_since > 2400 and (game.sos.stage == .coming or game.sos.stage == .towing) and game.rt_can_open():
+                press(n + 1, .y)
+                input_cooldown = n + 300
+        return
+
+    # Urgent recovery offers MUST be checked BEFORE st.crashed (handles beached-stuck where crashed==false, and towed craft awaiting fitters!)
+    if n >= input_cooldown:
+        if let o = find_offer(offers, "fetch"):
+            release_all(n + 1); goal = .taxi_moor; goal_since = n
+            press(n + 1, o.key); stat_distress += 1; input_cooldown = n + 60; return
+        if let o = find_offer(offers, "yard-repair"):
+            release_all(n + 1); goal = .taxi_moor; goal_since = n
+            press(n + 1, o.key); input_cooldown = n + 50; return
+        if let o = find_offer(offers, "wreck-call"):
+            release_all(n + 1); goal = .taxi_moor; goal_since = n
+            press(n + 1, o.key); stat_distress += 1; input_cooldown = n + 60; return
+
+    # Distress / crash / out of fuel on water -> call for help via ordinary R or Y!
+    if st.crashed or st.capsized or (st.on_water and not st.moored and st.fuel < 0.4):
+        release_all(n + 1)
+        if game.sos.stage == .none and n >= input_cooldown:
+            if not st.moored:
+                if let o = find_offer(offers, "wreck-call"):
+                    press(n + 1, o.key); stat_distress += 1; input_cooldown = n + 60; return
+                if game.rt_can_open():
+                    press(n + 1, .y); stat_distress += 1; input_cooldown = n + 60; return
+            else:
+                if let o = find_offer(offers, "ashore"):
+                    press(n + 1, o.key); input_cooldown = n + 40; return
+                if let o = find_offer(offers, "launch-ashore"):
+                    press(n + 1, o.key); input_cooldown = n + 60; return
+        return
+
+    # Wireless fiddling while cruising airborne (ordinary Shift+. to seek live station; never interferes with takeoff throttle)
+    if goal == .cruise and n >= radio_next_tune and n >= input_cooldown and game.ui == .none:
+        radio_next_tune = n + rng_int(550, 1600)
+        if rng_f64() < radio_fiddle:
+            press_shift_key(n + 1, if rng_f64() < 0.7: Key.period else: Key.comma)
+            stat_radio_tunes += 1
+            input_cooldown = n + 15
+
+    # State 1: Preflight (moored, not yet opening throttle to cast off)
+    if st.moored and goal != .takeoff:
+        release_all(n + 1)
+        if goal == .taxi_moor or goal == .landing or goal == .approach or goal == .cruise:
+            # Just moored after a flight! Step ashore and explore this harbour
+            if n >= input_cooldown:
+                if let o = find_offer(offers, "ashore"):
+                    press(n + 1, o.key); input_cooldown = n + 40; return
+                if let o = find_offer(offers, "launch-ashore"):
+                    press(n + 1, o.key); input_cooldown = n + 60; return
+            return
+
+        # Refuel if below personal comfort threshold and pier sells fuel
+        cents = w.accounts[w.people[w.player].account].cents
+        if st.fuel < refuel_floor and cents >= 500 and n >= input_cooldown:
+            if let o = find_offer(offers, "fuel"):
+                fuel_ordered = false
+                press(n + 1, o.key); input_cooldown = n + 30; return
+
+        # Don't take off late in the afternoon/night or with almost no fuel — step ashore instead
+        if lmin < 360 or lmin >= 960 or st.fuel < 6.0:
+            if n >= input_cooldown:
+                if let o = find_offer(offers, "ashore"):
+                    press(n + 1, o.key); input_cooldown = n + 40; return
+                if let o = find_offer(offers, "launch-ashore"):
+                    press(n + 1, o.key); input_cooldown = n + 60; return
+            return
+
+        # Ready to take off! Pick flight plan, remember open-sea direction, and open throttle (Shift casts off!)
+        pick_flight_plan(n)
+        cp = w.people[w.player].place
+        sw = known_seaward.get(cp, vec3(0, 0, 1))
+        takeoff_dir = vec2(sw.x, sw.z)
+        stat_flights += 1
+        flew_day = day
+        goal = .takeoff; goal_since = n
+        throttle_to(n, 1.0)
+        return
+
+    # State 2: Cast-off & smooth, stall-free seaward takeoff water run (works from any harbour!)
+    if goal == .takeoff:
+        elapsed = n - goal_since
+        throttle_to(n, 1.0)
+        if not st.on_water and st.position.y > 40.0:
+            goal = .cruise; goal_since = n
+            set_key(n + 1, .s, false); set_key(n + 1, .a, false); set_key(n + 1, .d, false)
+            move_stick(n, 0.0, 0.0)
+            return
+        # Steer gently toward open sea (takeoff_dir) with pulsed rudder once cast off on water
+        if not st.moored and st.on_water and elapsed > 25 and n % 15 == 0:
+            sea_course = atan2(f64(takeoff_dir.x), -f64(takeoff_dir.y))
+            h_err = angle_delta(sea_course, heading(st))
+            if abs(h_err) > 0.14:
+                press(n + 1, if h_err > 0.0: Key.d else: Key.a, min(10, max(2, int(round(abs(h_err) * 12.0)))))
+        set_key(n + 1, .s, false)
+        # Hold stick neutral during water acceleration so elevator drag doesn't delay takeoff; rotate at spd > 135 m/s
+        spd = f64(length(st.velocity))
+        if not st.moored and spd > 135.0:
+            move_stick(n, 0.0, 0.33)
+        else:
+            move_stick(n, 0.0, 0.0)
+        if elapsed > 4800:
+            release_all(n + 1)
+            goal = .taxi_moor; goal_since = n
+        return
+
+    # State 3: Airborne cruise / exploration
+    if goal == .cruise:
+        # Low fuel or cruise timer elapsed -> head to nearest known harbour's open-water approach!
+        if st.fuel < 10.0 or n >= flight_cruise_until or lmin >= 1140:
+            nk = nearest_known_harbor(st.position)
+            flight_target_id = nk.0
+            flight_target = nk.1
+            flight_seaward = known_seaward.get(nk.0, vec3(0, 0, 1))
+            goal = .approach; goal_since = n
+            return
+
+        # If exploring on a random bearing and we visually spot a new harbour, maybe divert to visit it!
+        if flight_target_id < 0 and n % 60 == 0:
+            loop id, at in known_harbors:
+                if not (id in visited_harbors) and f64(length((at - st.position).xz)) < 12000.0:
+                    flight_target_id = id; flight_target = at
+                    flight_seaward = known_seaward.get(id, vec3(0, 0, 1))
+                    break
+
+        course = flight_bearing
+        if flight_target_id >= 0:
+            flight_seaward = known_seaward.get(flight_target_id, vec3(0, 0, 1))
+            delta = flight_target - st.position
+            dist_m = f64(length(delta.xz))
+            if dist_m < 6500.0:
+                goal = .approach; goal_since = n; return
+            course = atan2(f64(delta.x), -f64(delta.z))
+
+        # Keep well clear of island hills (380-460 m cruise altitude)
+        steer_air(n, course, max(380.0, flight_alt))
+        throttle_to(n, 0.72)
+        return
+
+    # State 4: Approach to seaward setup point (6.5 km out over open sea, clear of island hills!)
+    if goal == .approach:
+        # Visually check if our target small harbour's quay is completely full of parked aircraft -> divert to Porto!
+        if flight_target_id > 0 and flight_target_id < w.harbors.len() and n % 60 == 0:
+            if harbor_free_dock(w, flight_target_id, game.others_at()) == none and (0 in known_harbors):
+                flight_target_id = 0
+                flight_target = harbor_free_dock(w, 0, game.others_at()) ?? known_harbors[0]
+                flight_seaward = known_seaward.get(0, vec3(0, 0, 1))
+                goal_since = n
+        setup = flight_target + flight_seaward * 6500.0
+        delta = setup - st.position
+        dist_m = f64(length(delta.xz))
+        if dist_m < 850.0 or n - goal_since > 14000:
+            goal = .landing; goal_since = n; return
+        course = atan2(f64(delta.x), -f64(delta.z))
+        steer_air(n, course, 360.0, 1800.0, 0.14)
+        throttle_to(n, 0.72)
+        return
+
+    # State 5: Gentle seaplane water landing over open water (hold cruise power until aligned with bay!)
+    if goal == .landing:
+        if st.on_water:
+            stat_landings += 1
+            goal = .taxi_moor; goal_since = n
+            moor_tries = 0
+            # Visually pick an empty berth along this harbour's quay (avoiding berths with another aircraft moored on them)
+            if flight_target_id >= 0 and flight_target_id < w.harbors.len():
+                if let fd = harbor_free_dock(w, flight_target_id, game.others_at()):
+                    flight_target = fd
+                else if game.buoys_near.len() > 0:
+                    flight_target = game.buoys_near[0].at
+            moor_base = flight_target
+            release_all(n + 1)
+            return
+        aim_pt = flight_target - flight_seaward * 180.0
+        near = f64(length((flight_target - st.position).xz))
+        delta = aim_pt - st.position
+        course = atan2(f64(delta.x), -f64(delta.z))
+        h_err = abs(angle_delta(course, game.pc.aim_heading))
+        if h_err > 0.45:
+            # Complete the seaward turn at safe cruise power before descending
+            steer_air(n, course, max(240.0, clamp((near - 530.0) * 0.062, 120.0, 380.0)), 1400.0, 0.12)
+            throttle_to(n, 0.65)
+            return
+        alt_want = clamp((near - 530.0) * 0.062, 0.25, 380.0)
+        steer_air(n, course, alt_want, if near < 1500.0: 375.0 else: 1050.0, 0.12)
+        thr = if near > 3500.0: 0.48 else: if near > 2600.0: 0.12 else: if near > 1700.0: -0.35 else: -0.90
+        throttle_to(n, thr)
+        if n - goal_since > 5200:
+            goal = .taxi_moor; goal_since = n
+            moor_tries = 0; moor_base = flight_target
+        return
+
+    # State 6: Taxi gently on water toward harbour dock & moor (pulsed rudder + Space water brake; moor requires v <= 2.0)
+    delta = flight_target - st.position
+    dist_m = f64(length(delta.xz))
+
+    if let o = find_offer(offers, "buoy"):
+        if n >= input_cooldown:
+            release_all(n + 1); set_key(n + 1, .space, false)
+            press(n + 1, o.key); input_cooldown = n + 35; return
+    if let o = find_offer(offers, "moor"):
+        if n >= input_cooldown and dist_m < 10.0 and f64(length(st.velocity.xz)) < 1.9:
+            if verbose:
+                c_id = w.people[w.player].craft
+                tr_id = w.aircraft[c_id].trip
+                dp = game.dock_spot()
+                tk = if dp != none: dock_taken(dp!, game.others_at()) else: false
+                print("TRACE_MOOR f={n} d={dist_m:.1f} spd={length(st.velocity):.2f} trip={tr_id} dp={dp} taken={tk} toast={game.toast}")
+            release_all(n + 1); set_key(n + 1, .space, false)
+            press(n + 1, o.key)
+            moor_tries += 1
+            # If the dock rejected mooring (e.g. berth taken by NPC), pick a free dock or offshore buoy
+            if moor_tries >= 2:
+                if flight_target_id >= 0 and flight_target_id < w.harbors.len():
+                    others = game.others_at()
+                    picked_free = false
+                    loop dk in w.harbors[flight_target_id].docks:
+                        if not dock_taken(dk, others) and f64(length((dk - flight_target).xz)) > 5.0:
+                            flight_target = dk; picked_free = true; break
+                    if not picked_free and game.buoys_near.len() > 0:
+                        flight_target = game.buoys_near[0].at
+                else:
+                    along = vec3(-flight_seaward.z, 0, flight_seaward.x)
+                    step_k = moor_tries / 2
+                    side = if (moor_tries % 2) == 0: 1.0 else: -1.0
+                    flight_target = moor_base + along * f32(side * f64(step_k) * 24.0)
+            input_cooldown = n + 40; return
+    if moor_tries >= 6:
+        if let o = find_offer(offers, "lighter"):
+            if n >= input_cooldown:
+                release_all(n + 1); set_key(n + 1, .space, false)
+                press(n + 1, o.key); input_cooldown = n + 50; return
+
+    if not st.on_water:
+        # Still airborne — hold level glide at idle throttle to settle onto water
+        throttle_to(n, -0.85)
+        steer_air(n, atan2(f64(delta.x), -f64(delta.z)), 0.4, 700.0, 0.06)
+        return
+
+    if n % 15 == 0:
+        course = atan2(f64(delta.x), -f64(delta.z))
+        h_err = angle_delta(course, heading(st))
+        if dist_m > 6.0 and abs(h_err) > 0.035:
+            press(n + 1, if h_err > 0.0: Key.d else: Key.a, min(14, max(2, int(round(abs(h_err) * 17.0)))))
+        spd = f64(length(st.velocity.xz))
+        want_spd = if dist_m > 180.0: 34.0 else: if dist_m > 50.0: 12.0 else: if dist_m > 7.5: 1.8 else: 0.0
+        if spd > want_spd + 0.25:
+            press(n + 1, .space, 14)
+        lever = if dist_m <= 7.5: -1.0 else: if spd > want_spd + 4.0: -1.0 else: if spd > want_spd: 0.0 else: if dist_m < 50.0: 0.08 else: if dist_m < 160.0: 0.28 else: 0.52
+        throttle_to(n, lever)
+
+    # If still unable to moor after trying multiple berths (quay full/blocked), taxi seaward and fly to Porto!
+    if moor_tries >= 10 or (n - goal_since > 6000 and dist_m > 400.0):
+        set_key(n + 1, .space, false)
+        if st.fuel > 12.0 and lmin >= 360 and lmin < 1100:
+            moor_tries = 0
+            goal = .takeoff; goal_since = n
+        else if game.rt_can_open() and game.sos.stage == .none and n >= input_cooldown:
+            release_all(n + 1); press(n + 1, .y); stat_distress += 1; input_cooldown = n + 60
+
+# ---------------- Main Tick ----------------
+tick = ():
+    global day_last, terrace_waits_today, last_mode, goal, goal_since, finish, input_cooldown, stroll_budget, walk_trail, remembered_craft, has_remembered_craft
+    n = frame_number()
+    w = game.living_world
+    day = day_index(w.minute)
+
+    # Check end condition (reached target days or frame budget)
+    if finish < 0 and (day >= target_days or n >= max_frames):
+        finish = n
+        pl = w.people[w.player]
+        cents = w.accounts[pl.account].cents
+        print("WANDER_STATS seed={seed_val} days={day} minute={w.minute} frames={n} talks={stat_talks} boards={stat_boards} papers={stat_papers} hotel_books={stat_hotel_books} hotel_sleeps={stat_hotel_sleeps} flights={stat_flights} landings={stat_landings} refuels={stat_refuels} radio_tunes={stat_radio_tunes} distress={stat_distress} waits={stat_waits} flown_km={stat_flown_m/1000.0:.1f} harbors_known={known_harbors.len()} harbors_visited={visited_harbors.len()} cents={cents} fuel={game.pc.state.fuel:.2f} crashed={game.pc.state.crashed} mode={game.me.mode} goal={goal} place={pl.place} ui={game.ui}:{game.leisure_ui} lmin={local_minute(w.minute)}")
+        return
+
+    if day != day_last:
+        day_last = day
+        terrace_waits_today = 0
+
+    if verbose and n % 180 == 0:
+        st = game.pc.state
+        d_tgt = f64(length((flight_target - st.position).xz))
+        o_acts = if game.me.mode == .aboard: [loop oo in game.aboard_offers(): oo.act] else: [loop oo in game.observed_walk_offers(): oo.act]
+        print("TRACE f={n} day={day} lmin={local_minute(w.minute)} mode={game.me.mode} goal={goal} pos={st.position.x:.0f},{st.position.y:.1f},{st.position.z:.0f} tgt={flight_target_id}({flight_target.x:.0f},{flight_target.z:.0f}) d={d_tgt:.1f} spd={length(st.velocity):.1f} thr={game.pc.throttle:.2f} water={st.on_water} moored={st.moored} cr={st.crashed} offs={o_acts}")
+
+    update_player_knowledge()
+
+    # Handle open UI panels / hotel stay / R/T / time skip first
+    if handle_ui(n): return
+
+    # Wait cleanly while climbing aboard/ashore or throwing/hauling a mooring line
+    if xfer_active(game.xfer) or game.line_out():
+        release_all(n + 1)
+        return
+
+    # Mode transition housekeeping
+    m_str = "{game.me.mode}"
+    if m_str != last_mode:
+        was_init = last_mode == ""
+        release_all(n + 1)
+        last_mode = m_str
+        if not was_init:
+            if game.me.mode == .walking:
+                goal = .explore; goal_since = n
+                stroll_budget = rng_int(900, 1800)
+                walk_trail = []
+                remembered_craft = game.pc.state.position
+                has_remembered_craft = true
+            else if game.me.mode == .aboard:
+                goal = if game.pc.state.moored: Goal.preflight else: Goal.landing
+                goal_since = n
+
+    match game.me.mode:
+        .walking: tick_walking(n)
+        .aboard: tick_aboard(n)
+        .free:
+            # Riding aboard a rescue boat / tow camera (aegean.jo:14174: F skips ahead once under way)
+            release_all(n + 1)
+            if n >= input_cooldown:
+                if game.sos.stage != .none:
+                    press(n + 1, .f); input_cooldown = n + 70
+                else if game.fitters_here():
+                    press(n + 1, .r); input_cooldown = n + 50
+        .descent:
+            release_all(n + 1)
+            if n >= input_cooldown:
+                offers = game.descent_offers()
+                if let o = find_offer(offers, "pickup-flare"):
+                    press(n + 1, o.key); stat_distress += 1; input_cooldown = n + 60
+                else if let o = find_offer(offers, "pickup-wait"):
+                    press(n + 1, o.key); input_cooldown = n + 80
+        else: pass
