@@ -108,3 +108,38 @@ Nikolaos.
 Captures: `AEGEAN_CAPTURE_NEWSREEL=chase|rock|lag|wander` flies the hero for the player
 (`newsreel_stand_in`, the same stand-in the tests use) and prints a `NEWSREEL` line for each word
 the director says. Tests: `tests/newsreel_test.jo`.
+
+**The newsreel in ordinary play** (`src/newsreel_live.jo`).
+- **When:** the film unit comes to the islands on a seeded day between 7 and 11, and every 12 days after.
+  Each visit has two shoot mornings, 09:00–15:30.
+- **The word:** four days before, a dated harbour bulletin (`film_wanted`) is filed at the Selene and at
+  Porto Vecchio. It travels by the ordinary carriage and by people telling people. Papers print it
+  ("Pilot Wanted for a Picture"), and townsfolk who carry it mention it.
+- **The yacht:** she sails in from the east the day before and lies at the Selene's quay. Each shoot
+  morning she goes out to her anchorage with the smoke pots, and after the visit she sails away.
+- **Enzo:** he takes off from wherever he is moored (the dawn patrol's choice of clear water) and flies the
+  circuit, waiting.
+- **Joining:** a pilot who turns up low over the yacht is in the picture.
+- **Greco:** he goes up from his own mooring if his aircraft is in.
+- **Afterwards:** everyone flies home on the ordinary autopilot and is handed back to the living world.
+  The fee is paid, a `RepKind.filmed` deed is recorded (with the patrol's outcome and the recorded film),
+  and if the patrol went in, a `film_scare` dispatch goes out.
+- **Saving:** refused while the unit is out.
+- **Debug:** `AEGEAN_NEWSREEL_FIRST=<day>` moves the first visit.
+- **Tests:** `tests/newsreel_live_test.jo`; `tools/newsreel_replay.jo` (the whole game, ordinary inputs).
+
+**The picture at the Ancora** (`src/newsreel_screen.jo`).
+- **When:** two evenings after a shoot, from 21:00 to 23:30.
+- **The set-up:** a sheet on poles behind the bandstand and the projector on a small table among the
+  tables. Both are put up in the afternoon and taken down the next morning, each only while the pilot is
+  away from the hotel.
+- **The picture:** made from what the camera recorded during the passes, sampled a quarter-second at a
+  time. Enzo is held in the middle of the frame; the hero is where he really was; Greco shows when he was
+  in the shot; and the smoke shows when it was lit. It is grainy, black and white and flickering, with a
+  leader between showings.
+- **The band:** plays over it.
+- **The terrace:** remarks on the moments.
+- **Papers:** announce it the day before and on the day.
+- **Captures:** `AEGEAN_NEWSREEL_FILM_OUT=<file>` (a shoot's film written at its wrap),
+  `AEGEAN_SCREENING_FILM=<file>` (shown now) and `AEGEAN_CAPTURE_SCREENING=1` (the camera on the
+  terrace).
