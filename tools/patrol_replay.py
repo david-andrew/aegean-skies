@@ -600,7 +600,7 @@ def run_probe(probe: Path, out: Path, trace: Path, *, shots: Path | None = None,
         env["SLOPPY_SAVE_DIR"] = save_dir
         subprocess.run(
             [probe], cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
-            timeout=2400, check=True,
+            timeout=4800, check=True,
         )
     return read_frames(trace)
 
