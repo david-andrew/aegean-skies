@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const {specializeUniforms,chooseTier,cappedSize}=require('../src/web_compat.js');
+const {specializeUniforms,chooseTier,QUALITY_MODES,QUALITY_MAX_PIXELS,cappedSize}=require('../src/web_compat.js');
 const {audit}=require('./check_web_shaders.cjs');
 const source=`#version 300 es
 precision highp float;
@@ -23,15 +23,26 @@ const two=source.replace('f_main_2(S_Params l_u_2)', 'f_main_2(S_Params l_u_2, S
 assert.match(specializeUniforms(two),/frag_color=f_main_2\(\)/);
 assert.throws(()=>specializeUniforms(source.replace('return p*l_u_1.tint_;','l_u_1.tint_ = p; return p;')),/Mutable/);
 assert.throws(()=>specializeUniforms(source.replace('f_main_2(u);','f_main_2(other);')),/Non-global/);
-assert.equal(chooseTier({mobile:true,renderer:'ANGLE (Qualcomm, Adreno (TM) 650, OpenGL ES 3.2)',textureLimit:4096,fragmentLimit:256}),1);
+// Modern phones auto-select the phone full-look tier (mode 3: full tier-2 content, 850k px cap,
+// quarter-res clouds). Older mobile GPUs and stepped-down phones stay on low (0).
+assert.equal(chooseTier({mobile:true,renderer:'ANGLE (Qualcomm, Adreno (TM) 650, OpenGL ES 3.2)',textureLimit:4096,fragmentLimit:256}),3);
+assert.equal(QUALITY_MODES[3],'phone');
+assert.equal(QUALITY_MAX_PIXELS[3],850000);
 assert.equal(chooseTier({mobile:true,renderer:'ANGLE (Qualcomm, Adreno (TM) 506, OpenGL ES 3.2)',textureLimit:4096,fragmentLimit:256}),0);
 assert.equal(chooseTier({mobile:true,renderer:'Mali-G52',fragmentLimit:256}),0);
 assert.equal(chooseTier({mobile:true,renderer:'ANGLE (Qualcomm, Adreno (TM) 650, OpenGL ES 3.2)',fragmentLimit:256,stepDown:true}),0);
-assert.equal(chooseTier({renderer:'NVIDIA',textureLimit:4096,fragmentLimit:1024}),0);
+// Explicit overrides work on phones and desktop, reaching every tier/mode.
+assert.equal(chooseTier({mobile:true,override:'low'}),0);
+assert.equal(chooseTier({mobile:true,override:'medium'}),1);
 assert.equal(chooseTier({mobile:true,override:'high'}),2);
+assert.equal(chooseTier({mobile:true,override:'phone'}),3);
+assert.equal(chooseTier({renderer:'NVIDIA',override:'phone'}),3);
+// Desktop and laptop paths stay unchanged (never pick the phone tier).
+assert.equal(chooseTier({renderer:'NVIDIA',textureLimit:4096,fragmentLimit:1024}),0);
 assert.equal(chooseTier({renderer:'Intel UHD 620'}),1);
 assert.equal(chooseTier({renderer:'NVIDIA',fragmentLimit:224}),0);
 assert.equal(chooseTier({renderer:'NVIDIA',fragmentLimit:1024,textureLimit:8192}),2);
+assert.deepEqual(QUALITY_MAX_PIXELS,[230400,518400,2600000,850000]);
 console.log('Web uniform specialization and quality selection passed');
 
 // Changing the engine's rounded internal scale must not jitter a capped target.

@@ -81,12 +81,16 @@
     if (/\bu\b/.test(result)) throw Error("Unsupported whole uniform struct use");
     return result;
   }
-  // (phones: medium, the look a 2020 phone (an LG V60, Adreno 650) keeps at 30 fps, unless the GPU
-  // is an older family's or an earlier visit's frames ran long on medium (remembered: stepDown))
+  // (phones: the phone full-look tier (full tier-2 content, 850k 3D pixel cap, quarter-res clouds),
+  // which a 2020 phone (an LG V60, Adreno 650) keeps at ~30 fps, unless the GPU is an older
+  // family's or an earlier visit's frames ran long (remembered: stepDown))
   const OLD_MOBILE_GPU = /Adreno \(TM\) [1-5]\d\d\b|Mali-[T4]|Mali-G(31|51|52|57|71|72)\b|PowerVR|SwiftShader|llvmpipe/i;
+  const QUALITY_MODES = ["low", "medium", "high", "phone"];
+  const QUALITY_MAX_PIXELS = [230400, 518400, 2600000, 850000];
   function chooseTier(device) {
-    if (["low", "medium", "high"].includes(device.override)) return ["low", "medium", "high"].indexOf(device.override);
-    if (device.mobile) return device.stepDown || OLD_MOBILE_GPU.test(device.renderer || "") || device.fragmentLimit <= 224 ? 0 : 1;
+    const forced = QUALITY_MODES.indexOf(device.override);
+    if (forced >= 0) return forced;
+    if (device.mobile) return device.stepDown || OLD_MOBILE_GPU.test(device.renderer || "") || device.fragmentLimit <= 224 ? 0 : 3;
     if (device.textureLimit <= 4096 || device.fragmentLimit <= 224) return 0;
     if (/Intel|Iris|UHD|SwiftShader|llvmpipe/i.test(device.renderer)) return 1;
     return 2;
@@ -159,7 +163,7 @@
     proto.getItem = function(key) { const value = get.call(this, key); return bodyKey(key) ? livingStoreDecode(value) : value; };
     Object.defineProperty(proto, "__aegeanWideLivingStore", {value:true});
   }
-  root.AegeanWeb = { specializeUniforms, chooseTier, cappedSize, resolutionPlan, livingStoreEncode, livingStoreDecode, installLivingStorage };
+  root.AegeanWeb = { specializeUniforms, chooseTier, QUALITY_MODES, QUALITY_MAX_PIXELS, cappedSize, resolutionPlan, livingStoreEncode, livingStoreDecode, installLivingStorage };
   if (typeof module !== "undefined") module.exports = root.AegeanWeb;
   if (typeof Storage !== "undefined") installLivingStorage(Storage.prototype);
   if (typeof WebGL2RenderingContext === "undefined") return;
@@ -171,21 +175,17 @@
   // creation request only; no extra context or render target is allocated.
   const getContext = HTMLCanvasElement.prototype.getContext;
   HTMLCanvasElement.prototype.getContext = function (kind, options) {
-    if (kind === "webgl2" && (override === "low" || (mobile && override !== "high")))
+    if (kind === "webgl2" && (override === "low" || override === "phone" || (mobile && override !== "high")))
       options = {...options, antialias:false};
     return getContext.call(this, kind, options);
   };
   let sceneScale = 1;
-  // Phone full-look trial (Tweaks -> Look -> "Phone full look", off by default): full tier-2
-  // content with a scene-only pixel cap and quarter-resolution volumetric clouds.
-  const PHONE_LOOK_MAX_PIXELS = 850000;
-  let phoneLook = false;
-  let setPhoneLookImpl = null;
-  sloppy.env.__aegean_set_phone_look = (on) => {
-    phoneLook = !!on;
-    if (setPhoneLookImpl) setPhoneLookImpl(phoneLook);
+  let setQualityImpl = null;
+  let manualQuality = false;
+  sloppy.env.__aegean_set_quality = (mode) => {
+    if (setQualityImpl) setQualityImpl(mode);
   };
-  // (the automatic step down for phones on medium, above)
+  // (the automatic step down for phones on the default phone tier, above)
   const STEP_DOWN_KEY = "aegean-quality-step-down", FRAMES_SETTLE_MS = 3000, FRAMES_WATCHED = 150, FRAMES_LONG_MS = 45;
   // The phone's Back gesture closes the panel on top, as Escape does, instead of leaving the game:
   // while the game has a panel open (it says so every frame) the page keeps a history entry of its
@@ -211,9 +211,10 @@
     const device = {override, mobile, stepDown, textureLimit:gl.getParameter(gl.MAX_TEXTURE_SIZE),
       fragmentLimit:gl.getParameter(gl.MAX_FRAGMENT_UNIFORM_VECTORS),
       renderer:debug ? gl.getParameter(debug.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)};
-    const tier = chooseTier(device);
-    let baseMaxPixels = [230400, 518400, 2600000][tier];
-    let maxPixels = phoneLook ? PHONE_LOOK_MAX_PIXELS : baseMaxPixels;
+    const autoTier = chooseTier(device);
+    let activeTier = autoTier;
+    let autoMaxPixels = QUALITY_MAX_PIXELS[autoTier];
+    let maxPixels = autoMaxPixels;
     const originalFit = sloppy.res.fit;
     const fit = () => {
       originalFit();
@@ -225,36 +226,44 @@
       if (canvas.height !== h) canvas.height = h;
       root.AegeanWeb.resolution = plan;
     };
-    setPhoneLookImpl = (on) => {
-      maxPixels = on ? PHONE_LOOK_MAX_PIXELS : baseMaxPixels;
+    const publishQuality = () => {
+      root.AegeanWeb.quality = {
+        tier: activeTier === 3 ? 2 : activeTier,
+        mode: QUALITY_MODES[activeTier],
+        quarterClouds: activeTier === 3,
+        maxPixels,
+        forced: manualQuality ? QUALITY_MODES[activeTier] : null,
+        ...device
+      };
+      console.info("Aegean render quality", JSON.stringify(root.AegeanWeb.quality));
+    };
+    setQualityImpl = (mode) => {
+      manualQuality = mode >= 0 && mode < QUALITY_MAX_PIXELS.length;
+      activeTier = manualQuality ? mode : autoTier;
+      maxPixels = manualQuality ? QUALITY_MAX_PIXELS[activeTier] : autoMaxPixels;
       fit();
-      if (root.AegeanWeb.quality) {
-        root.AegeanWeb.quality.phoneLook = on;
-        root.AegeanWeb.quality.maxPixels = maxPixels;
-      }
-      console.info("Aegean phone full look", JSON.stringify({on, maxPixels, resolution: root.AegeanWeb.resolution}));
+      publishQuality();
     };
     sloppy.res.fit = fit;
     window.addEventListener("resize", fit);
     window.visualViewport?.addEventListener("resize", fit);
     fit();
-    root.AegeanWeb.quality = {tier,maxPixels,phoneLook,...device};
-    console.info("Aegean render quality", JSON.stringify(root.AegeanWeb.quality));
-    // A phone given medium by itself watches its first seconds once the title shows: frames running
-    // long (median over FRAMES_LONG_MS) take the scene to low's pixel budget at once, and if they
-    // still run long, the next visit starts on low. An explicit AEGEAN_QUALITY is left alone.
-    if (mobile && tier === 1 && !override) {
+    publishQuality();
+    // A phone given the default phone tier by itself watches its first seconds once the title shows:
+    // frames running long (median over FRAMES_LONG_MS) take the scene to low's pixel budget at once,
+    // and if they still run long, the next visit starts on low. An explicit AEGEAN_QUALITY is left alone.
+    if (mobile && autoTier === 3 && !override) {
       let since = -1, gaps = [], last = 0, stage = 0;
       const median = (a) => { const b = [...a].sort((x, y) => x - y); return b[b.length >> 1]; };
       const watch = (now) => {
-        if (phoneLook) return;
+        if (manualQuality) return;
         if (last > 0 && since >= 0 && now - since > FRAMES_SETTLE_MS) gaps.push(now - last);
         last = now;
         if (since < 0 && !document.getElementById("aegean-loading")) since = now;
         if (gaps.length >= FRAMES_WATCHED) {
           const m = median(gaps); gaps = []; since = now;
           if (m > FRAMES_LONG_MS && stage === 0) {
-            stage = 1; baseMaxPixels = 230400; maxPixels = 230400; fit(); root.AegeanWeb.quality.maxPixels = maxPixels;
+            stage = 1; autoMaxPixels = 230400; maxPixels = 230400; fit(); root.AegeanWeb.quality.maxPixels = maxPixels;
             console.info(`Aegean render quality: frames ran long (median ${m.toFixed(0)} ms): scene pixels lowered`);
           } else if (m > FRAMES_LONG_MS && stage === 1) {
             stage = 2;
@@ -266,7 +275,7 @@
       };
       requestAnimationFrame(watch);
     }
-    return tier;
+    return autoTier;
   };
   // The phone's gyroscope, for fine aiming by tilting it (as Breath of the Wild's bow did): its
   // turning, from the deviceorientation readings (see below), integrated into degrees about the SCREEN's
@@ -616,7 +625,7 @@
   if (typeof document !== "undefined") document.getElementById("sloppy-loading")?.remove();
   const keys = [...new URLSearchParams(location.search)].map(([k, v]) => [k.toUpperCase(), v]);
   const title = keys.find(([k]) => k === "AEGEAN_TITLE")?.[1];
-  const staged = keys.some(([k]) => k.startsWith("AEGEAN_") && !["AEGEAN_QUALITY", "AEGEAN_TOUCH", "AEGEAN_TITLE", "AEGEAN_PHONE_LOOK"].includes(k));
+  const staged = keys.some(([k]) => k.startsWith("AEGEAN_") && !["AEGEAN_QUALITY", "AEGEAN_TOUCH", "AEGEAN_TITLE"].includes(k));
   sloppy.env.__aegean_staged = () => staged ? 1 : 0;
   let card = null;
   sloppy.env.__aegean_shown = () => { if (card) { card.remove(); card = null; } };
