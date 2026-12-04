@@ -22,11 +22,14 @@ struct StationLaunch:
     tries = 0
     destination = -1
     berth_port = -1
+    route_port = -1
+    survey: SeaSearch = SeaSearch()
     waypoint = vec3(0,0,0)
     reserve: int[]
     meter_at: vec2? = none
     burn_ml = 0.0
     bought = false
+    building = false
     tow_heading = 0.0
     tilt = vec4(0,0,0,1)
 
@@ -71,12 +74,20 @@ launch_course = (f: mut VesselFleet, boat: mut StationLaunch, at: vec3, port: in
     v=f.ships[k]; finish=launch_water(at.xz,v.kind,boat.tries) ?? return false
     old=v.lane; spec=vessel_spec(v.kind)
     if length(v.position.xz-finish)>1.0:
-        lane=request_sea_lane(f,boat.berth_port,port,v.position.xz,finish,spec.draft,spec.beam*0.5+2.0)
-        if lane<0 or not set_vessel_route(f,v.id,lane): return false
+        distance=f64(length(v.position.xz-finish))
+        grid=if distance<3000: clamp(distance/12,14.0,180.0) else: 0.0
+        lane=request_sea_lane(f,boat.berth_port,port,v.position.xz,finish,spec.draft,spec.beam*0.5+2.0,grid=grid)
+        if lane<0: return false
+        if not set_vessel_route(f,v.id,lane):
+            _=retire_sea_lane(f,lane); return false
+        li=sea_lane_index(f,lane)
+        if f.lanes[li].status==.queued:
+            boat.survey=SeaSearch()
+            sea_begin(boat.survey,f.lanes[li]); f.lanes[li].status=.searching
     else:
         f.ships[k].lane= -1; f.ships[k].status=.docked
     if old>=0 and old!=f.ships[k].lane: _=retire_sea_lane(f,old)
-    boat.waypoint=vec3(finish.x,0,finish.y); boat.berth_port=port; boat.duty=duty
+    boat.waypoint=vec3(finish.x,0,finish.y); boat.route_port=port; boat.duty=duty
     true
 
 release_launch_lane = (f: mut VesselFleet,k: int):
@@ -87,18 +98,28 @@ release_launch_lane = (f: mut VesselFleet,k: int):
 
 # Return -1 for a blocked route, 0 underway, 1 alongside. Distance on each
 # validated leg uses metres per physical second in both ordinary play and rest.
-sail_launch = (f: mut VesselFleet, boat: StationLaunch, dt: f64, skipped: bool) -> int:
+sail_launch = (f: mut VesselFleet, boat: mut StationLaunch, dt: f64, skipped: bool) -> int:
     k=vessel_index(f,boat.vessel)
     if k<0 or f.ships[k].health<=0: return -1
     v=f.ships[k]
-    if v.lane<0: return if length(v.position.xz-boat.waypoint.xz)<2: 1 else: -1
+    if v.lane<0:
+        if length(v.position.xz-boat.waypoint.xz)>=2: return -1
+        boat.berth_port=boat.route_port; return 1
     li=sea_lane_index(f,v.lane)
-    if li<0 or f.lanes[li].status==.blocked: return -1
+    if li<0: return -1
+    if boat.survey.lane==v.lane:
+        # The packet's long crossing must not monopolize the harbour chart
+        # while a casualty launch is checking its short approach. Each skipper
+        # surveys the same canonical chart and retains their own search cursor.
+        chart=VesselFleet(lanes=[f.lanes[li]],search=boat.survey)
+        _=step_sea_navigation(chart,if skipped: 512 else: max(1,int(720*dt)))
+        boat.survey=chart.search; f.lanes[li]=chart.lanes[0]
+    if f.lanes[li].status==.blocked: return -1
     if f.lanes[li].status!=.ready: return 0
     if v.status==.stopped: return -1
     if not skipped:
         if v.status!=.docked and v.status!=.anchored: return 0
-        release_launch_lane(f,k); return 1
+        release_launch_lane(f,k); boat.berth_port=boat.route_port; return 1
     speed=vessel_spec(v.kind).speed*(if boat.duty==.towing: 0.75 else: 1.0)
     left=lane_left(f,v)
     if left>0.005:
@@ -107,7 +128,7 @@ sail_launch = (f: mut VesselFleet, boat: StationLaunch, dt: f64, skipped: bool) 
         lane_advance(f,v.id,speed*dt,0.0)
         f.ships[k].speed=speed
     if left>speed*dt+0.005: return 0
-    release_launch_lane(f,k)
+    release_launch_lane(f,k); boat.berth_port=boat.route_port
     1
 
 # The painter is made fast on site. Haul the aircraft in behind the moving
