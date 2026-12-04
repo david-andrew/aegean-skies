@@ -41,6 +41,7 @@ def main():
     crude = {}
     press = {}
     fuel = {}
+    closing = {}
     for line in path.read_text().splitlines():
         if not line.startswith("SOAK_"):
             continue
@@ -71,6 +72,8 @@ def main():
             contacts.add(day)
         elif event == "SOAK_PRESS":
             press[data["subject"]] = day
+        elif event == "SOAK_CREW":
+            closing[data["craft"]] = line
     assert first is not None and last is not None, "No complete thirty-day watch before the input deadline"
     window = set(range(first, last + 1))
     flights = {side: observed & window for side, observed in flights.items()}
@@ -78,6 +81,7 @@ def main():
     assert window <= days and all(first in dates and len(dates) >= 2 for dates in flights.values()) and contacts, (days, flights, contacts)
     assert deliveries, "No batch from the Orenthian refinery reached the naval port"
     assert len(identities) == len(set(identities.values())) == 6, identities
+    assert closing.keys() == identities.keys(), f"Incomplete closing roster: {closing.keys()}"
     assert crude[last] < crude[first], "No Orenthian crude was refined during the watch"
     assert press.keys() == {"war", "patrol"}, f"Missing Porto newspaper dispatch: {press}"
     print(f"Orenthian refinery processed {(crude[first]-crude[last])/100:.1f} L over the watch.")
@@ -90,6 +94,8 @@ def main():
     print(f"Porto's newspaper carried the declaration on day {press['war']} and the patrol on day {press['patrol']}.")
     for delivery in deliveries:
         print(delivery)
+    for craft in sorted(closing, key=int):
+        print(closing[craft])
     print(f"Six registrations {roster}. All daily fuel, money and batch-root balances passed. {path}")
 
 
