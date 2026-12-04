@@ -306,6 +306,7 @@ use 'src/plane_work.jo'
 use 'src/live_source.jo'
 use 'src/walk_shapes.jo'
 use 'src/walk_unstick.jo'
+use 'src/berth_transfer.jo'
 use 'src/approach_anchors.jo'
 use 'src/music_data.jo'
 use 'src/build_label.jo'
@@ -9491,6 +9492,147 @@ shore_view = (from: CameraPose):
 step_ashore = (near: vec3, from_aircraft: bool = true):
     step_ashore(near, from_aircraft, towns, living_world, cam_pose_now(), shore_view, game_place_at, town_here, deliver_here)
 
+# ---------------- getting aboard and ashore, seen (src/berth_transfer.jo) ----------------
+# The feet in the seat, in the aircraft's frame: the point the cockpit view and the telemetry use.
+seat_feet = () -> vec3: craft_models[pc.model].cockpit - vec3(0, 1.55, 0)
+
+place_walker_exactly = (p: vec3):
+    global me, walker_point, walker_published
+    walker_point = world_point(p); me.pos = world_vec(walker_point); walker_published = me.pos
+
+# Out of the seat, along the float or the wing root and across onto the quay. With no quay within a
+# step of her side (not hauled alongside), straight to the landing as ever.
+begin_ashore = (near: vec3):
+    global xfer
+    m = craft_models[pc.model]
+    toward = if landplane_parked(): transform_point(craft_transform(pc), m.exit + vec3(f32(sign(f64(m.exit.x)) * 3.0 + 0.001), 0, 0)) else: if pc.state.moored and rope.tied: rope.anchor else: shore_point(towns, near) ?? near
+    path = craft_berth_path(towns, seat_feet(), m.exit, toward)
+    # (lying off at her line: taken in alongside first, then out and across)
+    if path == none and pc.state.moored and offshore == none and vessel_mooring.vessel < 0 and rope.tied and not line_out():
+        if let a = mooring_anchor():
+            if f64(length((a - pc.state.position).xz)) > 3.7:
+                global line
+                line = MooringLine(stage = "warp", then = "ashore")
+                return
+    if path == none:
+        print("BERTH no step across at {coords_text(pc.state.position)}; to the landing")
+        step_ashore(near)
+        return
+    from = cam_pose_now()
+    me.mode = .walking
+    place_walker_exactly(transform_point(craft_transform(pc), seat_feet()))
+    me.yaw = heading_yaw(heading(pc.state)); me.stride = 0.0
+    xfer = xfer_ashore(path!, me.yaw)
+    shore_view(from)
+
+# From where the pilot stands to the step point, across and in. Lying off the quay at her line, she
+# is hauled in alongside first, from the bollard. No step across even then: in as ever.
+begin_board = ():
+    global xfer
+    m = craft_models[pc.model]
+    # (toward her line's bollard when she lies at one: the same step for the same berth, wherever on
+    # the quay he stands; else toward him)
+    toward = if pc.state.moored and rope.tied and offshore == none and vessel_mooring.vessel < 0: rope.anchor else: me.pos
+    path = craft_berth_path(towns, seat_feet(), m.exit, toward)
+    if path == none and pc.state.moored and offshore == none and vessel_mooring.vessel < 0 and rope.tied:
+        if let a = mooring_anchor():
+            out = vec3(a.x - pc.state.position.x, 0, a.z - pc.state.position.z)
+            stand = a + normalize(out + vec3(0.001, 0, 0)) * 0.8
+            stand.y = f32(walk_height(towns, f64(stand.x), f64(stand.z)))
+            foot_cancel(false)
+            print("BERTH hauling in to board at {coords_text(pc.state.position)}")
+            xfer = BerthXfer(kind = "haul", from = me.pos, legs = [XferLeg(to = stand, walk = true, seconds = 30.0)], yaw = me.yaw)
+            return
+    if path == none:
+        print("BERTH no step across at {coords_text(pc.state.position)}; aboard")
+        board_aircraft(cam_pose_now(), cam_blend, cat_danger_word)
+        return
+    foot_cancel(false)
+    xfer = xfer_board(path!, me.pos, me.yaw)
+
+# At the bollard: the line in hand over hand until she lies alongside, then across and in.
+haul_then_board = (dt: f64):
+    global xfer, me
+    a = mooring_anchor() ?? me.pos
+    to = vec2(a.x - me.pos.x, a.z - me.pos.z)
+    if f64(length(to)) > 0.01: me.yaw = approach_angle(me.yaw, atan2(f64(to.x), f64(to.y)), 8.0, dt)
+    me.stride = approach(me.stride, 0.0, 8.0, dt)
+    before = pc.state.position
+    haul_in(dt)
+    moved = f64(length(pc.state.position - before)) > 0.0005
+    if moved and frame_number() % 6 != 0: return
+    m = craft_models[pc.model]
+    if let path = craft_berth_path(towns, seat_feet(), m.exit, rope.anchor):
+        xfer = xfer_board(path, me.pos, me.yaw)
+    else if not moved:
+        xfer = BerthXfer()
+        print("BERTH no step across after hauling in at {coords_text(pc.state.position)}; aboard")
+        board_aircraft(cam_pose_now(), cam_blend, cat_danger_word)
+
+# (the pilot's facing, from the aircraft's heading: me.yaw faces (sin, cos), the aircraft (sin h, -cos h))
+heading_yaw = (h: f64) -> f64: PI - h
+
+coords_text = (p: vec3) -> str: "{p.x:.1},{p.y:.1},{p.z:.1}"
+
+_xfer_stuck = 0.0
+
+# A frame of the climb. True while it has the pilot (the walking keys and cards wait).
+berth_xfer_step = (dt: f64) -> bool:
+    global xfer, _xfer_stuck, me
+    if not xfer_active(xfer): return false
+    if me.mode != .walking or (not pc.state.moored and not landplane_parked()):
+        xfer = BerthXfer()
+        return false
+    at = craft_transform(pc)
+    fast = not (ui_typing() or debug_typing() or leisure_typing()) and (vdown(.shift) or vdown(.space))
+    if xfer.kind == "haul" and not xfer_walking(xfer):
+        haul_then_board(dt)
+    else if xfer_walking(xfer):
+        # (to the step point; the keys or the stick turn him away: the boarding called off)
+        a = walk_axis()
+        if length(a) > 0.3 or pad.walking:
+            xfer = BerthXfer()
+            return false
+        target = xfer.legs[xfer.leg].to
+        to = vec2(target.x - me.pos.x, target.z - me.pos.z)
+        d = f64(length(to))
+        if d < 0.1:
+            xfer.from = me.pos; xfer.from_local = false
+            xfer.leg += 1; xfer.u = 0.0
+            _xfer_stuck = 0.0
+        else:
+            pace = XFER_WALK_PACE * (if fast: 1.6 else: 1.0)
+            want = min(d, pace * dt)
+            before = me.pos
+            dir = normalize(to)
+            me.yaw = approach_angle(me.yaw, atan2(f64(dir.x), f64(dir.y)), 10.0, dt)
+            step_player_walk(dir * f32(want))
+            moved = f64(length(me.pos.xz - before.xz))
+            _xfer_stuck = if moved < want * 0.25: _xfer_stuck + dt else: 0.0
+            if _xfer_stuck > 1.0:
+                xfer = BerthXfer(); _xfer_stuck = 0.0
+                say_toast("No way across to her from here")
+                return false
+            me.stride = approach(me.stride, 0.7, 8.0, dt)
+            me.phase += dt * pace * 5.0
+    else:
+        rate = xfer_rate(xfer, at, if fast: XFER_SKIP else: 1.0)
+        before = me.pos
+        done = xfer_advance(xfer, dt * rate)
+        p = xfer_point(xfer, at)
+        place_walker_exactly(p)
+        flat = vec2(p.x - before.x, p.z - before.z)
+        if f64(length(flat)) > 0.004: me.yaw = approach_angle(me.yaw, atan2(f64(flat.x), f64(flat.y)), 8.0, dt)
+        me.stride = approach(me.stride, if f64(length(flat)) > 0.004: 0.5 else: 0.0, 8.0, dt)
+        me.phase += dt * 4.0 * rate
+        if done:
+            kind = xfer.kind
+            xfer = BerthXfer()
+            if kind == "board": board_aircraft(cam_pose_now(), cam_blend, cat_danger_word)
+            else: came_ashore(me.pos, true, true, living_world, game_place_at, town_here, deliver_here)
+    if me.mode == .walking: update_player_follow(dt, input = false)
+    true
+
 # ---------------- big aircraft: offshore buoys and the harbour launch ----------------
 # (src/offshore_moorings.jo finds the buoys; src/harbour_launch.jo is the launch and its fare)
 
@@ -11725,6 +11867,10 @@ open_fuel_pier = ():
     p = fuel_pier_near()
     if p == none: return
     if not pc.spec.landplane:
+        # (fast there already: the pump; else a line across first, and the pump once she is in)
+        if not pc.state.moored:
+            _ = throw_line(p!, towns, others_at, (m: str): say_toast(m), then = "fuel")
+            return
         if not make_fast(p!):
             say_toast("Cannot moor at that fuel berth")
             return
@@ -15787,6 +15933,8 @@ update_frame = (dt: f64, saves: bool = true):
                     free.pos = vec3(f32(view_orbit[0]+sin(view_orbit_turn)*view_orbit[3]),f32(view_orbit[1]),f32(view_orbit[2]+cos(view_orbit_turn)*view_orbit[3]))
                     free.yaw = view_orbit_turn; free.pitch = 0.0
         .walking:
+          # (climbing aboard or ashore: the climb has him until he is seated or on the quay)
+          xfer_held = berth_xfer_step(dt)
           if job.active: plane_job_step(dt)
           if listen_mode != "": listen_step(dt)
           # (a panel open has the mouse to itself: the menu, the ledger, the paper, the notices, the
@@ -15804,7 +15952,7 @@ update_frame = (dt: f64, saves: bool = true):
           # (a conversation leaves him his feet: he walks and looks about as he talks, and does
           # nothing else meanwhile)
           talk_afoot = ui == .talk and leisure.sitting == ""
-          if (ui == .none or talk_afoot) and not notebook.open and not show_chart and not thermal_handled:
+          if (ui == .none or talk_afoot) and not notebook.open and not show_chart and not thermal_handled and not xfer_held:
               if vdown(.q): follow.yaw += dt * 2.0
               if vdown(.e): follow.yaw -= dt * 2.0
               a = walk_axis()
@@ -16113,7 +16261,7 @@ update_frame = (dt: f64, saves: bool = true):
                   # (she is in the paint shop: not to be flown until the paint is dry)
                   say_toast("She is in the paint shop until {paint_clock(paint_job.ready_minute)}")
               else if act == "aboard":
-                  board_aircraft(cam_pose_now(), cam_blend, cat_danger_word)
+                  begin_board()
         .descent:
             swimmer=false
             due_pickup=false
@@ -16282,6 +16430,10 @@ update_frame = (dt: f64, saves: bool = true):
                     if capture_mouse_track and ci>=0 and not pc.state.on_water: capture_aim_on_hostile(ci)
                     # (fighting: the guns unlocked, or a target's lead shown on the gunsight)
                     pc.fighting = not pc.guns_locked or lead_marks(battle, living_world.people[living_world.player].craft, pc.state.position, pc.state.velocity).len() > 0
+                    made = haul_line_step(dt, towns, make_fast, (m: str): say_toast(m))
+                    if made == "fuel":
+                        if let pier = fuel_pier_near(): show_fuel_panel(pier)
+                    if made == "ashore": begin_ashore(pc.state.position)
                     fly(pc, dt, t, fares.fare_on_step(living_world))
                     pc.orbit_dist = wheel_kept(pc.orbit_dist, orbit, menus_open())
             if not dbg.no_damage: collide_vessels(vessels,pc.spec,pc.state,previous_vessel_contact,living_world.people[living_world.player].craft)
@@ -16344,7 +16496,8 @@ update_frame = (dt: f64, saves: bool = true):
             else if act == "adrift-take": adrift_take()
             else if act == "adrift-line": adrift_line()
             else if act == "buoy":
-                if let m = buoy_spot(): moor_on_buoy(m)
+                if let m = buoy_spot(): _ = throw_line(m, towns, others_at, (m: str): say_toast(m))
+            else if act == "let-go": let_go_line()
             else if act.starts_with("fare-talk:"): speak_to_fare(act)
             else if act == "launch-ashore": start_launch(false)
             else if act == "lighter": call_lighter()
@@ -16359,14 +16512,15 @@ update_frame = (dt: f64, saves: bool = true):
             else if act == "tender-repair": tender_repair()
             else if act == "tender-out": tender_let_out()
             else if act == "ashore" or act == "moor":
-                moor_or_step_ashore(act, craft_models[pc.model].exit, towns, vessels, make_fast,
-                    (p: vec3): step_ashore(p), (s: str): say_toast(s))
+                moor_or_step_ashore(act, craft_models[pc.model].exit, towns, vessels, others_at,
+                    (p: vec3): begin_ashore(p), (s: str): say_toast(s))
     # A splash settles even after the pilot has left the aircraft.
     if plunge != 0.0 or plunge_v != 0.0:
         plunge_v += (-(2.6 * plunge) - 2.2 * plunge_v) * dt
         plunge += plunge_v * dt
         if abs(plunge) < 0.01 and abs(plunge_v) < 0.05: plunge = 0.0; plunge_v = 0.0
     cast_off_line()
+    rope_coil_step(dt)
     if frame_number() % 30 == 7: refresh_buoys()
     if launch_capture != "": launch_capture_step()
     if help_capture != "": help_capture_step()
@@ -16943,7 +17097,7 @@ draw_world = (L: Light):
         eye = if tow or at_yard: vec3(0,profile.width*0.80,-profile.length*0.22) else: rope_bow(pc.kind)
         bow = transform_point(afloat_transform(craft_transform(pc),t), eye)
         draw_registry_berth_lines(L,t)
-        draw_rope(rope, pc.state.moored, bow, L, t, taut=tow)
+        draw_rope(rope, pc.state.moored or line_out(), bow, L, t, taut=tow or line.stage == "throw" or line.stage == "haul")
         launches.draw_launch(launch_view, launch, L, t)
         launches.draw_lighter(launch_view, lighter, L, t)
         # (the Ierax's brow across to the aircraft alongside, while the rescued go up it)
@@ -17114,6 +17268,13 @@ draw_world = (L: Light):
             draw_figure_at(player_figure(),at,0,0,Lw,t,posture=1,render_local=true)
         # (out of sight in the bathhouse's cabin while he changes)
         else if me.mode == .walking and bath.stage == .changing: pass
+        # (climbing in or out: hands on the coaming and the strut over the edge, sitting down into
+        # the seat at the end of the climb in, up out of it at the start of the climb out)
+        else if me.mode == .walking and xfer_active(xfer):
+            sat = xfer_settle(xfer)
+            climbing = xfer.leg < xfer.legs.len() and xfer.legs[xfer.leg].lift > 0.3
+            if sat > 0.0: draw_figure(player_figure(), me.pos, me.yaw, 0.0, 0.0, Lw, t, offset=world_residual(walker_point), posture=1, settle=sat, arms=vec2(2.6, 2.6))
+            else: draw_figure(player_figure(), me.pos, me.yaw, me.phase, me.stride, Lw, t, offset=world_residual(walker_point), arms=if climbing: vec2(2.6, 2.6) else: vec2(-9, -9))
         else if me.mode == .walking: draw_figure(player_figure(), me.pos, me.yaw, me.phase, player_stride(), Lw, t, carrying=holding_cargo() >= 0 or cat_in_arms(),offset=world_residual(walker_point),posture=(if bath.stage == .getting_in or bath.stage == .getting_out or picnic.active: 1 else: player_posture()),settle=(if bath.stage == .getting_in or bath.stage == .getting_out: bath.settle else: if picnic.active: clamp(picnic.settle, 0.0, 1.0) else: 1.0),arms=(if picnic_biting(): vec2(-9, 2.25) else: if let ap = pilot_arm_pose(): vec2(-9, f32(ap.angle)) else: fish_arms(leisure.sitting)),elbows=vec2(0,f32(if let ap = pilot_arm_pose(): ap.bend else: 0.0)),reach=(if let ap = pilot_arm_pose(): ap.reach else: 0.0),twist=(if let ap = pilot_arm_pose(): ap.twist else: 0.0),shoulder=pilot_shoulder)
         draw_traffic(all_air_traffic,craft_models,L,t,battle,1800)
         draw_air_meets(air_meet_view,air_events,L,t)
