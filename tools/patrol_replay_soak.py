@@ -15,10 +15,12 @@ def main():
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
-    env = dict(headless_env(), TMPDIR=str(out))
+    env = {k: v for k, v in headless_env().items() if not k.startswith("PATROL_REPLAY_")}
+    env["TMPDIR"] = str(out)
     probe = args.probe.resolve() if args.probe else out / "patrol-probe"
     if not args.probe:
-        subprocess.run(["sloppy", "build", PROBE, "--release", "-o", probe], cwd=ROOT, env=env, check=True)
+        subprocess.run(["sloppy", "build", PROBE, "--release", "-o", probe], cwd=ROOT,
+                       env=env, timeout=600, check=True)
     # Follow the same public path to the terrace as the evening replay. W is
     # the seated pilot's ordinary one-hour wait. No cockpit or patrol controls.
     terrace = "60:shift+ 60:s+ 920:s- 920:d+ 1425:d- 1425:w+ 1820:w- 1820:shift- 1840:f+ 1842:f-"
@@ -29,13 +31,14 @@ def main():
     path = out / "soak.log"
     with tempfile.TemporaryDirectory(dir=out) as save, path.open("w") as log:
         subprocess.run([probe], cwd=ROOT, env=dict(env, SLOPPY_SAVE_DIR=save),
-                       stdout=log, stderr=subprocess.STDOUT, check=True)
+                       stdout=log, stderr=subprocess.STDOUT, timeout=2400, check=True)
     days, flights, contacts, roster = set(), {1: set(), 2: set()}, set(), {}
     identities = {}
     first = last = None
     deliveries = []
     crude = {}
     press = {}
+    fuel = {}
     for line in path.read_text().splitlines():
         if not line.startswith("SOAK_"):
             continue
@@ -45,6 +48,7 @@ def main():
         if event == "SOAK_DAY":
             days.add(day)
             crude[day] = int(data["crude"])
+            fuel[day] = tuple(int(data[k]) for k in ("fuel_ml", "created_ml", "consumed_ml"))
             assert data["goods"] == data["money"] == "true" and data["root_errors"] == data["escaped"] == "0", line
             assert int(data["fuel_ml"]) == int(data["opened_ml"]) + int(data["created_ml"]) - int(data["consumed_ml"]), line
             ids = {side: set(data[field].split(",")) for side, field in [(1, "kalyran"), (2, "orenthian")]}
@@ -72,7 +76,12 @@ def main():
     assert crude[last] < crude[first], "No Orenthian crude was refined during the watch"
     assert press.keys() == {"war", "patrol"}, f"Missing Porto newspaper dispatch: {press}"
     print(f"Orenthian refinery processed {(crude[first]-crude[last])/100:.1f} L over the watch.")
-    print(f"Porto, day {first} to {last}. Airborne patrol days {flights}. Contact days {sorted(contacts)}.")
+    print(f"Porto, day {first} to {last}. Kalyran flight days: {sorted(flights[1])}. "
+          f"Orenthian flight days: {sorted(flights[2])}. Contact days: {sorted(contacts)}.")
+    opening, made, burnt = fuel[first]
+    final, made_end, burnt_end = fuel[last]
+    print(f"World fuel between daily counts: {opening/1000:.3f} L + {(made_end-made)/1000:.3f} L "
+          f"produced - {(burnt_end-burnt)/1000:.3f} L consumed = {final/1000:.3f} L.")
     print(f"Porto's newspaper carried the declaration on day {press['war']} and the patrol on day {press['patrol']}.")
     for delivery in deliveries:
         print(delivery)
