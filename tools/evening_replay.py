@@ -36,7 +36,7 @@ EXPECTED: dict[str, str] = {
     "terrace sit (dusk)": "audit-1202-sol finding 11",
 }
 
-PART1_LAST_FRAME = 18680
+PART1_LAST_FRAME = 17700
 PART2_LAST_FRAME = 8335
 STUCK_WAIT_LIMIT = 900  # 15 s without progress and without a visible reason
 
