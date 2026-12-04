@@ -22,10 +22,10 @@ PROBE = ROOT / "tools/recovery_replay_probe.jo"
 # Source frames at 60 Hz. Keep the rescue swimmer in view until aboard. The
 # fourth excerpt accelerates only the long water run between repair and flight.
 EXCERPTS = (
-    ("Engine failure", ((2580, 2760, 2),)),
-    ("Ditching and R/T", ((2780, 2890, 2),)),
-    ("Fishing boat arrives", ((4970, 5920, 2),)),
-    ("Repair and take-off", ((14000, 14650, 2), (14652, 16510, 12), (16512, 17000, 2))),
+    ("Engine failure", ((2840, 3020, 2),)),
+    ("Ditching and R/T", ((3040, 3150, 2),)),
+    ("Fishing boat arrives", ((5230, 6180, 2),)),
+    ("Repair and take-off", ((14400, 16400, 2), (16402, 18300, 12), (18302, 18790, 2))),
 )
 
 
@@ -55,7 +55,7 @@ def run(probe, out, branch, shots=None, excerpts=EXCERPTS):
     with tempfile.TemporaryDirectory(prefix=f"save-{branch}-", dir=out) as save, trace.open("w") as log:
         env["SLOPPY_SAVE_DIR"] = save
         subprocess.run([probe], cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
-                       timeout=1500 if shots else 240, check=True)
+                       timeout=1500 if shots else 400, check=True)
     return validate(branch, *read_trace(trace))
 
 

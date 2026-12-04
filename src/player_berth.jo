@@ -27,6 +27,9 @@ from 'canal_geometry.jo' import canal_launch
 from 'bar_scene.jo' import HotelScene, room_point_inside
 from 'objects.jo' import town_avoid_buildings
 from 'walk_shapes.jo' import walk_published_epoch
+use 'berth_transfer.jo'
+use 'geography.jo'
+use 'water_field.jo'
 
 struct Player:
     mode: Mode = .walking
@@ -153,27 +156,32 @@ step_ashore = (near: vec3, from_aircraft: bool, towns: Town[], living_world: mut
         me.pos = p
         me.mode = .walking
         shore_view(from)
-        # (paying passengers get down here too, however the pilot came ashore: at a dock, by the
-        # launch from a buoy, or climbing down from a landplane at an aerodrome)
-        field = airfield_at(p.xz)
-        place = if field >= 0: AIRFIELDS[field].place else: game_place_at(p)
-        if disembarking:
-            if place < 0: place = town_here(p)
-            if place >= 0:
-                deliver_here(place)
-                if place < living_world.places.len(): disembark_failed_passengers(living_world, living_world.player, place)
-        else if not from_aircraft:
-            pilot = living_world.player
-            old = living_world.people[pilot].place
-            if old >= 0: living_world.places[old].residents.remove(pilot)
-            core = place >= 0 and place < living_world.places.len()
-            living_world.people[pilot].place = if core: place else: -1
-            living_world.people[pilot].far_place = if core: -1 else: place
-            living_world.people[pilot].far_visit = -1
-            living_world.people[pilot].trip = -1
-            living_world.people[pilot].state = .idle
-            lt.place_pose(living_world.people[pilot].pose, world_point(p))
-            if core and not (pilot in living_world.places[place].residents): living_world.places[place].residents.push(pilot)
+        came_ashore(p, disembarking, from_aircraft, living_world, game_place_at, town_here, deliver_here)
+
+# The pilot's feet on the quay at p: paying passengers get down here too, however the pilot came
+# ashore (at a dock, by the launch from a buoy, or climbing down from a landplane at an aerodrome);
+# a pilot put ashore from nowhere (a debug jump, a scenario) is moved into the town in the world.
+came_ashore = (p: vec3, disembarking: bool, from_aircraft: bool, living_world: mut lt.World,
+               game_place_at: (vec3) -> int, town_here: (vec3) -> int, deliver_here: (int) -> void):
+    field = airfield_at(p.xz)
+    place = if field >= 0: AIRFIELDS[field].place else: game_place_at(p)
+    if disembarking:
+        if place < 0: place = town_here(p)
+        if place >= 0:
+            deliver_here(place)
+            if place < living_world.places.len(): disembark_failed_passengers(living_world, living_world.player, place)
+    else if not from_aircraft:
+        pilot = living_world.player
+        old = living_world.people[pilot].place
+        if old >= 0: living_world.places[old].residents.remove(pilot)
+        core = place >= 0 and place < living_world.places.len()
+        living_world.people[pilot].place = if core: place else: -1
+        living_world.people[pilot].far_place = if core: -1 else: place
+        living_world.people[pilot].far_visit = -1
+        living_world.people[pilot].trip = -1
+        living_world.people[pilot].state = .idle
+        lt.place_pose(living_world.people[pilot].pose, world_point(p))
+        if core and not (pilot in living_world.places[place].residents): living_world.places[place].residents.push(pilot)
 
 # the buoys of the harbour nearest a point for the player's aircraft (none away from harbours)
 player_moorings = (p: vec3) -> OffshoreMooring[]:
@@ -231,6 +239,20 @@ buoy_spot = () -> OffshoreMooring?:
 # a dock for the aircraft: none for one too big for the docks
 dock_spot = (towns: Town[]) -> vec3?: if offshore_only(pc.kind): none else: mooring_spot(pc, towns)
 
+# the nearest free dock in reach (a line goes to a berth no one else lies at), else the nearest
+free_dock_spot = (towns: Town[], others: vec3[]) -> vec3?:
+    nearest = dock_spot(towns)
+    if nearest == none or not dock_taken(nearest!, others): return nearest
+    p = pc.state.position
+    best: vec3? = none
+    bd = DOCK_REACH
+    loop tw in towns:
+        loop d in tw.docks:
+            l = f64(length(d.xz - p.xz))
+            if l < bd and not dock_taken(d, others):
+                bd = l; best = d
+    best ?? nearest
+
 # moored on a buoy, the aircraft swings head to wind round it (src/offshore_moorings.jo buoy_swing);
 # the swing circle each buoy was chosen for holds it at any heading
 swing_on_buoy = (dt: f64, wind_now: Wind):
@@ -262,11 +284,13 @@ board_aircraft = (from: CameraPose, cam_blend: mut CameraBlend, cat_danger_word:
     chase(pc, 1.0 / 60.0)
     camera_blend_start(cam_blend, from, 0.55)
 
-moor_or_step_ashore = (act: str, exit: vec3, towns: Town[], vessels: VesselFleet, make_fast: (PlayerBerth) -> bool,
+moor_or_step_ashore = (act: str, exit: vec3, towns: Town[], vessels: VesselFleet, others: () -> vec3[],
                        step_ashore: (vec3) -> void, say_toast: (str) -> void):
     global vessel_mooring, was_moored
     if act == "ashore" and landplane_parked():
         step_ashore(pc.state.position + quat_rotate(pc.state.orientation, exit))
+    else if act == "ashore":
+        if pc.state.moored and vessel_mooring.vessel < 0: step_ashore(pc.state.position)
     else:
         if let ship_mooring = find_vessel_mooring(vessels,pc.state,pc.spec.span):
             vessel_mooring = ship_mooring
@@ -274,17 +298,39 @@ moor_or_step_ashore = (act: str, exit: vec3, towns: Town[], vessels: VesselFleet
                 moor(pc.state,vec3(point.x,f32(pc.spec.float_height),point.z),heading(pc.state))
                 pc.throttle = 0.0
                 rope.tied = true; rope.anchor = point; was_moored = true
-        else if let d = dock_spot(towns):
-            if make_fast(d): step_ashore(d)
-            else: say_toast("Cannot moor at that dock")
-        else if pc.state.moored and vessel_mooring.vessel < 0 and shore_point(towns, pc.state.position) != none: step_ashore(pc.state.position)
+        else if let d = free_dock_spot(towns, others()):
+            _ = throw_line(d, towns, others, say_toast)
 
+# Let go: the line's end falls away from the bow into the water, and is drawn in to the bollard
+# and coiled there (rope_coil_step), not vanished.
 cast_off_line = ():
-    global was_moored
-    if was_moored and not pc.state.moored and rope.tied:
+    global was_moored, coil_t
+    if was_moored and not pc.state.moored and rope.tied and line.stage == "":
         was_moored = false
-        off = vec3(pc.state.position.x - rope.anchor.x, 0, pc.state.position.z - rope.anchor.z)
-        rope.loose = rope.anchor + normalize(off + vec3(0.001, 0, 0)) * 3.0
+        coil_t = 0.0
+        rope.loose = transform_point(craft_transform(pc), rope_bow(pc.kind))
+
+coil_t = -1.0                       # (seconds since the line was let go; < 0: not being coiled)
+const COIL_FALL = 0.7               # the end falling away from the bow
+const COIL_IN = 3.2                 # then drawn in hand over hand to the bollard
+
+rope_coil_step = (dt: f64):
+    global coil_t
+    if coil_t < 0.0: return
+    if pc.state.moored or line.stage != "" or not rope.tied:
+        coil_t = -1.0
+        return
+    coil_t += dt
+    off = vec3(rope.loose.x - rope.anchor.x, 0, rope.loose.z - rope.anchor.z)
+    l = f64(length(off))
+    if coil_t < COIL_FALL:
+        # (down onto the water beside where the bow was)
+        rope.loose.y = f32(max(f64(rope.loose.y) - 6.0 * dt, f64(rope.anchor.y) - 1.6))
+    else if l > 0.6:
+        rope.loose = rope.loose - off / f32(l) * f32(min(l - 0.5, 2.4 * dt))
+    else:
+        rope.tied = false
+        coil_t = -1.0
 
 follow_moored_vessel = (vessels: VesselFleet):
     global vessel_mooring
@@ -311,11 +357,189 @@ haul_offer = (o: mut Offer[], towns: Town[]):
 
 ashore_offer = (o: mut Offer[], towns: Town[], st: CraftState):
     # (lying to an anchor out at sea there is no shore to step to: no offer)
-    if st.moored and vessel_mooring.vessel < 0 and (offshore != none or shore_point(towns, st.position) != none):
+    if st.moored and line.stage != "warp" and vessel_mooring.vessel < 0 and (offshore != none or shore_point(towns, st.position) != none):
         if offshore != none: offer_add(o, "launch-ashore", "call the harbour launch to go ashore ({phoenix_text(launches.LAUNCH_FARE)})      Shift  open the throttle")
         else: offer_add(o, "ashore", "step ashore      Shift  open the throttle")
 
 mooring_offers = (o: mut Offer[], towns: Town[], vessels: VesselFleet, st: CraftState, lighter_offer: () -> str):
-    if not st.moored and buoy_spot() != none: offer_add(o, "buoy", "make fast to the buoy")
+    line_offer(o)
+    if not st.moored and not line_out() and buoy_spot() != none: offer_add(o, "buoy", "throw a line to the buoy")
     offer_add(o, "lighter", lighter_offer())
-    if not st.moored and (dock_spot(towns) != none or find_vessel_mooring(vessels, st, pc.spec.span) != none): offer_add(o, "moor", "moor here")
+    if not st.moored and not line_out() and (dock_spot(towns) != none or find_vessel_mooring(vessels, st, pc.spec.span) != none): offer_add(o, "moor", "throw a line")
+
+# ---------------- the mooring line: thrown across, hauled in, made fast ----------------
+const LINE_REACH = 15.0             # m a heaving line carries, from the cockpit to the bollard or buoy
+const LINE_FLIGHT = 13.0            # m/s the coil flies
+const HAUL_SPEED = 1.5              # m/s at most, hauled in hand over hand
+const HAUL_PULL = 20000.0            # N at most on the line (the floats drag hard at a walking pace)
+const HAUL_DONE = 0.1               # m from the berth, slow: made fast there
+const HAUL_HELD = 0.45              # m from the berth: made fast there when she will come no nearer
+const SHORT_LIE = 0.9               # s a line that fell short lies in the water before it is drawn back
+
+struct MooringLine:
+    stage = ""                      # "throw", "short", "back", "haul" or "" (none out)
+    t = 0.0
+    berth: PlayerBerth? = none
+    target = vec3(0, 0, 0)          # where on the water she is hauled to
+    fast = vec3(0, 0, 0)            # where the line is made fast: the bollard, the buoy
+    from = vec3(0, 0, 0)            # where the coil left the pilot's hand
+    land = vec3(0, 0, 0)            # where the coil comes down
+    end = vec3(0, 0, 0)             # its end now
+    seconds = 0.5
+    then = ""                       # what follows once she is fast ("fuel": the pump)
+    told = false
+    best = 1e9                      # (the nearest she has been hauled to the berth, m)
+    stall = 0.0                     # (seconds hauled without coming any nearer)
+
+line = MooringLine()
+
+line_out = () -> bool: line.stage != ""
+
+_line_target = (berth: PlayerBerth) -> vec3:
+    if berth is OffshoreMooring: return moored_centre(berth.at, heading(pc.state), aircraft_profile(pc.kind).length)
+    if berth is refuel.FuelPier: return berth.dock
+    if berth is vec3: return berth
+    pc.state.position
+
+_line_fast = (towns: Town[], berth: PlayerBerth, target: vec3) -> vec3:
+    if berth is OffshoreMooring: return launches.buoy_top(berth.at)
+    nearest_bollard(towns, target) ?? (shore_point(towns, target) ?? target)
+
+# the pilot's hand, in the cockpit
+_line_hand = () -> vec3: transform_point(craft_transform(pc), vec3(0, 0.4, 0) + rope_bow(pc.kind) * 0.15)
+
+# Throw a line toward a berth: across to the bollard (or the buoy) when it is in reach, else it falls
+# short. Nothing is made fast until she has been hauled alongside (haul_line_step).
+throw_line = (berth: PlayerBerth, towns: Town[], others: () -> vec3[], say_toast: (str) -> void, then: str = "") -> bool:
+    global line
+    if line.stage != "": return false
+    if berth is vec3:
+        if dock_taken(berth, others()):
+            print("LINE refused: the dock at {berth.x:.1},{berth.z:.1} is taken")
+            say_toast("Cannot moor at that dock")
+            return false
+    if berth is refuel.FuelPier:
+        if offshore_only(pc.kind) or dock_taken(berth.dock, others()):
+            say_toast("Cannot moor at that fuel berth")
+            return false
+    target = _line_target(berth)
+    fast = _line_fast(towns, berth, target)
+    hand = _line_hand()
+    d = f64(length(fast.xz - hand.xz))
+    print("LINE thrown {f64(length(fast.xz - hand.xz)):.1} m from {hand.x:.1},{hand.z:.1} to {fast.x:.1},{fast.y:.1},{fast.z:.1}; berth {target.x:.1},{target.z:.1}")
+    line = MooringLine(berth = berth, target = target, fast = fast, from = hand, then = then)
+    if d <= LINE_REACH:
+        line.stage = "throw"; line.land = fast
+    else:
+        line.stage = "short"
+        dir = normalize(vec3(fast.x - hand.x, 0, fast.z - hand.z))
+        at = hand + dir * f32(LINE_REACH * 0.8)
+        line.land = vec3(at.x, f32(water_level_here(at)), at.z)
+    line.seconds = 0.35 + min(d, LINE_REACH) / LINE_FLIGHT
+    line.end = hand
+    rope.tied = true; rope.anchor = hand
+    pc.throttle = 0.0
+    true
+
+water_level_here = (p: vec3) -> f64: if geography_enabled: water_at(f64(p.x), f64(p.z)).level else: 0.0
+
+# Let the line go (throttle opened, or the berth refused): its end falls in and is drawn back.
+let_go_line = ():
+    global line
+    if line.stage == "" or line.stage == "short" or line.stage == "back": return
+    line.stage = "back"; line.t = 0.0
+    line.from = line.end; line.seconds = 1.0
+
+# A frame of the line, before the flight step. The haul is a pull on the hull: the float physics
+# carry her, slowed by the water, nosing round as she comes. made_fast: the berth taken at the end.
+haul_line_step = (dt: f64, towns: Town[], make_fast: (PlayerBerth) -> bool, say_toast: (str) -> void) -> str:
+    global line
+    if line.stage == "": return ""
+    line.t += dt
+    hand = _line_hand()
+    if line.stage == "throw" or line.stage == "short":
+        k = clamp(line.t / line.seconds, 0.0, 1.0)
+        arc = f32(sin(k * PI) * (0.8 + 0.12 * f64(length(line.land.xz - line.from.xz))))
+        line.end = mix(line.from, line.land, f32(k)) + vec3(0, arc, 0)
+        if k >= 1.0:
+            if line.stage == "throw":
+                line.stage = "haul"; line.t = 0.0
+            else if line.t >= line.seconds + SHORT_LIE:
+                if not line.told: say_toast("The line falls short")
+                line.told = true
+                line.stage = "back"; line.t = 0.0; line.from = line.end; line.seconds = 1.0
+    else if line.stage == "back":
+        k = clamp(line.t / line.seconds, 0.0, 1.0)
+        line.end = mix(line.from, hand, f32(k * k))
+        if k >= 1.0:
+            line = MooringLine()
+            rope.tied = false
+            return ""
+    else if line.stage == "warp":
+        if not pc.state.moored or not rope.tied:
+            line = MooringLine()
+            return ""
+        before = pc.state.position
+        haul_in(towns, dt)
+        if f64(length(pc.state.position - before)) < 0.0005:
+            then = line.then
+            line = MooringLine()
+            return if then == "ashore": "ashore" else: ""
+        return ""
+    else if line.stage == "haul":
+        line.end = line.fast
+        if pc.throttle > 0.05 or pc.state.crashed or not pc.state.on_water:
+            let_go_line()
+        else:
+            st = pc.state
+            rel = vec3(line.target.x - st.position.x, 0, line.target.z - st.position.z)
+            d = f64(length(rel))
+            v = vec3(st.velocity.x, 0, st.velocity.z)
+            if d < line.best - 0.01:
+                line.best = d; line.stall = 0.0
+            else: line.stall += dt
+            # (alongside against the pier or the quay, she comes no nearer: made fast where she lies,
+            # close enough; farther off, the line is let go)
+            if line.stall > 4.0 and d >= HAUL_HELD:
+                say_toast("She won't come in any closer")
+                let_go_line()
+                rope.tied = true; rope.anchor = line.end
+                return ""
+            if (d < HAUL_DONE and f64(length(v)) < 0.3) or (line.stall > 1.0 and d < HAUL_HELD):
+                b = line.berth!
+                then = line.then
+                line = MooringLine()
+                if make_fast(b):
+                    # (fast at the berth: the line taken in hand over hand to bring her alongside)
+                    if not (b is OffshoreMooring): line.stage = "warp"
+                    return if then == "": "fast" else: then
+                say_toast("Cannot moor there")
+                rope.tied = false
+                return ""
+            # (hauled at a walking pace, eased off to come alongside without a bump)
+            want = if d > 0.001: rel / f32(d) * f32(min(HAUL_SPEED, sqrt(2.0 * 0.35 * d))) else: vec3(0, 0, 0)
+            pull = (want - v) * 6.0
+            most = HAUL_PULL / max(pc.spec.mass, 1.0)
+            if f64(length(pull)) > most: pull = normalize(pull) * f32(most)
+            pc.state.velocity = pc.state.velocity + pull * f32(dt)
+            pc.state.precise_ready = false
+    rope.tied = true; rope.anchor = line.end
+    ""
+
+line_offer = (o: mut Offer[]):
+    if line.stage == "haul": offer_add(o, "let-go", "let go the line      Shift  open the throttle", .g)
+
+# ---------------- stepping across: the seen climb between the seat and the quay ----------------
+xfer = BerthXfer()
+
+# The path between the seat and the quay toward a point on the quay side. None: not within a step.
+craft_berth_path = (towns: Town[], seat: vec3, exit: vec3, toward: vec3) -> BerthPath?:
+    berth_path(towns, craft_transform(pc), seat, exit, pc.spec.span, toward, lower_wing(pc.kind))
+
+# The lower wing's tip (x) and height (y) in the aircraft's frame: the lowest wingtip out to the side.
+lower_wing = (kind: Craft) -> vec2?:
+    best: vec2? = none
+    loop c in craft_wing_contacts(kind):
+        if abs(f64(c.x)) < 2.0: continue
+        if best == none or f64(c.y) < f64(best!.y): best = vec2(abs(c.x), c.y)
+    best

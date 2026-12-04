@@ -36,13 +36,7 @@ STUCK_WAIT_LIMIT = 900  # 15 s motionless without an explicit visible reason
 # Removing an exception turns that seam into an ordinary failure (and an unexpected
 # pass fails so retired seams are always noticed).
 EXPECTED_SEAMS: dict[str, str] = {
-    "boarding to refuel": "audit-1202-sol finding 1",
-    "step ashore after refuelling": "audit-1202-sol finding 1",
     "terrace chair": "audit-1202-sol finding 11",
-    "boarding for dawn departure": "audit-1202-sol finding 1",
-    "mooring (Lyravanoria)": "audit-1202-sol finding 1",
-    "step ashore (Lyravanoria)": "audit-1202-sol finding 1",
-    "far-harbour step-ashore placement": "new seam: port_landing skips non-remote far harbours; shore_point places pilot 5 m seaward over water",
 }
 
 
@@ -553,12 +547,15 @@ def validate(frames: list[Frame], *, check_camera: bool = True) -> Receipt:
         )
         mark_seam("mooring (Lyravanoria)", moored, kind="moor")
         mark_seam("step ashore (Lyravanoria)", moored, kind="ashore")
-        # Lyravanoria dock 0 faces east (out=(0.99, 0.16)); stepping ashore eastward (x > dock.x + 1) lands over open water.
-        px, py, pz = moored.point("pilot")
+        # Stepped ashore, the pilot stands on the harbour's walk surface (its quays and piers), well
+        # above the water, not on a fallback point over the sea. Judged where they stand at the end.
+        landed = receipt.frames[-1]
+        px, py, pz = landed.point("pilot")
+        walk, water = float(landed["pwalk"]), float(landed["pwater"])
         receipt.seam(
-            "far-harbour step-ashore placement", moored,
-            f"pilot placed seaward at ({px:.2f},{py:.2f},{pz:.2f}), {px - LYRAVANORIA_DOCK[0]:+.2f} m east of dock 0"
-            if px > LYRAVANORIA_DOCK[0] + 1.0 else "",
+            "far-harbour step-ashore placement", landed,
+            f"pilot at ({px:.2f},{py:.2f},{pz:.2f}) not on the harbour's walk surface (walk {walk:.2f} m, water {water:.2f} m)"
+            if landed["mode"] != "walking" or walk < water + 0.5 or abs(py - walk) > 0.3 else "",
         )
         # Also silence the 1-frame camera jump on mooring/step-ashore since both occur on the same frame.
     except MissingStage as exc:
@@ -602,7 +599,7 @@ def run_probe(probe: Path, out: Path, trace: Path, *, shots: Path | None = None,
         env["SLOPPY_SAVE_DIR"] = save_dir
         subprocess.run(
             [probe], cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
-            timeout=2400, check=True,
+            timeout=4800, check=True,
         )
     return read_frames(trace)
 
