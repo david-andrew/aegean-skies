@@ -516,8 +516,8 @@ weekly accounts on the same geography. Normal CI uses the compact registry for
 the unattended world and both players.
 
 The daily lines record each capital's minimum stock and grain eaten or missed,
-core air postings, claims, departures and deliveries, and the worker's actual
-wages and walking distance. Weekly lines report new funded and claimable
+core air postings, claims, departures, signed deliveries, flights to collect advertised
+work and their resulting deliveries, and the worker's actual wages and walking distance. Weekly lines report new funded and claimable
 regional freight, capital prices, cash and external flows, crude and pier fuel,
 crewed ships, serviceable aircraft in the full and core fleets, and named
 people in the idle state.

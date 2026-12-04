@@ -1,6 +1,7 @@
 use 'living_guard.jo'
 use 'living_transaction.jo'
 use 'living_types.jo'
+use 'life_types.jo'
 use 'living_money.jo'
 use 'living_duties.jo'
 use 'living_travel.jo'
@@ -160,7 +161,7 @@ prepare_air_tender = (w: mut World, job: int, p: int) -> bool:
     if c<0 or w.aircraft[c].state!=.moored or not travel_ready(w,p,j.destination): return false
     loop id in w.aircraft[c].job_manifests:
         if w.jobs[id].state==.claimed: return false
-    mass=if j.cargo_mode==.sealed: j.sealed_grams else: if j.purpose==.passenger: 75000 else: j.quantity*w.goods[j.good].package_grams/1000
+    mass=job_load_grams(w,j)
     excess=craft_grams(w,c)+mass-AIRFRAMES[int(w.aircraft[c].kind)].cargo_grams
     if excess>0:
         # Move owned drums into the tank before offering other stock to the local counter.
@@ -174,6 +175,51 @@ prepare_air_tender = (w: mut World, job: int, p: int) -> bool:
             excess-=sold*grams/1000
     if not j.wet_charter and not claim_feasible(w,job,p) and not ensure_fuel(w,p,j.destination,true): return false
     claim_feasible(w,job,p)
+
+# A pilot who has spent a day ashore can prospect a profitable public charter.
+# All remote terms below are the saved broadcast or conversation. The actual
+# board, consignments and other claimants are checked only after landing.
+fly_to_work_notice = (w: mut World, p: int) -> bool:
+    who=w.people[p]; c=who.craft
+    if c<0 or who.place<0 or who.occupation not in [Occupation.courier,Occupation.merchant] or not (p in w.speech): return false
+    a=w.aircraft[c]
+    if a.state!=.moored or a.job_manifests.len()>0 or w.minute-max(0,a.last_flight_minute)<1440: return false
+    if length(person_world_position(w,p)-a.pose.pos)>22.0: return false
+    best: WorkLead?; margin=0
+    loop offer in w.speech[p].work_leads:
+        if offer.on_foot or not offer.supplied_fuel or offer.claim_after>=offer.expires or offer.origin==who.place: continue
+        if offer.expires<=w.minute or offer.origin<0 or offer.origin>=w.harbors.len() or not travel_ready(w,p,offer.origin): continue
+        route=route_geometry(w,who.place,offer.origin,a.pose.pos)
+        if route.len()<2: continue
+        spec=AIRFRAMES[int(a.kind)]; eta=w.minute+ceil_minutes_from_ticks(route_duration(route,spec.cruise_mps*1000))
+        onward=route_geometry(w,offer.origin,offer.destination,w.harbors[offer.origin].buoy)
+        if onward.len()<2 or max(eta,offer.claim_after)+5+ceil_minutes_from_ticks(route_duration(onward,spec.cruise_mps*1000))>=offer.expires: continue
+        fuel=route_fuel(route,a.kind)
+        bill=(fuel*w.places[who.place].market.price_cents[4]+9999)/10000
+        net=offer.reward_cents-bill-max(1,bill*2/100)
+        if net>margin: best=offer; margin=net
+    if best==none: return false
+    offer=best!; candidate=w
+    if not travel_feasible(w,p,offer.origin) and cargo_loading_spot(w,c)==none: return false
+    if not ensure_fuel(candidate,p,offer.origin,true): return false
+    reason=Reason(purpose=.visit,actor=p,counterparty=offer.poster,origin=who.place,destination=offer.origin,amount_cents=offer.reward_cents,pickup_lead=offer.job)
+    if start_trip(candidate,p,offer.origin,reason)<0: return false
+    candidate.people[p].pickup_lead=offer.job
+    w=candidate
+    true
+
+claim_landed_notice = (w: mut World, p: int) -> bool:
+    id=w.people[p].pickup_lead
+    if id<0: return false
+    w.people[p].pickup_lead= -1
+    if not (id in w.jobs) or w.jobs[id].origin!=w.people[p].place or w.jobs[id].state!=.open: return false
+    if w.jobs[id].npc_claim_after>w.minute:
+        w.people[p].pickup_lead=id; w.people[p].next_decision_minute=w.jobs[id].npc_claim_after
+        return true
+    candidate=w
+    if not prepare_air_tender(candidate,id,p) or not take_job(candidate,id,p): return false
+    w=candidate
+    true
 
 _guarded_gamble = (w: mut World, p: int) -> bool:
     place = w.people[p].place
@@ -341,6 +387,7 @@ _guarded_decide_person = (w: mut World, p: int):
     if w.people[p].place == w.people[p].home and work_window(w.people[p].occupation,local_minute(w.minute)):
         w.people[p].next_decision_minute = w.minute+15
         return
+    if claim_landed_notice(w,p): return
     # Courier dispatch is a service obligation. Try positive-net public tenders first.
     options = candidates(w,p)
     best = -1; best_score = 0.10
@@ -375,6 +422,7 @@ _guarded_decide_person = (w: mut World, p: int):
         w.people[p].next_decision_minute = w.minute+1
         w.people[p].action = Action(activity=.wait,purpose=.visit,end_minute=w.minute+1,retry_minute=w.minute+1,failure_code="tender became unavailable; rechecking")
         return
+    if fly_to_work_notice(w,p): return
     # Return-home is a real paid-in-fuel trip, after completing current commitments.
     if w.people[p].occupation == .courier and local_minute(w.minute) >= 1080 and local_minute(w.minute) < 1200 and w.people[p].place != w.people[p].home:
         home = w.people[p].home
