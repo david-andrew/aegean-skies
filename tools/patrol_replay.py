@@ -464,7 +464,9 @@ def validate(frames: list[Frame], *, check_camera: bool = True) -> Receipt:
         cast_off = receipt.reach(
             "cast off at Porto", lambda f: not f.yes("moored") and f.yes("water"),
             lambda f: f"left the quay on day {f['day']} at local minute {f['lmin']}, fuel {f['fuel']} L",
-            after=boarding.n, within=15000,
+            # The walk can start at 01:40. Once aboard, wait for the planned
+            # 03:05 departure at the mooring (240 frames to a game minute).
+            after=boarding.n, within=21000,
         )
         airborne = receipt.reach(
             "airborne from Porto",
