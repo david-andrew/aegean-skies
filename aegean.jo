@@ -278,6 +278,7 @@ from 'src/living_news.jo' import remember
 from 'src/living_life_seed.jo' import choose_life_venue
 use 'src/stay_scene.jo'
 use 'src/player_stay.jo'
+use 'src/stay_way.jo'
 use 'src/room_walk.jo'
 use 'src/tavli.jo'
 use 'src/tavli_view.jo'
@@ -1459,11 +1460,11 @@ leisure_act = (selected: str = ""):
         leisure_open_menu("bar")
     else if said.contains("spare room"):
         if family_invite_valid():
-            if not stay_begin_family(family_invite.host):
+            if not family_way_begin(family_invite.host):
                 name = living_world.people[family_invite.host].name
                 log_note(notebook, "Rested in the spare room at {name}'s.", clock_text(living_world, living_world.minute))
                 leisure_skip(rest_minutes(living_world, 420), "Asleep in the spare room at {split(name, " ")[0]}'s")
-    else if said.contains("your room"): stay_begin_hotel()
+    else if said.contains("your room"): hotel_way_begin()
     else if said.contains("desk"):
         ui = .leisure; leisure_ui = 2; leisure_at = "hotel"; leisure_line = ""
         mouse_lock(false)
@@ -3725,8 +3726,9 @@ open_stay_room = ():
     ui = .leisure; leisure_ui = 15
     _ = mouse_lock(false)
 
-stay_begin_hotel = ():
-    from = cam_pose_now()
+stay_begin_hotel = (by_the_way: bool = false):
+    # (walked in by the way: its view carries on into the room's, with no blend from a set pose)
+    from = if by_the_way: CameraPose() else: cam_pose_now()
     prepare_stay()
     stay_begin_hotel(hotel, hotel_place, living_world.minute, from, cam_blend)
     cat_into_room()
@@ -3747,8 +3749,215 @@ place_walker_after_stay = ():
     follow.yaw = me.yaw + PI; follow.pitch = 0.25; follow.distance = 5.5; follow.height = 1.6; follow.placed = false
     walker_point = world_point(me.pos); walker_published = me.pos
 
-stay_end = ():
+# ---------------- the ways in and out of a stay (src/stay_way.jo) ----------------
+
+stay_way = StayWay()
+way_room = mat4()                   # (the room the way goes to or comes from: its frame)
+way_host = -1                       # (a family's: whose house)
+street_door_open = 0.0              # (the hotel's street door's leaves, 0 shut .. 1 open)
+room_door_open = 0.0                # (the room's door: the hotel room's, or the family's front door)
+
+way_height = (p: vec3) -> f64: walk_height(towns, f64(p.x), f64(p.z))
+
+_way_view_from_camera = ():
+    global stay_way
+    c = cam_pose_now()
+    if not c.ready: return
+    eye = world_vec(c.eye)
+    stay_way.eye = eye; stay_way.aim = eye + normalize(c.dir + vec3(0, 0, 0.0001)) * 2.5; stay_way.seen = true
+
+# Up to the room he has paid for: from the desk in at the street door, through the bar room, up the
+# stair and along to his door, and in.
+hotel_way_begin = ():
+    global stay_way, way_room, way_mark, ui
+    if not hotel.ok or way_on(stay_way): return
+    ui = .none; way_mark = WayMark()
+    foot_cancel(false)
+    way_room = stay_hotel_frame(hotel)
+    stay_way = hotel_way_up(hotel.frame, way_room, me.pos, me.yaw)
+    _way_view_from_camera()
+
+# In at a family's front door (false when their house isn't in the scene)
+family_way_begin = (host: int) -> bool:
+    global stay_way, way_room, way_host, ui
+    if way_on(stay_way): return true
+    frame = family_room_frame(host, living_world, towns)
+    if frame == none: return false
+    ui = .none
+    foot_cancel(false)
+    way_room = frame!
+    way_host = host
+    stay_way = family_way_in(way_room, me.pos, me.yaw, way_height)
+    _way_view_from_camera()
+    true
+
+# Out of the room: he has got to its door (src/room_walk.jo); out and down, or out into the street.
+stay_leave = ():
+    global stay_way, way_room, way_host
+    if way_on(stay_way): return
+    body = room_body(room_me, room_objs)
+    at = stay_point(body.pos); yaw = stay_yaw(body.yaw)
+    way_room = stay.frame
+    if stay.kind == .hotel and hotel.ok:
+        desk = stay_exit(hotel, towns)
+        stay_way = hotel_way_down(hotel.frame, stay.frame, at, yaw, desk.0, desk.1)
+    else:
+        way_host = stay.host
+        stay_way = family_way_out(stay.frame, at, yaw, way_height)
+    _way_view_from_camera()
+
+_way_room_box = () -> vec3: if stay_way.kind == .hotel_up or stay_way.kind == .hotel_down: vec3(1.85, 2.0, 2.95) else: vec3(2.1, 2.05, 2.45)
+_way_yaw_in = (frame: mat4, yaw: f64) -> f64:
+    fz = normalize((frame * vec4(0, 0, 1, 0)).xyz)
+    yaw - atan2(f64(fz.x), f64(fz.z))
+
+# A frame of the way: he walks it, the view follows; the doors swing; over the room's threshold the
+# stay begins (the view inside the room) or ends (the view out of it); at the end, his own again.
+# The player's say on the way: a movement key or the stick takes him over (on along it, back along
+# it, or across it: standing); Escape stops him where he is; Space or Shift held hurries him.
+_way_drive = () -> int:
+    global stay_way
+    if vpressed(.escape) and not stay_way.manual:
+        stay_way.manual = true
+        take_escape()
+    a = if ui == .none or (ui == .leisure and leisure_ui == 15): walk_axis() else: vec2(0, 0)
+    if length(a) > 0.1:
+        stay_way.manual = true
+        f = stay_way.aim - stay_way.eye
+        fwd = normalize(vec3(f.x, 0, f.z) + vec3(0.0001, 0, 0))
+        right = vec3(-fwd.z, 0, fwd.x)
+        move = normalize(fwd * -a.y + right * a.x)
+        d = way_point(stay_way, stay_way.s + 0.4) - way_point(stay_way, stay_way.s - 0.4)
+        along = f64(dot(move, normalize(vec3(d.x, 0, d.z) + vec3(0.0001, 0, 0))))
+        if along > 0.35: return 1
+        if along < -0.35:
+            # (not back into a room whose night is over)
+            if stay_way.kind == .hotel_down and not hotel_room_paid(): return 0
+            return -1
+        return 0
+    if stay_way.manual: 0 else: 1
+
+way_hold = env("AEGEAN_WAY_HOLD") != none     # (captures: he stands where AEGEAN_WAY_AT put him)
+stay_way_frame = (dt: f64):
+    global stay_way, me, walker_point, walker_published, room_me, room_eye, room_aim, stay_look_turn, follow, room_view_settle
+    if paused: return
+    drive = _way_drive()
+    hurry = vdown(.shift) or vdown(.space)
+    ended = way_step(stay_way, if way_hold: 0.0 else: dt, drive, hurry)
+    p = way_body(stay_way)
+    me.pos = p; me.yaw = stay_way.yaw; me.phase = stay_way.phase; me.stride = stay_way.stride
+    walker_point = world_point(p); walker_published = me.pos
+    if not world_held():
+        portage.cargo_person_pose(living_world, living_world.player, me.pos)
+        living_world.people[living_world.player].pose.rot = lt.facing(vec3(f32(sin(me.yaw)), 0, f32(cos(me.yaw))))
+    way_view_step(stay_way, dt)
+    box = _way_room_box()
+    inside = way_in_room(way_room, stay_way.eye, f64(box.x), f64(box.y), f64(box.z))
+    up = way_up(stay_way)
+    hotel_kind = stay_way.kind == .hotel_up or stay_way.kind == .hotel_down
+    # (he ends in the room: up and there, or back up into it)
+    in_room_end = (up and ended == 1) or (not up and ended == -1)
+    if not stay.active and (inside or in_room_end) and (up or in_room_end or not hotel_kind or hotel_room_paid()):
+        if hotel_kind: stay_begin_hotel(true)
+        else: _ = stay_begin_family(way_host)
+    if stay.active and not inside and not in_room_end: stay_close()
+    if stay.active:
+        local = transform_point(inverse(stay.frame), p)
+        room_me = RoomPilot(at = vec3(local.x, 0, local.z), yaw = _way_yaw_in(stay.frame, stay_way.yaw), phase = stay_way.phase, stride = stay_way.stride)
+    if ended == 0: return
+    kind = stay_way.kind
+    eye = stay_way.eye; aim = stay_way.aim
+    stay_way = StayWay()
+    if in_room_end and stay.active:
+        # (in: the room's own view takes over from where the way's is, and eases to its place)
+        inv = inverse(stay.frame)
+        room_eye = transform_point(inv, eye); room_aim = transform_point(inv, aim)
+        stay_look_turn = ViewTurn(); room_view_settle = 1.0
+        if kind == .family_in: room_use(room_index(.chair))
+    else:
+        # (out, or back at the desk: on his own feet again, the view behind him eased round from the way's)
+        if stay.active: stay_close()
+        follow.yaw = me.yaw + PI; follow.pitch = 0.25; follow.distance = 5.5; follow.height = 1.6; follow.placed = false
+        update_player_follow(0.0, input = false)
+        camera_blend_start(cam_blend, cam_pose_now(), 1.2)
+        sync_folk(folks, living_world, towns)
+
+way_camera = ():
+    eye = stay_way.eye
+    precise_camera(world_point(eye), normalize(stay_way.aim - eye + vec3(0, 0, 0.0001)), stay_fov(), 0.05, world_far(f64(eye.y)))
+
+# The doors: the hotel's street door open while the way passes through it; the room's while
+# someone goes through it, shut once he and the view are clear of its swing.
+stay_doors_step = (dt: f64):
+    global street_door_open, room_door_open
+    street = false; room = false
+    if way_on(stay_way):
+        p = way_body(stay_way); e = stay_way.eye
+        if hotel.ok and (stay_way.kind == .hotel_up or stay_way.kind == .hotel_down):
+            c = transform_point(hotel.frame, vec3(0, f32(DECK), 6.14))
+            street = f64(length(vec2(p.x - c.x, p.z - c.z))) < 1.9 or f64(length(vec2(e.x - c.x, e.z - c.z))) < 1.4
+        hotel_kind = stay_way.kind == .hotel_up or stay_way.kind == .hotel_down
+        hinge = transform_point(way_room, if hotel_kind: HOTEL_DOOR_HINGE else: FAMILY_DOOR_HINGE)
+        mid = transform_point(way_room, if hotel_kind: HOTEL_DOOR else: FAMILY_DOOR)
+        room = f64(length(vec2(p.x - mid.x, p.z - mid.z))) < 1.5 or f64(length(vec2(e.x - hinge.x, e.z - hinge.z))) < 1.15 or f64(length(vec2(p.x - hinge.x, p.z - hinge.z))) < 1.0
+    street_door_open = door_step(street_door_open, street, dt)
+    room_door_open = door_step(room_door_open, room, dt)
+
+# Where the inside of the hotel shows: on the way, or through the room's open door.
+hotel_inside_shown = () -> bool: way_on(stay_way) or room_door_open > 0.0
+hotel_camera_upstairs = () -> bool:
+    if not hotel.ok: return false
+    q = transform_point(inverse(hotel.frame), scene_camera())
+    f64(q.y) > 5.25 and abs(f64(q.x)) < 11.0 and f64(q.z) > 6.0 and f64(q.z) < 18.0 and f64(q.y) < 9.2
+_room_mode = (L: Light) -> (int, f64):
+    day = smoothstep(-0.05, 0.25, f64(normalize(L.sun_dir).y))
+    mode = if stay.stage == .asleep and day < 0.5: 2 else: if day < 0.5: 1 else: 0
+    (mode, if mode == 0: 0.55 + 0.45 * day else: 1.0)
+
+# The room seen from the landing on the way to it (or from it): drawn where it is, as the stay draws it.
+draw_hotel_room_from_landing = (L: Light):
+    if not hotel.ok or stay_rooms.hotel.len() != 3: return
+    m = stay_hotel_frame(hotel)
+    lm = _room_mode(L)
+    params = obj_params(stay_room_light(L, lm.1), t, m)
+    draw(obj_sh, stay_rooms.hotel[lm.0], params)
+    if stay_rooms.hotel_leaf.len() == 3: draw(obj_sh, stay_rooms.hotel_leaf[lm.0], obj_params(stay_room_light(L, lm.1), t, stay_leaf_at(m, true, room_door_open)))
+    if lm.0 == 1: draw(obj_sh, stay_rooms.hotel_lamp, obj_params(stay_light(L), t, m))
+
+# Where a save puts him if it is made in a room or on the way: outside its door (the hotel's
+# desk, the family's street), as he would be leaving.
+way_saved_pose = () -> (vec3, f64):
+    if (stay.active and stay.kind == .hotel) or stay_way.kind == .hotel_up or stay_way.kind == .hotel_down: return stay_exit(hotel, towns)
+    frame = if stay.active: stay.frame else: way_room
+    out = transform_point(frame, FAMILY_DOOR + vec3(0, 0, -1.1))
+    fz = normalize((frame * vec4(0, 0, 1, 0)).xyz)
+    (vec3(out.x, f32(walk_height(towns, f64(out.x), f64(out.z))), out.z), atan2(f64(fz.x), f64(fz.z)) + PI)
+
+# Out over the threshold: the stay's note, and he is in the world again (the way walks on).
+stay_close = ():
     global ui
+    stay_close(living_world, hotel_place.name, notebook)
+    ui = .none
+    sync_folk(folks, living_world, towns)
+
+# The keeper's question at checkout (src/player_stay.jo): another night paid for, or out he goes.
+stay_checkout_step = ():
+    stay_checkout(hotel_paid_until(), living_world.minute, t, (line): say_toast(line))
+
+stay_checkout_panel = ():
+    lp = hotel_place
+    keeper = if lp.keeper >= 0 and lp.keeper < living_world.people.len(): split(living_world.people[lp.keeper].name, " ")[0] else: lp.name
+    # (a knock: the keeper at the room's door)
+    r = bubble_choice("checkout", stay_point(HOTEL_DOOR + vec3(0.15, 1.75, 0)), keeper, "Eleven o'clock. Another night is {talk_words.say_money(lp.room_cents)} — or shall I take the key?", ["Another night", "I'll go"])
+    if r.choice == 0:
+        o = book_hotel_room(lp)
+        stay_checkout_answer(o.ok, if o.ok: "" else: o.message, (line): say_toast(line))
+        if o.ok: log_note(notebook, "Another night at the {lp.name}, {phoenix_text(o.cents)}.", clock_text(living_world, living_world.minute))
+    else if r.choice == 1 or r.closed: stay_checkout_answer(false, "", (line): say_toast(line))
+
+stay_end = ():
+    global ui, stay_way
+    stay_way = StayWay()
     camera_blend_cancel(cam_blend)
     stay_end(living_world, hotel, hotel_place.name, towns, notebook, place_walker_after_stay)
     ui = .none
@@ -3768,6 +3977,9 @@ stay_light = (L: Light) -> Light:
 
 draw_stay = (L: Light):
     clear_depth()
+    # (the hotel room's door open: the landing beyond it, behind the room's own walls)
+    if stay.kind == .hotel and hotel_inside_shown():
+        cull(.back); draw_bar_room(hotel, L, t); cull(.none)
     hotel_stay = stay.kind == .hotel
     day = smoothstep(-0.05, 0.25, f64(normalize(L.sun_dir).y))
     night = day < 0.5
@@ -3784,12 +3996,17 @@ draw_stay = (L: Light):
     if lit >= 0 and things.len() == 3 and lit < things[mode].len():
         glow = f32(1.16 + 0.05 * sin(t * 3.2))
         draw(obj_sh, things[mode][lit], obj_params(stay_room_light(L, exposure), t, m, tint = vec4(glow, glow, glow * 0.97, 1)))
+    leaves = if hotel_stay: stay_rooms.hotel_leaf else: stay_rooms.family_leaf
+    if leaves.len() == 3:
+        door_k = room_index(.door)
+        glow = if lit >= 0 and lit == door_k: f32(1.16 + 0.05 * sin(t * 3.2)) else: f32(1.0)
+        draw(obj_sh, leaves[mode], obj_params(stay_room_light(L, exposure), t, stay_leaf_at(m, hotel_stay, room_door_open), tint = vec4(glow, glow, glow * (if glow > 1.0: 0.97 else: 1.0), 1)))
     Ls = stay_light(L)
     if night and stay.stage != .asleep: draw(obj_sh, if hotel_stay: stay_rooms.hotel_lamp else: stay_rooms.lamp, obj_params(Ls, t, m))
     # (the pilot where his walk has him: in the chair, on his way, at the window, lying down)
     body = room_body(room_me, room_objs)
     # (not while he passes right under the view: a body a hand's breadth from the eye would fill it)
-    near_eye = f64(length(stay_point(body.pos + vec3(0, 1.3, 0)) - scene_camera())) < 1.1
+    near_eye = f64(length(stay_point(body.pos + vec3(0, 1.3, 0)) - scene_camera())) < (if way_on(stay_way): 0.6 else: 1.1)
     if not near_eye: draw_figure(player_figure(), stay_point(body.pos), stay_yaw(body.yaw), room_me.phase, room_me.stride, Ls, t, posture = (if body.posture == 2: 6 else: if body.posture == 3: 7 else: body.posture), settle = body.amount)
     # (his cat, on the bed: curled up asleep at its foot, or lying there watching)
     draw_stay_cat(cat_scene, m, if hotel_stay: HOTEL_BED + vec3(0.2, 0.085, 0.72) else: FAMILY_BED + vec3(-0.72, 0.135, 0.12), if hotel_stay: 0.4 else: 1.9, stay.stage == .asleep, Ls, t)
@@ -5769,7 +5986,9 @@ leisure_panel = ():
                     say_toast("{split(name, " ")[0]}'s place isn't nearby just now.")
             else if r.choice == 1 or r.closed: ui = .none
         15:
-            if stay.kind != .hotel or hotel_room_paid(): stay_frame(living_world.minute, skip_run.active, t)
+            if way_on(stay_way): pass
+            else if stay_checkout_asking(): stay_checkout_panel()
+            else if stay.kind != .hotel or hotel_room_paid(): stay_frame(living_world.minute, skip_run.active, t)
         16:
             # (someone from the town, at the aircraft, asking to be taken up)
             global ride_asker
@@ -6146,6 +6365,43 @@ leisure_capture_step = ():
                 rep_ask_k = target; rep_talk_due = t + 1.5; rep_ask_due = t + (to_float(env("AEGEAN_INVITE_AT") ?? "4.5") ?? 4.5)
                 print("REP {stage} staged: {living_world.people[folks[target].person].name}: {ui_line}")
             else: print("REP {stage}: nobody sat at a terrace table")
+    if stage == "way-family":
+        # (a step or two from the largest household's front door, and in)
+        best = -1; most = -1
+        loop k in 1..living_world.people.len():
+            pp = living_world.people[k]
+            if pp.home != 0 or pp.place != 0 or k == living_world.player: continue
+            n = [loop r in living_world.households: if r.guardian == k: 1].len()
+            if n > most and choose_life_venue(living_world, pp.home, .home, k) != none: best = k; most = n
+        if best >= 0:
+            if let fr = family_room_frame(best, living_world, towns):
+                q = transform_point(fr, FAMILY_DOOR + vec3(1.2, 0, -3.2))
+                me.pos = vec3(q.x, f32(walk_height(towns, f64(q.x), f64(q.z))), q.z)
+                walker_point = world_point(me.pos); walker_published = me.pos
+                fz = normalize((fr * vec4(0, 0, 1, 0)).xyz)
+                me.yaw = atan2(f64(fz.x), f64(fz.z)); follow.yaw = me.yaw + PI; follow.placed = false
+                print("WAY family {best} {family_way_begin(best)}")
+    if stage == "way-up" or stage == "way-down":
+        # (the walk to the room or from it: AEGEAN_WAY_AT=metres along to start part way, for stills)
+        global stay_way
+        o = book_hotel_room(hotel_place)
+        print("WAY room {o.ok} {o.message}")
+        if stage == "way-up":
+            me.pos = vec3(hotel.desk.x, f32(walk_height(towns, f64(hotel.desk.x), f64(hotel.desk.z))), hotel.desk.z)
+            me.yaw = atan2(f64(hotel.table_z.x), f64(hotel.table_z.z))
+            walker_point = world_point(me.pos); walker_published = me.pos
+            follow.yaw = me.yaw + PI; follow.placed = false
+            hotel_way_begin()
+        else:
+            stay_begin_hotel()
+            global room_me
+            d0 = room_index(.door)
+            room_me = RoomPilot(at = room_objs[d0].stand, yaw = room_objs[d0].face)
+            stay_leave()
+        if let along = to_float(env("AEGEAN_WAY_AT") ?? ""):
+            stay_way.s = along; stay_way.seen = false; stay_way.wait = 0.0
+            stay_way.yaw = atan2(f64((way_point(stay_way, along + 0.5) - way_point(stay_way, along)).x), f64((way_point(stay_way, along + 0.5) - way_point(stay_way, along)).z))
+        print("WAY total {way_total(stay_way)} threshold {stay_way.threshold}")
     if stage.starts_with("stay-"):
         # (a stay: the hotel's room (evening, the window in the morning, asleep), or a family's
         # house (supper, in bed, the morning's coffee): the town's host with the largest household)
@@ -8638,8 +8894,8 @@ capture_running_game = () -> lt.SaveGame | save_types.LivingSaveError:
     kept_point=if swim.active and me.mode==.walking:world_point(swim.shore) else:if sos.aboard: world_point(me.pos) else:walker_point
     kept_yaw=me.yaw
     # Keep the outdoor exit as a fallback if the saved room no longer exists.
-    if stay.active:
-        kept_pos,kept_yaw=stay_exit(hotel, towns)
+    if stay.active or way_on(stay_way):
+        kept_pos,kept_yaw=way_saved_pose()
         kept_point=world_point(kept_pos)
     session=GameSession(player_mode=int(me.mode),player_position=kept_pos,player_point=kept_point,player_yaw=kept_yaw,player_phase=me.phase,
         booking=room_booking,hotel_visit=keep_hotel_visit(),boat_help=adrift_help,skipper_transfer=keep_skipper_transfer(),skipper_tender=if rider.person >= 0 and tender_xfer.skipper == rider.person: tender_xfer else: TenderTransfer(),skipper_on_deck=tender_way_on and tender_xfer.skipper == rider.person,flyer=pc,air=air_events,notes=notebook.notes,world_time=t,wind_bias=wind_bias,accumulator=traffic_scene.accumulator,
@@ -14937,7 +15193,7 @@ _walk_offers_valid = false
 _walk_offers_kept: Offer[] = []
 walk_offers = () -> Offer[]:
     global _walk_offers_frame, _walk_offers_valid, _walk_offers_kept
-    if me.mode != .walking or ui != .none or skip.active or presentation.thermal.active or paused or show_chart or notebook.open or gaze.active: return []
+    if me.mode != .walking or ui != .none or skip.active or presentation.thermal.active or paused or show_chart or notebook.open or gaze.active or way_on(stay_way): return []
     if sos.by == .search:
         if sos.stage == .coming: return [Offer(.f,"wait for a search boat ({help_eta_words(sos.eta)})","search-wait")]
         return []
@@ -15704,10 +15960,12 @@ update_frame = (dt: f64, saves: bool = true):
         leisure_ui = 0
     let dt = frame_dt(if stress_frame_dt>0:stress_frame_dt else:dt)
     t += dt
-    if stay.active and ui == .leisure and leisure_ui == 15 and not skip.active: stay_look_step(dt, seat_drag_input(), options.invert_y)
+    if stay.active and ui == .leisure and leisure_ui == 15 and not skip.active and not way_on(stay_way): stay_look_step(dt, seat_drag_input(), options.invert_y)
+    if way_on(stay_way): stay_way_frame(dt)
     if stay.active:
-        _=stay_checkout(hotel_paid_until(),living_world.minute,(line): say_toast(line))
-        room_step_frame(dt, living_world, stay_sleep, stay_end)
+        if not way_on(stay_way): stay_checkout_step()
+        room_step_frame(dt, living_world, stay_sleep, stay_leave)
+    stay_doors_step(dt)
     stay_tick(living_world, t)
     ride_tick(dt)
     rider_tick(dt)
@@ -15759,7 +16017,7 @@ update_frame = (dt: f64, saves: bool = true):
     # (on foot: the thing the view looks at (foot_look), lit; Space uses it, the mouse
     # locked to the view or not, and walks him over; on touch input, a tap uses it)
     global foot_hover, foot_hover_since
-    looked = if me.mode == .walking and ui == .none and not notebook.open and not show_chart and not launch.active: foot_look(foot_things()) else: -1
+    looked = if me.mode == .walking and ui == .none and not notebook.open and not show_chart and not launch.active and not way_on(stay_way): foot_look(foot_things()) else: -1
     global look_folk, look_craft, look_keeper, look_coffee, ambient_look, look_walker, look_lot, look_seat, look_board
     look_lot = -1; look_seat = HouseSeat(); look_board = -1
     look_folk = -1; look_craft = false; look_keeper = false; look_coffee = ""; ambient_look = -1; look_walker = -1
@@ -15781,7 +16039,7 @@ update_frame = (dt: f64, saves: bool = true):
         # (captures: what the view comes to look at, frame by frame)
         if look_trace: eprint("LOOK {frame_number()} {if looked >= 0: foot_things()[looked].label else: "-"}")
     foot_hover = looked
-    use_thing = vpressed(.space) and not typing and not dbg.open and not rt.open and not launch.active
+    use_thing = vpressed(.space) and not typing and not dbg.open and not rt.open and not launch.active and not way_on(stay_way)
     if use_thing and foot_hover >= 0:
         foot_go(foot_things(), foot_hover)
     else if use_thing and picnic_ground_hover():
@@ -15880,7 +16138,7 @@ update_frame = (dt: f64, saves: bool = true):
           # (a conversation leaves him his feet: he walks and looks about as he talks, and does
           # nothing else meanwhile)
           talk_afoot = ui == .talk and leisure.sitting == ""
-          if (ui == .none or talk_afoot) and not notebook.open and not show_chart and not thermal_handled:
+          if (ui == .none or talk_afoot) and not notebook.open and not show_chart and not thermal_handled and not way_on(stay_way):
               if vdown(.q): follow.yaw += dt * 2.0
               if vdown(.e): follow.yaw -= dt * 2.0
               a = walk_axis()
@@ -17049,7 +17307,7 @@ draw_world = (L: Light):
         # rejects occluded ground behind settlements while keeping the bar room and terrace crowd
         # ahead of the exterior hotel mesh.
         cull(.back)
-        if not (stay.active and stay.kind == .hotel):
+        if not (stay.active and stay.kind == .hotel) or hotel_inside_shown():
             draw_bar_room(hotel, L, t)
             if look_seat.table >= 0:
                 look_capture(true)
@@ -17062,8 +17320,9 @@ draw_world = (L: Light):
             ambient_draw(scene_camera(), L, t, if title.open: title_now.hour else: sky_hour())
             zone_end()
         if not (stay.active and stay.kind == .hotel):
-            draw_hotel(hotel, leisure_light(L, hotel), t)
+            if not hotel_camera_upstairs(): draw_hotel(hotel, leisure_light(L, hotel), t, street_door_open)
             loop shed in paint_sheds: draw_paint_shed(shed, L, t)
+        if hotel_camera_upstairs() and not stay.active: draw_hotel_room_from_landing(L)
         draw_coffee_house(coffee, leisure_light(L, hotel, coffee.seat), t)
         if me.mode==.walking: trace_walk_precision(walker_point,follow,follow_frame,towns)
         cull(.none)
@@ -17371,7 +17630,7 @@ draw_world = (L: Light):
 
     draw_custom((): draw_trails(vapor_trails,L,t),transparent=true)
     if pc_wing_vapour.amount > 0.0: draw_custom((): draw_pc_wing_vapour(L), transparent = true)
-    if not room_camera_inside(hotel): draw_custom((): draw_rain(L,if me.mode==.aboard: pc.state.velocity else: vec3(0,0,0)),transparent=true)
+    if not room_camera_inside(hotel) and not hotel_camera_upstairs(): draw_custom((): draw_rain(L,if me.mode==.aboard: pc.state.velocity else: vec3(0,0,0)),transparent=true)
     draw_custom((): draw_lightning(L),additive=true)
     # (a stay's room over everything, its own depth: the town's walls never show through it;
     # draw sky and far sea right before draw_stay's clear_depth() so the view through open windows
@@ -17499,7 +17758,11 @@ draw = ():
             sway = if options.tipsy_sway: leisure_sway(living_world, leisure) else: 0.0
             view = follow
             served_static = leisure.sitting != "" and t < served_look_until and served_look_until >= 1e8 and leisure_ui != 1
-            if stay.active:
+            if way_on(stay_way):
+                way_camera()
+                ear_forward = stay_way.aim - stay_way.eye
+                cam_fov = stay_fov(); cam_near = 0.05
+            else if stay.active:
                 stay_camera()
                 ear_forward = stay_look() - stay_eye()
                 cam_fov = stay_fov(); cam_near = 0.05
@@ -17528,7 +17791,7 @@ draw = ():
             else if sway > 0.0:
                 view.yaw += sway * 0.05 * sin(t * 0.61)
                 view.pitch += sway * 0.025 * sin(t * 0.47 + 1.3)
-            if not served_static and not (ui == .leisure and leisure_ui == 12 and not skip.active) and not (ui == .leisure and leisure_ui == 7 and tavli_window().w > 0.0 and coffee.ok) and not gaze.active and not stay.active and not (ui == .paint and not skip.active):
+            if not served_static and not (ui == .leisure and leisure_ui == 12 and not skip.active) and not (ui == .leisure and leisure_ui == 7 and tavli_window().w > 0.0 and coffee.ok) and not gaze.active and not stay.active and not way_on(stay_way) and not (ui == .paint and not skip.active):
                 if leisure.sitting != "" and served_look_t > 0.0001:
                     w = smoothstep(0.0, 1.0, served_look_t)
                     local_pos = position(view)

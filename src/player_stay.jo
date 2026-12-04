@@ -76,24 +76,31 @@ stay_begin_hotel = (hotel: HotelScene, hotel_place: LeisurePlace, minute: int, f
         d_dir = normalize(stay_point(vec3(0.95, 1.25, 0.85)) - d_eye)
         camera_blend_start(cam_blend, CameraPose(world_point(d_eye), d_dir, vec3(0, 1, 0), stay_fov(), 0.05, true), 0.85)
 
-# The family's own house (their home in the living world): false when it isn't in the scene.
-stay_begin_family = (host: int, w: lt.World, towns: Town[], t: f64, notebook: mut Notebook,
-                     cat_into_room: () -> void, open_stay_room: () -> void) -> bool:
-    global stay, stay_host_fig, stay_figs
+# The family's own house (their home in the living world), its room's frame: none when it isn't in the scene.
+family_room_frame = (host: int, w: lt.World, towns: Town[]) -> mat4?:
     p = w.people[host]
-    home_place = if p.far_home >= 0: p.far_home else: p.home
     home = if p.far_home < 0: choose_life_venue(w, p.home, .home, host) else: none
     if home == none and p.far_home >= 0 and p.far_home in w.place_contexts:
         homes = [loop v in w.place_contexts[p.far_home].venues: if v.kind == .home: v]
         if homes.len() > 0: home = homes[host % homes.len()]
         else: home = lt.LifeVenue(p.far_home, "far-home:{host}", .home, p.pose.pos, vec3(0, 0, -1))
-    if home == none: return false
+    if home == none: return none
     v = home!
     f = normalize(vec3(v.facing.x, 0, v.facing.z) + vec3(0.0001, 0, 0))
     at = vec3(v.pos.x, f32(walk_height(towns, f64(v.pos.x), f64(v.pos.z))), v.pos.z)
+    translation(at) * rotation_y(atan2(f64(f.x), f64(f.z)))
+
+# The family's own house: false when it isn't in the scene.
+stay_begin_family = (host: int, w: lt.World, towns: Town[], t: f64, notebook: mut Notebook,
+                     cat_into_room: () -> void, open_stay_room: () -> void) -> bool:
+    global stay, stay_host_fig, stay_figs
+    p = w.people[host]
+    home_place = if p.far_home >= 0: p.far_home else: p.home
+    frame = family_room_frame(host, w, towns)
+    if frame == none: return false
     ids = [loop r in w.households: r.id]
     guardians = [loop r in w.households: r.guardian]
-    stay = Stay(active = true, kind = .family, host = host, place = home_place, frame = translation(at) * rotation_y(atan2(f64(f.x), f64(f.z))), started = w.minute)
+    stay = Stay(active = true, kind = .family, host = host, place = home_place, frame = frame!, started = w.minute)
     cat_into_room()
     stay.household = stay_household(guardians, ids, host)
     # (the host and the children as the town draws them: a grown fisherman stood in for each child)
@@ -123,13 +130,35 @@ _resident_age = (living_world: lt.World, id: int) -> int:
 stay_rest_allowance = (kind: StayKind, minutes: int, minute: int, paid_until: int) -> int:
     if kind == .hotel: min(minutes, max(0, paid_until - minute)) else: minutes
 
-stay_checkout = (paid_until: int, minute: int, tell: (str) -> void) -> bool:
-    if not stay.active or stay.kind != .hotel or minute < paid_until: return false
-    door = room_index(.door)
-    if not skip.active and door >= 0 and room_me.going != door:
-        tell("Eleven o'clock. The keeper is waiting for the room key.")
-        room_use(door)
+# At checkout the keeper comes up and asks: another night, paid for there and then (a new booking
+# and its own payment), or the key. Not answered in a few moments, or no money for it: he goes.
+const CHECKOUT_WAIT = 6.0           # (seconds the keeper waits at the door for an answer)
+checkout_for = -1                   # (the checkout asked about: the booking's end)
+checkout_state = 0                  # 0 not due, 1 asked, 2 going
+checkout_until = 0.0
+stay_checkout = (paid_until: int, minute: int, t: f64, tell: (str) -> void) -> bool:
+    global checkout_for, checkout_state, checkout_until
+    if not stay.active or stay.kind != .hotel or minute < paid_until:
+        checkout_state = 0
+        return false
+    if skip.active: return true
+    if checkout_for != paid_until:
+        checkout_for = paid_until; checkout_state = 1; checkout_until = t + CHECKOUT_WAIT
+    if checkout_state == 1 and t > checkout_until: stay_checkout_answer(false, "", tell)
+    if checkout_state == 2:
+        door = room_index(.door)
+        if door >= 0 and room_me.going != door: room_use(door)
     true
+
+stay_checkout_asking = () -> bool: stay.active and stay.kind == .hotel and checkout_state == 1
+
+stay_checkout_answer = (paid: bool, why: str, tell: (str) -> void):
+    global checkout_state
+    if paid:
+        checkout_state = 0
+        return
+    checkout_state = 2
+    tell(if why != "": why else: "The keeper takes the key.")
 
 # Time passes in the room, seen: the light at the window turns as the clock runs on.
 stay_sleep = (minutes: int, doing: str, minute: int):
@@ -174,6 +203,15 @@ stay_end = (w: lt.World, hotel: HotelScene, hotel_name: str, towns: Town[], note
     log_note(notebook, stay_note(stay, host_name, living.place_name(w, stay.place), hotel_name), clock_text(w, w.minute))
     me.pos, me.yaw = stay_exit(hotel, towns)
     place_walker()
+    stay = Stay()
+
+# Out over the threshold (src/stay_way.jo walks him on): the night's line in the notebook, and the
+# stay is over.
+stay_close = (w: lt.World, hotel_name: str, notebook: mut Notebook):
+    global stay
+    if not stay.active: return
+    host_name = if stay.host >= 0: split(w.people[stay.host].name, " ")[0] else: ""
+    log_note(notebook, stay_note(stay, host_name, living.place_name(w, stay.place), hotel_name), clock_text(w, w.minute))
     stay = Stay()
 
 # The room by its things (src/room_walk.jo): at the hotel, the pilot starts standing just inside
@@ -229,15 +267,18 @@ room_arrive = (k: int, living_world: lt.World, sleep: (int, str) -> void, leave:
     else if o.thing == .door: leave()
 
 # each frame in the room: his walk, and the view easing to where it belongs
+room_view_settle = 0.0              # (1 as the room's view takes over from the way's, easing to 0)
 room_step_frame = (dt: f64, living_world: lt.World, sleep: (int, str) -> void, leave: () -> void):
-    global room_me, room_eye, room_aim, stay_look_turn
+    global room_me, room_eye, room_aim, stay_look_turn, room_view_settle
     if not stay.active: return
     if not skip.active:
         got = room_step(room_me, room_objs, dt)
         if got >= 0: room_arrive(got, living_world, sleep, leave)
     to_eye = stay_eye_local(); to_aim = stay_look_local()
     moving = f64(length(to_eye - room_eye)) > 0.03
-    k = 1.0 - exp(-dt * 2.6)
+    # (just walked in: the view eases away from the way's slowly at first, then as it always does)
+    k = 1.0 - exp(-dt * 2.6 * (1.0 - 0.8 * room_view_settle))
+    room_view_settle = max(0.0, room_view_settle - dt / 1.6)
     room_eye = mix(room_eye, to_eye, f32(k)); room_aim = mix(room_aim, to_aim, f32(k))
     # (going from one place of the view to another, a turned look comes back ahead)
     if moving: stay_look_turn = ViewTurn(stay_look_turn.yaw * (1.0 - k), stay_look_turn.pitch * (1.0 - k))
