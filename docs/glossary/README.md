@@ -755,8 +755,17 @@ On the rivers branch until it lands.
   shelf, the colours on a board, trestles, drums, a ladder and a painted sign; an apron in front;
   and a **berth** on the water where the aircraft lies nose-in to the deck. The town's mechanic
   works there mornings (7:00 to 12:30) and from three till six.
+- **Finding it** (it is the harbour's fitter's shed too):
+  - A sign on a post where the town's quay comes to the deck, both faces: "MECHANIC / REPAIRS &
+    PAINT".
+  - An engine out on its stand inside the open front, being worked on.
+  - With her engine under 65%, people in the harbour may name the mechanic and the shed in
+    passing ("Your engine's coughing. Paolo sees to engines: the shed on the water, with the
+    sign.").
+  - At her mooring, the aircraft's own menu (G) has "Ask the fitter at the shed to look her over",
+    which walks him to the bench.
 - **The visit:** tapping the workshop's bench or the painter walks the pilot over; the talk
-  offers "I'd like her painted". The painter brings the aircraft round to the berth (a few
+  offers "I'd like her painted" and, at the shed, "Could you look her over?" (the repair desk). The painter brings the aircraft round to the berth (a few
   minutes pass), and the shop's **panel** opens: the painter's card (name, price and time for
   what is changed) over the paint's four tabs, at the side of the screen (along the bottom of
   one held upright), the view turning round the aircraft with a drag beside it. The paint chosen
@@ -4177,7 +4186,17 @@ of it. There are no needs meters and no penalties, ever (`docs/leisure.md`).
   has heard. It carries the harbour's and its people's news, telegrams (far reports), shortages,
   the market's prices with the latest word of them elsewhere, the harbour office's weather, and
   posted work and air meets as notices. It is read-only, and bought once a day.
-- **Code:** `src/newspaper.jo`, `src/newspaper_view.jo`; `leisure_buy_paper` in `src/leisure.jo`.
+- **Where it is found:**
+  - On the coffee house's table, as before.
+  - On a **paper stand** beside every core harbour's notice board: a slanted wooden tray on two
+    legs with the folded papers in it and an honesty box. That harbour's paper, the coin going to
+    its market.
+  - On a stand on the street beside the Hotel Ancora's door (the hotel's paper).
+  - The stands are used like anything else (Space, a click, a tap): he walks over, a coin goes in
+    once a day, and the paper opens there. Read again the same day for nothing. No key to know.
+- **Code:** `src/newspaper.jo`, `src/newspaper_view.jo`; `leisure_buy_paper` and
+  `paper_from_stand` in `src/leisure.jo`; `paper_stand_mesh`, `paper_stand_spots`,
+  `paper_stand_open`, `hotel_paper_at` in `aegean.jo`.
 - **Capture:** `AEGEAN_LEISURE=paper` (`AEGEAN_PAPER_SCROLL=<px>`).
 
 ### Dock fishing
