@@ -89,32 +89,36 @@ def main():
     with tempfile.TemporaryDirectory(dir=os.environ.get("AEGEAN_TEST_TMP")) as work:
         binary = prebuilt_or_build("AEGEAN_GAME_BIN", "aegean.jo", work, "aegean_cam_test")
 
-        # 1. Step ashore at Agios Nikolaos: no world-origin flash, continuous glide
+        # 1. Step ashore at Agios Nikolaos: no world-origin flash, continuous glide (lying at the
+        # berth's slot, she is taken in alongside on her line first, then the pilot climbs out)
         rows = run_trace(
-            binary, work, "ashore_remote", 150,
+            binary, work, "ashore_remote", 600,
             " ".join(["1:mouse=5x5", key(60, "f")]),
             AEGEAN_CAPTURE_DELIVERY="2", AEGEAN_DELIVERY_MOORED="1",
         )
         assert any(r[1] == "aboard" for r in rows[:55]) and any(r[1] == "walking" for r in rows[65:])
-        dp1, ang1 = check_smooth("ashore_remote", rows, 20, 145)
+        dp1, ang1 = check_smooth("ashore_remote", rows, 20, 595)
         print(f"ashore_remote: ok (max_dp={dp1:.3f}m, max_ang={ang1:.1f}deg)")
 
         # 2. Board at Porto Vecchio dock
+        # (walking to the step point by the wing and climbing in: a few seconds)
         rows = run_trace(
-            binary, work, "board_home", 150,
+            binary, work, "board_home", 450,
             " ".join(["1:mouse=5x5", key(60, "f")]),
         )
         assert any(r[1] == "walking" for r in rows[:55]) and any(r[1] == "aboard" for r in rows[65:])
-        dp2, ang2 = check_smooth("board_home", rows, 20, 145)
+        dp2, ang2 = check_smooth("board_home", rows, 20, 445)
         print(f"board_home: ok (max_dp={dp2:.3f}m, max_ang={ang2:.1f}deg)")
 
-        # 3. Moor + step ashore at Porto Vecchio
+        # 3. Moor + step ashore at Porto Vecchio: aboard, off the berth and back, a line thrown and
+        # hauled in, then out of the cockpit and onto the quay
         rows = run_trace(
-            binary, work, "moor_home", 680,
-            " ".join(["1:mouse=5x5", key(60, "f"), "120:shift+ 165:shift-", "210:z+ 265:z-", key(565, "f")]),
+            binary, work, "moor_home", 1500,
+            " ".join(["1:mouse=5x5", key(60, "f"), "330:shift+ 375:shift-", "380:z+ 435:z-", "400:space+ 560:space-",
+                      key(570, "f"), key(1150, "f")]),
         )
-        assert any(r[1] == "aboard" for r in rows[500:560]) and any(r[1] == "walking" for r in rows[575:])
-        dp3, ang3 = check_smooth("moor_home", rows, 500, 675)
+        assert any(r[1] == "aboard" for r in rows[780:1140]) and any(r[1] == "walking" for r in rows[1170:])
+        dp3, ang3 = check_smooth("moor_home", rows, 780, 1495)
         print(f"moor_home: ok (max_dp={dp3:.3f}m, max_ang={ang3:.1f}deg)")
 
         # 4. Hotel room exit and entry: out of the room's door onto the landing, the view following
