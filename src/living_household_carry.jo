@@ -1,0 +1,99 @@
+# A household can hire a hand to bring its shopping home. Only signing reserves
+# the actual goods and fee. The household eats from its delivered pantry first.
+use 'living_types.jo'
+use 'living_far_types.jo'
+use 'living_far_stock.jo'
+use 'living_far_news.jo'
+use 'living_far_people.jo'
+use 'living_far_recipes.jo'
+use 'living_money.jo'
+use 'living_work.jo'
+use 'living_work_types.jo'
+use 'living_guard.jo'
+use 'living_transaction.jo'
+
+const BASKET_NOTICE = -4
+
+basket_board = (w: World, place: int) -> vec3?:
+    if place in w.place_contexts:
+        loop venue in w.place_contexts[place].venues:
+            if venue.key=="port:{place}:board": return venue.pos
+    none
+
+struct BasketOffer:
+    good: int
+    quantity: int
+    price: int
+    fee: int
+    door: vec3
+
+basket_doors = (w: World, place: int) -> vec3[]:
+    d=w.far.districts[place]; at=far_counter_position(w,place)
+    doors=if d.core>=0: w.cargo_harbors[d.core].homes else: [loop h in d.homes: h.door]
+    result=[loop door in doors: if length(door-at)>=8 and length(door-at)<=600: door]
+    result.sort((door: vec3): f64(length(door-at)))
+    result
+
+basket_market_price = (w: World, place: int, good: int) -> int:
+    d=w.far.districts[place]
+    if d.core>=0: w.places[d.core].market.price_cents[good] else: d.prices[good]
+
+household_basket = (w: World, place: int, receiving: vec3? = none) -> BasketOffer?:
+    if not w.far.populated or not (place in w.far.districts): return none
+    clock=local_minute(w.minute)
+    if clock<360 or clock>=1020: return none
+    d=w.far.districts[place]
+    if d.last_basket_day==day_index(w.minute) or w.far.commissions.len()>=FAR_COMMISSION_LIMIT: return none
+    loop _, c in w.far.commissions:
+        if c.origin==place and c.doorstep!=none and c.phase!=.delivered and c.phase!=.expired and c.phase!=.cancelled: return none
+    at=far_counter_position(w,place)
+    candidates=basket_doors(w,place)
+    if candidates.len()==0 or (receiving!=none and not (receiving! in candidates)): return none
+    door=receiving ?? candidates[0]
+    buyers=0
+    loop i in 0..3: buyers+=d.workers[i]+d.dependents[i]
+    # One person's safe load, capped by the district's actual next day's need.
+    # Fresh goods which require refrigeration cannot be kept in this pantry.
+    loop g in [3,2,1,7,6,0]:
+        if w.goods[g].shelf_hours>0 or FAR_DAILY_FOOD[g]<=0: continue
+        held=if let pantry=d.pantry: pantry.qty[g] else: 0
+        wanted=max(0,buyers*FAR_DAILY_FOOD[g]-held)
+        quantity=min(wanted,min(20000000/w.goods[g].package_grams,far_market_qty(w,place,g)))
+        if quantity<=0: continue
+        quote=basket_market_price(w,place,g)
+        price=max(1,(quantity*quote+999)/1000)
+        fee=40+2*max(1,quantity*w.goods[g].package_grams/1000000)+int(ceil(f64(length(door-at))/10.0))
+        if w.accounts[d.household_account].cents>=price+fee: return BasketOffer(g,quantity,price,fee,door)
+    none
+
+# The scene supplies the published board position after verifying the actual
+# interaction. A purchase can also be agreed in person at the shop counter.
+take_household_basket = (w: mut World, place: int, actor: int, board: vec3? = none, receiving: vec3? = none) -> int:
+    if guard_blocked() or actor<0 or actor>=w.people.len() or person_has_load(w,actor) or w.people[actor].carriage>=0 or w.people[actor].trip>=0: return -1
+    offer=household_basket(w,place,receiving) ?? return -1
+    counter=far_counter_position(w,place); at=person_world_position(w,actor)
+    if length(at-counter)>4:
+        if board==none or length(board!-at)>3.2: return -1
+        if w.far.districts[place].core<0 and board!=basket_board(w,place): return -1
+        if w.far.districts[place].core>=0 and w.people[actor].place!=place: return -1
+    loop _, c in w.far.commissions:
+        if c.carrier==actor and c.phase!=.delivered and c.phase!=.cancelled and c.phase!=.expired: return -1
+    scope=guard_begin(w)
+    d=w.far.districts[place]; poster=if d.core>=0: w.places[d.core].market_owner else: d.market_owner
+    if poster<0: poster=promote_far_person(w,place,.trader)
+    id= -1
+    if poster>=0 and w.accounts[d.household_account].cents>=offer.fee+offer.price:
+        id=w.far.next_commission
+        escrow=fund_escrow(w,d.household_account,offer.fee,"basket-{id}")
+        if escrow<0 or not transfer(w,d.household_account,d.market_account,offer.price,.trade,id):
+            living_fault("basket.funding","place={place} actor={actor}"); id= -1
+        else:
+            batch=far_take_market(w,place,offer.good,offer.quantity)
+            roots=batch.roots.keys(); roots.sort()
+            why="The households bought {f64(offer.quantity)/1000.0:.2} packages of {w.goods[offer.good].key} for their meals. Pick them up at the counter and carry them to the marked door."
+            due=w.minute+max(180,int(ceil(f64(length(offer.door-counter))))+120)
+            terms=WorkProvenance(cause=why,requester_account=d.household_account,supplier=poster,supplier_account=d.market_account,request_place=place,requested_minute=w.minute,heard_minute=w.minute,agreed_minute=w.minute,goods_cents=offer.price,freight_cents=offer.fee,freight_payer=d.household_account,deadline=due,supply_roots=roots,supply=work_supply(w,roots),negotiated=true)
+            w.far.commissions[id]=FarCommission(id,.freight,place,place,poster,d.household_account,d.household_account,escrow,offer.fee,due,w.minute,phase=.claimed,carrier=actor,cargo=batch,good=offer.good,quantity=offer.quantity,pos=counter,last_tick=w.tick,why=why,doorstep=offer.door,loader=int(CarriageChoice.player),provenance=terms)
+            w.far.next_commission+=1; w.far.districts[place].last_basket_day=day_index(w.minute)
+    failed=guard_failed(scope); guard_finish(w,scope)
+    if failed: -1 else: id

@@ -6,6 +6,28 @@ on:
     branches: ['t3/**']
   workflow_dispatch:
     inputs:
+      economy:
+        description: Run the five full 120-day economy replays
+        type: boolean
+        default: false
+      economy_seed:
+        description: Choose a single economy seed or the complete set
+        type: choice
+        options: ['all', '0', '7', '42', '17', '91']
+        default: 'all'
+      economy_site:
+        description: Choose a player scenario or the complete matrix
+        type: choice
+        options: ['all', 'unattended', 'porto', 'capital']
+        default: 'all'
+      economy_reference:
+        description: Historical simulation SHA (all sites for accounts, one site for a compatible replay)
+        type: string
+        default: ''
+      economy_extended:
+        description: Follow the seed 7 unattended world through day 180 instead
+        type: boolean
+        default: false
       slow:
         description: Also run the two slow software-rendered title tests (about 16 and 25+ minutes)
         type: boolean
@@ -13,7 +35,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: tests-${{ github.ref }}
+  group: tests-${{ github.ref }}-${{ inputs.economy && github.sha || 'suite' }}-${{ inputs.economy_extended || false }}-${{ inputs.economy_reference || 'current' }}-${{ inputs.economy_seed || 'all' }}-${{ inputs.economy_site || 'all' }}
   cancel-in-progress: true
 env:
   # keep in sync with SLOPPY_VERSION in .github/workflows/pages.yml
@@ -22,7 +44,7 @@ env:
   CI_SLOW: ${{ inputs.slow && '1' || '0' }}
 jobs:
   guard:
-    if: github.ref != 'refs/heads/main'
+    if: github.ref != 'refs/heads/main' || inputs.economy
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -36,7 +58,7 @@ jobs:
           python3 tools/check_tracked_files.py --range origin/main..HEAD
 
   prepare:
-    if: github.ref != 'refs/heads/main'
+    if: github.ref != 'refs/heads/main' || inputs.economy
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
@@ -138,7 +160,73 @@ jobs:
           for pid in "${pids[@]}"; do wait "$pid" || status=1; done
           exit "$status"
 
+  economy:
+    if: inputs.economy
+    needs: [guard, prepare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: ${{ fromJSON(inputs.economy_extended && '[7]' || (inputs.economy_seed && inputs.economy_seed != 'all' && format('[{0}]', inputs.economy_seed)) || '[0, 7, 42, 17, 91]') }}
+        site: ${{ fromJSON(inputs.economy_extended && '["unattended"]' || (inputs.economy_site && inputs.economy_site != 'all' && format('["{0}"]', inputs.economy_site)) || inputs.economy_reference != '' && '["unattended"]' || '["unattended", "porto", "capital"]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Sloppy
+        run: |
+          curl -fsSL https://sloppy-lang.org/install | bash -s "$SLOPPY_VERSION"
+          echo "$HOME/.sloppy/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            assets/terrain.bin
+            assets/terrain_lod.bin
+            assets/world.bin
+            assets/clouds.png
+            assets/river_material.png
+            assets/baked/coast-pattern-*.png
+            assets/baked/canopy-sheet-*.png
+            assets/baked/canal-layout-*.bin
+            assets/baked/settlement-registry-*.bin
+            assets/baked/sea-depth-*.png
+            assets/baked/sea-depth-*.key
+          key: bake-world-v2-${{ runner.os }}-${{ needs.prepare.outputs.bake }}
+      - name: Select the comparison simulation
+        if: inputs.economy_reference != ''
+        env:
+          REFERENCE: ${{ inputs.economy_reference }}
+        run: |
+          set -o pipefail
+          [[ "$REFERENCE" =~ ^[0-9a-f]{40}$ ]]
+          git fetch --no-tags --depth=1 origin "$REFERENCE"
+          git restore --source="$REFERENCE" -- src
+      - name: Historical weekly accounts
+        if: inputs.economy_reference != '' && inputs.economy_site == 'all'
+        shell: bash
+        run: |
+          set -o pipefail
+          env -u DISPLAY -u WAYLAND_DISPLAY ECONOMY_SEED=${{ matrix.seed }} SLOPPY_THREADS=1 SLOPPY_NO_AUDIO=1 SLOPPY_JOYSTICK=0 \
+            sloppy --release tools/economy_reference.jo 2>&1 | tee economy-reference-${{ matrix.seed }}.log
+      - name: Full economy replay
+        if: inputs.economy_reference == '' || inputs.economy_site != 'all'
+        env:
+          ECONOMY_SEED: ${{ matrix.seed }}
+          ECONOMY_SITE: ${{ matrix.site }}
+          ECONOMY_DAYS: ${{ inputs.economy_extended && 180 || 120 }}
+          ECONOMY_TRACE: 1
+        run: |
+          set -o pipefail
+          env -u DISPLAY -u WAYLAND_DISPLAY SLOPPY_THREADS=1 SLOPPY_NO_AUDIO=1 SLOPPY_JOYSTICK=0 \
+            sloppy --release tools/economy_soak.jo 2>&1 | tee economy-${{ matrix.site }}-${{ matrix.seed }}.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: economy-${{ matrix.site }}-${{ matrix.seed }}
+          path: economy-*-${{ matrix.seed }}.log
+          retention-days: 7
+
   shards:
+    if: ${{ !inputs.economy }}
     needs: [guard, prepare]
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -227,7 +315,7 @@ jobs:
 
   summary:
     needs: [guard, shards]
-    if: always() && needs.guard.result == 'success'
+    if: always() && !inputs.economy && needs.guard.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

@@ -1,11 +1,14 @@
 use 'living_guard.jo'
 use 'living_transaction.jo'
 use 'living_types.jo'
+use 'life_types.jo'
 use 'living_money.jo'
 use 'living_duties.jo'
 use 'living_travel.jo'
 use 'living_claims.jo'
 use 'living_cargo.jo'
+from 'living_portage.jo' import cargo_loading_spot
+from 'living_refuel.jo' import fuel_pier_at, fuel_quote, buy_tank_fuel
 use 'living_events.jo'
 use 'living_contraband.jo'
 
@@ -102,7 +105,17 @@ pilot_loose_stock = (w: World, p: int, craft: int, good: int) -> int:
         if lot.job<0 and (lot.owner!=p or lot.where!=.aircraft): return 0
     free
 
-ensure_fuel = (w: mut World, p: int, destination: int) -> bool:
+# A prospective private sale uses the counter's finite till and only the pilot's
+# loose goods physically in the hold. The tender commits this sale only on claim.
+sell_tender_stock = (w: mut World, p: int, craft: int, good: int, wanted: int) -> int:
+    place=w.people[p].place
+    if wanted<=0 or (w.goods[good].illegal and place!=5): return 0
+    market=w.places[place].market
+    quantity=min(wanted,min(10000,pilot_loose_stock(w,p,craft,good)))
+    quantity=min(quantity,w.accounts[market.account].cents*1000/max(1,market.price_cents[good]))
+    if quantity>0 and trade(w,p,place,good,quantity,false,craft): quantity else: 0
+
+ensure_fuel = (w: mut World, p: int, destination: int, for_tender: bool = false) -> bool:
     c = w.people[p].craft; place = w.people[p].place
     if c < 0 or place < 0 or destination == place or w.aircraft[c].place!=place: return false
     route = route_geometry(w,place,destination,w.aircraft[c].pose.pos)
@@ -119,7 +132,25 @@ ensure_fuel = (w: mut World, p: int, destination: int) -> bool:
     raw=milli*w.places[place].market.price_cents[4]+w.quote_residual.get("{p}:{place}:4:true",0)
     bill=raw/1000
     tax=if place==5 or bill==0: 0 else: max(1,bill*2/100)
-    if w.accounts[w.people[p].account].cents<bill+tax+400: return false
+    reserve=bill+tax+400; wallet=w.people[p].account
+    if for_tender and w.accounts[wallet].cents<reserve and cargo_loading_spot(w,c)!=none:
+        loop good in 0..GOOD_COUNT:
+            gap=reserve-w.accounts[wallet].cents
+            if gap<=0: break
+            if good==4: continue
+            gross=if place==5: gap else: (100*gap+97)/98+1
+            price=w.places[place].market.price_cents[good]
+            sell_tender_stock(w,p,c,good,(gross*1000+price-1)/max(1,price))
+    if w.accounts[wallet].cents<reserve: return false
+    if for_tender and craft_grams(w,c)+milli*w.goods[4].package_grams/1000>AIRFRAMES[int(w.aircraft[c].kind)].cargo_grams:
+        # A loaded aircraft can receive a hose at the berth without first
+        # bringing the same fuel aboard as a second load of drums.
+        if cargo_loading_spot(w,c)==none: return false
+        pier=fuel_pier_at(w,w.aircraft[c].pose.pos) ?? return false
+        if pier.core!=place: return false
+        quote=fuel_quote(w,pier,p,milli*10)
+        if quote.ml!=milli*10 or quote.cents+400>w.accounts[wallet].cents: return false
+        return buy_tank_fuel(w,pier,p,milli*10).ml==milli*10
     if trade(w,p,place,4,milli,true,c): return fill_from_cargo(w,c,milli)
     false
 
@@ -130,7 +161,7 @@ prepare_air_tender = (w: mut World, job: int, p: int) -> bool:
     if c<0 or w.aircraft[c].state!=.moored or not travel_ready(w,p,j.destination): return false
     loop id in w.aircraft[c].job_manifests:
         if w.jobs[id].state==.claimed: return false
-    mass=if j.cargo_mode==.sealed: j.sealed_grams else: if j.purpose==.passenger: 75000 else: j.quantity*w.goods[j.good].package_grams/1000
+    mass=job_load_grams(w,j)
     excess=craft_grams(w,c)+mass-AIRFRAMES[int(w.aircraft[c].kind)].cargo_grams
     if excess>0:
         # Move owned drums into the tank before offering other stock to the local counter.
@@ -139,14 +170,56 @@ prepare_air_tender = (w: mut World, job: int, p: int) -> bool:
         if drums>0 and fill_from_cargo(w,c,drums): excess-=drums*w.goods[4].package_grams/1000
         loop g in 0..GOOD_COUNT:
             if excess<=0: break
-            if w.goods[g].illegal and j.origin!=5: continue
             grams=w.goods[g].package_grams
-            qty=min(10000,min(pilot_loose_stock(w,p,c,g),(excess*1000+grams-1)/grams))
-            cash=w.accounts[w.places[j.origin].market.account].cents
-            qty=min(qty,cash*1000/max(1,w.places[j.origin].market.price_cents[g]))
-            if qty>0 and trade(w,p,j.origin,g,qty,false,c): excess-=qty*grams/1000
-    if not j.wet_charter and not ensure_fuel(w,p,j.destination): return false
+            sold=sell_tender_stock(w,p,c,g,(excess*1000+grams-1)/grams)
+            excess-=sold*grams/1000
+    if not j.wet_charter and not claim_feasible(w,job,p) and not ensure_fuel(w,p,j.destination,true): return false
     claim_feasible(w,job,p)
+
+# A pilot who has spent a day ashore can prospect a profitable public charter.
+# All remote terms below are the saved broadcast or conversation. The actual
+# board, consignments and other claimants are checked only after landing.
+fly_to_work_notice = (w: mut World, p: int) -> bool:
+    who=w.people[p]; c=who.craft
+    if c<0 or who.place<0 or who.occupation not in [Occupation.courier,Occupation.merchant] or not (p in w.speech): return false
+    a=w.aircraft[c]
+    if a.state!=.moored or a.job_manifests.len()>0 or w.minute-max(0,a.last_flight_minute)<1440: return false
+    if length(person_world_position(w,p)-a.pose.pos)>22.0: return false
+    best: WorkLead?; margin=0
+    loop offer in w.speech[p].work_leads:
+        if offer.on_foot or not offer.supplied_fuel or offer.claim_after>=offer.expires or offer.origin==who.place: continue
+        if offer.expires<=w.minute or offer.origin<0 or offer.origin>=w.harbors.len() or not travel_ready(w,p,offer.origin): continue
+        route=route_geometry(w,who.place,offer.origin,a.pose.pos)
+        if route.len()<2: continue
+        spec=AIRFRAMES[int(a.kind)]; eta=w.minute+ceil_minutes_from_ticks(route_duration(route,spec.cruise_mps*1000))
+        onward=route_geometry(w,offer.origin,offer.destination,w.harbors[offer.origin].buoy)
+        if onward.len()<2 or max(eta,offer.claim_after)+5+ceil_minutes_from_ticks(route_duration(onward,spec.cruise_mps*1000))>=offer.expires: continue
+        fuel=route_fuel(route,a.kind)
+        bill=(fuel*w.places[who.place].market.price_cents[4]+9999)/10000
+        net=offer.reward_cents-bill-max(1,bill*2/100)
+        if net>margin: best=offer; margin=net
+    if best==none: return false
+    offer=best!; candidate=w
+    if not travel_feasible(w,p,offer.origin) and cargo_loading_spot(w,c)==none: return false
+    if not ensure_fuel(candidate,p,offer.origin,true): return false
+    reason=Reason(purpose=.visit,actor=p,counterparty=offer.poster,origin=who.place,destination=offer.origin,amount_cents=offer.reward_cents,pickup_lead=offer.job)
+    if start_trip(candidate,p,offer.origin,reason)<0: return false
+    candidate.people[p].pickup_lead=offer.job
+    w=candidate
+    true
+
+claim_landed_notice = (w: mut World, p: int) -> bool:
+    id=w.people[p].pickup_lead
+    if id<0: return false
+    w.people[p].pickup_lead= -1
+    if not (id in w.jobs) or w.jobs[id].origin!=w.people[p].place or w.jobs[id].state!=.open: return false
+    if w.jobs[id].npc_claim_after>w.minute:
+        w.people[p].pickup_lead=id; w.people[p].next_decision_minute=w.jobs[id].npc_claim_after
+        return true
+    candidate=w
+    if not prepare_air_tender(candidate,id,p) or not take_job(candidate,id,p): return false
+    w=candidate
+    true
 
 _guarded_gamble = (w: mut World, p: int) -> bool:
     place = w.people[p].place
@@ -278,7 +351,12 @@ _guarded_decide_person = (w: mut World, p: int):
     # A taxi may replace the pilot's action, but never their saved delivery commitment.
     loop job in w.active_jobs:
         if w.jobs[job].state == .claimed and w.jobs[job].carrier == p: return
-    if w.people[p].action.activity == .fulfill or w.people[p].action.activity == .raid or w.people[p].action.activity == .patrol: return
+    # Every live carriage and carrier obligation was checked above. A saved
+    # fulfil action left behind by a completed or withdrawn job has no owner.
+    if w.people[p].action.activity==.fulfill:
+        w.people[p].action=Action(activity=.wait,end_minute=w.minute)
+        w.people[p].next_decision_minute=w.minute
+    if w.people[p].action.activity == .raid or w.people[p].action.activity == .patrol: return
     if w.people[p].action.activity == .work and (w.people[p].action.purpose == .trade or w.people[p].action.purpose == .salvage) and w.people[p].action.end_minute > w.minute: return
     if w.minute < w.people[p].next_decision_minute: return
     refresh_pressures(w,p); update_vice(w,p)
@@ -309,6 +387,7 @@ _guarded_decide_person = (w: mut World, p: int):
     if w.people[p].place == w.people[p].home and work_window(w.people[p].occupation,local_minute(w.minute)):
         w.people[p].next_decision_minute = w.minute+15
         return
+    if claim_landed_notice(w,p): return
     # Courier dispatch is a service obligation. Try positive-net public tenders first.
     options = candidates(w,p)
     best = -1; best_score = 0.10
@@ -343,6 +422,7 @@ _guarded_decide_person = (w: mut World, p: int):
         w.people[p].next_decision_minute = w.minute+1
         w.people[p].action = Action(activity=.wait,purpose=.visit,end_minute=w.minute+1,retry_minute=w.minute+1,failure_code="tender became unavailable; rechecking")
         return
+    if fly_to_work_notice(w,p): return
     # Return-home is a real paid-in-fuel trip, after completing current commitments.
     if w.people[p].occupation == .courier and local_minute(w.minute) >= 1080 and local_minute(w.minute) < 1200 and w.people[p].place != w.people[p].home:
         home = w.people[p].home

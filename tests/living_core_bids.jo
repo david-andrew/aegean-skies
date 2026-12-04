@@ -13,9 +13,13 @@ use '../src/living_cargo.jo'
 use '../src/living_war_supply.jo'
 use '../src/living_war.jo'
 use '../src/living_claims.jo'
+use '../src/living_portage.jo'
+from '../src/living_choices.jo' import ensure_fuel
 use '../src/living_sim.jo'
 use '../src/living_travel.jo'
 use '../src/living_delivery.jo'
+from '../src/errands.jo' import errand_parcel
+from '../src/living_charters.jo' import fuel_parcel_at_berth, parcel_fuel_terms
 
 core_bid_fixture = () -> World:
     w=build_world(u64(42)); contexts: LifePlaceContext[]; seeds: FarPlaceSeed[]
@@ -100,3 +104,180 @@ test "an existing detailed mail packet carries the accounts sealed at departure 
     receiver=w.places[2].market_owner
     assert([loop r in w.people[receiver].far_reports: if r.id==report.id: r].len()==1)
     assert(not deliver_job(w,id,0) and money_balances(w) and goods_balance(w))
+
+test "a funded freight bid supplies only its outward fuel and keeps the cash wage in escrow":
+    w=core_bid_fixture(); far_arriving_accounts(w,0,w.far.districts[2].reports)
+    job=w.next_job; maintain_received_core_bids(w)
+    j=w.jobs[job]; pilot=w.player; craft=w.people[pilot].craft
+    assert(j.freight_fuel_limit>0 and j.charter_reserved_milli==j.freight_fuel_limit)
+    route=route_geometry(w,0,2,w.aircraft[craft].pose.pos)
+    required=route_fuel(route,w.aircraft[craft].kind)
+    target=required+max(5000,required/5)-min(1000,j.freight_fuel_limit)*10
+    burn_fuel(w,craft,w.aircraft[craft].fuel_ml-max(0,target))
+    account=w.people[pilot].account; cash=w.accounts[account].cents
+    assert(transfer(w,account,w.factions[1].account,cash,.trade))
+    tank=w.aircraft[craft].fuel_ml; stock=w.places[0].market.inventory.qty[4]
+    assert(take_job(w,job,pilot))
+    draw=stock-w.places[0].market.inventory.qty[4]
+    assert(draw>0 and draw<=j.freight_fuel_limit and w.aircraft[craft].fuel_ml==tank+10*draw)
+    assert(w.accounts[j.escrow_account].cents==j.reward_cents and w.accounts[account].cents==0)
+    assert(expire_job(w,job,true) and "charter-no-show-{job}" in w.obligation_keys)
+    assert(money_balances(w) and goods_balance(w))
+
+test "a cash-poor pilot can finance a tender from only their own loose stock at the berth":
+    w=build_world(u64(42)); p=11; c=w.people[p].craft; place=w.people[p].place
+    j=w.jobs[2]; assert(j.carrier==p and j.good==1 and j.loaded)
+    assert(trade(w,p,place,2,2000,true,c))
+    wallet=w.people[p].account; market=w.places[place].market.account
+    assert(transfer(w,wallet,market,w.accounts[wallet].cents-25,.trade))
+    route=route_geometry(w,place,0,w.aircraft[c].pose.pos)
+    fuel=route_fuel(route,w.aircraft[c].kind); need=fuel+max(5000,fuel/5)
+    assert(w.aircraft[c].fuel_ml>=need and burn_fuel(w,c,w.aircraft[c].fuel_ml-need+1000)>0)
+    goods=stock_totals(w); original_tank=w.aircraft[c].fuel_ml
+    assert(not ensure_fuel(w,p,0))
+    dock=w.aircraft[c].dock; w.aircraft[c].dock= -1
+    assert(not ensure_fuel(w,p,0,true))
+    w.aircraft[c].dock=dock
+    assert(ensure_fuel(w,p,0,true))
+    assert(w.aircraft[c].cargo.qty[2]>0 and w.aircraft[c].cargo.qty[2]<2000)
+    assert(w.aircraft[c].cargo.reserved[1]==j.quantity and w.aircraft[c].cargo.qty[1]==j.quantity)
+    assert(w.aircraft[c].fuel_ml==original_tank+1000 and w.accounts[wallet].cents>=400)
+    assert(stock_totals(w)==goods and goods_balance(w) and money_balances(w))
+
+test "a counter's signed purchase stays on the clerk's hands until it reaches the public shelf":
+    w=core_bid_fixture(); far_arriving_accounts(w,0,w.far.districts[2].reports)
+    job=w.next_job; maintain_received_core_bids(w)
+    j=w.jobs[job]; p=w.player; craft=w.people[p].craft; receiver=w.places[j.destination].market_owner
+    assert(take_job(w,job,p))
+    loop minute in 0..180:
+        w.minute+=1; w.tick+=TICKS_PER_MINUTE; advance_loads(w)
+        if w.jobs[job].loaded: break
+    assert(w.jobs[job].loaded)
+    dock=free_dock(w,j.destination,craft)
+    trip=start_trip(w,p,j.destination,j.cause); assert(trip>=0 and dock>=0)
+    w.aircraft[craft].move_owner=.scene; w.aircraft[craft].pose.pos=w.harbors[j.destination].docks[dock]
+    assert(commit_arrival(w,trip,j.destination,dock,w.aircraft[craft].revision))
+    w.aircraft[craft].move_owner=.abstract_world
+    # Also exercise a previously saved choice of private pocket as drop store.
+    w.jobs[job].drop_store=.pocket; w.jobs[job].drop_holder=receiver
+    w.jobs[job].collector=.sender; w.people[receiver].pose.pos=cargo_loading_spot(w,craft)!
+    before=far_market_qty(w,j.destination,j.good)
+    private=w.people[receiver].pocket.qty[j.good]; actual_carry=false
+    loop minute in 0..240:
+        w.minute+=1; w.tick+=TICKS_PER_MINUTE; advance_loads(w)
+        if w.people[receiver].carrying>=0 and w.cargo[w.people[receiver].carrying].job==job:
+            actual_carry=true
+            assert(w.jobs[job].sale_revenue==0 and w.jobs[job].paid_cents==0)
+            assert(far_market_qty(w,j.destination,j.good)==before)
+        if w.jobs[job].state==.delivered: break
+    assert(actual_carry and w.jobs[job].state==.delivered and w.jobs[job].sale_revenue>0)
+    assert(far_market_qty(w,j.destination,j.good)==before+j.quantity and w.people[receiver].pocket.qty[j.good]==private)
+    loop id in j.cargo_ids:
+        lot=w.cargo[id]
+        assert(lot.store==.market and lot.owner==receiver and lot.place==j.destination and lot.pos==j.dropoff)
+    assert(goods_balance(w) and money_balances(w))
+
+test "a signed parcel can pay for actual pier fuel while preserving the wage and the no-show creditor":
+    w=core_bid_fixture(); p=w.player; c=w.people[p].craft; origin=w.people[p].place
+    j=errand_parcel(w,.ice,1,2,w.places[2].market_owner,4000,5000,w.minute+1000)
+    assert(j>=0 and contains(parcel_fuel_terms(w,w.jobs[j]),"on-time delivery")); gross=w.jobs[j].reward_cents; escrow=w.jobs[j].escrow_account
+    market=w.places[origin].market.account; purse=w.people[p].account; tax_account=w.factions[0].account
+    assert(transfer(w,purse,market,w.accounts[purse].cents,.trade))
+    route=route_geometry(w,origin,2,w.aircraft[c].pose.pos)
+    burn=route_fuel(route,w.aircraft[c].kind)
+    target=burn+max(5000,burn/5)-5000
+    assert(burn_fuel(w,c,w.aircraft[c].fuel_ml-target)>0)
+    dock=w.aircraft[c].dock; w.aircraft[c].dock= -1; w.aircraft[c].pose.pos=w.harbors[origin].buoy
+    empty=w
+    assert(reserve(empty.places[origin].market.inventory,4,available(empty.places[origin].market.inventory,4)))
+    assert(not claim_feasible(empty,j,p))
+    small=errand_parcel(w,.ice,1,2,w.places[2].market_owner,4000,400,w.minute+1000)
+    assert(small>=0 and not claim_feasible(w,small,p) and expire_job(w,small,true))
+    assert(take_job(w,j,p) and w.jobs[j].fee_fuel_pending)
+    tank=w.aircraft[c].fuel_ml; stock=far_market_qty(w,origin,4); total=stock_totals(w)
+    assert(not fuel_parcel_at_berth(w,j) and w.aircraft[c].fuel_ml==tank and w.accounts[escrow].cents==gross)
+    w.aircraft[c].dock=dock
+    w.aircraft[c].pose.pos=w.harbors[origin].docks[dock]+vec3(100,0,100)
+    assert(not fuel_parcel_at_berth(w,j) and w.accounts[escrow].cents==gross)
+    w.aircraft[c].pose.pos=w.harbors[origin].docks[dock]
+    shop=w.accounts[market].cents; treasury=w.accounts[tax_account].cents
+    assert(fuel_parcel_at_berth(w,j) and not w.jobs[j].fee_fuel_pending)
+    pumped=w.jobs[j].prepaid_fuel_ml; invoice=w.jobs[j].prepaid_fuel_cents
+    assert(contains(parcel_fuel_terms(w,w.jobs[j]),"5.0 litres"))
+    assert(pumped==5000 and w.aircraft[c].fuel_ml==tank+pumped and far_market_qty(w,origin,4)==stock-pumped/10)
+    assert(invoice>0 and w.accounts[market].cents-shop+w.accounts[tax_account].cents-treasury==invoice)
+    assert(w.accounts[escrow].cents==gross-invoice and w.jobs[j].reward_cents==gross-invoice and w.accounts[purse].cents==0)
+    assert(not fuel_parcel_at_berth(w,j) and w.aircraft[c].fuel_ml==tank+pumped)
+    poster=w.people[w.jobs[j].poster].account; prior=w.accounts[poster].cents
+    cancelled=w
+    assert(expire_job(cancelled,j,true) and cancelled.accounts[poster].cents==prior+gross-invoice)
+    debt=cancelled.obligations[cancelled.obligation_keys["charter-no-show-{j}"]]
+    assert(debt.creditor_account==poster and debt.amount_cents==invoice)
+    assert(stock_totals(cancelled)==total and money_balances(cancelled) and goods_balance(cancelled))
+    loop minute in 0..200:
+        if w.jobs[j].loaded: break
+        advance_minutes(w,1)
+    assert(w.jobs[j].loaded and start_trip(w,p,2,w.jobs[j].cause)>=0)
+    loop minute in 0..400:
+        if w.jobs[j].state==.delivered: break
+        advance_minutes(w,1)
+    assert(w.jobs[j].state==.delivered and w.jobs[j].paid_cents==gross-invoice)
+    assert(w.accounts[escrow].cents==0 and not deliver_job(w,j,p))
+    assert(goods_balance(w) and money_balances(w))
+
+test "a counter pays the scheduled post only for notices actually aboard":
+    w=core_bid_fixture(); origin=0; dest=1; poster=1; receiver=w.places[dest].market_owner
+    wallet=w.people[poster].account; market=w.places[origin].market.account
+    assert(transfer(w,wallet,market,w.accounts[wallet].cents,.trade))
+    # Without new business to enclose, this is a private, presently unfunded bag.
+    w.minute+=2*1440; w.tick=w.minute*TICKS_PER_MINUTE
+    assert(errand_parcel(w,.mail,poster,dest,receiver,4000,1200,w.minute+360)<0)
+    far_supply_requests(w,2); far_arriving_accounts(w,origin,w.far.districts[2].reports)
+    before=w.accounts[market].cents
+    id=errand_parcel(w,.mail,poster,dest,receiver,4000,1200,w.minute+360)
+    assert(id>=0); j=w.jobs[id]
+    assert(j.carried_reports.len()>0 and j.reward_funder==market and j.provenance.freight_payer==market)
+    assert(j.reward_cents>1200 and w.accounts[j.escrow_account].cents==j.reward_cents)
+    assert(w.accounts[wallet].cents==0 and w.accounts[market].cents==before-j.reward_cents)
+    assert(expire_job(w,id,true) and w.accounts[market].cents==before)
+    assert(money_balances(w) and goods_balance(w))
+
+test "a courier waiting for promised pier fuel retains a real retry and can resume loading":
+    w=core_bid_fixture(); p=21; craft=w.people[p].craft; place=w.people[p].place
+    sender=w.places[place].market_owner; receiver=w.places[0].market_owner
+    assert(place!=0 and w.aircraft[craft].dock>=0 and w.aircraft[craft].job_manifests.len()==0)
+    assert(transfer(w,w.places[place].market.account,w.people[sender].account,6000,.trade))
+    job=errand_parcel(w,.ice,sender,0,receiver,4000,6000,w.minute+900)
+    assert(job>=0); w.jobs[job].npc_claim_after=w.minute
+    route=route_geometry(w,place,0,w.aircraft[craft].pose.pos); burn=route_fuel(route,w.aircraft[craft].kind)
+    target=max(0,burn+max(5000,burn/5)-1000)
+    burn_fuel(w,craft,max(0,w.aircraft[craft].fuel_ml-target))
+    assert(take_job(w,job,p) and w.jobs[job].fee_fuel_pending)
+    free=available(w.places[place].market.inventory,4); assert(reserve(w.places[place].market.inventory,4,free))
+    advance_loads(w)
+    assert(w.jobs[job].fee_fuel_pending and w.people[p].action.retry_minute>w.minute)
+    assert(w.people[p].action.reason.job==job and w.accounts[w.jobs[job].escrow_account].cents==6000)
+    assert(release(w.places[place].market.inventory,4,free)); advance_loads(w)
+    assert(not w.jobs[job].fee_fuel_pending and w.jobs[job].prepaid_fuel_ml>0)
+    assert(goods_balance(w) and money_balances(w))
+
+test "a funded pilot with a full freight hold can buy departure fuel directly at the pier":
+    w=build_world(u64(42)); p=11; c=w.people[p].craft; place=w.people[p].place
+    cargo=w.jobs[2]; assert(cargo.carrier==p and cargo.loaded and cargo.good==1)
+    # Stage the merchant's own parts beside the existing, separately owned wine.
+    free=AIRFRAMES[int(w.aircraft[c].kind)].cargo_grams-craft_grams(w,c)
+    parts=free*1000/w.goods[5].package_grams
+    assert(parts>0)
+    lot=cargo_mint(w,.aircraft,c,5,parts,p,place,.production)
+    w.aircraft[c].cargo.qty[5]+=parts; record_creation(w,5,parts)
+    fuel=route_fuel(route_geometry(w,place,0,w.aircraft[c].pose.pos),w.aircraft[c].kind)
+    target=fuel+max(5000,fuel/5)
+    assert(burn_fuel(w,c,w.aircraft[c].fuel_ml-target+2000)>0)
+    initial=stock_totals(w); stock=w.places[place].market.inventory.qty[4]
+    wallet=w.people[p].account; cash=w.accounts[wallet].cents
+    assert(not ensure_fuel(w,p,0))
+    assert(ensure_fuel(w,p,0,true))
+    assert(w.aircraft[c].fuel_ml==target and w.places[place].market.inventory.qty[4]==stock-200)
+    assert(w.accounts[wallet].cents<cash and w.accounts[wallet].cents>=400)
+    assert(w.cargo[lot].owner==p and w.cargo[lot].quantity==parts and w.aircraft[c].cargo.reserved[1]==cargo.quantity)
+    assert(stock_totals(w)==initial and goods_balance(w) and money_balances(w))

@@ -1,17 +1,20 @@
 use 'living_guard.jo'
+from 'phoenix.jo' import phoenix_text
 use 'living_transaction.jo'
-# Business charters may supply real fuel in kind. Reward escrow is never spent before arrival.
+# Business charters supply fuel in kind. A sealed private parcel can separately finance a pier purchase.
 use 'living_types.jo'
 use 'living_cargo.jo'
 use 'living_money.jo'
 use 'living_travel.jo'
+from 'living_portage.jo' import cargo_loading_spot
+from 'living_far_stock.jo' import far_market_qty, far_take_market, far_use
 
 charter_fuel_needed = (w: World, job: int, actor: int) -> int:
     c = w.people[actor].craft; origin = w.jobs[job].origin; dest = w.jobs[job].destination
     route = route_geometry(w,origin,dest,w.aircraft[c].pose.pos)
     total = route_fuel(route,w.aircraft[c].kind)
     home = w.people[actor].home
-    if home != dest:
+    if home != dest and w.jobs[job].freight_fuel_limit==0:
         back = route_geometry(w,dest,home,w.harbors[dest].buoy)
         total += route_fuel(back,w.aircraft[c].kind)
     max(0,(total+max(5000,total/5)-w.aircraft[c].fuel_ml+9)/10)
@@ -20,6 +23,8 @@ charter_feasible = (w: World, job: int, actor: int) -> bool:
     if not w.jobs[job].wet_charter or not travel_ready(w,actor,w.jobs[job].destination): return false
     c = w.people[actor].craft; place = w.jobs[job].origin
     milli = charter_fuel_needed(w,job,actor)
+    limit=w.jobs[job].freight_fuel_limit
+    if limit>0 and milli>limit: return false
     if w.aircraft[c].fuel_ml+milli*10 > AIRFRAMES[int(w.aircraft[c].kind)].tank_ml: return false
     if available(w.places[place].market.inventory,4)+w.jobs[job].charter_reserved_milli < milli: return false
     payer = w.jobs[job].charter_payer
@@ -75,3 +80,62 @@ supply_charter_fuel = (w: mut World, job: int, actor: int) -> bool:
     failed = guard_failed(scope)
     guard_finish(w,scope)
     if failed: false else: result
+
+# A private courier may pay the pier from the fee already held for their parcel.
+# Quote only the missing outward fuel. The payer must keep a positive cash wage.
+parcel_fuel_quote = (w: World, job: int, actor: int) -> (int,int,int)?:
+    j=w.jobs[job]
+    if not (job in w.errands) or j.cargo_mode!=.sealed or j.wet_charter or j.prepaid_fuel_ml>0: return none
+    c=w.people[actor].craft; origin=j.origin
+    if c<0 or w.people[actor].place!=origin or w.aircraft[c].place!=origin: return none
+    route=route_geometry(w,origin,j.destination,w.aircraft[c].pose.pos)
+    if route.len()<2: return none
+    burn=route_fuel(route,w.aircraft[c].kind)
+    milli=max(0,(burn+max(5000,burn/5)-w.aircraft[c].fuel_ml+9)/10)
+    if milli==0: return (0,0,0)
+    if w.aircraft[c].fuel_ml+10*milli>AIRFRAMES[int(w.aircraft[c].kind)].tank_ml: return none
+    shop=w.places[origin].market
+    stock=if origin in w.far.districts: far_market_qty(w,origin,4) else: available(shop.inventory,4)
+    bill=max(1,(milli*shop.price_cents[4]+999)/1000)
+    tax=if origin==5: 0 else: max(1,bill*2/100)
+    if milli>stock or bill+tax+400>j.reward_cents or w.accounts[j.escrow_account].cents<bill+tax+400: return none
+    (milli,bill,tax)
+
+_guarded_fuel_parcel_at_berth = (w: mut World, job: int) -> bool:
+    j=w.jobs[job]; p=j.carrier
+    if not j.fee_fuel_pending or j.state!=.claimed or p<0: return false
+    craft=w.people[p].craft
+    c=w.aircraft[craft]
+    if c.state!=.moored or c.dock<0 or c.dock>=w.harbors[j.origin].docks.len(): return false
+    if length(c.pose.pos.xz-w.harbors[j.origin].docks[c.dock].xz)>=22.0 or cargo_loading_spot(w,craft)==none: return false
+    quote=parcel_fuel_quote(w,job,p) ?? return false
+    milli=quote.0; bill=quote.1; tax=quote.2
+    if milli>0:
+        if not transfer(w,j.escrow_account,w.places[j.origin].market.account,bill,.fuel,job):
+            living_fault("parcel.fuel_invoice",guard_context(w)+" job={job}"); return false
+        if tax>0 and not transfer(w,j.escrow_account,w.factions[0].account,tax,.fine,job):
+            living_fault("parcel.fuel_tax",guard_context(w)+" job={job}"); return false
+        if j.origin in w.far.districts:
+            stock=far_take_market(w,j.origin,4,milli); far_use(w,stock,tank=true)
+        else:
+            cargo_consume(w,.market,j.origin,4,milli); w.places[j.origin].market.inventory.qty[4]-=milli
+        w.aircraft[craft].fuel_ml+=10*milli; w.aircraft[craft].revision+=1
+        w.jobs[job].prepaid_fuel_ml=10*milli; w.jobs[job].prepaid_fuel_cents=bill+tax
+        w.jobs[job].charter_payer=if j.reward_funder>=0: j.reward_funder else: w.people[j.poster].account
+        w.jobs[job].reward_cents-=bill+tax
+    w.jobs[job].fee_fuel_pending=false
+    true
+
+fuel_parcel_at_berth = (w: mut World, job: int) -> bool:
+    if guard_blocked(): return false
+    scope=guard_begin(w)
+    result=_guarded_fuel_parcel_at_berth(w,job)
+    failed=guard_failed(scope)
+    guard_finish(w,scope)
+    if failed: false else: result
+
+parcel_fuel_terms = (w: World, j: Job) -> str:
+    if not (j.id in w.errands) or j.cargo_mode!=.sealed or j.wet_charter: return ""
+    if j.prepaid_fuel_ml>0:
+        return "The pier drew {phoenix_text(j.prepaid_fuel_cents)} from the fee for {f64(j.prepaid_fuel_ml)/1000.0:.1} litres. The fee shown is the remaining cash wage."
+    "Outward fuel can be bought from the posted fee at the pier, leaving at least {phoenix_text(400)} for on-time delivery. A no-show owes the pump bill."

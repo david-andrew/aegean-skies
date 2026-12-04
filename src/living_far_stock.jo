@@ -38,7 +38,7 @@ far_stock_add = (stock: mut FarStock, batch: FarStock) -> bool:
 
 # Pure container primitive: no global diagnostics while a caller borrows a World field.
 # The owning World transaction reports an unexpected refusal and rolls back as necessary.
-far_stock_take = (stock: mut FarStock, sources: {int: CargoSource}, good: int, qty: int) -> FarStock?:
+far_stock_take = (stock: mut FarStock, sources: {int: CargoSource}, good: int, qty: int, retain_grain_of: int = -1) -> FarStock?:
     if good<0 or good>=9 or qty<0 or stock.qty[good]<qty: return none
     physical = 0
     loop root, amount in stock.roots:
@@ -46,7 +46,10 @@ far_stock_take = (stock: mut FarStock, sources: {int: CargoSource}, good: int, q
         if sources[root].good == good: physical += amount
     if physical<qty: return none
     result = FarStock(); left = qty
-    keys = stock.roots.keys(); keys.sort()
+    keys = stock.roots.keys()
+    if retain_grain_of>=0:
+        keys.sort((root: int): (if sources[root].field_id>=0 and sources[root].producer_place==retain_grain_of: 1 else: 0,root))
+    else: keys.sort()
     loop root in keys:
         if left == 0: break
         if sources[root].good != good: continue
@@ -100,14 +103,38 @@ far_use = (w: mut World, batch: FarStock, tank: bool = false):
             w.goods_ledger.consumed[g] += batch.qty[g]*10
             w.far.consumed[g] += batch.qty[g]
 
-# Read the detailed market's actual unpromised, physically present stock at a core gateway.
-far_market_qty = (w: World, place: int, good: int) -> int:
+# A detailed shelf can accumulate more distinct production batches than a
+# regional manifest can carry. Select the fullest 64 eligible roots if necessary.
+# The remaining lots stay on the shelf and are available to the next customer.
+gateway_lots = (w: World, core: int, good: int, wanted: int = -1) -> int[]:
+    lots: int[]
+    loop id in cargo_ids(w,.market,core,good):
+        c=w.cargo[id]
+        if c.job<0 and c.where!=.person and cargo_at_market(w,c,w.places[core].market_owner,core): lots.push(id)
+    lots.sort()
+    if lots.len()<=FAR_MAX_STOCK_ROOTS: return lots
+    quantities: {int:int}; counted=0
+    loop id in lots:
+        c=w.cargo[id]; quantities[c.source]=quantities.get(c.source,0)+c.quantity
+        counted+=c.quantity
+        if wanted>=0 and counted>=wanted and quantities.len()<=FAR_MAX_STOCK_ROOTS: return lots
+    if quantities.len()<=FAR_MAX_STOCK_ROOTS: return lots
+    roots=quantities.keys(); roots.sort((root:int): (-quantities[root],root))
+    loop root in roots[FAR_MAX_STOCK_ROOTS..]: quantities.remove(root)
+    [loop id in lots: if w.cargo[id].source in quantities: id]
+
+# Quantity the counter can actually supply on one regional manifest.
+far_market_qty = (w: World, place: int, good: int, whole_shelf: bool = false) -> int:
     d = w.far.districts[place]
     if d.core < 0: return d.stock.qty[good]
     total = 0
-    loop id in cargo_ids(w,.market,d.core,good):
-        c = w.cargo[id]
-        if c.job < 0 and c.where != .person and cargo_at_market(w,c,w.places[d.core].market_owner,d.core): total += c.quantity
+    lots=cargo_ids(w,.market,d.core,good)
+    if not whole_shelf and lots.len()>FAR_MAX_STOCK_ROOTS:
+        loop id in gateway_lots(w,d.core,good): total+=w.cargo[id].quantity
+    else:
+        loop id in lots:
+            c=w.cargo[id]
+            if c.job<0 and c.where!=.person and cargo_at_market(w,c,w.places[d.core].market_owner,d.core): total+=c.quantity
     # Repairs and charter fuel reserve the aggregate inventory without creating a
     # job-marked crate. Physical unpromised lots alone therefore overstate free stock.
     min(total,max(0,available(w.places[d.core].market.inventory,good)))
@@ -118,17 +145,19 @@ far_take_market = (w: mut World, place: int, good: int, qty: int) -> FarStock:
         return FarStock()
     core = w.far.districts[place].core
     if core < 0:
-        batch = far_stock_take(w.far.districts[place].stock,w.cargo_sources,good,qty)
+        # A granary with ten imported packages above its household reserve
+        # sells those ten. Selling ten earmarked packages would lower the reserve
+        # and make the same surplus appear to be available for sale again.
+        local=if good==3 and w.countries[w.far.districts[place].born_country].capital_id==place: place else: -1
+        batch = far_stock_take(w.far.districts[place].stock,w.cargo_sources,good,qty,local)
         if batch == none:
             living_fault("far_stock.take_partition",guard_context(w)+" place={place} good={good} qty={qty}")
             return FarStock()
         return batch!
     result = FarStock(); left = qty
-    ids = cargo_ids(w,.market,core,good); ids.sort()
-    loop id in ids:
+    loop id in gateway_lots(w,core,good,qty):
         if left <= 0: break
         c = w.cargo[id]
-        if c.job >= 0 or c.where == .person or not cargo_at_market(w,c,w.places[core].market_owner,core): continue
         n = min(left,c.quantity); left -= n
         result.roots[c.source] = result.roots.get(c.source,0)+n
         w.cargo_sources[c.source].far_quantity += n
@@ -218,6 +247,8 @@ far_stock_errors = (w: World) -> str[]:
             if not _far_stock_accum_flat(root_good,root_qty,u.stock,totals): result.push("far stock projection/root bound")
         loop _, d in w.far.districts:
             if not _far_stock_accum_flat(root_good,root_qty,d.stock,totals): result.push("far stock projection/root bound")
+            if let pantry=d.pantry:
+                if not _far_stock_accum_flat(root_good,root_qty,pantry,totals): result.push("far stock projection/root bound")
             loop field in d.fields:
                 if let crop=field.crop:
                     if not _far_stock_accum_flat(root_good,root_qty,crop.seed,totals): result.push("far stock projection/root bound")
@@ -236,6 +267,8 @@ far_stock_errors = (w: World) -> str[]:
             if not _far_stock_accum_map(w.cargo_sources,roots,u.stock,totals): result.push("far stock projection/root bound")
         loop _, d in w.far.districts:
             if not _far_stock_accum_map(w.cargo_sources,roots,d.stock,totals): result.push("far stock projection/root bound")
+            if let pantry=d.pantry:
+                if not _far_stock_accum_map(w.cargo_sources,roots,pantry,totals): result.push("far stock projection/root bound")
             loop field in d.fields:
                 if let crop=field.crop:
                     if not _far_stock_accum_map(w.cargo_sources,roots,crop.seed,totals): result.push("far stock projection/root bound")
