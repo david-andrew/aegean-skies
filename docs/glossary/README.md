@@ -4361,14 +4361,17 @@ of it. There are no needs meters and no penalties, ever (`docs/leisure.md`).
     "go up to your room" (`hotel_room_paid`), not another night. At eleven the keeper knocks and
     asks: another night, paid there and then (its own ledger entry), or the key. Unanswered for a
     few seconds, or without the money, he goes (`stay_checkout`).
-  - **The way up and down (the stay's way):** from the desk he walks in at the street door,
-    across the bar room, up the dog-leg stair at its east end (a half landing under the east
-    window over the bar's end), along the corridor behind the sea rooms to the landing and in at
-    his room's door; leaving, the same way back to the desk. A family's stay is entered and left
-    the same way at their front door. The view follows him along the route, closing in at
-    doorways; the room's own view takes over once the view is inside the room, so there is no
-    cut or fade (`src/stay_way.jo`; the stair and upstairs in `src/bar_room.jo`;
-    `AEGEAN_LEISURE=way-up|way-down` with `AEGEAN_WAY_AT` and `AEGEAN_WAY_HOLD` for stills).
+  - **The way up and down (the stay's way):** from the desk he goes in at the street door, up the
+    dog-leg stair just inside it (along the land wall, a half landing under its window, and back),
+    and down the hall upstairs to his room's door and in; leaving, the same way back to the desk.
+    A family's stay is entered and left the same way at their front door. He walks it by himself
+    at a brisk pace (about 15 s each way), and hurries while Space or Shift is held (about 9 s).
+    A movement key or the stick takes him over: on along the way, back along it, or standing
+    across it; Escape stops him where he is. The view follows him along the route, closing in at
+    doorways and rising to look past him on the stair, and the room's own view takes over once
+    the view is inside the room, so there is no cut or fade (`src/stay_way.jo`; the stair and
+    the hall in `src/bar_room.jo`; `AEGEAN_LEISURE=way-up|way-down|way-family` with
+    `AEGEAN_WAY_AT` and `AEGEAN_WAY_HOLD` for stills).
   - **The window:** he stands at it and the view goes out over the harbour. Using it again, or
     Escape, brings him back to the chair.
   - **The door:** "Leave", or at a family's "Thank them and go". Escape goes there too.

@@ -133,7 +133,7 @@ def main():
         dp_exit, ang_exit = check_smooth("room_exit", rows, 60, rows[-1][0], max_dp_lim=0.35)
         rows = run_trace(
             binary, work, "room_enter", 360, "1:mouse=5x5",
-            AEGEAN_LEISURE="way-up", AEGEAN_WAY_AT="38.5",
+            AEGEAN_LEISURE="way-up", AEGEAN_WAY_AT="20.5",
         )
         enter_i = next((i for i in range(10, len(rows)) if not rows[i - 1][2] and rows[i][2]), -1)
         assert enter_i > 0, "did not enter hotel room"

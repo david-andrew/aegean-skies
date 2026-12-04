@@ -41,7 +41,7 @@ EXPECTED: dict[str, str] = {
 }
 
 PART1_LAST_FRAME = 14450
-PART2_LAST_FRAME = 10980
+PART2_LAST_FRAME = 8085
 STUCK_WAIT_LIMIT = 900  # 15 s without progress and without a visible reason
 
 
@@ -502,7 +502,7 @@ def validate(part1: list[Frame], part2: list[Frame]) -> Receipt:
             2, "enter hotel room",
             lambda f: f.yes("stay") and f["ui"] == "leisure" and f["lui"] == "15",
             "walked from the desk in at the street door, up the stair and along to the paid sea room",
-            after=reloaded.n, within=3000,
+            after=reloaded.n, within=1400,
         )
         mark(p2_seams, in_room.n, "room_enter")
         ps = dist(p2_by[in_room.n - 1].point("pilot"), in_room.point("pilot"))
@@ -545,7 +545,7 @@ def validate(part1: list[Frame], part2: list[Frame]) -> Receipt:
             2, "dawn aboard",
             lambda f: f["mode"] == "aboard" and f.yes("moored"),
             "walked down and out of Hotel Ancora back to the Gull and boarded at dawn",
-            after=left_room.n, within=5200,
+            after=left_room.n, within=3000,
         )
         mark(p2_seams, dawn_board.n, "board")
         delta = dist(dawn_board.point("pilot"), p2_by[dawn_board.n - 1].point("pilot"))
@@ -665,7 +665,7 @@ def render_replay(probe: Path, out: Path, baseline: Receipt) -> None:
     ]
     ranges2 = [
         # (from the desk in at the street door and up to the room, the night, and back down and out)
-        (max(0, ev["enter hotel room"][1] - 2400), min(PART2_LAST_FRAME, ev["exit hotel room"][1] + 2500)),
+        (max(0, ev["enter hotel room"][1] - 1000), min(PART2_LAST_FRAME, ev["exit hotel room"][1] + 1000)),
         (max(0, ev["dawn lift-off"][1] - 180), min(PART2_LAST_FRAME, ev["dawn climb"][1] + 90)),
     ]
     names = ("dusk landing", "terrace drink", "up to the room, the night, and down", "dawn take-off")
