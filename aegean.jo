@@ -132,6 +132,7 @@ use 'src/map_counter.jo'
 use 'src/fuel_counter.jo'
 use 'src/repair_panel.jo'
 use 'src/repair_desk.jo'
+use 'src/service_result.jo'
 use 'src/canal_geometry.jo'
 import 'src/living_refuel.jo' as refuel
 use 'src/rescue_view.jo'
@@ -3041,6 +3042,7 @@ paint_berth_moor = (shed: PaintShed):
     offshore = none
 
 paint_berth_from = -1               # (the town whose painter is bringing her round)
+paint_berth_repair = false          # (brought round for the fitter: the repair desk, not the paint)
 # (the few minutes' wait over: she is at the berth, and the painter shows the colours)
 paint_berth_arrived = ():
     global paint_berth_from
@@ -3049,6 +3051,11 @@ paint_berth_arrived = ():
     shed = paint_shed_of(place) ?? return
     if not pc.state.moored or paint_job.active: return
     paint_berth_moor(shed)
+    global paint_berth_repair
+    if paint_berth_repair:
+        paint_berth_repair = false
+        open_workshop()
+        return
     said = open_paint_shop(paint_shop_who, place, true)
     if not paint_shop_open: say_toast("{_first_name(paint_shop_who)}: {said}")
 
@@ -11847,14 +11854,109 @@ workshop_confirm = false            # asking whether to stop the work
 workshop_notice = ""
 workshop_logged = -1                # the finished repair already in the notebook
 
+workshop_site = DeskSite()          # (the desk the panel is for: the canal city's, or a harbour's shed)
+
+# The fitter at her engine while a harbour's repair of the player's aircraft is under way: he walks
+# from the shed to where he can reach it from the deck, works there with the cowling swung open,
+# and walks back to the shed when it is done (the world keeps him at the shed's venue; he is drawn
+# where he is, every step of the way).
+struct FitterAtWork:
+    person = -1
+    pos: vec3 = vec3(0, 0, 0)
+    yaw = 0.0
+    phase = 0.0
+    stride = 0.0
+    working = false                 # (at the engine: the cowling open)
+    side = 1.0                      # (the side of her he works at: -1 left, 1 right)
+fitter_work = FitterAtWork()
+
+# the harbour repair of the player's aircraft under way, and its mechanic, or (-1, -1)
+player_repair_underway = () -> (int, int):
+    c = living_world.people[living_world.player].craft
+    if c < 0: return (-1, -1)
+    loop id in living_world.open_obligations:
+        o = living_world.obligations[id]
+        if o.kind == .repair and o.craft == c and o.repair_started_minute >= 0 and o.mechanic >= 0 and o.place != CANAL_CITY_ID: return (id, o.mechanic)
+    (-1, -1)
+
+# where a fitter stands on the deck to reach her engine, and the engine there (world), if he can
+fitter_stand = () -> (vec3, vec3, f64)?:
+    if not pc.state.moored: return none
+    l = plane_layout(); frame = pc_at()
+    c = choose_stand(l, frame, WorkStop(part_targets(l, 1), .lean, 1.0, ""), quay_point)
+    if not c.on_quay: return none
+    (c.quay, transform_point(frame, c.target), if f64(c.target.x) < 0.0: -1.0 else: 1.0)
+
+const FITTER_WALK = 1.3
+fitter_work_step = (dt: f64):
+    global fitter_work, folks
+    job = player_repair_underway()
+    person = if job.1 >= 0: job.1 else: fitter_work.person
+    if person < 0: return
+    k = -1
+    loop i in 0..folks.len():
+        if folks[i].person == person and folks[i].shown: k = i; break
+    if k < 0:
+        fitter_work = FitterAtWork()
+        return
+    if fitter_work.person != person: fitter_work = FitterAtWork(person = person, pos = folks[k].pos, yaw = folks[k].yaw)
+    home = living_world.people[person].pose.pos
+    target = vec3(home.x, f32(walk_height(towns, f64(home.x), f64(home.z))), home.z)
+    engine = target
+    goal_work = false
+    if job.0 >= 0:
+        if let st = fitter_stand():
+            target = st.0; engine = st.1; goal_work = true; fitter_work.side = st.2
+    d = vec3(target.x - fitter_work.pos.x, 0, target.z - fitter_work.pos.z)
+    gap = f64(length(d))
+    if gap > 0.04:
+        step = min(gap, FITTER_WALK * dt)
+        p = fitter_work.pos + d * f32(step / gap)
+        fitter_work.pos = vec3(p.x, f32(walk_height(towns, f64(p.x), f64(p.z))), p.z)
+        fitter_work.yaw = approach_angle(fitter_work.yaw, atan2(f64(d.x), f64(d.z)), 8.0, dt)
+        fitter_work.phase += dt * FITTER_WALK * 5.0
+        fitter_work.stride = approach(fitter_work.stride, 0.7, 8.0, dt)
+        fitter_work.working = false
+    else:
+        fitter_work.pos = target
+        fitter_work.stride = approach(fitter_work.stride, 0.0, 8.0, dt)
+        if not goal_work:
+            # (back at the shed: the town's own walk has him again)
+            fitter_work = FitterAtWork()
+            return
+        to = engine - fitter_work.pos
+        fitter_work.yaw = approach_angle(fitter_work.yaw, atan2(f64(to.x), f64(to.z)), 6.0, dt)
+        fitter_work.working = true
+        fitter_work.phase += dt * 1.6
+    folks[k].pos = fitter_work.pos; folks[k].published = fitter_work.pos
+    folks[k].yaw = fitter_work.yaw; folks[k].phase = fitter_work.phase; folks[k].stride = fitter_work.stride
+
+# A harbour's fitter at its mechanic's shed on the water (Porto Vecchio's, and any town's that has
+# a workshop): the bench is the desk, the shed's berth where she lies to be worked on.
+shed_desk_site = (place: int) -> DeskSite?:
+    if place < 0 or place >= living_world.places.len() or not living_world.places[place].has_workshop: return none
+    shed = paint_shed_of(place) ?? return none
+    if not paint_berth_fits(): return none
+    DeskSite(place, shed.stand, paint_shed_berth(shed, aircraft_profile(pc.kind).length).0, towns[place].name)
+
+# The desk within reach on foot: a harbour's shed (asked at its bench), or the canal city's.
+workshop_here = () -> DeskSite?:
+    here = town_here(me.pos)
+    if let site = shed_desk_site(here):
+        if f64(length(me.pos - site.at)) < 4.0: return site
+    if CANAL_CITY_ID in living_world.far.districts and length(living_world.people[living_world.player].pose.pos - canal_workshop) <= DESK_REACH: return DeskSite()
+    none
+
 workshop_prompt = () -> str:
     if me.mode != .walking or ui != .none or holding_cargo() >= 0 or near_own_craft(): return ""
-    if not (CANAL_CITY_ID in living_world.far.districts): return ""
-    if length(living_world.people[living_world.player].pose.pos - canal_workshop) > DESK_REACH: return ""
-    "F  ask at the workshop about repairs"
+    site = workshop_here() ?? return ""
+    if desk_core(site): "F  ask the fitter about repairs" else: "F  ask at the workshop about repairs"
+
+_desk_site_name = () -> str: if desk_core(workshop_site): "{workshop_site.name} shed" else: "{CANAL_CITY_NAME} workshop"
 
 open_workshop = ():
-    global ui, workshop_id, workshop_confirm, workshop_notice
+    global ui, workshop_id, workshop_confirm, workshop_notice, workshop_site
+    if let site = workshop_here(): workshop_site = site
     id = desk_request(living_world, living_world.player)
     # (a repair finished since the panel last showed it is shown once more, done)
     keep = workshop_id >= 0 and workshop_id in living_world.obligations and living_world.obligations[workshop_id].state == .fulfilled and workshop_logged != workshop_id
@@ -11872,6 +11974,13 @@ workshop_talk = false               # (the desk opened: a word with the mechanic
 # (the mechanic at the desk: the workshop's artisan nearest it, or the desk itself)
 workshop_head = () -> (vec3, str):
     best = -1; near = 1.0e9
+    if desk_core(workshop_site):
+        loop q in living_world.people:
+            if q.occupation != .mechanic or q.place != workshop_site.place or q.far_home >= 0: continue
+            d = f64(length(q.pose.pos - workshop_site.at))
+            if d < near: near = d; best = q.id
+        if best >= 0 and near < DESK_REACH: return (person_head(best), split(living_world.people[best].name, " ")[0])
+        return (workshop_site.at + vec3(0, 1.7, 0), "The fitter")
     if CANAL_CITY_ID in living_world.far.districts:
         loop p in living_world.far.districts[CANAL_CITY_ID].named:
             if living_world.far.people[p].role != .artisan: continue
@@ -11884,21 +11993,31 @@ workshop_panel = ():
     global ui, workshop_id, workshop_confirm, workshop_notice, workshop_logged, workshop_talk
     who = living_world.player
     if skip.active: return
-    if me.mode != .walking or length(living_world.people[who].pose.pos - canal_workshop) > DESK_REACH + 10.0:
+    if me.mode != .walking or length(living_world.people[who].pose.pos - (if desk_core(workshop_site): workshop_site.at else: canal_workshop)) > DESK_REACH + 10.0:
         ui = .none
         return
-    d = repair_desk(living_world, who, workshop_id)
+    d = repair_desk(living_world, who, workshop_id, workshop_site)
     now = clock_text(living_world, living_world.minute)
     if d.phase == .done and workshop_logged != d.id:
         workshop_logged = d.id
-        log_note(notebook, "The {CANAL_CITY_NAME} workshop repaired the {d.part}: now at {d.now_pct}%, {desk_money(d.charged_cents)}.", now)
-        # (the aircraft takes up her repaired condition through the usual reconciliation)
-        if pc.state.moored: sync_living_player(pc, living_world, traffic_scene)
+        log_note(notebook, "The {_desk_site_name()} repaired the {d.part}: now at {d.now_pct}%, {desk_money(d.charged_cents)}.", now)
+        # (the aircraft takes up her repaired condition: the one publication of a service's result)
+        publish_world_condition()
     # (the word at the desk: the mechanic says how it stands; the work list opens from it)
     if workshop_talk:
         said = desk_words(d, CRAFT_NAMES[int(pc.kind)])
         mh = workshop_head()
+        # (at a harbour's shed, with her moored elsewhere in the harbour: the fitter brings her round)
+        bring = desk_core(workshop_site) and d.phase == .refused and d.reason == "Bring her round to the shed's berth first." and pc.state.moored and not paint_job.active
+        if bring: said = ("She's lying at the other berth. I'll bring her round to the shed, and we'll see what she needs.", ["Bring her round.", "Not now."])
         r = bubble_choice("workshop-talk", mh.0, mh.1, said.0, said.1)
+        if bring and r.choice == 0:
+            if let shed = paint_shed_of(workshop_site.place):
+                global paint_berth_from, paint_berth_repair
+                paint_berth_from = workshop_site.place; paint_berth_repair = true
+                leisure_skip(6, "{mh.1} brings her round to the shed", 12)
+            ui = .none
+            return
         if r.choice == 0 and said.1.len() > 1: workshop_talk = false
         else if r.choice >= 0 or r.closed:
             if d.phase == .done: workshop_id = -1
@@ -11916,10 +12035,10 @@ workshop_panel = ():
         clear_ui_act()
     match res.action:
         .start:
-            why = desk_start(living_world, workshop_id)
+            why = desk_start(living_world, workshop_id, workshop_site)
             if why == "":
                 o = living_world.obligations[workshop_id]
-                log_note(notebook, "Left the {CANAL_CITY_NAME} workshop to repair the {desk_part(o)}, {desk_money(o.amount_cents)}.", now)
+                log_note(notebook, "Left the {_desk_site_name()} to repair the {desk_part(o)}, {desk_money(o.amount_cents)}.", now)
                 workshop_notice = "The work has started; {desk_money(o.amount_cents)} charged."
             else: workshop_notice = why
         .stop: workshop_confirm = true
@@ -11929,12 +12048,12 @@ workshop_panel = ():
             why = desk_cancel(living_world, workshop_id)
             workshop_confirm = false
             if why == "":
-                log_note(notebook, "Stopped the repair at the {CANAL_CITY_NAME} workshop; {desk_money(refund)} of labour refunded.", now)
+                log_note(notebook, "Stopped the repair at the {_desk_site_name()}; {desk_money(refund)} of labour refunded.", now)
                 workshop_notice = "The work stopped. {desk_money(refund)} of labour came back to you."
             else: workshop_notice = why
         .wait:
             workshop_notice = ""
-            leisure_skip(max(1, d.work_total - d.work_done + 1), "Waiting at the {CANAL_CITY_NAME} workshop")
+            leisure_skip(max(1, d.work_total - d.work_done + 1), "Waiting at the {_desk_site_name()}")
         .again:
             workshop_id = desk_request(living_world, who)
             workshop_notice = ""
@@ -13350,13 +13469,8 @@ tender_repaired = ():
     c = living_world.people[living_world.player].craft
     if c < 0: return
     hull = max(living_world.aircraft[c].hull, 800); engine = max(living_world.aircraft[c].engine, 800)
-    living_world.aircraft[c].hull = hull; living_world.aircraft[c].engine = engine; living_world.aircraft[c].revision += 1
     # (the engine to its figure; every other part at least to the hull's, as a world repair does)
-    engine_id = int(PartId.engine)
-    loop i in 0..pc.state.damage.parts.len():
-        if i == engine_id: pc.state.damage.parts[i].health = max(pc.state.damage.parts[i].health, f64(engine) / 1000.0)
-        else: pc.state.damage.parts[i].health = max(pc.state.damage.parts[i].health, f64(hull) / 1000.0)
-    refresh_damage(pc.spec, pc.state)
+    publish_service(f64(hull) / 1000.0, f64(engine) / 1000.0, false)
     say_toast("Seen to. She'll do.")
 
 # Each frame: the hoist under way, or held on her deck (no throttle there).
@@ -15352,6 +15466,26 @@ record_recovery_condition = ():
     living_world.aircraft[c].engine = int(round((1.0-pc.state.engine_damage)*1000.0))
     living_world.aircraft[c].revision += 1
 
+# The one publication of a paid service's result (src/service_result.jo): the exact parts raised to
+# what the work brought them to (a lost part refitted when it says so), the world's record read
+# from them, and the same body handed back to combat, so no stale copy outlives the repair.
+publish_service = (part_floor: f64, engine_floor: f64, refit: bool):
+    c = living_world.people[living_world.player].craft
+    if c < 0: return
+    service_floor(pc.state, pc.spec, part_floor, engine_floor, refit)
+    rec = service_record(pc.state)
+    living_world.aircraft[c].hull = max(living_world.aircraft[c].hull, rec.0)
+    living_world.aircraft[c].engine = max(living_world.aircraft[c].engine, rec.1)
+    living_world.aircraft[c].revision += 1
+    rebind_player_combatant()
+
+# The world's own repair (a workshop's or a harbour fitter's obligation raised the record): the body
+# brought up to it the same way.
+publish_world_condition = ():
+    c = living_world.people[living_world.player].craft
+    if c < 0: return
+    publish_service(f64(living_world.aircraft[c].hull) / 1000.0, f64(living_world.aircraft[c].engine) / 1000.0, false)
+
 fitters_here = () -> bool:
     if repair_port == -1 or aircraft_abandoned(): return false
     if pc.spec.landplane:
@@ -15373,7 +15507,7 @@ recovery_repair = ():
 
 recovery_repaired = ():
     global repair_port
-    recovery_patch(pc.state, pc.spec)
+    publish_service(PATCH_HEALTH, PATCH_HEALTH, true)
     record_recovery_condition()
     repair_port = -1
     rebind_player_combatant()
@@ -16839,7 +16973,12 @@ update_frame = (dt: f64, saves: bool = true):
         if battle.actors[ci].bailed:pc.state=battle.actors[ci].state
     # Combat parts already supplied this tick's world condition; do not heal them through the
     # older nonlinear wear projection. Outside combat retain the existing service adapter.
-    if ci<0 or (battle.actors[ci].last_attacker<0 and not battle.actors[ci].bailed):sync_living_player(pc,living_world,traffic_scene)
+    if ci<0 or (battle.actors[ci].last_attacker<0 and not battle.actors[ci].bailed):
+        sync_living_player(pc,living_world,traffic_scene)
+        # (a repair the world made reaches combat's copy of her too: it never wins it back)
+        if ci>=0 and not battle.actors[ci].bailed:
+            battle.actors[ci].state.damage=pc.state.damage
+            refresh_damage(pc.spec,battle.actors[ci].state)
     if not world_held() and (pc.state.crashed or pc.state.capsized or (ci >= 0 and battle.actors[ci].bailed)):
         _ = player_wreck_cargo(living_world, pc.state.position)
     if me.mode==.aboard:pc.jolt=max(pc.jolt,combat_visual.hit)
@@ -16873,6 +17012,7 @@ update_frame = (dt: f64, saves: bool = true):
     rain_move_step(dt)
     room_step(hotel, live_hour(), weather_here.rain, weather_here.storm, leisure.sitting == "hotel" or leisure.sitting == "bar" or leisure.sitting == "guest", scene_camera())
     room_place_folk(folks, hotel)
+    fitter_work_step(dt)
     rain_move_place()
     update_walk_around(dt)
     cat_step(dt)
@@ -17497,9 +17637,11 @@ draw_world = (L: Light):
                 look_capture(false)
             draw_debris(pm,pc.state.damage,L,t)
             # (tuning: a cowling panel swung open on the side he works)
-            if job.active and job.task == .tune and job.leg < job.legs.len() and job.legs[job.leg].kind == .work:
+            # (or the fitter at work on her engine, the panel open on his side)
+            tuning = job.active and job.task == .tune and job.leg < job.legs.len() and job.legs[job.leg].kind == .work
+            if tuning or fitter_work.working:
                 l = plane_layout()
-                side = if job.legs[job.leg].target.x < 0: -1.0 else: 1.0
+                side = if tuning: (if job.legs[job.leg].target.x < 0: -1.0 else: 1.0) else: fitter_work.side
                 draw(obj_sh, cowling_panel, obj_params(L, t, at * translation(l.engine + vec3(f32(side * l.engine_radius), f32(l.engine_radius * 0.55), 0)) * rotation_z(side * 2.0)))
             if ci>=0:draw_player_hit_marks(combat_visual,battle.actors[ci],at,L,t,me.mode==.aboard and pc.cockpit_view)
             if me.mode==.aboard and pc.cockpit_view:draw_cockpit(cockpit_model,pm,pc.spec,pc.state,at,L,t,pc.last,bullet_scale,pc.instruments,cockpit_radio.khz,not cockpit_radio.muted,cockpit_radio.strength,pc.prop_angle,prop_disc_speed(pc.state,pc.feedback.speed),living_world.people[living_world.player].craft,radio_knob_level(dbg.opts.radio_volume),fuel_reading()/max(pc.spec.fuel_capacity,0.001),pc.trim_state.pitch,pc.trim_state.roll,pc.trim_state.yaw)

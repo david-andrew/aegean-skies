@@ -1,5 +1,6 @@
-# The Neravessa workshop's repair desk, as the player sees it: whether the service can be offered
-# here, the quote for the next repair, and how a started repair stands. Everything is read from the
+# A workshop's repair desk, as the player sees it (the Neravessa workshop's, or a harbour's own
+# fitter at the mechanic's shed on the water, as at Porto Vecchio): whether the service can be
+# offered here, the quote for the next repair, and how a started repair stands. Everything is read from the
 # living world's saved obligation and accounts; the only changes go through the standard repair
 # dispatchers (request_repair, start_repair, cancel_repair in living_duties). The work itself is
 # done by the living world's normal advancement, never from here.
@@ -10,6 +11,7 @@ import 'living_duties.jo' as duties
 import 'living_far_stock.jo' as far_stock
 import 'canal_service.jo' as canal
 import 'living_talk_words.jo' as talk_words
+import 'living_money.jo' as money
 
 const DESK_REACH = 70.0             # metres from the workshop (the backend's own limit)
 const DESK_RESTORES = 800           # the workshop brings a part back to 80%, no further
@@ -30,6 +32,21 @@ desk_minutes = (m: int) -> str:
     if r == 0: hours else: "{hours} {desk_minutes(r)}"
 
 enum DeskPhase: refused, quote, underway, paused, done, interrupted
+
+# Where the desk is: the canal city's workshop (its own far market and mechanics), or a core
+# harbour's shed (that town's market and its mechanic), with the berth the aircraft lies at.
+struct DeskSite:
+    place = CANAL_CITY_ID
+    at: vec3 = vec3(0, 0, 0)        # the desk or bench (world)
+    berth: vec3 = vec3(0, 0, 0)     # where she lies to be worked on (a core harbour's shed)
+    name = ""
+
+desk_core = (s: DeskSite) -> bool: s.place != CANAL_CITY_ID
+_desk_at = (s: DeskSite) -> vec3: if desk_core(s): s.at else: canal_workshop
+_at_berth = (w: data.World, c: int, s: DeskSite) -> bool:
+    if not desk_core(s): return canal.canal_repair_berth(w.aircraft[c].pose.pos)
+    p = w.aircraft[c].pose.pos
+    f64(length(vec2(p.x - s.berth.x, p.z - s.berth.z))) < 6.0
 
 struct RepairDesk:
     phase: DeskPhase = .refused
@@ -61,23 +78,44 @@ desk_labour = (quantity: int) -> int: quantity * 800 / 200
 desk_work_minutes = (quantity: int) -> int: (quantity * 60 + 199) / 200
 desk_materials = (w: data.World, quantity: int) -> int:
     (desk_parts(quantity) * w.far.districts[CANAL_CITY_ID].prices[5] + 999) / 1000
+# (a core harbour's: its market's own units and price, as start_repair reserves and charges them)
+core_parts = (quantity: int) -> int: quantity * 500 / 200
+core_materials = (w: data.World, place: int, quantity: int) -> int: core_parts(quantity) * w.places[place].market.price_cents[5] / 1000
+_site_parts = (w: data.World, s: DeskSite, quantity: int) -> int: if desk_core(s): (core_parts(quantity) + 9) / 10 else: desk_parts(quantity)
+_site_stock = (w: data.World, s: DeskSite) -> int: if desk_core(s): money.available(w.places[s.place].market.inventory, 5) / 10 else: far_stock.far_market_qty(w, CANAL_CITY_ID, 5)
+_site_materials = (w: data.World, s: DeskSite, quantity: int) -> int: if desk_core(s): core_materials(w, s.place, quantity) else: desk_materials(w, quantity)
 
 # Why the desk can't take the player's aircraft now, or "" when it can (the backend's checks for a
 # request, in the order it makes them, in plain words).
-desk_refusal = (w: data.World, owner: int) -> str:
+desk_refusal = (w: data.World, owner: int, site: DeskSite = DeskSite()) -> str:
     init_canal_geometry()
-    if owner < 0 or owner >= w.people.len() or not (CANAL_CITY_ID in w.far.districts): return "The workshop is closed."
+    core = desk_core(site)
+    if owner < 0 or owner >= w.people.len() or (not core and not (CANAL_CITY_ID in w.far.districts)): return "The workshop is closed."
+    if core and (site.place < 0 or site.place >= w.places.len() or not w.places[site.place].has_workshop): return "The workshop is closed."
     c = w.people[owner].craft
     if c < 0 or c >= w.aircraft.len() or w.aircraft[c].owner != owner: return "The workshop works only on your own aircraft."
-    if length(w.people[owner].pose.pos - canal_workshop) > DESK_REACH: return "Come to the workshop to ask about repairs."
-    if not canal.canal_repair_berth(w.aircraft[c].pose.pos): return "Bring your aircraft to the workshop's slipway and moor her there first."
+    if length(w.people[owner].pose.pos - _desk_at(site)) > DESK_REACH: return "Come to the workshop to ask about repairs."
+    if core and (w.people[owner].place != site.place or w.aircraft[c].place != site.place): return "Bring her into this harbour and moor her first."
+    if not _at_berth(w, c, site): return if core: "Bring her round to the shed's berth first." else: "Bring your aircraft to the workshop's slipway and moor her there first."
     if w.aircraft[c].trip >= 0: return "Finish your trip first."
-    if w.aircraft[c].state != .moored and w.aircraft[c].state != .workshop: return "Moor your aircraft at the slipway first."
+    if w.aircraft[c].state != .moored and w.aircraft[c].state != .workshop: return if core: "Moor her at the shed's berth first." else: "Moor your aircraft at the slipway first."
     ""
 
 # a free mechanic for a repair at the workshop now, as canal_repair_start would choose (-1: none),
 # and why not, when there is none
-_desk_mechanic = (w: data.World) -> (int, str):
+_desk_mechanic = (w: data.World, site: DeskSite = DeskSite()) -> (int, str):
+    if desk_core(site):
+        # (the harbour's own mechanic, at the shed and not already at someone's engine)
+        present = false
+        loop q in w.people:
+            if q.occupation != .mechanic or q.place != site.place or q.far_home >= 0 or q.trip >= 0: continue
+            present = true
+            if q.injured_until > w.minute or length(q.pose.pos - site.at) > DESK_REACH: continue
+            busy = false
+            loop other in w.open_obligations:
+                if w.obligations[other].mechanic == q.id and w.obligations[other].repair_started_minute >= 0: busy = true
+            if not busy: return (q.id, "")
+        return (-1, if present: "The fitter is away from the shed just now: mornings, and from three till six." else: "The harbour has no fitter just now.")
     seen = false
     loop p in w.far.districts[CANAL_CITY_ID].named:
         if w.far.people[p].role != .artisan: continue
@@ -90,34 +128,34 @@ _desk_mechanic = (w: data.World) -> (int, str):
     (-1, if seen: "No mechanic is free at the workshop just now. Come back later." else: "The workshop has no mechanic just now.")
 
 # Why start_repair would turn this quote down now, or "" when it would go ahead.
-desk_start_refusal = (w: data.World, id: int) -> str:
+desk_start_refusal = (w: data.World, id: int, site: DeskSite = DeskSite()) -> str:
     if id < 0 or not (id in w.obligations): return "There is nothing to repair."
     o = w.obligations[id]
     owner = o.debtor; c = o.craft
     if o.repair_started_minute >= 0: return "The work has already started."
     if o.state != .open and o.state != .blocked: return "This repair is closed."
     if o.quantity <= 0: return "There is nothing to repair."
-    refusal = desk_refusal(w, owner)
+    refusal = desk_refusal(w, owner, site)
     if refusal != "": return refusal
-    if w.aircraft[c].state != .moored: return "Moor your aircraft at the slipway first."
-    found = _desk_mechanic(w)
+    if w.aircraft[c].state != .moored: return if desk_core(site): "Moor her at the shed's berth first." else: "Moor your aircraft at the slipway first."
+    found = _desk_mechanic(w, site)
     if found.0 < 0: return found.1
-    parts = desk_parts(o.quantity)
-    stock = far_stock.far_market_qty(w, CANAL_CITY_ID, 5)
+    parts = _site_parts(w, site, o.quantity)
+    stock = _site_stock(w, site)
     if stock < parts: return "The workshop is short of spare parts: it needs {desk_weight(parts)} and has {desk_weight(max(stock, 0))}."
-    cost = desk_materials(w, o.quantity) + desk_labour(o.quantity)
+    cost = _site_materials(w, site, o.quantity) + desk_labour(o.quantity)
     cash = w.accounts[w.people[owner].account].cents
     if cash < cost: return "The repair costs {desk_money(cost)}; you have {desk_money(cash)}."
     ""
 
 # how the repair `id` stands (or, with id < 0, why there is none), for the panel to show
-repair_desk = (w: data.World, owner: int, id: int) -> RepairDesk:
+repair_desk = (w: data.World, owner: int, id: int, site: DeskSite = DeskSite()) -> RepairDesk:
     init_canal_geometry()
     d = RepairDesk()
     if owner >= 0 and owner < w.people.len(): d.cash_cents = w.accounts[w.people[owner].account].cents
     c = if owner >= 0 and owner < w.people.len(): w.people[owner].craft else: -1
     if id < 0 or not (id in w.obligations):
-        d.reason = desk_refusal(w, owner)
+        d.reason = desk_refusal(w, owner, site)
         if d.reason == "" and c >= 0:
             d.reason = "Your engine and hull are both at 80% or better. The workshop restores parts to 80%, so there is nothing for it to do."
         if c >= 0:
@@ -130,13 +168,13 @@ repair_desk = (w: data.World, owner: int, id: int) -> RepairDesk:
     d.quantity = o.quantity
     d.now_pct = (if o.repair_hull: w.aircraft[c].hull else: w.aircraft[c].engine) / 10
     d.after_pct = DESK_RESTORES / 10
-    d.parts_milli = desk_parts(o.quantity)
+    d.parts_milli = _site_parts(w, site, o.quantity)
     d.labour_cents = desk_labour(o.quantity)
     d.work_total = desk_work_minutes(o.quantity)
     d.work_done = o.work_minutes
-    if CANAL_CITY_ID in w.far.districts:
-        d.materials_cents = desk_materials(w, o.quantity)
-        d.stock_milli = far_stock.far_market_qty(w, CANAL_CITY_ID, 5)
+    if desk_core(site) or CANAL_CITY_ID in w.far.districts:
+        d.materials_cents = _site_materials(w, site, o.quantity)
+        d.stock_milli = _site_stock(w, site)
     d.total_cents = d.materials_cents + d.labour_cents
     if o.mechanic >= 0 and o.mechanic < w.people.len(): d.mechanic = w.people[o.mechanic].name
     if o.labor_escrow >= 0 and o.labor_escrow < w.accounts.len(): d.refundable_cents = w.accounts[o.labor_escrow].cents
@@ -153,28 +191,28 @@ repair_desk = (w: data.World, owner: int, id: int) -> RepairDesk:
         d.charged_cents = o.amount_cents
         p = o.mechanic
         d.phase = .underway
-        if p < 0 or w.people[p].injured_until > w.minute or length(w.people[p].pose.pos - canal_workshop) > DESK_REACH:
+        if p < 0 or w.people[p].injured_until > w.minute or length(w.people[p].pose.pos - _desk_at(site)) > DESK_REACH:
             d.phase = .paused
             d.reason = if p < 0: "No mechanic is at the work." else: "{split(w.people[p].name, " ")[0]} has left the workshop; the work waits for {if w.people[p].injured_until > w.minute: "a recovery" else: "a return"}."
-        else if not canal.canal_repair_berth(w.aircraft[c].pose.pos):
+        else if not _at_berth(w, c, site):
             d.phase = .paused
-            d.reason = "Your aircraft has left the slipway; the work waits for her return."
+            d.reason = if desk_core(site): "Your aircraft has left the berth; the work waits for her return." else: "Your aircraft has left the slipway; the work waits for her return."
         return d
     if o.state == .blocked and o.blocked_code != "":
         d.phase = .interrupted
         d.note = o.blocked_code
     else:
         d.phase = .quote
-    d.reason = desk_start_refusal(w, id)
+    d.reason = desk_start_refusal(w, id, site)
     d
 
 # The service's actions, through the standard dispatchers. Each says how it went in plain words
 # ("" when it went through); the saved obligation is the record either way.
 desk_request = (w: mut data.World, owner: int) -> int: duties.request_repair(w, owner)
 
-desk_start = (w: mut data.World, id: int) -> str:
+desk_start = (w: mut data.World, id: int, site: DeskSite = DeskSite()) -> str:
     # (the quote is checked again against the stock, price and purse as they are now)
-    why = desk_start_refusal(w, id)
+    why = desk_start_refusal(w, id, site)
     if why != "": return why
     if not duties.start_repair(w, id): return "The workshop can't take the work just now."
     ""
