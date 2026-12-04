@@ -112,11 +112,11 @@ def main():
             key(550, "left"),    # highlight door
             key(575, "space"),   # Space -> get up, walk to door, leave
         ])
-        probe, _, room, _ = run(work, "room-space", 1120, script, AEGEAN_LEISURE="stay-hotel")
+        probe, _, room, _ = run(work, "room-space", 1500, script, AEGEAN_LEISURE="stay-hotel")
         assert all(probe[f]["ui"] == "leisure" and probe[f]["leisure"] == "15" for f in range(20, 100)), "not in hotel room"
         assert any(room[f]["skip"] == "true" for f in range(100, 520)), "Space on bed did not sleep"
         left = next((f for f in sorted(probe) if f > 575 and probe[f]["ui"] == "none"), None)
-        assert left is not None, f"Space on highlighted door did not leave room (final={probe.get(1110)})"
+        assert left is not None, f"Space on highlighted door did not leave room (final={probe.get(1490)})"
         bed = room[30]["bed"]
         door = room[30]["door"]
         door_asleep = room[515]["door"]
@@ -145,11 +145,11 @@ def main():
             tap(50, bed),
             tap(520, door_asleep),
         ])
-        probe, _, room, _ = run(work, "room-touch", 1120, script, AEGEAN_LEISURE="stay-hotel")
+        probe, _, room, _ = run(work, "room-touch", 1500, script, AEGEAN_LEISURE="stay-hotel")
         slept = next((f for f in sorted(room) if 60 <= f < 520 and room[f]["skip"] == "true"), None)
         assert slept is not None, "touch tap on bed did not sleep"
         left = next((f for f in sorted(probe) if f > 520 and probe[f]["ui"] == "none"), None)
-        assert left is not None, f"touch tap on door did not wake and leave room (final={probe.get(1110)})"
+        assert left is not None, f"touch tap on door did not wake and leave room (final={probe.get(1490)})"
         print(f"touch in room: tap bed slept at frame {slept}, tap door woke and left at frame {left} (without SLOPPY_TOUCH)")
     print("ok")
 

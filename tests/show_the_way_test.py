@@ -153,7 +153,7 @@ def check_sofia_dock(work):
         f"{walk_start}:shift+ {hover_f - 2}:shift-",
         key(hover_f + 2, "space"),
     ])
-    probe2, _, who2, _ = run(work, "sofia-enter", hover_f + 360, enter_script, AEGEAN_TALK="sofia-dock")
+    probe2, _, who2, _ = run(work, "sofia-enter", hover_f + 2900, enter_script, AEGEAN_TALK="sofia-dock")
     jump2, jf2 = max_frame_jump(who2, accept_f, max(who2))
     assert jump2 < 0.6, f"pilot warped while walking to hotel: {jump2:.2f}m at frame {jf2}"
     entered_f = next((f for f in sorted(probe2) if f > hover_f and probe2[f]["ui"] == "leisure" and probe2[f]["leisure"] == "15"), None)
@@ -203,7 +203,7 @@ def check_spare_guide(work):
         key(arrived_f + 20, "escape"),
         key(arrived_f + 40, "f"),
     ])
-    probe2, _, _, _ = run(work, "spare-enter", arrived_f + 90, enter_script, AEGEAN_TALK="spare-guide")
+    probe2, _, _, _ = run(work, "spare-enter", arrived_f + 700, enter_script, AEGEAN_TALK="spare-guide")
     entered_f = next((f for f in sorted(probe2) if f > arrived_f + 35 and probe2[f]["ui"] == "leisure" and probe2[f]["leisure"] == "15"), None)
     assert entered_f is not None, f"using family door did not enter spare room (final={probe2.get(max(probe2))})"
     return f"spare room guide: no warp (max jump {jump:.3f}m), host walked pilot {walked:.1f}m to door, entered stay at frame {entered_f}"

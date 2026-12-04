@@ -2,7 +2,7 @@
 1. Remote-harbour step ashore (Agios Nikolaos): no world-origin flash, smooth glide.
 2. Boarding at Porto Vecchio dock: no 1-frame stale camera or 10 m snap.
 3. Mooring and stepping ashore at Porto Vecchio: no stale-camera double snap.
-4. Hotel room exit (stay_end) and re-entry (F: Your room): no 45 m stale-follow snap,
+4. Hotel room exit and entry by the stay's way: no snap or cut either way,
    no 55 m wall fly-through, and smooth entry/exit camera glide.
 
 Run serially: python3 tests/camera_seams_play_test.py.
@@ -117,29 +117,28 @@ def main():
         dp3, ang3 = check_smooth("moor_home", rows, 500, 675)
         print(f"moor_home: ok (max_dp={dp3:.3f}m, max_ang={ang3:.1f}deg)")
 
-        # 4. Hotel room exit (stay_end) and re-entry (F: Your room)
+        # 4. Hotel room exit and entry: out of the room's door onto the landing, the view following
+        # him out with no snap (src/stay_way.jo); and in again from the landing at the end of the
+        # walk up (AEGEAN_WAY_AT: a few metres from the door), the room's view taking over the way's.
         rows = run_trace(
-            binary, work, "room_exit_enter", 360,
-            " ".join(["1:mouse=5x5", key(30, "left"), key(55, "space"), key(210, "f")]),
+            binary, work, "room_exit", 420,
+            " ".join(["1:mouse=5x5", key(30, "left"), key(55, "space")]),
             AEGEAN_LEISURE="stay-hotel",
         )
         exit_i = next((i for i in range(10, len(rows)) if rows[i - 1][2] and not rows[i][2]), -1)
-        enter_i = next((i for i in range(100, len(rows)) if not rows[i - 1][2] and rows[i][2]), -1)
         assert exit_i > 0, "did not leave hotel room"
-        assert enter_i > exit_i, "did not re-enter hotel room"
-        # After stay_end(), follow camera must be placed directly behind pilot at hotel desk
-        # (never 45 m away at the stale dock, and zero multi-frame wall fly-through).
         er = rows[exit_i]
         exit_cam_dist = math.hypot(er[3] - er[9], er[5] - er[10])
-        assert exit_cam_dist < 7.0, f"stay_end placed camera {exit_cam_dist:.2f} m from pilot (stale follow!)"
-        dp_after_exit, ang_after_exit = check_smooth("room_after_exit", rows, rows[exit_i + 1][0], rows[enter_i - 1][0], max_dp_lim=0.35)
-        # Re-entry starts inside the doorway along the matching heading (softening the 119 deg cut)
-        # and glides smoothly to the room corner.
-        b_ent, a_ent = rows[enter_i - 1], rows[enter_i]
-        ent_ang = math.degrees(math.acos(max(-1.0, min(1.0, b_ent[6]*a_ent[6] + b_ent[7]*a_ent[7] + b_ent[8]*a_ent[8]))))
-        assert ent_ang < 45.0, f"room entry cut too sharp: {ent_ang:.1f} deg (previously 119 deg)"
-        dp_in_room, ang_in_room = check_smooth("room_after_enter", rows, rows[enter_i + 1][0], 355, max_dp_lim=0.35)
-        print(f"room_exit_enter: ok (exit_cam_dist={exit_cam_dist:.2f}m, post_exit_dp={dp_after_exit:.3f}m, entry_ang={ent_ang:.1f}deg, room_glide_dp={dp_in_room:.3f}m)")
+        assert exit_cam_dist < 4.0, f"leaving the room put the camera {exit_cam_dist:.2f} m from the pilot"
+        dp_exit, ang_exit = check_smooth("room_exit", rows, 60, rows[-1][0], max_dp_lim=0.35)
+        rows = run_trace(
+            binary, work, "room_enter", 360, "1:mouse=5x5",
+            AEGEAN_LEISURE="way-up", AEGEAN_WAY_AT="38.5",
+        )
+        enter_i = next((i for i in range(10, len(rows)) if not rows[i - 1][2] and rows[i][2]), -1)
+        assert enter_i > 0, "did not enter hotel room"
+        dp_in_room, ang_in_room = check_smooth("room_enter", rows, 30, rows[-1][0], max_dp_lim=0.35)
+        print(f"room_exit_enter: ok (exit_cam_dist={exit_cam_dist:.2f}m, exit_dp={dp_exit:.3f}m/{ang_exit:.1f}deg, enter_dp={dp_in_room:.3f}m/{ang_in_room:.1f}deg)")
 
         # 5. Bar serving (served_look): gentle tabletop lean, no 91-degree cut across the table
         rows = run_trace(
