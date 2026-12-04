@@ -414,15 +414,15 @@ def validate(frames: list[Frame], *, check_camera: bool = True) -> Receipt:
                     checkouts += 1
             if now.yes("stay") and int(now["minute"]) > int(now["book_until"]):
                 if now.yes("skip") or int(now["minute"]) - int(now["book_until"]) > 3:
-                    receipt.record("FAIL", "hotel multi-night stay without re-charge", now, "rest or residence continued after checkout")
+                    receipt.record("FAIL", "hotel multi-night checkout", now, "rest or residence continued after checkout")
                     break
             if before["ui"] == "none" and now["ui"] == "leisure" and now["lui"] == "0":
                 mark_seam("terrace chair", now)
         if len(bookings) != 2 or len(room_exits) != 2 or checkouts != 2:
-            receipt.record("FAIL", "hotel multi-night stay without re-charge", opening,
+            receipt.record("FAIL", "hotel multi-night checkout", opening,
                            f"{len(bookings)} charges, {len(room_exits)} departures, {checkouts} at checkout")
         else:
-            receipt.record("PASS", "hotel multi-night stay without re-charge", room_exits[-1],
+            receipt.record("PASS", "hotel multi-night checkout", room_exits[-1],
                            f"{len(bookings)} bookings at ¤6 each; the pilot walked out at checkout")
 
         war = receipt.reach(
@@ -507,7 +507,7 @@ def validate(frames: list[Frame], *, check_camera: bool = True) -> Receipt:
         contact = receipt.reach(
             "opposing patrol engagement",
             lambda f: f["pstage"] == "fighting" and f.yes("pcontact") and f["pjoined"] == "0"
-            and f.yes("pord") and f.yes("pford") and f["pfday"] == f["pday"]
+            and f.yes("war12") and f.yes("pord") and f.yes("pford") and f["pfday"] == f["pday"]
             and float(f["pdist"]) > 0 and dist(f.point("plane"), f.point("lpos")) < 6000 and contact_range(f) <= 6001,
             lambda f: f"two airborne patrols {contact_range(f):.0f} m apart, "
                       f"escort {dist(f.point('plane'), f.point('lpos')):.0f} m from Ierax leader on leg {f['pleg']}",
