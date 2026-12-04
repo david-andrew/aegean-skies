@@ -1,0 +1,321 @@
+# The pilot, the aircraft they board, and the lines holding her at a quay, buoy or vessel.
+from 'world_actions.jo' import Mode
+use 'pilot.jo'
+use 'flight.jo'
+use 'planes.jo'
+from 'objects.jo' import Town, QUAY_TOP
+use 'mooring.jo'
+use 'player_mooring.jo'
+from 'shore.jo' import shore_point
+from 'traffic.jo' import Traffic
+from 'airfields.jo' import AIRFIELDS, airfield_at
+from 'aircraft_boats.jo' import big_boat, offshore_only, swing_radius
+from 'offshore_moorings.jo' import OffshoreMooring, offshore_moorings, nearest_harbour, buoy_swing
+import 'harbour_launch.jo' as launches
+import 'living_refuel.jo' as refuel
+import 'living_types.jo' as lt
+from 'living_delivery.jo' import disembark_failed_passengers
+from 'player_intents.jo' import Offer, offer_add
+use 'phoenix.jo'
+use 'world_point.jo'
+use 'camera_blend.jo'
+use 'vessel_scene.jo'
+use 'vessel_types.jo'
+from 'look.jo' import Wind
+from 'settlement_ports.jo' import port_landing
+from 'canal_geometry.jo' import canal_launch
+from 'bar_scene.jo' import HotelScene, room_point_inside
+from 'objects.jo' import town_avoid_buildings
+from 'walk_shapes.jo' import walk_published_epoch
+
+struct Player:
+    mode: Mode = .walking
+    pos: vec3
+    yaw: f64 = 0.0                  # the way they face (world turn: faces (sin, cos))
+    phase: f64 = 0.0                # the walk's swing
+    stride: f64 = 0.0
+    money = 120
+
+# The scene places both once its towns and aircraft models are ready.
+me: Player
+pc: Flyer
+rope: Rope
+was_moored = false
+vessel_mooring = VesselMooring()
+offshore: OffshoreMooring? = none   # the buoy the player's aircraft lies on, when it lies on one
+buoys_near: OffshoreMooring[]       # (the buoys of the harbour about, for the player's aircraft: drawn)
+swing_rate = 0.0                    # (how fast the moored aircraft is turning on its buoy, rad/s)
+
+# A landplane standing still on its wheels, throttle closed: one may climb down (and back up).
+landplane_parked = () -> bool: pc.spec.landplane and pc.state.on_ground and not pc.state.crashed and pc.throttle < 0.05 and length(pc.state.velocity) < 0.3
+
+near_own_craft = (towns: Town[], hotel: HotelScene) -> bool:
+    d = f64(length(vec2(pc.state.position.x - me.pos.x, pc.state.position.z - me.pos.z)))
+    if d < 8.5 and (pc.state.moored or length(pc.state.velocity) < 1.0) and craft_in_reach(towns, hotel): return true
+    if pc.state.moored and f64(length(pc.state.position - canal_launch)) <= 25.0:
+        if let land = port_landing(pc.state.position):
+            if f64(length(vec2(land.x - me.pos.x, land.z - me.pos.z))) < 4.5 and craft_in_reach(towns, hotel): return true
+    false
+
+_craft_reach_me = vec3(1e9, 1e9, 1e9)
+_craft_reach_pc = vec3(1e9, 1e9, 1e9)
+_craft_reach_hotel = vec3(1e9, 1e9, 1e9)
+_craft_reach_epoch = -1
+_craft_reach_ok = false
+
+# The aircraft within reach, not merely near: not from inside a building (the hotel's bar room),
+# and nothing solid between the pilot and it (a wall, a house): along the line at chest height, no
+# point inside what walking stops at.
+craft_in_reach = (towns: Town[], hotel: HotelScene) -> bool:
+    global _craft_reach_me, _craft_reach_pc, _craft_reach_hotel, _craft_reach_epoch, _craft_reach_ok
+    if me.pos == _craft_reach_me and pc.state.position == _craft_reach_pc and hotel.origin == _craft_reach_hotel and walk_published_epoch == _craft_reach_epoch:
+        return _craft_reach_ok
+    _craft_reach_me = me.pos; _craft_reach_pc = pc.state.position; _craft_reach_hotel = hotel.origin; _craft_reach_epoch = walk_published_epoch
+    if room_point_inside(hotel, me.pos):
+        _craft_reach_ok = false
+        return false
+    a = me.pos.xz; b = pc.state.position.xz
+    l = f64(length(b - a))
+    steps = max(1, int(l / 0.4))
+    height = f64(me.pos.y) + 1.0
+    loop k in 1..steps:
+        u = f64(k) / f64(steps)
+        if u * l < 0.5 or (1.0 - u) * l < 1.5: continue
+        p = mix(a, b, f32(u))
+        # (pushed out by more than a body's half-width: inside the solid itself, not just beside it)
+        if f64(length(town_avoid_buildings(towns, p, height) - p)) > 0.36:
+            _craft_reach_ok = false
+            return false
+    _craft_reach_ok = true
+    true
+
+# the other aircraft's places (for keeping docks free)
+# where every other aircraft is or is bound: those flying about, every one the world has tied up
+# anywhere (drawn or not), and the docks claimed by those on their way in
+others_at = (traffic: Traffic[], living_world: lt.World) -> vec3[]:
+    out = [loop tr in traffic: tr.state.position]
+    mine = living_world.people[living_world.player].craft
+    loop c in 0..living_world.aircraft.len():
+        if c != mine: out.push(living_world.aircraft[c].pose.pos)
+    loop id in living_world.active_trips:
+        tp = living_world.trips[id]
+        if tp.craft != mine and tp.claimed_dock >= 0: out.push(living_world.harbors[tp.destination].docks[tp.claimed_dock])
+    out
+
+# tie up at the bollard nearest the aircraft
+tie_up = (towns: Town[]):
+    global was_moored
+    if let b = nearest_bollard(towns, pc.state.position):
+        rope.anchor = b
+        rope.tied = true
+        rope.loose = b
+        was_moored = true
+
+# where the player's aircraft is tied: the bollard its line is on (none: not moored)
+mooring_anchor = (towns: Town[]) -> vec3?:
+    if pc.state.moored and rope.tied: return rope.anchor
+    if not pc.state.moored: return none
+    p = vec2(pc.state.position.x, pc.state.position.z)
+    best: vec3? = none
+    bd = 40.0
+    loop tw in towns:
+        if length(vec2(tw.center.x, tw.center.z) - p) > 600.0: continue
+        loop q in tw.quays:
+            d = q.b - q.a
+            u = clamp(dot(p - q.a, d) / dot(d, d), 0.0, 1.0)
+            c = q.a + d * u
+            off = p - c
+            l = f64(length(off))
+            if l < bd and l > 0.01:
+                bd = l
+                e = c + off / f32(l) * (q.width * 0.5 - 0.4)
+                best = vec3(e.x, f32(QUAY_TOP + 0.5), e.y)
+    best
+
+# haul the line in a little: the aircraft comes alongside (to a few meters off the quay's edge)
+haul_in = (towns: Town[], dt: f64):
+    if let a = mooring_anchor(towns):
+        p = pc.state.position
+        off = vec3(p.x - a.x, 0, p.z - a.z)
+        l = f64(length(off))
+        if l > 3.6:
+            step = min(1.4 * dt, l - 3.6)
+            np = p - off / f32(l) * f32(step)
+            pc.state.position = np
+            pc.state.mooring_point = np
+
+# off the aircraft onto the quay beside a dock (or the nearest walkable ground)
+step_ashore = (near: vec3, from_aircraft: bool, towns: Town[], living_world: mut lt.World,
+               from: CameraPose, shore_view: (CameraPose) -> void, game_place_at: (vec3) -> int,
+               town_here: (vec3) -> int, deliver_here: (int) -> void):
+    if let p = shore_point(towns, near):
+        disembarking = from_aircraft and me.mode != .walking
+        me.pos = p
+        me.mode = .walking
+        shore_view(from)
+        # (paying passengers get down here too, however the pilot came ashore: at a dock, by the
+        # launch from a buoy, or climbing down from a landplane at an aerodrome)
+        field = airfield_at(p.xz)
+        place = if field >= 0: AIRFIELDS[field].place else: game_place_at(p)
+        if disembarking:
+            if place < 0: place = town_here(p)
+            if place >= 0:
+                deliver_here(place)
+                if place < living_world.places.len(): disembark_failed_passengers(living_world, living_world.player, place)
+        else if not from_aircraft:
+            pilot = living_world.player
+            old = living_world.people[pilot].place
+            if old >= 0: living_world.places[old].residents.remove(pilot)
+            core = place >= 0 and place < living_world.places.len()
+            living_world.people[pilot].place = if core: place else: -1
+            living_world.people[pilot].far_place = if core: -1 else: place
+            living_world.people[pilot].far_visit = -1
+            living_world.people[pilot].trip = -1
+            living_world.people[pilot].state = .idle
+            lt.place_pose(living_world.people[pilot].pose, world_point(p))
+            if core and not (pilot in living_world.places[place].residents): living_world.places[place].residents.push(pilot)
+
+# the buoys of the harbour nearest a point for the player's aircraft (none away from harbours)
+player_moorings = (p: vec3) -> OffshoreMooring[]:
+    h = nearest_harbour(p.xz, 2500.0)
+    if h < 0: return []
+    offshore_moorings(h, swing_radius(pc.kind))
+
+# where the line is made fast on the aircraft: the bow
+rope_bow = (kind: Craft) -> vec3:
+    if big_boat(kind): return vec3(0, 0.4, f32(-aircraft_profile(kind).length * 0.48))
+    vec3(1.4, -1.9, -2.6)
+
+# Make the aircraft fast and bind its line before the caller steps ashore or opens a service.
+make_fast = (berth: PlayerBerth, towns: Town[], living_world: mut lt.World, others_at: () -> vec3[]) -> bool:
+    global offshore, was_moored, swing_rate
+    if berth is vec3:
+        if dock_taken(berth, others_at()): return false
+    if berth is refuel.FuelPier:
+        if offshore_only(pc.kind) or dock_taken(berth.dock, others_at()): return false
+    if not commit_player_berth(pc.state, pc.spec, aircraft_profile(pc.kind).length, berth, living_world): return false
+    pc.throttle = 0.0
+    swing_rate = 0.0
+    offshore = none
+    rope.tied = false
+    if berth is OffshoreMooring:
+        offshore = berth
+        rope.anchor = launches.buoy_top(berth.at); rope.tied = true; rope.loose = rope.anchor
+    else: tie_up(towns)
+    was_moored = true
+    true
+
+moor_on_buoy = (m: OffshoreMooring, from: CameraPose, cam_blend: mut CameraBlend, make_fast: (PlayerBerth) -> bool):
+    if not make_fast(m): return
+    pc.placed = false
+    pc.aim_heading = heading(pc.state)
+    chase(pc, 1.0 / 60.0)
+    camera_blend_start(cam_blend, from, 0.55)
+
+# the buoy the moored aircraft's line is on (after loading a game: found again from the line)
+find_offshore_berth = () -> OffshoreMooring?:
+    if not pc.state.moored or not rope.tied: return none
+    loop m in player_moorings(pc.state.position):
+        if f64(length(launches.buoy_top(m.at) - rope.anchor)) < 1.0: return m
+    none
+
+# a buoy near the bow, when slow on the water: where a big aircraft can make fast
+buoy_spot = () -> OffshoreMooring?:
+    st = pc.state
+    if st.moored or not st.on_water or length(vec3(st.velocity.x, 0, st.velocity.z)) > 2.5: return none
+    bow = st.position + quat_rotate(st.orientation, vec3(0, 0, f32(-aircraft_profile(pc.kind).length * 0.5)))
+    loop m in buoys_near:
+        if f64(length(vec2(m.at.x - bow.x, m.at.z - bow.z))) < 30.0: return m
+    none
+
+# a dock for the aircraft: none for one too big for the docks
+dock_spot = (towns: Town[]) -> vec3?: if offshore_only(pc.kind): none else: mooring_spot(pc, towns)
+
+# moored on a buoy, the aircraft swings head to wind round it (src/offshore_moorings.jo buoy_swing);
+# the swing circle each buoy was chosen for holds it at any heading
+swing_on_buoy = (dt: f64, wind_now: Wind):
+    global swing_rate
+    if offshore == none or not pc.state.moored or dt <= 0.0:
+        swing_rate = 0.0
+        return
+    f = quat_rotate(pc.state.mooring_orientation, vec3(0, 0, -1))
+    h = atan2(f64(f.x), -f64(f.z))
+    len = aircraft_profile(pc.kind).length
+    s = buoy_swing(h, swing_rate, wind_now.dir, wind_now.speed, len, dt)
+    swing_rate = s.1
+    swing_moored_craft(pc.state, offshore!.at, s.0, s.0 - h, len)
+
+board_from_launch = (from: CameraPose, cam_blend: mut CameraBlend):
+    me.mode = .aboard
+    pc.placed = false
+    pc.throttle = 0.0
+    chase(pc, 1.0 / 60.0)
+    camera_blend_start(cam_blend, from, 0.55)
+    mouse_lock(true)
+
+board_aircraft = (from: CameraPose, cam_blend: mut CameraBlend, cat_danger_word: () -> void):
+    me.mode = .aboard
+    cat_danger_word()
+    mouse_lock(true)
+    pc.placed = false
+    pc.throttle = 0.0
+    chase(pc, 1.0 / 60.0)
+    camera_blend_start(cam_blend, from, 0.55)
+
+moor_or_step_ashore = (act: str, exit: vec3, towns: Town[], vessels: VesselFleet, make_fast: (PlayerBerth) -> bool,
+                       step_ashore: (vec3) -> void, say_toast: (str) -> void):
+    global vessel_mooring, was_moored
+    if act == "ashore" and landplane_parked():
+        step_ashore(pc.state.position + quat_rotate(pc.state.orientation, exit))
+    else:
+        if let ship_mooring = find_vessel_mooring(vessels,pc.state,pc.spec.span):
+            vessel_mooring = ship_mooring
+            if let point = vessel_mooring_point(vessels,vessel_mooring,pc.spec.span):
+                moor(pc.state,vec3(point.x,f32(pc.spec.float_height),point.z),heading(pc.state))
+                pc.throttle = 0.0
+                rope.tied = true; rope.anchor = point; was_moored = true
+        else if let d = dock_spot(towns):
+            if make_fast(d): step_ashore(d)
+            else: say_toast("Cannot moor at that dock")
+        else if pc.state.moored and vessel_mooring.vessel < 0 and shore_point(towns, pc.state.position) != none: step_ashore(pc.state.position)
+
+cast_off_line = ():
+    global was_moored
+    if was_moored and not pc.state.moored and rope.tied:
+        was_moored = false
+        off = vec3(pc.state.position.x - rope.anchor.x, 0, pc.state.position.z - rope.anchor.z)
+        rope.loose = rope.anchor + normalize(off + vec3(0.001, 0, 0)) * 3.0
+
+follow_moored_vessel = (vessels: VesselFleet):
+    global vessel_mooring
+    if vessel_mooring.vessel >= 0:
+        point = vessel_mooring_point(vessels,vessel_mooring,pc.spec.span)
+        if not pc.state.moored or point == none:
+            vessel_mooring = VesselMooring(); rope.tied = false
+            if pc.state.moored: unmoor(pc.state)
+        else:
+            pc.state.position = vec3(point!.x,point!.y+f32(pc.spec.float_height),point!.z)
+            k = vessel_index(vessels,vessel_mooring.vessel)
+            pc.state.velocity = vessels.ships[k].velocity
+            spec = vessel_spec(vessels.ships[k].kind)
+            right = vec3(f32(cos(vessels.ships[k].yaw)),0,f32(-sin(vessels.ships[k].yaw)))
+            rope.anchor = point!-right*f32(vessel_mooring.side*(pc.spec.span*0.55+3.0))+vec3(0,f32(spec.deck),0)
+
+boarding_offers = (o: mut Offer[], busy: bool):
+    offer_add(o, "aboard", "climb aboard your {CRAFT_NAMES[int(pc.kind)]}")
+    if pc.state.moored and not busy: offer_add(o, "tinker", "work on the aircraft", .g)
+
+haul_offer = (o: mut Offer[], towns: Town[]):
+    if let a = mooring_anchor(towns):
+        if f64(length(vec2(a.x - me.pos.x, a.z - me.pos.z))) < 5.0: offer_add(o, "haul", "haul in the line", hold = true)
+
+ashore_offer = (o: mut Offer[], towns: Town[], st: CraftState):
+    # (lying to an anchor out at sea there is no shore to step to: no offer)
+    if st.moored and vessel_mooring.vessel < 0 and (offshore != none or shore_point(towns, st.position) != none):
+        if offshore != none: offer_add(o, "launch-ashore", "call the harbour launch to go ashore ({phoenix_text(launches.LAUNCH_FARE)})      Shift  open the throttle")
+        else: offer_add(o, "ashore", "step ashore      Shift  open the throttle")
+
+mooring_offers = (o: mut Offer[], towns: Town[], vessels: VesselFleet, st: CraftState, lighter_offer: () -> str):
+    if not st.moored and buoy_spot() != none: offer_add(o, "buoy", "make fast to the buoy")
+    offer_add(o, "lighter", lighter_offer())
+    if not st.moored and (dock_spot(towns) != none or find_vessel_mooring(vessels, st, pc.spec.span) != none): offer_add(o, "moor", "moor here")
