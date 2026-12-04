@@ -3746,16 +3746,15 @@ open home-board jobs exist at that minute, and none did when the glossary's imag
 
 - **Aliases:** someone on the quay with an errand, Eleni's medicine, the first hour's reason to fly.
 - **Definition:** a sender whose own load sits at their harbour's store or on its quay, posted for
-  a pilot and taken by nobody, and wanted at the other end within half a day, stands by it from
-  seven in the morning till eight in the evening, a step from the crates on the harbour's side
-  (not while the harbour is shut). Passing close, they say so aloud, once a day: what it is, for
-  whom, which way the other harbour lies, and that it is up on the board ("Maria's waiting on this
-  medicine at Agios Nikolaos, over to the east, and not a pilot about. It's up on the board.").
-  Said ahead of small talk, with no roll, and never at a table. Once the load is taken, by the
-  pilot or anyone, they go back to their day. In a new game this is Eleni with the clinics'
-  medicine, by Porto's store as the game opens. Nothing is marked and guidance stays off.
-- **Code:** `src/waiting_load.jo` (`waiting_load`, `waiting_load_spot`, `waiting_load_said`);
-  `life_daily_goal` and `set_life_destination` in `src/living_life.jo`; `town_chat` in
+  a pilot and taken by nobody, and wanted at the other end within half a day, says so aloud when
+  the pilot passes close, once a day, from seven in the morning till eight in the evening (not
+  while the harbour is shut): what it is, for whom, which way the other harbour lies, and that it
+  is up on the board ("Maria's waiting on this medicine at Agios Nikolaos, over to the east, and
+  not a pilot about. It's up on the board."). Said ahead of small talk, with no roll, and never at
+  a table. Their day doesn't change for it: in a new game this is Eleni, at her store on Porto's
+  waterfront by the harbour as the game opens. Once the load is taken, by the pilot or anyone,
+  it is no longer said. Nothing is marked and guidance stays off.
+- **Code:** `src/waiting_load.jo` (`waiting_load`, `waiting_load_said`); `town_chat` in
   `src/town_chat.jo`; `tests/waiting_load_test.jo`.
 - **A tired engine:** a mechanic in the pilot's harbour, met in passing while her engine is under
   65%, may remark on it and the shed ("That engine of yours sounds tired. Bring her round to the
