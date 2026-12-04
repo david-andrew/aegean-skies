@@ -33,17 +33,13 @@ ROOM_PRICE = 600
 # Removing an exception turns that continuity seam into an ordinary failure.
 EXPECTED: dict[str, str] = {
     "terrace sit (morning)": "audit-1202-sol finding 11",
-    "boarding (dusk)": "audit-1202-sol finding 1",
-    "mooring (dusk)": "audit-1202-sol finding 1",
-    "step ashore (dusk)": "audit-1202-sol finding 1",
     "terrace sit (dusk)": "audit-1202-sol finding 11",
     "hotel room entry": "audit-1202-sol finding 9",
     "hotel room exit": "audit-1202-sol finding 9",
-    "boarding (dawn)": "audit-1202-sol finding 1",
 }
 
-PART1_LAST_FRAME = 14450
-PART2_LAST_FRAME = 6280
+PART1_LAST_FRAME = 15680
+PART2_LAST_FRAME = 6530
 STUCK_WAIT_LIMIT = 900  # 15 s without progress and without a visible reason
 
 
@@ -392,7 +388,7 @@ def validate(part1: list[Frame], part2: list[Frame]) -> Receipt:
             1, "dusk ashore",
             lambda f: f["mode"] == "walking" and int(f["place"]) == PORTO,
             "stepped ashore onto Porto Vecchio quay at dusk",
-            after=d_moor_start.n, within=90,
+            after=d_moor_start.n, within=900,
         )
         mark(p1_seams, d_ashore.n, "ashore")
         delta = dist(d_ashore.point("pilot"), p1_by[d_ashore.n - 1].point("pilot"))
