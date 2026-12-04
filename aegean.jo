@@ -178,7 +178,7 @@ use 'src/speech.jo'
 use 'src/panels.jo'
 use 'src/mooring.jo'
 use 'src/player_mooring.jo'
-from 'src/living_delivery.jo' import disembark_failed_passengers
+use 'src/player_berth.jo'
 from 'src/aircraft_boats.jo' import big_boat, offshore_only, swing_radius, wake_width, boat_spray_scale, boat_paints
 from 'src/offshore_moorings.jo' import OffshoreMooring, offshore_moorings, nearest_harbour, harbour_docks, clear_water_near, buoy_swing
 import 'src/harbour_launch.jo' as launches
@@ -274,6 +274,7 @@ from 'src/living_events.jo' import emit_event
 from 'src/living_news.jo' import remember
 from 'src/living_life_seed.jo' import choose_life_venue
 use 'src/stay_scene.jo'
+use 'src/player_stay.jo'
 use 'src/room_walk.jo'
 use 'src/tavli.jo'
 use 'src/tavli_view.jo'
@@ -444,7 +445,6 @@ vessels = VesselFleet()
 vessel_bindings = VesselBindings()
 vessel_view = VesselView()
 vessel_view_init(vessel_view)
-vessel_mooring = VesselMooring()
 craft_models = build_craft_models()
 # The player's aircraft repainted (the pause menu's Paint page; saved with the game): its own model,
 # built from the paint, drawn in place of the type's (whose other aircraft keep their paint).
@@ -490,14 +490,6 @@ _font = (bytes: u8[]) -> Font:
 fonts = Fonts(_font(embed("assets/fonts/JosefinSans-SemiBold.ttf")), _font(embed("assets/fonts/Limelight-Regular.ttf")))
 
 # ---------------- the player ----------------
-
-struct Player:
-    mode: Mode = .walking
-    pos: vec3
-    yaw: f64 = 0.0                  # the way they face (world turn: faces (sin, cos))
-    phase: f64 = 0.0                # the walk's swing
-    stride: f64 = 0.0
-    money = 120
 
 # an aircraft at rest: moored at a dock, bobbing on the swell
 struct Moored:
@@ -714,22 +706,7 @@ ride_lift_to = -1                # (the one asking wants a lift: THERMAL_SITES i
 ride_boarded = false             # (the pilot has been aboard with them seated: only then is stepping ashore a question)
 ride_declined: {int: int} = {}   # (who was put off, or gave up waiting: the world minute; not asked again that day)
 ride_owed: {int: bool} = {}      # (who gave up waiting and has yet to say so)
-stay = Stay()                    # (a night under a roof: the hotel's room, or a family's: src/stay.jo)
 stay_rooms = build_stay_rooms()
-stay_host_fig: Figure? = none
-stay_figs: Figure[] = []         # (the household at the table)
-# the room's things and the pilot among them, what is pointed at, and the view (src/room_walk.jo)
-room_objs: RoomObject[] = []
-room_rects: vec4[] = []
-room_ways: vec3[] = []
-room_me = RoomPilot()
-room_hover = -1                     # (under the mouse)
-room_focus = -1                     # (chosen with the arrow keys or a pad's d-pad; Space, Enter or A uses it)
-room_eye = vec3(0, 0, 0)            # (the view, eased from one of its places to another: room-local)
-room_aim = vec3(0, 0, 0)
-room_prev_stage: StayStage = .awake # (before going to the window)
-room_after_wake = -1                # (a thing tapped while he slept: he goes there once up)
-room_escape_quiet = 0.0             # (the Escape or Back that woke him isn't also the way out)
 room_script = env("AEGEAN_ROOM_SCRIPT") ?? ""
 foot_go_script = env("AEGEAN_FOOT_GO") ?? ""
 table_script = ""                # (captures: the table's script of getting up and sitting again)
@@ -1241,23 +1218,6 @@ paper_view = PaperView()
 angling = Angling()
 fishing_frozen = false          # (captures: the float held where it is)
 
-struct TimeSkip:
-    active = false
-    left = 0                    # minutes still to pass
-    total = 0
-    doing = ""
-    fade = 0.0
-    after = 0                   # 1: wake at the hotel's door; 3: wake in the room of a stay; else where one was
-    folded = false
-    visible = false             # (a stay's: the room seen while time passes, no dark card)
-    rate = 15                   # (minutes passed a frame)
-    visual_start = 0.0          # starting world minute of a visible timelapse
-    visual_min = 0.0            # target minute for the budgeted sleep advance
-    visual_elapsed = 0.0        # wall seconds elapsed in the visible timelapse
-    visual_duration = 0.0       # target wall seconds for the full visible timelapse
-    visual_last_t = 0.0         # wall clock timestamp of previous visible timelapse frame
-    waking = false              # player requested early wake
-skip = TimeSkip()
 skip_run = living.minute_run_empty()
 patrol_wait_ticks = 0
 reset_skip_run = ():
@@ -2447,7 +2407,7 @@ leisure_time_step = (dt: f64):
             if skip.after == 6: help_arrive()
             if skip.after == 7: help_carried_home()
             if skip.after == 9: help_pilot_home()
-            if skip.after == 3: stay_woke()
+            if skip.after == 3: stay_woke(living_world.minute, t)
             if skip.after == 1:
                 me.pos = vec3(hotel.desk.x, f32(walk_height(towns, f64(hotel.desk.x), f64(hotel.desk.z))), hotel.desk.z)
                 # (facing along the waterfront, the camera behind on the quay, not in the hotel)
@@ -3741,276 +3701,45 @@ draw_ride_talk = ():
 
 # ---------------- a night under a roof ----------------
 
-# The hotel's room upstairs, behind the French window at the balcony's x = 4 (the hotel's frame).
-stay_hotel_frame = () -> mat4: hotel.frame * translation(vec3(4.0, f32(DECK + 4.65), 16.0))
+prepare_stay = ():
+    global way_mark, stay_look_turn, table_bar_area
+    camera_blend_cancel(cam_blend)
+    way_mark = WayMark()
+    stay_look_turn = ViewTurn()
+    table_bar_area = Rect(0, 0, 0, 0)
 
-stay_point = (local: vec3) -> vec3: transform_point(stay.frame, local)
-stay_yaw = (local: f64) -> f64:
-    fz = normalize((stay.frame * vec4(0, 0, 1, 0)).xyz)
-    atan2(f64(fz.x), f64(fz.z)) + local
+open_stay_room = ():
+    global ui, leisure_ui
+    ui = .leisure; leisure_ui = 15
+    _ = mouse_lock(false)
 
 stay_begin_hotel = ():
-    global stay, ui, leisure_ui, stay_look_turn, way_mark, room_eye, room_aim
     from = cam_pose_now()
-    camera_blend_cancel(cam_blend)
-    way_mark = WayMark()
-    stay_look_turn = ViewTurn()
-    global table_bar_area
-    table_bar_area = Rect(0, 0, 0, 0)
-    stay = Stay(active = true, kind = .hotel, host = hotel_place.keeper, place = hotel_place.place, frame = stay_hotel_frame(), started = living_world.minute)
-    room_setup()
-    # Soften the room-entry cut in live play: start the interior view just inside the door
-    # looking into the room along the hotel front (+x) and slerp smoothly to the corner.
-    if from.ready:
-        d_eye = stay_point(vec3(-0.6, 1.78, 0.85))
-        d_dir = normalize(stay_point(vec3(0.95, 1.25, 0.85)) - d_eye)
-        camera_blend_start(cam_blend, CameraPose(world_point(d_eye), d_dir, vec3(0, 1, 0), stay_fov(), 0.05, true), 0.85)
+    prepare_stay()
+    stay_begin_hotel(hotel, hotel_place, living_world.minute, from, cam_blend)
     cat_into_room()
-    ui = .leisure; leisure_ui = 15
-    _ = mouse_lock(false)
+    open_stay_room()
 
-# The family's own house (their home in the living world): false when it isn't in the scene.
 stay_begin_family = (host: int) -> bool:
-    global stay, ui, leisure_ui, stay_host_fig, stay_figs, stay_look_turn, way_mark
-    camera_blend_cancel(cam_blend)
-    way_mark = WayMark()
-    stay_look_turn = ViewTurn()
-    global table_bar_area
-    table_bar_area = Rect(0, 0, 0, 0)
-    w = living_world
-    p = w.people[host]
-    home_place = if p.far_home >= 0: p.far_home else: p.home
-    home = if p.far_home < 0: choose_life_venue(w, p.home, .home, host) else: none
-    if home == none and p.far_home >= 0 and p.far_home in w.place_contexts:
-        homes = [loop v in w.place_contexts[p.far_home].venues: if v.kind == .home: v]
-        if homes.len() > 0: home = homes[host % homes.len()]
-        else: home = lt.LifeVenue(p.far_home, "far-home:{host}", .home, p.pose.pos, vec3(0, 0, -1))
-    if home == none: return false
-    v = home!
-    f = normalize(vec3(v.facing.x, 0, v.facing.z) + vec3(0.0001, 0, 0))
-    at = vec3(v.pos.x, f32(walk_height(towns, f64(v.pos.x), f64(v.pos.z))), v.pos.z)
-    ids = [loop r in w.households: r.id]
-    guardians = [loop r in w.households: r.guardian]
-    stay = Stay(active = true, kind = .family, host = host, place = home_place, frame = translation(at) * rotation_y(atan2(f64(f.x), f64(f.z))), started = w.minute)
-    cat_into_room()
-    stay.household = stay_household(guardians, ids, host)
-    # (the host and the children as the town draws them: a grown fisherman stood in for each child)
-    stay_host_fig = person_figure(p)
-    stay_figs = [loop id in stay.household: life_view.child_figure(_resident(id))]
-    stay_family_rooms(stay_rooms, trade_of(int(p.occupation)))
-    clock = lt.local_minute(w.minute)
-    if stay_supper_time(clock):
-        stay.stage = .supper; stay.had_supper = true; stay.next_line = t + 2.0
-    room_setup()
-    ui = .leisure; leisure_ui = 15
-    _ = mouse_lock(false)
-    log_note(notebook, "Went home with {split(p.name, " ")[0]} to {living.place_name(w, home_place)}.", clock_text(w, w.minute))
-    true
+    prepare_stay()
+    stay_begin_family(host, living_world, towns, t, notebook, cat_into_room, open_stay_room)
 
-_resident = (id: int) -> social.HouseholdResident:
-    loop r in living_world.households:
-        if r.id == id: return r
-    social.HouseholdResident(id, "", 9, 0, -1, vec3(0, 0, 0), vec3(0, 0, 0))
-
-_resident_age = (id: int) -> int:
-    loop r in living_world.households:
-        if r.id == id: return r.age
-    10
-
-# Time passes in the room, seen: the light at the window turns as the clock runs on.
 stay_sleep = (minutes: int, doing: str):
-    global skip, skip_run, stay
-    stay.stage = .asleep
-    start_m = f64(living_world.minute)
-    dur = clamp(f64(minutes) / 96.0, 2.0, 5.5)
-    skip = TimeSkip(active = true, left = minutes, total = minutes, doing = doing, after = 3, visible = true, rate = if minutes > 120: 3 else: 1, visual_start = start_m, visual_min = start_m, visual_duration = dur, visual_last_t = time())
+    stay_sleep(minutes, doing, living_world.minute)
     reset_skip_run()
 
-stay_wake_early = ():
-    global skip
-    if not skip.active or not skip.visible or skip.waking: return
-    skip.waking = true
-    if skip.left > 0:
-        done_min = living_world.minute - (if skip_run.active: 1 else: 0)
-        want = max(done_min + 1, int(ceil(skip.visual_min)))
-        skip.left = clamp(want - done_min, 1, skip.left)
-        skip.visual_min = max(skip.visual_min, f64(done_min + skip.left))
-
-stay_woke = ():
-    global stay
-    stay.slept = stay.slept or skip.total >= 240
-    clock = lt.local_minute(living_world.minute)
-    if stay.kind == .family and stay_supper_time(clock) and not stay.had_supper:
-        stay.stage = .supper; stay.had_supper = true
-    else if stay_morning_time(clock): stay.stage = .morning
-    else: stay.stage = .awake
-    stay.next_line = t + 1.5
-
-# Where leaving the room puts the pilot: by the hotel's desk, or out of the family's door.
-stay_exit = () -> (vec3, f64):
-    if stay.kind == .hotel:
-        return (vec3(hotel.desk.x, f32(walk_height(towns, f64(hotel.desk.x), f64(hotel.desk.z))), hotel.desk.z), atan2(f64(hotel.table_x.x), f64(hotel.table_x.z)))
-    # (out of their door, a step into the street)
-    out = stay_point(vec3(-1.1, 0, -3.0))
-    (vec3(out.x, f32(walk_height(towns, f64(out.x), f64(out.z))), out.z), stay_yaw(PI))
-
-stay_end = ():
-    global stay, ui, me, follow, walker_point, walker_published
-    camera_blend_cancel(cam_blend)
-    w = living_world
-    host_name = if stay.host >= 0: split(w.people[stay.host].name, " ")[0] else: ""
-    log_note(notebook, stay_note(stay, host_name, living.place_name(w, stay.place), hotel_place.name), clock_text(w, w.minute))
-    me.pos, me.yaw = stay_exit()
+place_walker_after_stay = ():
+    global follow, walker_point, walker_published
     follow.yaw = me.yaw + PI; follow.pitch = 0.25; follow.distance = 5.5; follow.height = 1.6; follow.placed = false
     walker_point = world_point(me.pos); walker_published = me.pos
-    stay = Stay()
+
+stay_end = ():
+    global ui
+    camera_blend_cancel(cam_blend)
+    stay_end(living_world, hotel, hotel_place.name, towns, notebook, place_walker_after_stay)
     ui = .none
     update_player_follow(0.0, input = false)
     sync_folk(folks, living_world, towns)
-
-# The room by its things (src/room_walk.jo): at the hotel, the pilot starts standing just inside
-# the door; at a family's, his place at their table.
-room_setup = ():
-    global room_objs, room_rects, room_ways, room_me, room_hover, room_focus, room_eye, room_aim
-    room_objs = room_objects(stay.kind); room_rects = room_furniture(stay.kind); room_ways = room_hubs(stay.kind)
-    if stay.kind == .hotel:
-        door = room_index(.door)
-        room_me = if door >= 0: RoomPilot(at = room_objs[door].stand, yaw = room_objs[door].face + PI) else: room_pilot_in(room_objs, room_index(.chair))
-    else:
-        room_me = room_pilot_in(room_objs, room_index(.chair))
-    room_hover = -1; room_focus = -1
-    room_eye = stay_eye_local(); room_aim = stay_look_local()
-
-room_index = (thing: RoomThing) -> int:
-    loop k in 0..room_objs.len():
-        if room_objs[k].thing == thing: return k
-    -1
-
-# what a point on the screen is on, in the room
-room_pick_at = (p: vec2) -> int:
-    o, d = screen_ray(p)
-    inv = inverse(stay.frame)
-    lo = transform_point(inv, o)
-    ld = normalize((inv * vec4(d, 0)).xyz)
-    room_pick(room_objs, lo, ld)
-
-# What using or tapping a thing does: the bed he's lying in, up; the window he's at, back to
-# the chair; anything else, off there (up out of the bed or the chair first).
-room_use = (k: int):
-    global room_me, stay
-    if k < 0 or k >= room_objs.len(): return
-    o = room_objs[k]
-    if o.thing == .bed and room_me.on == k and room_me.going == -1:
-        room_get_up(room_me)
-        return
-    to = if o.thing == .window and stay.stage == .window: room_index(.chair) else: k
-    if stay.stage == .window: stay.stage = room_prev_stage
-    room_go(room_me, room_objs, room_rects, room_ways, to)
-
-# Got there: lying down sleeps (until morning of an evening, else until the evening, unless he gets
-# up first); at the window, the view goes out over the harbour; at the door, out.
-room_arrive = (k: int):
-    global stay, room_prev_stage
-    o = room_objs[k]
-    clock = lt.local_minute(living_world.minute)
-    if o.thing == .bed:
-        until = room_sleep_until(clock)
-        stay_sleep(rest_minutes(living_world, until), if until == 420: "Asleep" else: "Resting")
-    else if o.thing == .window:
-        room_prev_stage = stay.stage; stay.stage = .window
-    else if o.thing == .door: stay_end()
-
-# each frame in the room: his walk, and the view easing to where it belongs
-room_step_frame = (dt: f64):
-    global room_me, room_eye, room_aim, stay_look_turn
-    if not stay.active: return
-    if not skip.active:
-        got = room_step(room_me, room_objs, dt)
-        if got >= 0: room_arrive(got)
-    to_eye = stay_eye_local(); to_aim = stay_look_local()
-    moving = f64(length(to_eye - room_eye)) > 0.03
-    k = 1.0 - exp(-dt * 2.6)
-    room_eye = mix(room_eye, to_eye, f32(k)); room_aim = mix(room_aim, to_aim, f32(k))
-    # (going from one place of the view to another, a turned look comes back ahead)
-    if moving: stay_look_turn = ViewTurn(stay_look_turn.yaw * (1.0 - k), stay_look_turn.pitch * (1.0 - k))
-
-# The room's input: what is pointed at (the mouse; the arrow keys or a pad's d-pad), and Space,
-# Enter, A, or a touch tap on it. Asleep, any of them wakes him (he lies there till sent somewhere).
-stay_frame = ():
-    global room_hover, room_focus, skip, room_after_wake, room_escape_quiet
-    if not stay.active: return
-    if skip.active:
-        room_hover = -1
-        # (a touch tap on a thing wakes him and sends him there once he's up; a key, Back
-        # among them, only wakes him)
-        if skip.after == 3 and not skip.waking and (skip.left > 1 or skip.visual_elapsed < skip.visual_duration):
-            woke = false
-            if pad.tapped: room_after_wake = room_pick_at(pad.tap_at); woke = true
-            else if vpressed(.enter) or vpressed(.escape) or vpressed(.space): room_after_wake = -1; woke = true
-            if woke: stay_wake_early(); room_escape_quiet = t + 0.6
-        return
-    # (woken by a tap on a thing: there he goes)
-    if room_after_wake >= 0:
-        room_use(room_after_wake)
-        room_after_wake = -1
-    n = room_objs.len()
-    room_hover = if not pad.on: room_pick_at(mouse_pos()) else: -1
-    if room_hover >= 0 and mouse_delta() != vec2(0, 0): room_focus = -1
-    if n > 0:
-        if vpressed(.right) or vpressed(.down) or vpressed(.tab): room_focus = (room_focus + 1) % n
-        if vpressed(.left) or vpressed(.up): room_focus = if room_focus < 0: n - 1 else: (room_focus - 1 + n) % n
-    chosen = -1
-    hi = if room_hover >= 0: room_hover else: room_focus
-    if vpressed(.enter) and room_focus >= 0: chosen = room_focus
-    if vpressed(.space) and hi >= 0: chosen = hi
-    if pad.tapped: chosen = room_pick_at(pad.tap_at)
-    # (Escape, or a phone's Back: up, if he's lying down; in from the window; else out by the door.
-    # Not the same press that woke him)
-    if vpressed(.escape) and t > room_escape_quiet:
-        lying = room_me.on >= 0 and room_objs[room_me.on].thing == .bed
-        if lying: room_get_up(room_me)
-        else: chosen = if stay.stage == .window: room_index(.window) else: room_index(.door)
-    room_use(chosen)
-
-# what is said at the table, now and then
-stay_tick = ():
-    global stay
-    if not stay.active or skip.active: return
-    if not stay_line_due(stay, t): return
-    morning = stay.stage == .morning
-    speaker = if morning: -1 else: stay_next_speaker(stay, stay.household.len())
-    # (the host's own talk from the dialogue now and then, their day or the weather; between,
-    # the ordinary words of the table)
-    line = if speaker == -1 and stay.lines_said % 4 == 1 and stay.host >= 0: table_remark(living_world, stay.host, stay.lines_said / 4) else: ""
-    if line == "": line = stay_line(stay, speaker, morning)
-    stay_said(stay, speaker, line, t)
-
-# where the view is (room-local): the room's corner, or up at the hotel's window beside him; at a
-# family's, asleep, from the doorway of the room at the back
-stay_eye_local = () -> vec3:
-    if stay.kind == .hotel: return if stay.stage == .window: HOTEL_WINDOW_EYE else: HOTEL_EYE
-    if stay.stage == .asleep: FAMILY_BED_EYE else: FAMILY_EYE
-stay_look_local = () -> vec3:
-    if stay.kind == .hotel: return if stay.stage == .window: vec3(-0.25, 1.2, 8.0) else: HOTEL_LOOK
-    if stay.stage == .asleep: FAMILY_BED_LOOK else: FAMILY_LOOK
-stay_eye = () -> vec3: stay_point(room_eye)
-stay_look = () -> vec3: stay_point(room_aim)
-
-stay_fov = () -> f64:
-    aspect = f64(screen_width()) / max(f64(screen_height()), 1.0)
-    if aspect < 1.0: clamp(degrees(2.0 * atan(tan(radians(31.0)) / aspect)), 62.0, 88.0) else: 62.0
-
-stay_camera = ():
-    eye = stay_eye()
-    # (the look turned about the eye by the player's drags: yaw about the up axis, then pitch)
-    look = normalize(stay_look() - eye)
-    yaw = stay_look_turn.yaw; pitch = stay_look_turn.pitch
-    flat = vec3(f32(f64(look.x) * cos(yaw) + f64(look.z) * sin(yaw)), look.y, f32(f64(look.z) * cos(yaw) - f64(look.x) * sin(yaw)))
-    lift = clamp(asin(clamp(f64(flat.y), -1.0, 1.0)) + pitch, -1.2, 1.2)
-    h = normalize(vec3(flat.x, 0, flat.z) + vec3(0.0001, 0, 0))
-    dir = h * f32(cos(lift)) + vec3(0, f32(sin(lift)), 0)
-    # (a phone held upright: wider, so the room's things are in the narrow view)
-    render_camera(eye, dir, stay_fov(), 0.05, world_far(f64(eye.y)))
 
 # the room's light: the day through the window, a lamp's warmth after dark (out while asleep)
 stay_light = (L: Light) -> Light:
@@ -4724,16 +4453,6 @@ seat_orbit_step = (dt: f64):
     if pad.on and pad.zoom > 0.0 and abs(pad.zoom - 1.0) > 0.001: zoom = zoom / pad.zoom
     follow.distance = clamp(follow.distance * zoom, 1.4, 7.0)
 
-# In a room (a stay), the view looks about from where it is: a turn of the head, kept within the room.
-stay_look_turn = ViewTurn()
-stay_look_step = (dt: f64):
-    global stay_look_turn
-    inp = seat_drag_input()
-    up = if options.invert_y: -1.0 else: 1.0
-    v = view_turn(stay_look_turn, inp.0, inp.1, ctl.look, dt, up, -0.6, 0.6, touch = pad.on)
-    # (all the way round: the door may be behind)
-    v.yaw = v.yaw - TAU * floor((v.yaw + PI) / TAU)
-    stay_look_turn = v
 
 _ahead = () -> vec3: vec3(f32(sin(me.yaw)), 0, f32(cos(me.yaw)))
 _right = () -> vec3: vec3(f32(-cos(me.yaw)), 0, f32(sin(me.yaw)))
@@ -6367,7 +6086,7 @@ leisure_panel = ():
                     ui = .none
                     say_toast("{split(name, " ")[0]}'s place isn't nearby just now.")
             else if r.choice == 1 or r.closed: ui = .none
-        15: stay_frame()
+        15: stay_frame(living_world.minute, skip_run.active, t)
         16:
             # (someone from the town, at the aircraft, asking to be taken up)
             global ride_asker
@@ -8536,56 +8255,15 @@ wild_look_step = ():
     free.yaw = atan2(-f64(to.x), -f64(to.z))
     free.pitch = atan2(f64(to.y), f64(length(to.xz)))
 
-# A landplane standing still on its wheels, throttle closed: one may climb down (and back up).
-landplane_parked = () -> bool: pc.spec.landplane and pc.state.on_ground and not pc.state.crashed and pc.throttle < 0.05 and length(pc.state.velocity) < 0.3
+near_own_craft = () -> bool: near_own_craft(towns, hotel)
 
-near_own_craft = () -> bool:
-    d = f64(length(vec2(pc.state.position.x - me.pos.x, pc.state.position.z - me.pos.z)))
-    if d < 8.5 and (pc.state.moored or length(pc.state.velocity) < 1.0) and craft_in_reach(): return true
-    if pc.state.moored and f64(length(pc.state.position - canal_launch)) <= 25.0:
-        if let land = port_landing(pc.state.position):
-            if f64(length(vec2(land.x - me.pos.x, land.z - me.pos.z))) < 4.5 and craft_in_reach(): return true
-    false
+craft_in_reach = () -> bool: craft_in_reach(towns, hotel)
 
-_craft_reach_me = vec3(1e9, 1e9, 1e9)
-_craft_reach_pc = vec3(1e9, 1e9, 1e9)
-_craft_reach_hotel = vec3(1e9, 1e9, 1e9)
-_craft_reach_epoch = -1
-_craft_reach_ok = false
-
-# The aircraft within reach, not merely near: not from inside a building (the hotel's bar room),
-# and nothing solid between the pilot and it (a wall, a house): along the line at chest height, no
-# point inside what walking stops at.
-craft_in_reach = () -> bool:
-    global _craft_reach_me, _craft_reach_pc, _craft_reach_hotel, _craft_reach_epoch, _craft_reach_ok
-    if me.pos == _craft_reach_me and pc.state.position == _craft_reach_pc and hotel.origin == _craft_reach_hotel and walk_published_epoch == _craft_reach_epoch:
-        return _craft_reach_ok
-    _craft_reach_me = me.pos; _craft_reach_pc = pc.state.position; _craft_reach_hotel = hotel.origin; _craft_reach_epoch = walk_published_epoch
-    if room_point_inside(hotel, me.pos):
-        _craft_reach_ok = false
-        return false
-    a = me.pos.xz; b = pc.state.position.xz
-    l = f64(length(b - a))
-    steps = max(1, int(l / 0.4))
-    height = f64(me.pos.y) + 1.0
-    loop k in 1..steps:
-        u = f64(k) / f64(steps)
-        if u * l < 0.5 or (1.0 - u) * l < 1.5: continue
-        p = mix(a, b, f32(u))
-        # (pushed out by more than a body's half-width: inside the solid itself, not just beside it)
-        if f64(length(town_avoid_buildings(towns, p, height) - p)) > 0.36:
-            _craft_reach_ok = false
-            return false
-    _craft_reach_ok = true
-    true
-
-rope: Rope
 struct RegistryBerthLine:
     place = -1
     dock = -1
     line: Rope
 registry_berth_lines: {int: RegistryBerthLine}
-was_moored = false
 talk_at_start = env("AEGEAN_TALK") != none
 talk_follow_capture = env("AEGEAN_TALK_FOLLOW") != none
 talk_walk_along = false
@@ -9503,7 +9181,7 @@ capture_running_game = () -> lt.SaveGame | save_types.LivingSaveError:
     kept_yaw=me.yaw
     # Keep the outdoor exit as a fallback if the saved room no longer exists.
     if stay.active:
-        kept_pos,kept_yaw=stay_exit()
+        kept_pos,kept_yaw=stay_exit(hotel, towns)
         kept_point=world_point(kept_pos)
     session=GameSession(player_mode=int(me.mode),player_position=kept_pos,player_point=kept_point,player_yaw=kept_yaw,player_phase=me.phase,
         booking=room_booking,hotel_visit=keep_hotel_visit(),boat_help=adrift_help,skipper_transfer=keep_skipper_transfer(),skipper_tender=if rider.person >= 0 and tender_xfer.skipper == rider.person: tender_xfer else: TenderTransfer(),skipper_on_deck=tender_way_on and tender_xfer.skipper == rider.person,flyer=pc,air=air_events,notes=notebook.notes,world_time=t,wind_bias=wind_bias,accumulator=traffic_scene.accumulator,
@@ -10637,112 +10315,29 @@ engine_tone = (kind: Craft, craft: int) -> f64:
     base = aircraft_profile(kind).tone
     base * (1.0 + 0.03 * f64((craft * 37) % 7 - 3) / 3.0)
 
-# the other aircraft's places (for keeping docks free)
-# where every other aircraft is or is bound: those flying about, every one the world has tied up
-# anywhere (drawn or not), and the docks claimed by those on their way in
-others_at = () -> vec3[]:
-    out = [loop tr in traffic: tr.state.position]
-    mine = living_world.people[living_world.player].craft
-    loop c in 0..living_world.aircraft.len():
-        if c != mine: out.push(living_world.aircraft[c].pose.pos)
-    loop id in living_world.active_trips:
-        tp = living_world.trips[id]
-        if tp.craft != mine and tp.claimed_dock >= 0: out.push(living_world.harbors[tp.destination].docks[tp.claimed_dock])
-    out
+others_at = () -> vec3[]: others_at(traffic, living_world)
 
-# tie up at the bollard nearest the aircraft
-tie_up = ():
-    global was_moored
-    if let b = nearest_bollard(towns, pc.state.position):
-        rope.anchor = b
-        rope.tied = true
-        rope.loose = b
-        was_moored = true
+tie_up = (): tie_up(towns)
 
-# where the player's aircraft is tied: the bollard its line is on (none: not moored)
-mooring_anchor = () -> vec3?:
-    if pc.state.moored and rope.tied: return rope.anchor
-    if not pc.state.moored: return none
-    p = vec2(pc.state.position.x, pc.state.position.z)
-    best: vec3? = none
-    bd = 40.0
-    loop tw in towns:
-        if length(vec2(tw.center.x, tw.center.z) - p) > 600.0: continue
-        loop q in tw.quays:
-            d = q.b - q.a
-            u = clamp(dot(p - q.a, d) / dot(d, d), 0.0, 1.0)
-            c = q.a + d * u
-            off = p - c
-            l = f64(length(off))
-            if l < bd and l > 0.01:
-                bd = l
-                e = c + off / f32(l) * (q.width * 0.5 - 0.4)
-                best = vec3(e.x, f32(QUAY_TOP + 0.5), e.y)
-    best
+mooring_anchor = () -> vec3?: mooring_anchor(towns)
 
-# haul the line in a little: the aircraft comes alongside (to a few meters off the quay's edge)
-haul_in = (dt: f64):
-    if let a = mooring_anchor():
-        p = pc.state.position
-        off = vec3(p.x - a.x, 0, p.z - a.z)
-        l = f64(length(off))
-        if l > 3.6:
-            step = min(1.4 * dt, l - 3.6)
-            np = p - off / f32(l) * f32(step)
-            pc.state.position = np
-            pc.state.mooring_point = np
+haul_in = (dt: f64): haul_in(towns, dt)
 
-# off the aircraft onto the quay beside a dock (or the nearest walkable ground)
+shore_view = (from: CameraPose):
+    follow.placed = false
+    update_player_follow(0.0, input = false)
+    camera_blend_start(cam_blend, from, 0.55)
+
 step_ashore = (near: vec3, from_aircraft: bool = true):
-    if let p = shore_point(towns, near):
-        disembarking = from_aircraft and me.mode != .walking
-        from = cam_pose_now()
-        me.pos = p
-        me.mode = .walking
-        follow.placed = false
-        update_player_follow(0.0, input = false)
-        camera_blend_start(cam_blend, from, 0.55)
-        # (paying passengers get down here too, however the pilot came ashore: at a dock, by the
-        # launch from a buoy, or climbing down from a landplane at an aerodrome)
-        field = airfield_at(p.xz)
-        place = if field >= 0: AIRFIELDS[field].place else: game_place_at(p)
-        if disembarking:
-            if place < 0: place = town_here(p)
-            if place >= 0:
-                deliver_here(place)
-                if place < living_world.places.len(): disembark_failed_passengers(living_world, living_world.player, place)
-        else if not from_aircraft:
-            pilot = living_world.player
-            old = living_world.people[pilot].place
-            if old >= 0: living_world.places[old].residents.remove(pilot)
-            core = place >= 0 and place < living_world.places.len()
-            living_world.people[pilot].place = if core: place else: -1
-            living_world.people[pilot].far_place = if core: -1 else: place
-            living_world.people[pilot].far_visit = -1
-            living_world.people[pilot].trip = -1
-            living_world.people[pilot].state = .idle
-            lt.place_pose(living_world.people[pilot].pose, world_point(p))
-            if core and not (pilot in living_world.places[place].residents): living_world.places[place].residents.push(pilot)
+    step_ashore(near, from_aircraft, towns, living_world, cam_pose_now(), shore_view, game_place_at, town_here, deliver_here)
 
 # ---------------- big aircraft: offshore buoys and the harbour launch ----------------
 # (src/offshore_moorings.jo finds the buoys; src/harbour_launch.jo is the launch and its fare)
 
-offshore: OffshoreMooring? = none   # the buoy the player's aircraft lies on, when it lies on one
 launch = launches.LaunchRide()
 launch_view = launches.LaunchView()
-buoys_near: OffshoreMooring[]       # (the buoys of the harbour about, for the player's aircraft: drawn)
 buoys_at = -1                       # (the harbour they belong to)
 
-# the buoys of the harbour nearest a point for the player's aircraft (none away from harbours)
-player_moorings = (p: vec3) -> OffshoreMooring[]:
-    h = nearest_harbour(p.xz, 2500.0)
-    if h < 0: return []
-    offshore_moorings(h, swing_radius(pc.kind))
-
-# where the line is made fast on the aircraft: the bow
-rope_bow = (kind: Craft) -> vec3:
-    if big_boat(kind): return vec3(0, 0.4, f32(-aircraft_profile(kind).length * 0.48))
-    vec3(1.4, -1.9, -2.6)
 
 # A tied aircraft already has its line before it is advertised or changes hands.
 draw_registry_berth_lines = (L: Light, time: f64):
@@ -10761,51 +10356,12 @@ draw_registry_berth_lines = (L: Light, time: f64):
         transform=afloat_transform(translation(tr.state.position)*quat_to_mat4(tr.state.orientation),time)
         draw_rope(registry_berth_lines[c.id].line,true,transform_point(transform,rope_bow(tr.kind)),L,time)
 
-# Make the aircraft fast and bind its line before the caller steps ashore or opens a service.
-make_fast = (berth: PlayerBerth) -> bool:
-    global offshore, was_moored, swing_rate
-    if berth is vec3:
-        if dock_taken(berth, others_at()): return false
-    if berth is refuel.FuelPier:
-        if offshore_only(pc.kind) or dock_taken(berth.dock, others_at()): return false
-    if not commit_player_berth(pc.state, pc.spec, aircraft_profile(pc.kind).length, berth, living_world): return false
-    pc.throttle = 0.0
-    swing_rate = 0.0
-    offshore = none
-    rope.tied = false
-    if berth is OffshoreMooring:
-        offshore = berth
-        rope.anchor = launches.buoy_top(berth.at); rope.tied = true; rope.loose = rope.anchor
-    else: tie_up()
-    was_moored = true
-    true
+make_fast = (berth: PlayerBerth) -> bool: make_fast(berth, towns, living_world, others_at)
 
-moor_on_buoy = (m: OffshoreMooring):
-    from = cam_pose_now()
-    if not make_fast(m): return
-    pc.placed = false
-    pc.aim_heading = heading(pc.state)
-    chase(pc, 1.0 / 60.0)
-    camera_blend_start(cam_blend, from, 0.55)
+moor_on_buoy = (m: OffshoreMooring): moor_on_buoy(m, cam_pose_now(), cam_blend, make_fast)
 
-# the buoy the moored aircraft's line is on (after loading a game: found again from the line)
-find_offshore_berth = () -> OffshoreMooring?:
-    if not pc.state.moored or not rope.tied: return none
-    loop m in player_moorings(pc.state.position):
-        if f64(length(launches.buoy_top(m.at) - rope.anchor)) < 1.0: return m
-    none
 
-# a buoy near the bow, when slow on the water: where a big aircraft can make fast
-buoy_spot = () -> OffshoreMooring?:
-    st = pc.state
-    if st.moored or not st.on_water or length(vec3(st.velocity.x, 0, st.velocity.z)) > 2.5: return none
-    bow = st.position + quat_rotate(st.orientation, vec3(0, 0, f32(-aircraft_profile(pc.kind).length * 0.5)))
-    loop m in buoys_near:
-        if f64(length(vec2(m.at.x - bow.x, m.at.z - bow.z))) < 30.0: return m
-    none
-
-# a dock for the aircraft: none for one too big for the docks
-dock_spot = () -> vec3?: if offshore_only(pc.kind): none else: mooring_spot(pc, towns)
+dock_spot = () -> vec3?: dock_spot(towns)
 
 # A big aircraft just taken (from the pause menu, or at the start): where it was, unless it
 # doesn't fit there; then on the nearest clear buoy, or in clear open water. Never over land, a
@@ -10869,14 +10425,7 @@ finish_launch = ():
     global launch
     if not launch.active: return
     launch.active = false
-    if launch.outward:
-        from = cam_pose_now()
-        me.mode = .aboard
-        pc.placed = false
-        pc.throttle = 0.0
-        chase(pc, 1.0 / 60.0)
-        camera_blend_start(cam_blend, from, 0.55)
-        mouse_lock(true)
+    if launch.outward: board_from_launch(cam_pose_now(), cam_blend)
     else: step_ashore(launch.to)
 
 # each frame of a seen ride: the launch on its way, the camera behind it; F cuts it short
@@ -10905,21 +10454,7 @@ launch_step = (dt: f64, typing: bool):
 
 # ---- lying to the wind on a buoy (and the fuel lighter that comes out to it) ----
 
-swing_rate = 0.0                    # (how fast the moored aircraft is turning on its buoy, rad/s)
 
-# moored on a buoy, the aircraft swings head to wind round it (src/offshore_moorings.jo buoy_swing);
-# the swing circle each buoy was chosen for holds it at any heading
-swing_on_buoy = (dt: f64):
-    global swing_rate
-    if offshore == none or not pc.state.moored or dt <= 0.0:
-        swing_rate = 0.0
-        return
-    f = quat_rotate(pc.state.mooring_orientation, vec3(0, 0, -1))
-    h = atan2(f64(f.x), -f64(f.z))
-    len = aircraft_profile(pc.kind).length
-    s = buoy_swing(h, swing_rate, wind_now.dir, wind_now.speed, len, dt)
-    swing_rate = s.1
-    swing_moored_craft(pc.state, offshore!.at, s.0, s.0 - h, len)
 
 lighter = launches.LaunchRide()
 lighter_phase = 0                   # 0 none, 1 putting out, 2 alongside (the fuel panel), 3 going home
@@ -16434,8 +15969,7 @@ _walk_offers_now = () -> Offer[]:
     if adrift_ashore_k >= 0: offer_add(o, "adrift-ashore", "help {_first_name(living_world.adrift[adrift_ashore_k].person)} ashore")
     near_craft = near_own_craft()
     if not held and near_craft and not aircraft_abandoned():
-        offer_add(o, "aboard", "climb aboard your {CRAFT_NAMES[int(pc.kind)]}")
-        if pc.state.moored and not busy: offer_add(o, "tinker", "work on the aircraft", .g)
+        boarding_offers(o, busy)
     passenger = waiting_fare_person()
     if passenger >= 0: offer_add(o,"fare-talk:{passenger}","speak to {_first_name(passenger)}",.t)
     if not held and sos.stage == .none:
@@ -16472,8 +16006,7 @@ _walk_offers_now = () -> Offer[]:
     if not held and not busy and picnic.basket and not picnic.active and picnic_spot_at(me.pos).0: offer_add(o, "picnic", "spread the blanket here")
     if not held and not busy and stargaze_here(): offer_add(o, "gaze", "lie back and look at the stars", .l)
     if not held and not busy and not near_craft and pc.state.moored and sos.salvage_port < 0:
-        if let a = mooring_anchor():
-            if f64(length(vec2(a.x - me.pos.x, a.z - me.pos.z))) < 5.0: offer_add(o, "haul", "haul in the line", hold = true)
+        haul_offer(o, towns)
     if not held and sos.stage == .none and not aircraft_abandoned() and isolated_shore():
         offer_add(o,"shore-help","fire a distress flare for a search boat",.r)
     o
@@ -16500,17 +16033,12 @@ aboard_offers = () -> Offer[]:
         if skipper_boarding(living_world.adrift[adrift_k]) != none: offer_add(o, "adrift-take", "take {who} aboard")
         if adrift_ship >= 0 and adrift_help.stage == .none: offer_add(o, "adrift-line", "signal the passing caique to take her in tow", .g)
         else if adrift_tow_skipper >= 0: offer_add(o, "adrift-line", "get a line across to {_first_name(adrift_tow_skipper)}'s caique", .g)
-    # (lying to an anchor out at sea there is no shore to step to: no offer)
-    if st.moored and vessel_mooring.vessel < 0 and (offshore != none or shore_point(towns, st.position) != none):
-        if offshore != none: offer_add(o, "launch-ashore", "call the harbour launch to go ashore ({phoenix_text(launches.LAUNCH_FARE)})      Shift  open the throttle")
-        else: offer_add(o, "ashore", "step ashore      Shift  open the throttle")
+    ashore_offer(o, towns, st)
     passenger = waiting_fare_person()
     if st.moored and passenger >= 0: offer_add(o,"fare-talk:{passenger}","speak to {_first_name(passenger)}",.t)
     if landplane_parked(): offer_add(o, "ashore", "climb down      Shift  open the throttle")
     if stranded_on_land(): offer_add(o, "fetch", if pc.spec.landplane: "send for a lorry to take her to the aerodrome" else: "send for a team to bring her down to the harbour", .g)
-    if not st.moored and buoy_spot() != none: offer_add(o, "buoy", "make fast to the buoy")
-    offer_add(o, "lighter", lighter_offer())
-    if not st.moored and (dock_spot() != none or find_vessel_mooring(vessels, st, pc.spec.span) != none): offer_add(o, "moor", "moor here")
+    mooring_offers(o, towns, vessels, st, lighter_offer)
     offer_add(o, "fuel", offer_words(fuel_offer_text(again = true)))
     # (at the Ierax: her bunkers, her derrick, and on her deck her mechanics)
     if derrick.mode == 0 and st.moored and near_tender(st.position):
@@ -17169,9 +16697,9 @@ update_frame = (dt: f64, saves: bool = true):
         leisure_ui = 0
     let dt = frame_dt(if stress_frame_dt>0:stress_frame_dt else:dt)
     t += dt
-    if stay.active and ui == .leisure and leisure_ui == 15 and not skip.active: stay_look_step(dt)
-    if stay.active: room_step_frame(dt)
-    stay_tick()
+    if stay.active and ui == .leisure and leisure_ui == 15 and not skip.active: stay_look_step(dt, seat_drag_input(), options.invert_y)
+    if stay.active: room_step_frame(dt, living_world, stay_sleep, stay_end)
+    stay_tick(living_world, t)
     ride_tick(dt)
     rider_tick(dt)
     fare_tick(dt)
@@ -17652,14 +17180,7 @@ update_frame = (dt: f64, saves: bool = true):
                   # (she is in the paint shop: not to be flown until the paint is dry)
                   say_toast("She is in the paint shop until {paint_clock(paint_job.ready_minute)}")
               else if act == "aboard":
-                  from = cam_pose_now()
-                  me.mode = .aboard
-                  cat_danger_word()
-                  mouse_lock(true)
-                  pc.placed = false
-                  pc.throttle = 0.0
-                  chase(pc, 1.0 / 60.0)
-                  camera_blend_start(cam_blend, from, 0.55)
+                  board_aircraft(cam_pose_now(), cam_blend, cat_danger_word)
         .descent:
             swimmer=false
             due_pickup=false
@@ -17904,34 +17425,21 @@ update_frame = (dt: f64, saves: bool = true):
             else if act == "tender-lower": tender_hoist_start(true)
             else if act == "tender-repair": tender_repair()
             else if act == "tender-out": tender_let_out()
-            else if act == "ashore" and landplane_parked():
-                step_ashore(pc.state.position + quat_rotate(pc.state.orientation, craft_models[pc.model].exit))
             else if act == "ashore" or act == "moor":
-                if let ship_mooring = find_vessel_mooring(vessels,pc.state,pc.spec.span):
-                    vessel_mooring = ship_mooring
-                    if let point = vessel_mooring_point(vessels,vessel_mooring,pc.spec.span):
-                        moor(pc.state,vec3(point.x,f32(pc.spec.float_height),point.z),heading(pc.state))
-                        pc.throttle = 0.0
-                        rope.tied = true; rope.anchor = point; was_moored = true
-                else if let d = dock_spot():
-                    if make_fast(d): step_ashore(d)
-                    else: say_toast("Cannot moor at that dock")
-                else if pc.state.moored and vessel_mooring.vessel < 0 and shore_point(towns, pc.state.position) != none: step_ashore(pc.state.position)
+                moor_or_step_ashore(act, craft_models[pc.model].exit, towns, vessels, make_fast,
+                    (p: vec3): step_ashore(p), (s: str): say_toast(s))
     # A splash settles even after the pilot has left the aircraft.
     if plunge != 0.0 or plunge_v != 0.0:
         plunge_v += (-(2.6 * plunge) - 2.2 * plunge_v) * dt
         plunge += plunge_v * dt
         if abs(plunge) < 0.01 and abs(plunge_v) < 0.05: plunge = 0.0; plunge_v = 0.0
-    if was_moored and not pc.state.moored and rope.tied:
-        was_moored = false
-        off = vec3(pc.state.position.x - rope.anchor.x, 0, pc.state.position.z - rope.anchor.z)
-        rope.loose = rope.anchor + normalize(off + vec3(0.001, 0, 0)) * 3.0
+    cast_off_line()
     if frame_number() % 30 == 7: refresh_buoys()
     if launch_capture != "": launch_capture_step()
     if help_capture != "": help_capture_step()
     if company_capture >= 0: company_capture_step()
     if tender_capture != "": tender_capture_step()
-    swing_on_buoy(dt)
+    swing_on_buoy(dt, wind_now)
     lighter_step(dt)
     if patrol_capture != "" and active_scenario == "": patrol_capture_stage()
     patrol_step(dt)
@@ -17986,18 +17494,7 @@ update_frame = (dt: f64, saves: bool = true):
     if vessel_index(vessels, TENDER_ID) < 0: _ = spawn_vessel(vessels, tender_vessel())
     step_vessels(vessels,wind_now.dir*f32(wind_now.speed),dt,pc.state.position,pc.state.velocity,if sos.stage == .towing: sos.vessel else: -1)
     if battle.engagement==CANAL_ENGAGEMENT: canal_ride_launches(battle,vessels)
-    if vessel_mooring.vessel >= 0:
-        point = vessel_mooring_point(vessels,vessel_mooring,pc.spec.span)
-        if not pc.state.moored or point == none:
-            vessel_mooring = VesselMooring(); rope.tied = false
-            if pc.state.moored: unmoor(pc.state)
-        else:
-            pc.state.position = vec3(point!.x,point!.y+f32(pc.spec.float_height),point!.z)
-            k = vessel_index(vessels,vessel_mooring.vessel)
-            pc.state.velocity = vessels.ships[k].velocity
-            spec = vessel_spec(vessels.ships[k].kind)
-            right = vec3(f32(cos(vessels.ships[k].yaw)),0,f32(-sin(vessels.ships[k].yaw)))
-            rope.anchor = point!-right*f32(vessel_mooring.side*(pc.spec.span*0.55+3.0))+vec3(0,f32(spec.deck),0)
+    follow_moored_vessel(vessels)
     tender_place_aircraft()
     if not world_held(): prepare_war_scene(living_world,vessels,battle,if me.mode==.aboard: pc.state.position else: me.pos)
     publish_vessel_targets(vessels,battle,vessel_bindings,if me.mode == .aboard: pc.state.position else: me.pos)
@@ -19446,7 +18943,7 @@ draw = ():
             what = kv[1]
             if what == "wake":
                 if skip.active:
-                    if skip.visible: stay_wake_early()
+                    if skip.visible: stay_wake_early(living_world.minute, skip_run.active)
                     else if skip.left > 1: skip.left = 1
                 continue
             focus = what.starts_with("focus-")
