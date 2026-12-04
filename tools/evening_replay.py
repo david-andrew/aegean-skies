@@ -34,12 +34,10 @@ ROOM_PRICE = 600
 EXPECTED: dict[str, str] = {
     "terrace sit (morning)": "audit-1202-sol finding 11",
     "terrace sit (dusk)": "audit-1202-sol finding 11",
-    "hotel room entry": "audit-1202-sol finding 9",
-    "hotel room exit": "audit-1202-sol finding 9",
 }
 
 PART1_LAST_FRAME = 15680
-PART2_LAST_FRAME = 6530
+PART2_LAST_FRAME = 8335
 STUCK_WAIT_LIMIT = 900  # 15 s without progress and without a visible reason
 
 
@@ -499,15 +497,15 @@ def validate(part1: list[Frame], part2: list[Frame]) -> Receipt:
         in_room = receipt.reach(
             2, "enter hotel room",
             lambda f: f.yes("stay") and f["ui"] == "leisure" and f["lui"] == "15",
-            "used desk offer to go upstairs into the paid sea room",
-            after=reloaded.n, within=450,
+            "walked from the desk in at the street door, up the stair and along to the paid sea room",
+            after=reloaded.n, within=1400,
         )
         mark(p2_seams, in_room.n, "room_enter")
         ps = dist(p2_by[in_room.n - 1].point("pilot"), in_room.point("pilot"))
         cs, ca = cam_jump(p2_by[in_room.n - 1], in_room)
         receipt.seam(
             2, "hotel room entry", in_room,
-            f"pilot cut {ps:.2f} m and camera cut {cs:.2f} m / {ca:.1f} deg upstairs (no stair/threshold walk)"
+            f"pilot cut {ps:.2f} m and camera cut {cs:.2f} m / {ca:.1f} deg entering the room"
             if (ps > 0.35 or cs > 0.55 or ca > 8.0) else "",
         )
         asleep = receipt.reach(
@@ -526,7 +524,7 @@ def validate(part1: list[Frame], part2: list[Frame]) -> Receipt:
         left_room = receipt.reach(
             2, "exit hotel room",
             lambda f: not f.yes("stay") and f["mode"] == "walking" and f["ui"] == "none",
-            lambda f: f"walked to door and returned downstairs at {float(f['hour']):.2f} h",
+            lambda f: f"walked out of the room's door onto the landing at {float(f['hour']):.2f} h",
             after=woke.n, within=600,
         )
         mark(p2_seams, left_room.n, "room_exit")
@@ -534,7 +532,7 @@ def validate(part1: list[Frame], part2: list[Frame]) -> Receipt:
         cs, ca = cam_jump(p2_by[left_room.n - 1], left_room)
         receipt.seam(
             2, "hotel room exit", left_room,
-            f"pilot cut {ps:.2f} m and camera cut {cs:.2f} m / {ca:.1f} deg downstairs to desk"
+            f"pilot cut {ps:.2f} m and camera cut {cs:.2f} m / {ca:.1f} deg leaving the room"
             if (ps > 0.35 or cs > 0.55 or ca > 8.0) else "",
         )
 
@@ -542,8 +540,8 @@ def validate(part1: list[Frame], part2: list[Frame]) -> Receipt:
         dawn_board = receipt.reach(
             2, "dawn aboard",
             lambda f: f["mode"] == "aboard" and f.yes("moored"),
-            "walked from Hotel Ancora back to the Gull and boarded at dawn",
-            after=left_room.n, within=2600,
+            "walked down and out of Hotel Ancora back to the Gull and boarded at dawn",
+            after=left_room.n, within=3000,
         )
         mark(p2_seams, dawn_board.n, "board")
         delta = dist(dawn_board.point("pilot"), p2_by[dawn_board.n - 1].point("pilot"))
@@ -662,10 +660,11 @@ def render_replay(probe: Path, out: Path, baseline: Receipt) -> None:
         (max(0, ev["terrace table seat"][1] - 60), min(PART1_LAST_FRAME, ev["receive drink"][1] + 90)),
     ]
     ranges2 = [
-        (max(0, ev["enter hotel room"][1] - 60), min(PART2_LAST_FRAME, ev["exit hotel room"][1] + 90)),
+        # (from the desk in at the street door and up to the room, the night, and back down and out)
+        (max(0, ev["enter hotel room"][1] - 1000), min(PART2_LAST_FRAME, ev["exit hotel room"][1] + 1000)),
         (max(0, ev["dawn lift-off"][1] - 180), min(PART2_LAST_FRAME, ev["dawn climb"][1] + 90)),
     ]
-    names = ("dusk landing", "terrace drink", "room and wake", "dawn take-off")
+    names = ("dusk landing", "terrace drink", "up to the room, the night, and down", "dawn take-off")
     req1 = (("dusk water landing", "dusk tied up", "dusk ashore"), ("terrace table seat", "order drink", "receive drink"))
     req2 = (("enter hotel room", "sleep overnight", "wake at dawn", "exit hotel room"), ("dawn lift-off", "dawn climb"))
     clip = out / "evening-replay.mp4"

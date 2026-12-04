@@ -76,3 +76,35 @@ Orenthian riflemen and machine-gun posts hold roofs, the iron and pedestrian bri
 promenades along the run (`src/canal_ground_fire.jo`). They are the scenario Battle's
 `ground` guns, not living-world people, and hold fire until the hand-over. The pursuers start far
 enough back to reach gun range a few seconds into the water run.
+
+`newsreel` — **The newsreel** (`src/newsreel.jo`, drawn by `src/newsreel_view.jo`). 10:36 on a
+bright morning off the Hotel Selene. A film unit has the hotel's motor yacht hove-to with its camera on
+the foredeck (on a tripod, panned after the picture's villain and cranked by the cameraman), the
+director at the rail with a megaphone, and smoke pots burning on floats. Enzo Ricci flies the villain
+in borrowed Orenthian navy and gold; the player flies the hero a few lengths behind him. Nobody's
+guns are loaded. Enzo flies a right-hand circuit (`newsreel_circuit`): in from the camera's left
+low past it at 70 m, a climbing turn back behind the yacht, and round again. The director's word
+comes by megaphone (a speech bubble over him, within about 2.5 km) and by the yacht's Aldis
+(`DirectorLine.lamp`). A pass is judged through the lens: the hero on Enzo's tail, within 450 m,
+low, and in the same frame. Three good passes and the last with smoke ("Now you get him!") wrap
+the picture. If the hero is nowhere near on the last take, Ricci rolls for the camera instead and
+the director wants it again. About the third pass, the morning ferry to Agios Nikolaos crosses
+behind the run with a wedding party at her rail, and the director keeps cranking.
+
+At about 50 s Salvatore Greco, the islands' patrol pilot on his beat, comes round the north cape of
+Agios Nikolaos and sees an Orenthian fighter diving on an island aircraft over a yacht. His doubt
+(`Newsreel.doubt`, 0 pretend to 1 real) is moved only by what he can see or hear. The mock chase
+going on, Enzo diving, or smoke push it up. Rocked wings in sight of him (`newsreel_watch_wings`:
+three banks past 20° within three seconds), the R/T's "It's a picture! Hold your fire"
+(`RT_PICTURE`), a Very light (`RT_VERY`), flying side by side with Enzo, or landing by the yacht
+pull it down. Persuaded, he flies on the hero's wing through the next pass (he is in the picture)
+and goes home. If not, the combat brain takes him in on Enzo, who runs for the yacht and weaves
+round her low with empty guns. A word, a rock or Enzo never firing back calms him in time
+(`stood_down`), and the shoot starts again from the top. A downed Enzo is a pilot in the water for
+the ordinary rescue. After the wrap Enzo flies home to the Selene and Greco to Porto Vecchio on the
+battle's own way home. The yacht weighs anchor for the Selene's quay, and the ferry docks at Agios
+Nikolaos.
+
+Captures: `AEGEAN_CAPTURE_NEWSREEL=chase|rock|lag|wander` flies the hero for the player
+(`newsreel_stand_in`, the same stand-in the tests use) and prints a `NEWSREEL` line for each word
+the director says. Tests: `tests/newsreel_test.jo`.

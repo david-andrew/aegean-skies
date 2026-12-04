@@ -36,8 +36,6 @@ STUCK_WAIT_LIMIT = 900  # 15 s motionless without an explicit visible reason
 # Removing an exception turns that seam into an ordinary failure (and an unexpected
 # pass fails so retired seams are always noticed).
 EXPECTED_SEAMS: dict[str, str] = {
-    "hotel room entry": "audit-1202-sol finding 9",
-    "hotel room exit": "audit-1202-sol finding 9",
     "terrace chair": "audit-1202-sol finding 11",
 }
 
