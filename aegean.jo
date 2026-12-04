@@ -12462,7 +12462,10 @@ fuel_offer_text = (again: bool = false) -> str:
     if not again and length((pc.state.position - fuel_offered_at).xz) < 30.0: return ""
     c = living_world.people[living_world.player].craft
     if c < 0 or lt.AIRFRAMES[int(living_world.aircraft[c].kind)].tank_ml - living_world.aircraft[c].fuel_ml < 1000: return ""
-    if let p = fuel_pier_near(): return "F  take on fuel, {fuel_litre_price(refuel.fuel_price(living_world, p))} a litre"
+    if let p = fuel_pier_near():
+        # (not yet fast there: offered once a line would reach the pier)
+        if not pc.state.moored and not pc.spec.landplane and not line_reaches(nearest_bollard(towns, p.dock) ?? p.dock): return ""
+        return "F  take on fuel, {fuel_litre_price(refuel.fuel_price(living_world, p))} a litre"
     ""
 
 open_fuel_pier = ():
@@ -15779,7 +15782,7 @@ aboard_offers = () -> Offer[]:
     if st.moored and passenger >= 0: offer_add(o,"fare-talk:{passenger}","speak to {_first_name(passenger)}",.t)
     if landplane_parked(): offer_add(o, "ashore", "climb down      Shift  open the throttle")
     if stranded_on_land(): offer_add(o, "fetch", if pc.spec.landplane: "send for a lorry to take her to the aerodrome" else: "send for a team to bring her down to the harbour", .g)
-    mooring_offers(o, towns, vessels, st, lighter_offer)
+    mooring_offers(o, towns, vessels, st, lighter_offer, others_at)
     # (a harbour shut by the weather: she may still make fast here, safe, but nothing is served
     # until the signal comes down; and the card says so and where else to go)
     shut = harbour_status(living_world, harbour_here(living_world, st.position))
@@ -18899,7 +18902,10 @@ haul_view_step = (dt: f64):
         if f64(length(d)) > 1.0:
             haul_view_dir = normalize(normalize(d) + vec3(0, -0.28, 0))
             want = 0.7
+    was = haul_view_w
     haul_view_w = move_toward(haul_view_w, want, dt * 0.45)
+    # (back to the ordinary chase view: its last step glided, not cut)
+    if was > 0.0 and haul_view_w <= 0.0: camera_blend_start(cam_blend, cam_pose_now(), 0.6)
 
 chase_bearing = () -> vec3: if view_target.weight > 0.0 or haul_view_w <= 0.0: view_target.bearing else: haul_view_dir
 chase_weight = () -> f64: if view_target.weight > 0.0: view_target.weight else: haul_view_w
@@ -18919,6 +18925,18 @@ approach_dock = (reach: f64) -> vec3?:
         if let d = port_mooring(p, reach):
             if not dock_taken(d, others): best = d
     best
+
+# The nearest dock to the aircraft within reach, free or not.
+nearest_dock_any = (reach: f64) -> vec3?:
+    if offshore_only(pc.kind): return none
+    p = pc.state.position
+    best: vec3? = none; bd = reach
+    loop tw in towns:
+        if f64(length(tw.center.xz - p.xz)) > 700.0: continue
+        loop d in tw.docks:
+            l = f64(length(d.xz - p.xz))
+            if l < bd: bd = l; best = d
+    best ?? port_mooring(p, reach)
 
 # Someone of the harbour free to come: shown, standing about (not carrying, talking, guiding,
 # riding, awaited for cargo or bound to a load), the nearest within reach of the bollard.
@@ -18954,6 +18972,9 @@ quay_hand_frame = (dt: f64):
             hand_release()
             return
         moored_here = pc.state.moored and rope.tied and f64(length(rope.anchor.xz - quay_hand.bollard.xz)) < 4.0
+        if quay_hand.refusing and (quay_hand.since > 25.0 or pc.state.moored or line_out() or f64(length(pc.state.position.xz - quay_hand.bollard.xz)) > 45.0):
+            hand_release()
+            return
         match quay_hand.stage:
             .waiting:
                 if line.stage == "haul" and line.caught: hand_stage(.holding)
@@ -18977,7 +18998,12 @@ quay_hand_frame = (dt: f64):
         folks[k].waving = 0.0; folks[k].pointing = 0.0
         match quay_hand.stage:
             .waiting:
-                if not pc.state.moored and line.stage == "": folks[k].waving = 0.55 + 0.25 * sin(t * 4.0)
+                if quay_hand.refusing:
+                    # (both arms crossing over: no room here)
+                    folks[k].waving = 0.85 + 0.15 * sin(t * 9.0)
+                    if quay_hand.since < 0.1 and t - folks[k].line_t > 20.0:
+                        folks[k].line = "Full up here, I'm afraid."; folks[k].line_t = t
+                else if not pc.state.moored and line.stage == "": folks[k].waving = 0.55 + 0.25 * sin(t * 4.0)
             .holding:
                 folks[k].pointing = 0.85 + 0.15 * sin(t * 3.0); folks[k].point_pitch = -0.35
             .coiling:
@@ -18986,16 +19012,24 @@ quay_hand_frame = (dt: f64):
         return
     if not day or not at_dock or me.mode != .aboard: return
     bollard: vec3? = none
+    full = false
     if not pc.state.moored and pc.state.on_water and f64(length(pc.state.velocity.xz)) < 8.0 and line.stage == "":
-        if let d = approach_dock(80.0):
+        d = approach_dock(80.0)
+        # (every berth here taken: someone comes down to wave her off, once she is near and slow)
+        if d == none and f64(length(pc.state.velocity.xz)) < 3.0:
+            d = nearest_dock_any(40.0)
+            full = d != none
+        if let dd = d:
             # (coming in to it, or nearly stopped by it: not taxiing out past it)
             v = pc.state.velocity.xz
-            if f64(length(v)) < 1.5 or f64(dot(v, d.xz - pc.state.position.xz)) > 0.0: bollard = nearest_bollard(towns, d)
+            if f64(length(v)) < 1.5 or f64(dot(v, dd.xz - pc.state.position.xz)) > 0.0: bollard = nearest_bollard(towns, dd)
     else if pc.state.moored and rope.tied and line.stage == "" and coil_t < 0.0 and _hand_seated_t > 1.0:
         bollard = rope.anchor
     if let b = bollard:
         person = hand_candidate(b)
-        if person >= 0: hand_start(person, b, hand_stand(towns, b, pc.state.position), pc.state.position, from = w.people[person].pose.pos)
+        if person >= 0:
+            hand_start(person, b, hand_stand(towns, b, pc.state.position), pc.state.position, from = w.people[person].pose.pos)
+            quay_hand.refusing = full
 
 welcome_say = (person: int, line: str, secs: f64):
     global welcome_said, welcome_by, welcome_until
