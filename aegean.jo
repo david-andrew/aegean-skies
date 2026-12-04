@@ -314,6 +314,7 @@ use 'src/live_source.jo'
 use 'src/walk_shapes.jo'
 use 'src/walk_unstick.jo'
 use 'src/berth_transfer.jo'
+use 'src/quay_hand.jo'
 use 'src/approach_anchors.jo'
 use 'src/music_data.jo'
 use 'src/build_label.jo'
@@ -832,6 +833,7 @@ talk_pilot_feet = () -> vec3:
 talk_hold_frame = (dt: f64):
     global talk_hold, talk_walk_along, ui, ui_line, ui_turn, me, way_pointing, way_mark, talk_way_menu, way_guide_place
     loop mut fk in folks:
+        if scene_handing(fk.person): continue
         fk.pointing = way_point_strength(way_pointing, fk.person, t)
         fk.point_pitch = if fk.pointing > 0.0: way_pointing.pitch else: 0.0
     talking = ui == .talk and ui_folk >= 0 and ui_folk < folks.len()
@@ -9907,7 +9909,7 @@ berth_xfer_step = (dt: f64) -> bool:
     global xfer, _xfer_stuck, me
     if not xfer_active(xfer): return false
     if me.mode != .walking or (not pc.state.moored and not landplane_parked()):
-        xfer = BerthXfer()
+        xfer_called_off()
         return false
     at = craft_transform(pc)
     fast = not (ui_typing() or debug_typing() or leisure_typing()) and (vdown(.shift) or vdown(.space))
@@ -9917,7 +9919,7 @@ berth_xfer_step = (dt: f64) -> bool:
         # (to the step point; the keys or the stick turn him away: the boarding called off)
         a = walk_axis()
         if length(a) > 0.3 or pad.walking:
-            xfer = BerthXfer()
+            xfer_called_off()
             return false
         target = xfer.legs[xfer.leg].to
         to = vec2(target.x - me.pos.x, target.z - me.pos.z)
@@ -9936,7 +9938,7 @@ berth_xfer_step = (dt: f64) -> bool:
             moved = f64(length(me.pos.xz - before.xz))
             _xfer_stuck = if moved < want * 0.25: _xfer_stuck + dt else: 0.0
             if _xfer_stuck > 1.0:
-                xfer = BerthXfer(); _xfer_stuck = 0.0
+                xfer_called_off(); _xfer_stuck = 0.0
                 say_toast("No way across to her from here")
                 return false
             me.stride = approach(me.stride, 0.7, 8.0, dt)
@@ -9955,7 +9957,8 @@ berth_xfer_step = (dt: f64) -> bool:
             kind = xfer.kind
             xfer = BerthXfer()
             if kind == "board": board_aircraft(cam_pose_now(), cam_blend, cat_danger_word)
-            else: came_ashore(me.pos, true, true, living_world, game_place_at, town_here, deliver_here)
+            else if kind == "ashore": came_ashore(me.pos, true, true, living_world, game_place_at, town_here, deliver_here)
+            else: launch_xfer_done(kind)
     if me.mode == .walking: update_player_follow(dt, input = false)
     true
 
@@ -10018,7 +10021,7 @@ settle_big_craft = (board: bool):
 launch_alongside = () -> vec3:
     m = craft_models[pc.model]
     side = quat_rotate(pc.state.orientation, vec3(1, 0, 0))
-    world_vec(craft_offset(pc.state, quat_rotate(pc.state.orientation, m.exit))) + side * f32(aircraft_profile(pc.kind).width + 3.0)
+    world_vec(craft_offset(pc.state, quat_rotate(pc.state.orientation, m.exit))) + side * f32(aircraft_profile(pc.kind).width + 1.6)
 
 # the dock berth of the buoy's harbour nearest a point
 launch_dock = (near: vec3) -> vec3:
@@ -10035,35 +10038,128 @@ by_launch_dock = () -> bool:
         if f64(length(d.xz - me.pos.xz)) < 16.0: return true
     false
 
-# the harbour launch out to the aircraft (outward) or back to the dock: paid, then ridden
+# the harbour launch out to the aircraft (outward) or back to the dock: paid, then ridden. Out: the
+# launch lies at the steps and the pilot steps down into it. Back: it comes out to her empty first,
+# and the pilot climbs out of the cockpit and down into it alongside.
 start_launch = (outward: bool):
-    global launch
+    global launch, xfer
     if offshore == none: return
     alongside = launch_alongside()
     dock = launch_dock(if outward: me.pos else: alongside)
     fare = launches.pay_launch(living_world, offshore!.place)
-    launch = launches.launch_ride(offshore!.place, dock, alongside, outward)
+    launch = launches.launch_ride(offshore!.place, dock, alongside, true)
     launch.fare = fare
-    me.mode = .free
-    mouse_lock(false)
-    say_toast(if fare > 0: "The harbour launch, {phoenix_text(fare)}.  F  to skip the ride" else: "The boatman waves the fare away.  F  to skip the ride")
+    if outward:
+        launch.hold = true
+        seat = launches.launch_seat(launch, t).0
+        quay = quay_step_toward(towns, seat, me.pos) ?? me.pos
+        foot_cancel(false)
+        xfer = xfer_into_launch(quay, seat, me.pos, me.yaw)
+    else:
+        launch.passenger = false
+    say_toast(if fare > 0: "The harbour launch, {phoenix_text(fare)}" else: "The boatman waves the fare away")
 
-# the ride's end: aboard the aircraft, or on the quay by the dock
+# the rim of the aircraft on the launch's side: the float or the hull's deck at the exit point
+launch_rim = () -> vec3:
+    e = craft_models[pc.model].exit
+    vec3(f32(abs(f64(e.x))), e.y, e.z)
+
+# the launch alongside (or at the steps) with the pilot to step off it: onto the aircraft, or the quay
 finish_launch = ():
-    global launch
+    global launch, xfer
     if not launch.active: return
-    launch.active = false
-    if launch.outward: board_from_launch(cam_pose_now(), cam_blend)
-    else: step_ashore(launch.to)
+    seat = launches.launch_seat(launch, t)
+    from = cam_pose_now()
+    launch.hold = true
+    if launch.outward:
+        rim_w = transform_point(craft_transform(pc), launch_rim())
+        xfer = xfer_launch_board(seat.0, launch_rim(), seat_feet(), max(0.0, f64(rim_w.y - seat.0.y)), seat.1)
+    else:
+        landing = shore_point(towns, launch.to) ?? launch.to
+        quay = quay_step_toward(towns, seat.0, landing) ?? landing
+        xfer = xfer_launch_ashore(seat.0, quay, seat.1)
+    me.mode = .walking
+    place_walker_exactly(seat.0)
+    me.yaw = seat.1
+    shore_view(from)
+
+# an empty launch on its way, the pilot not in it: out to fetch them, or back to its steps
+launch_errand_step = (dt: f64):
+    global launch, xfer
+    if not launch.active or launch.passenger or launch.hold: return
+    launch_follow_craft()
+    launch.t += dt
+    if not launches.launch_done(launch): return
+    if not launch.outward:
+        launch.active = false
+        return
+    # (alongside: out of the cockpit, onto the float or the deck, and down into it)
+    if me.mode != .aboard or not pc.state.moored:
+        launch.active = false
+        return
+    launch.hold = true
+    seat = launches.launch_seat(launch, t)
+    from = cam_pose_now()
+    me.mode = .walking
+    place_walker_exactly(transform_point(craft_transform(pc), seat_feet()))
+    me.yaw = heading_yaw(heading(pc.state))
+    xfer = xfer_out_to_launch(seat_feet(), launch_rim(), seat.0, me.yaw)
+    shore_view(from)
+    mouse_lock(false)
+
+# A climb to or from the launch done: riding it, aboard the aircraft, or on the quay.
+launch_xfer_done = (kind: str):
+    global launch
+    if kind == "into-launch" or kind == "out-to-launch":
+        if kind == "out-to-launch":
+            lay = launches.launch_pose(launch).1
+            launch = launches.launch_ride(launch.place, launch.from, launch.to, false)
+            launch.turn_from = lay
+        launch.hold = false; launch.passenger = true; launch.t = 0.0; launch.active = true
+        camera_blend_start(cam_blend, cam_pose_now(), 0.8)
+        me.mode = .free
+        launch_view_now()
+        mouse_lock(false)
+        say_toast("F  to skip the ride")
+    else if kind == "launch-board":
+        board_from_launch(cam_pose_now(), cam_blend)
+        # (the launch runs back to its steps, empty)
+        lay = launches.launch_pose(launch).1
+        launch = launches.launch_ride(launch.place, launch.from, launch.to, false)
+        launch.passenger = false; launch.turn_from = lay
+    else if kind == "launch-ashore":
+        came_ashore(me.pos, true, true, living_world, game_place_at, town_here, deliver_here)
+        launch.active = false
+
+# A climb called off on the quay (walked away from the steps): the launch stays at its steps.
+xfer_called_off = ():
+    global xfer, launch
+    if xfer.kind == "into-launch": launch.active = false
+    xfer = BerthXfer()
 
 # each frame of a seen ride: the launch on its way, the camera behind it; F cuts it short
-launch_step = (dt: f64, typing: bool):
-    global launch
-    launch.t += dt
+# the seen ride's camera, behind the launch
+launch_view_now = ():
+    global free
     view = launches.launch_camera(launch)
     free.pos = view.0
     d = normalize(view.1 - view.0)
-    free.yaw = atan2(-f64(d.x), -f64(d.z)); free.pitch = asin(f64(d.y))   # (the fly camera looks (-sin yaw, -cos yaw))
+    free.yaw = atan2(-f64(d.x), -f64(d.z)); free.pitch = asin(f64(d.y))
+
+# (a ride out to the aircraft keeps coming alongside her as she swings on her buoy)
+launch_follow_craft = ():
+    global launch
+    if not launch.active or not launch.outward or launch.hold or offshore == none: return
+    a = launch_alongside()
+    launch.to = vec3(a.x, 0, a.z)
+
+launch_step = (dt: f64, typing: bool):
+    global launch
+    launch_follow_craft()
+    launch.t += dt
+    # (the pilot sits on its foredeck: where they are is where the launch has them)
+    place_walker_exactly(launches.launch_seat(launch, t).0)
+    launch_view_now()
     if not typing and (vpressed(.f) or vpressed(.space)) and launch.t > 0.3:
         left = max(1, int(f64(launch.minutes) * (1.0 - launch.t / max(launch.duration, 0.1))))
         leisure_skip(left, if launch.outward: "Out to the {CRAFT_NAMES[int(pc.kind)]} in the harbour launch" else: "Ashore in the harbour launch", 2)
@@ -10178,8 +10274,22 @@ launch_capture = env("AEGEAN_CAPTURE_LAUNCH") ?? ""
 # AEGEAN_CAPTURE_BERTH=1: on a fresh quay, climb aboard at 4 s, out and ashore at 12 s, and aboard
 # again at 20 s (captures of the climbs, the touch controls among them)
 berth_capture = env("AEGEAN_CAPTURE_BERTH") != none
+# AEGEAN_CAPTURE_BERTH=launch: the aircraft on the home harbour's buoy; from the steps out by the
+# harbour launch at 2 s, and back ashore by it at 40 s
+berth_capture_launch = env("AEGEAN_CAPTURE_BERTH") == "launch"
+if berth_capture_launch:
+    ms_ = offshore_moorings(0, swing_radius(pc.kind))
+    if ms_.len() > 0: moor_on_buoy(ms_[0])
 berth_capture_step = ():
     n = frame_number()
+    if berth_capture_launch:
+        if n == 60 and offshore != none:
+            d = offshore!.dock
+            me.mode = .walking
+            place_walker_exactly(shore_point(towns, d) ?? me.pos)
+        if n == 120 and offshore != none and me.mode == .walking: start_launch(true)
+        if n == 2400 and me.mode == .aboard and offshore != none: start_launch(false)
+        return
     if n == 240 and me.mode == .walking: begin_board()
     if n == 720 and me.mode == .aboard and pc.state.moored: begin_ashore(pc.state.position)
     if n == 1200 and me.mode == .walking and not xfer_active(xfer): begin_board()
@@ -10309,7 +10419,8 @@ launch_capture_step = ():
             start_launch(false)
         else:
             d = offshore!.dock
-            me.mode = .walking; me.pos = vec3(d.x, f32(walk_height(towns, f64(d.x), f64(d.z))), d.z)
+            me.mode = .walking
+            place_walker_exactly(shore_point(towns, d) ?? vec3(d.x, f32(walk_height(towns, f64(d.x), f64(d.z))), d.z))
             start_launch(true)
             if launch_capture == "cut": leisure_skip(launch.minutes, "Out to the {CRAFT_NAMES[int(pc.kind)]} in the harbour launch", 2)
         print("LAUNCH start {launch_capture} fare {launch.fare} from {launch.from} to {launch.to} seen {launch.duration:.1} s, {launch.minutes} min; purse {player_cents()}; ledger {launches.ledger_balances(living_world)}")
@@ -17095,6 +17206,7 @@ update_frame = (dt: f64, saves: bool = true):
     rope_coil_step(dt)
     if frame_number() % 30 == 7: refresh_buoys()
     if launch_capture != "": launch_capture_step()
+    launch_errand_step(dt)
     if berth_capture: berth_capture_step()
     if help_capture != "": help_capture_step()
     if company_capture >= 0: company_capture_step()
@@ -17287,6 +17399,7 @@ update_frame = (dt: f64, saves: bool = true):
     if pet_capture != "": pet_capture_update()
     welcome_frame(dt)
     handover_frame()
+    quay_hand_frame(dt)
     delivery_trace_step()
     # A contact/bark event commits words once; drawing the bubble only reads them.
     if me.mode == .walking and ui == .none and not world_held():
@@ -17694,6 +17807,10 @@ draw_world = (L: Light):
         draw_registry_berth_lines(L,t)
         draw_rope(rope, pc.state.moored or line_out(), bow, L, t, taut=tow or line.stage == "throw" or line.stage == "haul")
         launches.draw_launch(launch_view, launch, L, t)
+        # (the harbour's launch lying at its steps, the pilot's aircraft out on a buoy)
+        if not launch.active and by_launch_dock():
+            idle = launches.launch_ride(offshore!.place, launch_dock(me.pos), launch_alongside(), true)
+            launches.draw_launch(launch_view, idle, L, t)
         launches.draw_lighter(launch_view, lighter, L, t)
         # (the Ierax's brow across to the aircraft alongside, while the rescued go up it)
         loop m in buoys_near: launches.draw_buoy(launch_view, m.at, L, t)
@@ -18745,6 +18862,99 @@ folk_of = (person: int) -> int:
     loop k in 0..folks.len():
         if folks[k].person == person and folks[k].shown: return k
     -1
+
+# ---------------- a hand on the quay for the line (src/quay_hand.jo) ----------------
+# The nearest free dock to the aircraft within reach, whatever her speed (one coming in).
+approach_dock = (reach: f64) -> vec3?:
+    if offshore_only(pc.kind): return none
+    p = pc.state.position; others = others_at()
+    best: vec3? = none; bd = reach
+    loop tw in towns:
+        if f64(length(tw.center.xz - p.xz)) > 700.0: continue
+        loop d in tw.docks:
+            l = f64(length(d.xz - p.xz))
+            if l < bd and not dock_taken(d, others): bd = l; best = d
+    if best == none:
+        if let d = port_mooring(p, reach):
+            if not dock_taken(d, others): best = d
+    best
+
+# Someone of the harbour free to come: shown, standing about (not carrying, talking, guiding,
+# riding, awaited for cargo or bound to a load), the nearest within reach of the bollard.
+hand_candidate = (bollard: vec3) -> int:
+    w = living_world
+    best = -1; bd = HAND_SUMMON
+    loop k in 0..folks.len():
+        f = folks[k]
+        if not f.shown or f.person == w.player or f.fare_riding or f.carrying or f.posture != 0: continue
+        if not way_is_free(k) or scene_holds(f.person) or scene_guide.person == f.person: continue
+        if portage.cargo_awaited(w, f.person) >= 0 or w.people[f.person].carriage >= 0 or (f.person in w.fares): continue
+        if w.people[f.person].occupation == .patrol or w.people[f.person].occupation == .pirate: continue
+        d = f64(length(f.pos.xz - bollard.xz))
+        if d < bd and f64(length(f.pos.xz - me.pos.xz)) > 2.0: bd = d; best = f.person
+    best
+
+_hand_seated_t = 0.0
+_hand_idle_t = 0.0
+
+# Each frame: a hand called by day as she comes in to a free berth (or sits at hers, to let go),
+# let go when they are done; their arms; and where the line may be thrown to them.
+quay_hand_frame = (dt: f64):
+    global line_catcher, _hand_seated_t, _hand_idle_t
+    w = living_world
+    line_catcher = none
+    day = hand_daytime(lt.local_minute(w.minute))
+    at_dock = offshore == none and vessel_mooring.vessel < 0 and not pc.spec.landplane
+    _hand_seated_t = if me.mode == .aboard and pc.state.moored: _hand_seated_t + dt else: 0.0
+    if quay_hand.person >= 0:
+        k = folk_of(quay_hand.person)
+        far = f64(length(pc.state.position.xz - quay_hand.bollard.xz)) > 60.0
+        if k < 0 or not day or far or not at_dock or (me.mode != .aboard and me.mode != .walking):
+            hand_release()
+            return
+        moored_here = pc.state.moored and rope.tied and f64(length(rope.anchor.xz - quay_hand.bollard.xz)) < 4.0
+        match quay_hand.stage:
+            .waiting:
+                if line.stage == "haul" and line.caught: hand_stage(.holding)
+                else if coil_t >= 0.0 and f64(length(rope.anchor.xz - quay_hand.bollard.xz)) < 4.0: hand_stage(.coiling)
+                # (ashore and walking off, the aircraft fast: no more to do here)
+                away = me.mode == .walking and not xfer_active(xfer) and pc.state.moored and f64(length(me.pos.xz - pc.state.position.xz)) > 12.0
+                _hand_idle_t = if away: _hand_idle_t + dt else: 0.0
+                if _hand_idle_t > 3.0: hand_release()
+            .holding:
+                # (fast and alongside: a moment, then they stand by, or go when the pilot is ashore)
+                if line.stage == "" and quay_hand.since > 1.5:
+                    if moored_here: hand_stage(.waiting)
+                    else: hand_release()
+            .coiling:
+                if coil_t < 0.0 and quay_hand.since > 0.8: hand_release()
+            _: pass
+        if quay_hand.person < 0: return
+        quay_hand.face = pc.state.position
+        if hand_at_bollard(): line_catcher = hand_hold_point(w)
+        # (their arms: a beckoning wave as she comes in, holding the line out, coiling it hand over hand)
+        folks[k].waving = 0.0; folks[k].pointing = 0.0
+        match quay_hand.stage:
+            .waiting:
+                if not pc.state.moored and line.stage == "": folks[k].waving = 0.55 + 0.25 * sin(t * 4.0)
+            .holding:
+                folks[k].pointing = 0.85 + 0.15 * sin(t * 3.0); folks[k].point_pitch = -0.35
+            .coiling:
+                folks[k].pointing = 0.6 + 0.4 * sin(t * 5.0); folks[k].point_pitch = -0.5
+            _: pass
+        return
+    if not day or not at_dock or me.mode != .aboard: return
+    bollard: vec3? = none
+    if not pc.state.moored and pc.state.on_water and f64(length(pc.state.velocity.xz)) < 8.0 and line.stage == "":
+        if let d = approach_dock(80.0):
+            # (coming in to it, or nearly stopped by it: not taxiing out past it)
+            v = pc.state.velocity.xz
+            if f64(length(v)) < 1.5 or f64(dot(v, d.xz - pc.state.position.xz)) > 0.0: bollard = nearest_bollard(towns, d)
+    else if pc.state.moored and rope.tied and line.stage == "" and coil_t < 0.0 and _hand_seated_t > 1.0:
+        bollard = rope.anchor
+    if let b = bollard:
+        person = hand_candidate(b)
+        if person >= 0: hand_start(person, b, hand_stand(towns, b, pc.state.position), pc.state.position, from = w.people[person].pose.pos)
 
 welcome_say = (person: int, line: str, secs: f64):
     global welcome_said, welcome_by, welcome_until
