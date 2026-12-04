@@ -1,0 +1,473 @@
+# The pretend fight for the newsreel (a repeatable situation, src/scenarios.jo build_newsreel).
+#
+# A film unit from the capital has hired the Hotel Selene's motor yacht and two pilots for a
+# morning: a director with a megaphone, a cameraman cranking a camera on its tripod on the
+# foredeck, smoke pots burning on floats for the picture's battle smoke. Enzo Ricci flies the
+# picture's villain in borrowed Orenthian navy and gold; the player flies its hero. Nobody's guns
+# are loaded: the belts are in the hotel. The director wants three passes past the camera, the
+# villain ahead and the hero on his tail, low over the water, the last one with smoke.
+#
+# Then Salvatore Greco, the islands' patrol pilot on his morning beat, comes round the north cape
+# of Agios Nikolaos and sees an Orenthian fighter diving on an island aircraft over a yacht, with
+# smoke on the water. He does not know it is pretend. What he believes is physical evidence: the
+# hero still chasing the villain or the villain diving on the hero says fight; wings rocked at
+# him, a word on the R/T, a flare, the two of them flying side by side, or the hero down on the
+# water by the yacht says otherwise. If he decides it is real, the combat brain takes him in on
+# the villain, whose guns are empty, and the fight is a real one. Every aircraft here flies on the
+# real flight model: the scripted ones are steered by the autopilot (`air_waypoint_controls`),
+# never placed.
+#
+# Logic only: drawing is src/newsreel_view.jo, the frame hooks are in aegean.jo.
+use 'combat.jo'
+use 'flight.jo'
+use 'vessel_types.jo'
+use 'vessels.jo'
+use 'radio_synth.jo'
+from 'air_pilot.jo' import air_waypoint_controls
+
+const NEWSREEL_ENGAGEMENT = 1000002
+const NEWSREEL_YACHT = 730000000
+const NEWSREEL_FERRY = 730000001
+const NEWSREEL_HOUR = 10.6          # 10:36, a bright morning
+const NEWSREEL_ENZO = 21            # the people (src/living_content.jo)
+const NEWSREEL_SALVATORE = 9
+const NEWSREEL_DIRECTOR = 20        # the yacht is the Hotel Selene's (Lucia Moretti's), chartered
+const NEWSREEL_FERRY_OWNER = 1
+
+# The water off the Hotel Selene: the yacht hove-to with her camera looking north-east, across the
+# run, at the cliffs of Agios Nikolaos and the island's north cape.
+NEWSREEL_YACHT_AT = vec3(2370,0,-4590)
+NEWSREEL_LOOK: vec3 = normalize(vec3(4200,0,-2500))          # the camera's way, at the cape
+NEWSREEL_RIGHT: vec3 = vec3(-NEWSREEL_LOOK.z,0,NEWSREEL_LOOK.x)  # left to right as the camera sees it
+NEWSREEL_RUN: vec3 = NEWSREEL_YACHT_AT+NEWSREEL_LOOK*700.0       # where the passes cross in front of it
+const NEWSREEL_RUN_HALF = 1100.0
+const NEWSREEL_RUN_HEIGHT = 70.0
+const NEWSREEL_TURN_HEIGHT = 230.0
+const NEWSREEL_RETURN = 1300.0      # how far back past the yacht the return leg runs
+const NEWSREEL_SPEED = 135.0        # m/s (true, at the game's speed scale): an easy pace to hold
+
+# Enzo's circuit, a right-hand racetrack: in from the left, past the camera low, a climbing turn
+# back behind the yacht, and round again.
+newsreel_circuit = () -> vec3[]:
+    a = NEWSREEL_RUN-NEWSREEL_RIGHT*NEWSREEL_RUN_HALF
+    b = NEWSREEL_RUN+NEWSREEL_RIGHT*NEWSREEL_RUN_HALF
+    [a+vec3(0,f32(NEWSREEL_RUN_HEIGHT),0), b+vec3(0,f32(NEWSREEL_RUN_HEIGHT),0),
+        b-NEWSREEL_LOOK*NEWSREEL_RETURN+vec3(0,f32(NEWSREEL_TURN_HEIGHT),0), a-NEWSREEL_LOOK*NEWSREEL_RETURN+vec3(0,f32(NEWSREEL_TURN_HEIGHT),0)]
+
+# Salvatore's beat back round the island: up its east side out of sight, round the north cape.
+NEWSREEL_BEAT: vec3[] = [vec3(9600,200,-4600), vec3(8700,200,-7300), vec3(6400,170,-7500)]
+# The morning ferry from Porto Vecchio to Agios Nikolaos, a wedding party aboard for the
+# monastery, crossing behind the run about the third pass.
+NEWSREEL_FERRY_WAY: vec2[] = [vec2(2920,-6132), vec2(3270,-6037), vec2(4070,-5537), vec2(4520,-5300), vec2(4700,-5080)]
+# The smoke pots: three floats between the camera and the run, upwind of the frame.
+NEWSREEL_POTS: vec3[] = [NEWSREEL_YACHT_AT+NEWSREEL_LOOK*260.0-NEWSREEL_RIGHT*180.0, NEWSREEL_YACHT_AT+NEWSREEL_LOOK*330.0+NEWSREEL_RIGHT*40.0, NEWSREEL_YACHT_AT+NEWSREEL_LOOK*290.0+NEWSREEL_RIGHT*260.0]
+
+# ---------------- state ----------------
+
+enum ShootStage: off, opening, rolling, wrapped
+enum PatrolStage: beat, sighted, understood, joined, leaving, real, stood_down
+enum EnzoMode: script, smoke, flourish, fleeing, homeward
+
+struct DirectorLine:
+    words: str = ""
+    lamp: str = ""                   # the yacht's Aldis spells this (a few letters)
+    since = -100.0
+
+struct ReelOutcome:
+    passes = 0                       # passes flown past the camera
+    good = 0                         # with the hero in the shot on the villain's tail
+    stolen = false                   # Enzo rolled for the camera instead of going down
+    ferry = false                    # the wedding ferry got into the picture
+    patrol = 0                       # 0 never came, 1 understood, 2 real
+    patrol_in_shot = false
+    enzo_hit = false
+    enzo_down = false
+    landed_by_yacht = false
+    wrapped = false
+
+struct Newsreel:
+    active = false
+    stage: ShootStage = .off
+    clock = 0.0                      # seconds since the situation opened
+    wp = 0                           # Enzo's next circuit point
+    lap = 0                          # circuits begun (each run is a pass)
+    take = 0                         # the pass the director is on (1, 2, 3, retakes after)
+    want = 3                         # passes the director needs to be happy
+    enzo: EnzoMode = .script
+    smoke = false                    # Enzo's smoke pot lit (the picture's "hit")
+    smoke_since = -1.0
+    flourish_since = -1.0
+    # (the pass now: Enzo on the run leg, in the camera's reach)
+    in_window = false
+    window = 0.0
+    with = 0.0
+    high = 0.0
+    camera_yaw = 0.0                 # the cameraman's pan (world yaw) and tilt
+    camera_pitch = 0.0
+    cranking = true
+    patrol: PatrolStage = .beat
+    beat = 0
+    doubt = 0.45                     # Salvatore's belief that the fight is real (0 pretend, 1 real)
+    sighted_at = -1.0
+    decided_at = -1.0
+    joined_pass = -1
+    heard_radio = 0
+    # (the hero's wings: banks one way and the other, recent; a rock of the wings is three)
+    bank_sign = 0
+    rocks: f64[]
+    rocked_at = -100.0
+    flare_at = -100.0
+    side_by_side = 0.0
+    line: DirectorLine
+    lines: DirectorLine[]            # said so far, for the notebook and tests
+    queue: DirectorLine[]            # waiting their turn (one at a time, 4.5 s each)
+    reply: str = ""                  # Salvatore's word back on the R/T, when there is one
+    reply_at = -100.0
+    out: ReelOutcome
+    yacht_leaving = false
+
+newsreel_index = (b: Battle, person: int) -> int:
+    loop i in 0..b.actors.len():
+        if b.actors[i].person == person and b.actors[i].engagement == NEWSREEL_ENGAGEMENT: return i
+    -1
+
+newsreel_engagement = (b: Battle) -> bool: b.enabled and b.engagement == NEWSREEL_ENGAGEMENT
+
+# ---------------- the director ----------------
+
+newsreel_say = (n: mut Newsreel, words: str, lamp: str = ""):
+    n.queue.push(DirectorLine(words = words, lamp = lamp))
+
+_newsreel_lines = (n: mut Newsreel):
+    if n.queue.len() == 0 or n.clock-n.line.since < 4.5: return
+    l = n.queue[0]; n.queue.remove_at(0)
+    l.since = n.clock
+    n.line = l; n.lines.push(l)
+
+# The line being said now (empty when none), and the lamp's word with it.
+newsreel_line = (n: Newsreel) -> DirectorLine:
+    if n.clock-n.line.since < 5.5: n.line else: DirectorLine()
+
+# ---------------- the camera ----------------
+
+# Where the camera stands on the yacht (her foredeck, the lens 1.6 m over the deck).
+newsreel_camera = (yacht: Vessel) -> vec3:
+    bow = vec3(f32(sin(yacht.yaw)),0,f32(cos(yacht.yaw)))
+    yacht.position+bow*5.5+vec3(0,f32(vessel_spec(.motor_yacht).deck+1.6),0)
+
+# The angle between two things as the lens sees them.
+_seen_apart = (eye: vec3, a: vec3, b: vec3) -> f64:
+    u = normalize(a-eye); v = normalize(b-eye)
+    acos(clamp(f64(dot(u,v)),-1.0,1.0))
+
+# ---------------- flying them ----------------
+
+# Rocks of the hero's wings: a bank past 20 degrees one way, then the other, three times within
+# three seconds. Returns true on the third.
+newsreel_watch_wings = (n: mut Newsreel, s: CraftState) -> bool:
+    right = quat_rotate(s.orientation,vec3(1,0,0))
+    bank = -asin(clamp(f64(right.y),-1.0,1.0))
+    sign = if bank > 0.35: 1 else: if bank < -0.35: -1 else: 0
+    if sign != 0 and sign != n.bank_sign:
+        if n.bank_sign != 0: n.rocks.push(n.clock)
+        n.bank_sign = sign
+    n.rocks = [loop r in n.rocks: if n.clock-r < 3.0: r]
+    if n.rocks.len() >= 3 and n.clock-n.rocked_at > 2.5:
+        n.rocked_at = n.clock; n.rocks = []
+        return true
+    false
+
+# Steered toward `aim` at `height` and `speed`, the autopilot's own controls.
+_fly_to = (a: Combatant, e: FlightEnv, aim: vec3, height: f64, speed: f64) -> Controls:
+    air_waypoint_controls(a.spec,a.state,e,aim,height,speed)
+
+# Enzo's circuit point: passed once within 320 m, or once it is behind him along his leg.
+_enzo_next = (n: mut Newsreel, a: Combatant, ring: vec3[]):
+    p = ring[n.wp]; q = ring[(n.wp+ring.len()-1)%ring.len()]
+    leg = normalize(vec3(p.x-q.x,0,p.z-q.z))
+    to = vec3(p.x-a.state.position.x,0,p.z-a.state.position.z)
+    if length(to) < 320 or f64(dot(to,leg)) < 0.0:
+        n.wp = (n.wp+1)%ring.len()
+        if n.wp == 1: n.lap += 1
+
+# The yacht's lamp and Enzo's moments are keyed to the circuit: a pass is the run leg (point 0 to 1).
+_on_run = (n: Newsreel) -> bool: n.wp == 1
+
+newsreel_fly = (n: mut Newsreel, b: mut Battle, e: FlightEnv, player: CraftState):
+    if not n.active: return
+    ring = newsreel_circuit()
+    ei = newsreel_index(b,NEWSREEL_ENZO); si = newsreel_index(b,NEWSREEL_SALVATORE)
+    if ei >= 0:
+        a = b.actors[ei]
+        if a.pilot.scripted and a.status == .flying:
+            _enzo_next(n,a,ring)
+            aim = ring[n.wp]; height = f64(aim.y); speed = NEWSREEL_SPEED
+            if n.enzo == .smoke and _on_run(n):
+                # (the picture's kill: smoke, and down toward the water past the camera, out low)
+                height = 28.0
+            if n.enzo == .flourish and _on_run(n): height = 220.0
+            if n.enzo == .fleeing:
+                # (shot at, empty guns: he runs for the camera, low round the yacht, weaving, as
+                # if the lens could vouch for him)
+                rel = a.state.position-NEWSREEL_YACHT_AT
+                round = atan2(f64(rel.x),f64(rel.z))-0.75
+                reach = 800.0+200.0*sin(n.clock*0.9)
+                aim = NEWSREEL_YACHT_AT+vec3(f32(sin(round)*reach),0,f32(cos(round)*reach))
+                height = 150.0+25.0*sin(n.clock*1.3); speed = NEWSREEL_SPEED*1.1
+            c = _fly_to(a,e,aim,height,speed)
+            if n.enzo == .flourish and n.flourish_since >= 0.0 and n.clock-n.flourish_since < 2.0*PI/max(a.spec.roll_rate,1.0)*1.05:
+                # (a roll for the camera, the stick held over and a little back)
+                c.roll = 1.0; c.pitch = 0.05; c.yaw = 0.0
+            a.pilot.controls = c; a.pilot.trigger = false
+            b.actors[ei] = a
+    if si >= 0:
+        s = b.actors[si]
+        if s.pilot.scripted and s.status == .flying:
+            c = Controls()
+            match n.patrol:
+                .beat:
+                    aim = NEWSREEL_BEAT[min(n.beat,NEWSREEL_BEAT.len()-1)]
+                    if n.beat < NEWSREEL_BEAT.len() and length(vec3(aim.x-s.state.position.x,0,aim.z-s.state.position.z)) < 450: n.beat += 1
+                    if n.beat >= NEWSREEL_BEAT.len() and ei >= 0: aim = b.actors[ei].state.position
+                    c = _fly_to(s,e,aim,f64(aim.y),170.0)
+                .sighted:
+                    # (in behind the villain, a little above, to look him over)
+                    if ei >= 0:
+                        o = b.actors[ei].state
+                        f = normalize(vec3(o.velocity.x,0,o.velocity.z)+vec3(0.001,0,0))
+                        c = _fly_to(s,e,o.position-f*420.0,f64(o.position.y)+40.0,max(NEWSREEL_SPEED*1.25,f64(length(o.velocity))+25.0))
+                .understood, .joined, .stood_down:
+                    # (on the hero's left, a length back: in the picture with them)
+                    f = normalize(vec3(player.velocity.x,0,player.velocity.z)+vec3(0.001,0,0))
+                    left = vec3(f.z,0,-f.x)
+                    c = _fly_to(s,e,player.position+left*70.0-f*40.0+f*600.0,max(60.0,f64(player.position.y)+10.0),max(NEWSREEL_SPEED*0.8,f64(length(player.velocity))))
+                _: pass
+            s.pilot.controls = c; s.pilot.trigger = false
+            b.actors[si] = s
+
+# ---------------- what happens ----------------
+
+# Lets the combat brain fly Salvatore at the villain (and the villain away: his belts are empty).
+_newsreel_real = (n: mut Newsreel, b: mut Battle):
+    n.patrol = .real; n.decided_at = n.clock; n.out.patrol = 2
+    si = newsreel_index(b,NEWSREEL_SALVATORE); ei = newsreel_index(b,NEWSREEL_ENZO)
+    if si >= 0:
+        b.actors[si].pilot.scripted = false; b.actors[si].gun.locked = false
+        b.actors[si].pilot.brain_tick = -1; b.actors[si].pilot.formation = false
+        if ei >= 0: b.actors[si].pilot.target = ei
+    n.enzo = .fleeing; n.smoke = false
+    newsreel_say(n,"Those are real! Keep cranking!","CRANK")
+
+# Salvatore satisfied: guns cold, flown by the scene again, beside the hero for a pass.
+_newsreel_understood = (n: mut Newsreel, b: mut Battle, was_real: bool):
+    n.patrol = if was_real: .stood_down else: .understood
+    n.decided_at = n.clock
+    if n.out.patrol == 0: n.out.patrol = 1
+    si = newsreel_index(b,NEWSREEL_SALVATORE)
+    if si >= 0:
+        b.actors[si].pilot.scripted = true; b.actors[si].gun.locked = true
+        b.actors[si].pilot.trigger = false; b.actors[si].pilot.target = -1
+    ei = newsreel_index(b,NEWSREEL_ENZO)
+    if was_real and ei >= 0 and b.actors[ei].status == .flying:
+        # (the villain, let off, rejoins the circuit: the picture goes on)
+        n.enzo = .script
+    n.reply = if was_real: "Greco: A picture. Of course it's a picture. Next time tell the harbour." else: "Greco: A picture? Then I'm in it. Show me where."
+    n.reply_at = n.clock
+    newsreel_say(n,if was_real: "Is he gone? Is anyone hurt? Then again, from the top!" else: "He's in the shot! Keep him in, keep cranking!","AGAIN")
+
+# A word on the R/T from the hero: it's a picture.
+newsreel_radio = (n: mut Newsreel, b: mut Battle):
+    if not n.active or n.patrol == .beat or n.patrol == .leaving: return
+    n.heard_radio += 1
+    n.doubt -= if n.heard_radio == 1: 0.6 else: 0.2
+    if n.patrol == .sighted or n.patrol == .real:
+        n.reply = if n.doubt < 0.3: "Greco: ...A picture?" else: "Greco: Then tell your friend to stop diving on you."
+        n.reply_at = n.clock
+
+newsreel_flare = (n: mut Newsreel):
+    if not n.active: return
+    n.flare_at = n.clock
+    if n.patrol == .sighted or n.patrol == .real: n.doubt -= 0.35
+
+# One frame of the situation (after the battle's tick): the director, the camera, the patrol's
+# judgement and the wrap. `player`: the hero's aircraft.
+newsreel_step = (n: mut Newsreel, b: mut Battle, yacht: Vessel, ferry: Vessel?, player: CraftState, dt: f64):
+    if not n.active: return
+    n.clock += dt
+    pi = -1
+    loop i in 0..b.actors.len():
+        if b.actors[i].human: pi = i
+    ei = newsreel_index(b,NEWSREEL_ENZO); si = newsreel_index(b,NEWSREEL_SALVATORE)
+    eye = newsreel_camera(yacht)
+    if n.stage == .opening:
+        n.stage = .rolling; n.take = 1
+        newsreel_say(n,"Places! Ricci leads, you chase him past the camera. Low, left to right!","GO")
+    # (the cameraman follows the villain with the lens; with him gone, the nearest of them)
+    subject = eye+NEWSREEL_LOOK*500.0
+    if ei >= 0 and b.actors[ei].present and b.actors[ei].status != .escaped: subject = b.actors[ei].state.position
+    if n.patrol == .real and si >= 0 and f64(length(b.actors[si].state.position-eye)) < f64(length(subject-eye)): subject = b.actors[si].state.position
+    d = subject-eye
+    want_yaw = atan2(f64(d.x),-f64(d.z)); want_pitch = atan2(f64(d.y),f64(length(d.xz)))
+    n.camera_yaw += clamp(angle_delta(want_yaw,n.camera_yaw),-dt*1.6,dt*1.6)
+    n.camera_pitch += clamp(want_pitch-n.camera_pitch,-dt*0.8,dt*0.8)
+    hero = player
+    rocked = newsreel_watch_wings(n,hero)
+    if ei >= 0:
+        enzo = b.actors[ei]
+        if enzo.last_attacker >= 0 and not n.out.enzo_hit: n.out.enzo_hit = true
+        if (enzo.status == .disabled or enzo.status == .wreck or enzo.bailed) and not n.out.enzo_down:
+            n.out.enzo_down = true
+            newsreel_say(n,"He's down! Get a boat to him!","BOAT")
+        # The pass: Enzo on his run, within reach of the lens.
+        running = _on_run(n) and enzo.pilot.scripted and n.stage == .rolling and f64(length(enzo.state.position-eye)) < 1500.0
+        if running and not n.in_window:
+            n.in_window = true; n.window = 0; n.with = 0; n.high = 0
+            if n.take == n.want and n.enzo == .script:
+                # The last take: the villain goes down in smoke. Unless the hero is nowhere near,
+                # and Ricci has the camera to himself.
+                gap = f64(length(hero.position-enzo.state.position))
+                if gap > 700.0 and n.patrol != .sighted and n.patrol != .real:
+                    n.enzo = .flourish; n.flourish_since = -1.0
+                else:
+                    n.enzo = .smoke; n.smoke = true; n.smoke_since = n.clock
+                    newsreel_say(n,"Now you get him! Smoke, Ricci!","SMOKE")
+        if n.in_window:
+            n.window += dt
+            behind = f64(dot(normalize(enzo.state.velocity+vec3(0.001,0,0)),hero.position-enzo.state.position)) < -15.0
+            near = f64(length(hero.position-enzo.state.position)) < 450.0
+            framed = _seen_apart(eye,hero.position,enzo.state.position) < 0.24
+            if behind and near and framed and hero.position.y < 220: n.with += dt
+            if near and hero.position.y >= 220: n.high += dt
+            if n.enzo == .flourish and n.flourish_since < 0.0 and f64(dot(enzo.state.position-NEWSREEL_RUN,NEWSREEL_RIGHT)) > -250.0:
+                n.flourish_since = n.clock
+            if let f = ferry:
+                # (the wedding ferry behind the pair as they cross the middle of the frame)
+                middle = _seen_apart(eye,eye+NEWSREEL_LOOK,enzo.state.position) < 0.26
+                if middle and f.status != .sunk and _seen_apart(eye,f.position+vec3(0,4,0),enzo.state.position) < 0.2 and f64(length(f.position-eye)) < 2600.0 and not n.out.ferry:
+                    n.out.ferry = true
+                    newsreel_say(n,"Who let a ferry into my picture? ...A wedding? Keep cranking!","CRANK")
+            if not running:
+                n.in_window = false
+                if n.patrol != .real: _newsreel_judge(n,b)
+                if n.patrol == .joined and n.joined_pass < n.out.passes: _newsreel_patrol_home(n,b)
+    # ---- the patrol ----
+    if si >= 0 and ei >= 0:
+        s = b.actors[si]; enzo = b.actors[ei]
+        apart = f64(length(s.state.position-enzo.state.position))
+        if n.patrol == .beat and n.beat >= NEWSREEL_BEAT.len()-1 and apart < 3200.0:
+            n.patrol = .sighted; n.sighted_at = n.clock
+            newsreel_say(n,"Who's the third one? Is he ours? Never mind, keep cranking!","CRANK")
+        if n.patrol == .sighted or n.patrol == .real:
+            # What he sees, a second at a time.
+            hero_near = pi >= 0 and f64(length(hero.position-s.state.position)) < 2200.0
+            f = normalize(enzo.state.velocity+vec3(0.001,0,0))
+            to_hero = hero.position-enzo.state.position
+            chasing = f64(dot(f,to_hero)) < -20.0 and f64(length(to_hero)) < 600.0 and hero.position.y > 2.0
+            h = normalize(hero.velocity+vec3(0.001,0,0))
+            to_enzo = enzo.state.position-hero.position
+            diving = f64(dot(h,to_enzo)) < -20.0 and f64(length(to_enzo)) < 500.0 and enzo.pilot.scripted
+            beside = f64(length(to_hero)) < 130.0 and f64(dot(f,h)) > 0.9 and abs(f64(dot(f,to_hero))) < 90.0
+            down = hero.on_water or hero.moored
+            if chasing and n.patrol == .sighted: n.doubt += dt*0.02
+            if diving and n.patrol == .sighted: n.doubt += dt*0.015
+            if n.smoke and n.patrol == .sighted: n.doubt += dt*0.03
+            if beside:
+                n.side_by_side += dt
+                n.doubt -= dt*0.09
+            if down and f64(length(hero.position-yacht.position)) < 400.0:
+                n.out.landed_by_yacht = true
+                n.doubt -= dt*0.07
+            if rocked and hero_near: n.doubt -= if n.patrol == .real: 0.22 else: 0.4
+            if n.patrol == .sighted: n.doubt += dt*0.008
+            # (the villain never once fires back: that sinks in)
+            if n.patrol == .real: n.doubt -= dt*0.01
+            n.doubt = clamp(n.doubt,-0.2,1.3)
+            if n.patrol == .sighted:
+                looked = n.clock-n.sighted_at
+                if n.doubt >= 1.0 or (looked > 26.0 and n.doubt >= 0.5): _newsreel_real(n,b)
+                else if n.doubt <= 0.0 or (looked > 26.0 and n.doubt < 0.5): _newsreel_understood(n,b,false)
+            else if n.doubt <= 0.25 and n.clock-n.decided_at > 4.0: _newsreel_understood(n,b,true)
+        # (stood down after the real thing, he sees them through one pass and goes)
+        if n.patrol == .stood_down and n.clock-n.decided_at > 20.0: _newsreel_patrol_home(n,b)
+    # (the real fight over with the villain gone from it: wrap, whatever is in the can)
+    if n.patrol == .real and ei >= 0 and b.actors[ei].status != .flying and n.stage == .rolling:
+        n.stage = .wrapped; n.out.wrapped = true
+        newsreel_say(n,"Cut. Cut! Somebody get the launch.","CUT")
+    if n.stage == .wrapped and not n.yacht_leaving and n.clock-n.line.since > 6.0: n.yacht_leaving = true
+    _newsreel_lines(n)
+
+# A pass done: how it looked through the lens, and what the director says.
+_newsreel_judge = (n: mut Newsreel, b: mut Battle):
+    n.out.passes += 1
+    share = n.with/max(n.window,0.01)
+    good = share >= 0.45
+    if good: n.out.good += 1
+    if n.patrol == .understood or n.patrol == .joined:
+        n.out.patrol_in_shot = true
+        if n.patrol == .understood: n.patrol = .joined; n.joined_pass = n.out.passes
+    if n.enzo == .flourish:
+        n.out.stolen = true
+        newsreel_say(n,"Villains don't roll, Ricci! Again!","AGAIN")
+        n.enzo = .script
+    else if n.enzo == .smoke:
+        if good:
+            n.stage = .wrapped; n.out.wrapped = true
+            newsreel_say(n,"Cut! That's the picture. Drinks at the Selene!","CUT")
+        else:
+            newsreel_say(n,"You were supposed to shoot him down, not wave him off. Again!","AGAIN")
+        n.enzo = .script; n.smoke = false
+    else if good:
+        n.take += 1
+        newsreel_say(n,if n.take == n.want: "Lovely! Once more, and this time you get him." else: "Lovely! Again, closer!","AGAIN")
+    else if n.high > 1.0:
+        newsreel_say(n,"Lower! I want the sea under you!","LOWER")
+    else if share > 0.15:
+        newsreel_say(n,"Closer! Right on his tail!","CLOSER")
+    else:
+        newsreel_say(n,"Where were you? Again!","AGAIN")
+
+_newsreel_patrol_home = (n: mut Newsreel, b: mut Battle):
+    if n.patrol == .leaving: return
+    n.patrol = .leaving
+    si = newsreel_index(b,NEWSREEL_SALVATORE)
+    if si < 0: return
+    b.actors[si].pilot.scripted = false; b.actors[si].gun.locked = true
+    send_home(b,b.actors[si].side,false,true,NEWSREEL_ENGAGEMENT)
+
+# After the wrap: the villain goes home to the Selene, as everyone does.
+newsreel_wrap_home = (n: mut Newsreel, b: mut Battle):
+    if n.stage != .wrapped or n.enzo == .homeward: return
+    ei = newsreel_index(b,NEWSREEL_ENZO)
+    if ei < 0 or b.actors[ei].status != .flying: return
+    if n.clock-n.line.since < 3.0: return
+    n.enzo = .homeward
+    b.actors[ei].pilot.scripted = false
+    send_home(b,b.actors[ei].side,false,true,NEWSREEL_ENGAGEMENT)
+    if n.patrol != .leaving and n.patrol != .beat: _newsreel_patrol_home(n,b)
+
+# ---------------- a stand-in hero (captures and tests) ----------------
+
+# The hero flown for the player, one of three ways: "chase", on the villain's tail every pass (and,
+# the fight gone real, up out of it over the yacht); "rock", the same until the patrol is near,
+# then up off the water and the wings rocked at it; "wander", off on its own away from the run;
+# "lag", as "rock", but off on its own for the last take.
+newsreel_stand_in = (n: Newsreel, b: Battle, k: CraftSpec, s: CraftState, e: FlightEnv, how: str) -> Controls:
+    ei = newsreel_index(b,NEWSREEL_ENZO); si = newsreel_index(b,NEWSREEL_SALVATORE)
+    # ("lag": on his tail until the last take, then off: the shot left to Ricci)
+    if how == "wander" or ei < 0 or (how == "lag" and n.take >= n.want): return air_waypoint_controls(k,s,e,vec3(-2500,300,-2000),300.0,NEWSREEL_SPEED)
+    o = b.actors[ei].state
+    fw = normalize(vec3(o.velocity.x,0,o.velocity.z)+vec3(0.001,0,0))
+    near = si >= 0 and length(b.actors[si].state.position-s.position) < 1800
+    if (how == "rock" or how == "lag") and n.patrol == .sighted and near:
+        c = air_waypoint_controls(k,s,e,s.position+heading_vector(heading(s))*2000.0,200.0,NEWSREEL_SPEED)
+        if s.position.y > 140:
+            right = quat_rotate(s.orientation,vec3(1,0,0))
+            bank = -asin(clamp(f64(right.y),-1.0,1.0))
+            want = if int(n.clock*1.2)%2 == 0: 0.6 else: -0.6
+            c.roll = clamp((want-bank)*2.5,-1.0,1.0)
+        return c
+    if n.patrol == .real or n.stage == .wrapped:
+        return air_waypoint_controls(k,s,e,NEWSREEL_YACHT_AT+vec3(0,300,0),300.0,NEWSREEL_SPEED)
+    # (on his tail: a point on his track ahead of him, a little faster while the gap is wide)
+    gap = f64(length(o.position-s.position))
+    air_waypoint_controls(k,s,e,o.position+fw*300.0,max(55.0,f64(o.position.y)+8.0),clamp(f64(length(o.velocity))+(gap-150.0)*0.25,NEWSREEL_SPEED*0.7,NEWSREEL_SPEED*1.5))

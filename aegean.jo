@@ -186,6 +186,8 @@ use 'src/vessel_types.jo'
 use 'src/vessels.jo'
 use 'src/canal_traffic.jo'
 use 'src/canal_ground_fire.jo'
+use 'src/newsreel.jo'
+use 'src/newsreel_view.jo'
 use 'src/sea_routes.jo'
 use 'src/vessel_scene.jo'
 use 'src/far_transport_scene.jo'
@@ -8376,6 +8378,9 @@ debug_place = (x: f64, z: f64, alt: f64):
 # Apply one complete replacement only after its builder succeeded. GPU assets/options survive;
 # no old world identity, physics history, sound scheduler, UI reference or camera spring does.
 active_scenario = ""
+reel = Newsreel()                   # the newsreel's shoot (src/newsreel.jo) while that situation runs
+reel_view = ReelView()
+reel_capture = env("AEGEAN_CAPTURE_NEWSREEL") ?? ""   # (captures: chase, rock or wander: the hero flown for the player)
 slip = SlipLaunch()                 # the canal takeoff's opening down the workshop's slipway
 scenario_templates: {str: ScenarioState}
 scenario_side_size = () -> int: clamp(to_int(env("AEGEAN_BATTLE_SIDE") ?? "8") ?? 8,2,64)
@@ -8441,7 +8446,7 @@ load_scenario = (key: str, given: ScenarioState? = none, prepared_folks: Folk[]?
     global t,wind_bias,wind_now,follow,descent_camera,free,show_chart,chart_local
     global rope,was_moored,wakes,vapor_trails,pc_wing_vapour,guns,splashes,last_shots,plunge,plunge_v,launch,buoys_at,offshore,lighter,lighter_phase,swing_rate,sos
     global world_ambience,cockpit_radio,radio_bulletin,radio_card_until,talk_at_start,pad_talk,click_took_mouse
-    global active_scenario,judge_camera,scenario_templates,walkers,judge_ready,dbg
+    global active_scenario,judge_camera,scenario_templates,walkers,judge_ready,dbg,reel
     global leisure,leisure_spent,leisure_had,skip,slip,slip_cradle_z,combat_audio
     global fish,fish_throws,fish_rings,fish_landed_at,fish_bucket_beside
     load_started=time()
@@ -8489,7 +8494,7 @@ load_scenario = (key: str, given: ScenarioState? = none, prepared_folks: Folk[]?
     morse_captions=MorseCaptions(stations=morse_captions.stations,battle_sent=battle_radio.sent)
     global town_speech
     town_speech = TownSpeech()
-    living_world=next.world;pc=next.flyer;battle=next.battle
+    living_world=next.world;pc=next.flyer;battle=next.battle;reel=next.reel;reel_view.trail_on=false
     band_publish(living_world, band_numbers(hotel), BAR_START, BAR_END, int(BAR_GAP * 60.0))
     if battle.ground.len()>0 and combat_audio.guns.len()>0:prepare_ground_audio(combat_audio)
     if next.slipway:slip=start_slip_launch(pc)
@@ -8699,7 +8704,7 @@ situation_arrival = (me_index: int):
     situation_safe_since = -1.0
     place = game_place_at(here)
     where = if place >= 0: living.place_name(living_world, place) else: "harbour"
-    log_note(notebook, "Came in safe to {where} after the {if active_scenario == "canal": "escape from Neravessa" else: "fight over the strait"}.", clock_text(living_world, living_world.minute))
+    log_note(notebook, "Came in safe to {where} after the {if active_scenario == "canal": "escape from Neravessa" else: if active_scenario == "newsreel": "morning's filming off the Selene" else: "fight over the strait"}.", clock_text(living_world, living_world.minute))
     active_scenario = ""
     say_toast("Safe in {where}. The game goes on from here, and can be saved.")
 
@@ -8829,6 +8834,8 @@ apply_saved_game = (game: lt.SaveGame,session: GameSession) -> bool:
     if patrol.stage != .none: homeward_call_names[IERAX_SIDE] = "Ierax"
     if leisure.sitting!="":ui=.leisure
     active_scenario="";judge_camera=none;talk_at_start=false;toast="";toast_until=0
+    global reel
+    reel=Newsreel()
     rt=RtPad();rt_watch=RtWatch()
     global room_booking
     room_booking = session.booking ?? legacy_room_booking()
@@ -12651,6 +12658,7 @@ update_rescue = ():
 # The R/T (src/rt_pad.jo): how many of the player's flight would hear it; opened by Y (the R/T
 # plate's tap, the controller's R/T button), then a number, Y again to step, F to send.
 rt_flight = () -> int:
+    if newsreel_engagement(battle): return 0
     me_i = combat_index(battle, living_world.people[living_world.player].craft)
     if me_i < 0 or not battle.enabled: return 0
     n = 0
@@ -12671,6 +12679,8 @@ rt_lines = () -> int[]:
     if active_scenario=="" and patrol_heard() and (patrol.orders.hostile or patrol_active() or patrol_capture!=""):
         out.push(RT_IERAX)
         if can_radio_join_patrol(): out.push(RT_PATROL_JOIN)
+    if active_scenario=="newsreel" and reel.active and me.mode == .aboard and (reel.patrol == .sighted or reel.patrol == .real):
+        out.push(RT_PICTURE); out.push(RT_VERY)
     out
 
 can_radio_join_patrol = () -> bool:
@@ -12705,6 +12715,12 @@ rt_send = (k: int):
         return
     if k == RT_WAIT:
         help_wait()
+        return
+    if k == RT_PICTURE or k == RT_VERY:
+        if k == RT_VERY:
+            help_flare(pc.state.position); newsreel_flare(reel)
+        else: newsreel_radio(reel,battle)
+        if rt.took_mouse and not pad.on: mouse_lock(true); rt.took_mouse = false
         return
     if k==RT_PATROL_JOIN:
         if can_radio_join_patrol() and patrol_heard() and patrol_join(patrol,battle,living_world.people[living_world.player].craft):
@@ -12755,6 +12771,46 @@ rt_later_step = ():
     if me_i < 0: return
     reply = rt_later(battle, me_craft, rt_watch)
     if reply.words != "": rt_heard(battle.actors[me_i].side, reply)
+
+# ---- the newsreel's shoot (src/newsreel.jo): its frame, its talk ----
+# The yacht's way home to the Selene's quay once the picture is in the can.
+NEWSREEL_YACHT_HOME: vec2[] = [vec2(2370,-4590), vec2(2400,-3700), vec2(2760,-3000), vec2(3055,-3105)]
+newsreel_frame = (dt: f64):
+    global reel, reel_view, vessels
+    yk = vessel_index(vessels,NEWSREEL_YACHT)
+    if yk < 0: return
+    fk = vessel_index(vessels,NEWSREEL_FERRY)
+    ferry: Vessel? = if fk >= 0: vessels.ships[fk] else: none
+    said = reel.lines.len(); replied = reel.reply_at
+    newsreel_step(reel,battle,vessels.ships[yk],ferry,pc.state,dt)
+    newsreel_wrap_home(reel,battle)
+    newsreel_smoke(reel_view,reel,battle,smoke_ps,combat_visual.trails,wind_now_vec(),dt,t)
+    if reel.reply_at != replied and reel.reply != "": say_toast(reel.reply)
+    # (the picture in the can and nobody in the water: she weighs anchor for the Selene)
+    if reel.yacht_leaving and vessels.ships[yk].status == .anchored and not reel.out.enzo_down:
+        way = NEWSREEL_YACHT_HOME
+        way[0] = vessels.ships[yk].position.xz
+        lane = vessels.next_lane; vessels.next_lane += 1
+        vessels.lanes.push(SeaLane(lane,-1,4,way[0],way[way.len()-1],4.0,20.0,status=.ready,points=way))
+        _ = set_vessel_route(vessels,NEWSREEL_YACHT,lane)
+        vessels.ships[yk].desired_speed = 0.6
+    if reel_capture != "" and reel.lines.len() > said: print("NEWSREEL {frame_number()} {reel.clock:.1} {reel.patrol} doubt {reel.doubt:.2} {reel.lines[reel.lines.len()-1].words}")
+
+# The director's word through the megaphone, over him on the yacht's foredeck (at the screen's
+# edge when she is out of view); heard while the hero is within a couple of kilometres.
+draw_newsreel_talk = ():
+    if not reel.active or me.mode != .aboard: return
+    line = newsreel_line(reel)
+    if line.words == "": return
+    pose = vessel_view.poses.get(NEWSREEL_YACHT) ?? return
+    head = transform_point(pose,vec3(-1.3,f32(vessel_spec(.motor_yacht).deck+1.9),3.6))+render_origin(scene_camera())
+    if f64(length(head-pc.state.position)) > 2600.0: return
+    heard = spoken_heard("reel-{line.since}", line.words, SPOKEN_RATE*1.3)
+    if heard.shown == 0: return
+    box: BubbleBox? = none
+    if let way = offscreen_way(head): box = bubble_box_edge(fonts, way, "Director", line.words, 300.0, 0.6)
+    else: box = bubble_box(fonts, head, "Director", line.words, wide = 300.0)
+    if let b = box: bubble_draw(fonts, b, 1.0, heard.shown)
 
 # ---- the Ierax's dawn patrol (src/sortie.jo) ----
 patrol = Sortie()
@@ -16219,6 +16275,13 @@ update_frame = (dt: f64, saves: bool = true):
                     pc.throttle=flown.throttle
                     step(pc.spec,pc.state,flown,e,dt)
                     pc.prop_angle+=dt*prop_rotation_speed(pc.state,pc.feedback.speed);pc.sea_t=t;feel(pc,dt,e.wind)
+                else if reel_capture!="" and active_scenario=="newsreel" and reel.active:
+                    # (captures only: the hero flown for the player, src/newsreel.jo newsreel_stand_in)
+                    e=flight_env(t,pc.state.position)
+                    flown=newsreel_stand_in(reel,battle,pc.spec,pc.state,e,reel_capture)
+                    pc.throttle=flown.throttle
+                    step(pc.spec,pc.state,flown,e,dt)
+                    pc.prop_angle+=dt*prop_rotation_speed(pc.state,pc.feedback.speed);pc.sea_t=t;feel(pc,dt,e.wind)
                 else if capture_canal_run and active_scenario=="canal":
                     # (capture runs only: the tests' canal steering instead of the keys)
                     e=flight_env(t,pc.state.position)
@@ -16440,6 +16503,7 @@ update_frame = (dt: f64, saves: bool = true):
             if pc.state.moored:sync_living_player(pc,living_world,traffic_scene)
             battle.actors[pci].state=pc.state
             if no_damage_now():battle.actors[pci].fire=0;battle.actors[pci].fire_age=0
+    if reel.active and newsreel_engagement(battle) and not world_held(): newsreel_fly(reel,battle,flight_env(t,pc.state.position),pc.state)
     zone("traffic and world")
     update_traffic(traffic,living_world,traffic_scene,if me.mode == .free: free.pos else: if me.mode==.aboard:pc.state.position else:me.pos,t,dt,pc.state,towns,battle,
         (events:CombatEvent[]):
@@ -16470,9 +16534,10 @@ update_frame = (dt: f64, saves: bool = true):
             if d.phase==.canopy:d.yaw=descent_camera.look.yaw
     when TARGET == "wasm": speech_loading.step_speech_warmup(living_world,speech_warmup)
     if not world_held():
-        if scenario_engagement(battle): commit_scenario_aircraft(living_world,battle)
+        if scenario_engagement(battle) or newsreel_engagement(battle): commit_scenario_aircraft(living_world,battle)
         if patrol.stage != .none: commit_scenario_aircraft(living_world,battle,SORTIE_ENGAGEMENT)
     receive_vessel_hits(vessels,battle,vessel_bindings)
+    if reel.active and newsreel_engagement(battle) and not world_held(): newsreel_frame(dt)
     # (while a world minute is in progress these scene-to-World syncs wait a frame or two)
     if not world_held():
         # (the launch or caique out to a boat adrift, and the boat on its line: src/adrift_help.jo)
@@ -16573,7 +16638,7 @@ update_frame = (dt: f64, saves: bool = true):
             global war_chart
             war_chart = WarChart()
             print("WAR STAGE at frame {frame_number()}")
-    all_air_traffic=traffic+air_event_traffic(air_events,living_world,craft_models)+(if scenario_engagement(battle):scenario_air_traffic(living_world,battle) else:[])+(if patrol.stage != .none:scenario_air_traffic(living_world,battle,SORTIE_ENGAGEMENT) else:[])+capture_racers
+    all_air_traffic=traffic+air_event_traffic(air_events,living_world,craft_models)+(if scenario_engagement(battle) or newsreel_engagement(battle):scenario_air_traffic(living_world,battle) else:[])+(if patrol.stage != .none:scenario_air_traffic(living_world,battle,SORTIE_ENGAGEMENT) else:[])+capture_racers
     pilot_livery_remap()
     # Relevance is refreshed at 2.5 Hz; selected moving bodies are followed every frame.
     if me.mode==.aboard:
@@ -17123,6 +17188,7 @@ draw_world = (L: Light):
         ci=combat_index(battle,living_world.people[living_world.player].craft)
         left=ci>=0 and battle.actors[ci].bailed
         draw_combat_aircraft(combat_visual,battle,craft_models,L,t,if left:-1 else:living_world.people[living_world.player].craft)
+        if reel.active: draw_newsreel(reel_view,reel,battle,vessels,vessel_view,L,t)
         if (scenario_engagement(battle) or patrol.stage != .none) and ci>=0:
             draw_homeward_pilots(homeward,battle,battle.actors[ci].side,surface_height,L,t)
             draw_homeward_signal(homeward,battle,t,L.fog_density,pc.state.position)
@@ -17568,6 +17634,7 @@ draw = ():
     draw_company_talk()
     draw_waiter_ask()
     draw_ride_talk()
+    draw_newsreel_talk()
     draw_bath_talk()
     gleam_step(frame_time())
     draw_foot_label()
