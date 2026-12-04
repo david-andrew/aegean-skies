@@ -1,13 +1,16 @@
-"""Space interacts with highlighted world things, mouse clicks do not, and touch taps still do:
+"""One rule for using things in the world: Space uses what is highlighted, a click on the thing
+does the same, and so does a touch tap:
 - on foot looking at a townsperson (AEGEAN_LEISURE=foot-person):
   - Space walks the pilot over and opens the conversation;
-  - left-clicking the highlighted person (unlocked or locked) does not open talk;
+  - with the mouse free, a click on nothing takes the mouse for the view and talks to nobody; a
+    click on the person under the pointer walks over and opens the conversation; with the mouse
+    locked to the view, a click uses the lit person in the middle of the view;
   - a touch tap (without SLOPPY_TOUCH=1, proving it is gated on touch input rather than platform)
     walks over and opens the conversation.
 - in a hotel room (AEGEAN_LEISURE=stay-hotel):
   - Tab highlights the bed and Space lies down and sleeps; Space wakes him; Left highlights the
     door and Space leaves the room;
-  - hovering and left-clicking the highlighted bed or door does nothing;
+  - clicking the bed lies down and sleeps, and clicking the door wakes him and leaves;
   - touch-tapping the bed (without SLOPPY_TOUCH=1) lies down and sleeps, and touch-tapping the
     door wakes him and leaves the room.
 Run serially: python3 tests/space_interact_test.py.
@@ -81,17 +84,36 @@ def main():
         assert first > 70 and probe[first]["ui"] == "talk", f"unexpected talk open at frame {first}"
         print(f"space on foot: highlighted ({looks[0]}), Space walked over and opened talk at frame {first}")
 
-        # ---- on foot: left-clicking the highlighted person does nothing (unlocked or locked)
+        # ---- on foot, mouse free: a click on nothing takes the mouse and talks to nobody
         probe, talk, _, err = run(
-            work, "foot-person-click", 300,
-            " ".join([click(70, "640x360"), click(120, "640x360")]),
+            work, "foot-person-click-off", 200, "1:mouse=5x5 " + click(70, "60x60"),
+            AEGEAN_LEISURE="foot-person", AEGEAN_LOOK_TRACE="1", AEGEAN_CAPTURE_MINUTES="40",
+        )
+        assert not talk, f"a click on nothing opened talk on foot (first={min(talk) if talk else None})"
+        assert probe[60]["locked"] == "false" and probe[90]["locked"] == "true", (
+            f"a click on nothing did not take the mouse: {probe[60].get('locked')} -> {probe[90].get('locked')}")
+        print("click on foot: a click on nothing took the mouse for the view")
+
+        # ---- on foot, mouse free: a click on the person under the pointer walks over and talks
+        probe, talk, _, err = run(
+            work, "foot-person-click", 320, "1:mouse=5x5 " + click(70, "640x360"),
             AEGEAN_LEISURE="foot-person", AEGEAN_LOOK_TRACE="1", AEGEAN_CAPTURE_MINUTES="40",
         )
         looks = [l for l in err if l.startswith("LOOK ")]
         assert looks and not looks[0].endswith(" -"), f"nothing highlighted on foot for click test: {looks}"
-        assert not talk, f"mouse click unexpectedly opened talk on foot (first={min(talk)})"
-        assert all(probe[f]["ui"] == "none" for f in range(20, 295)), "mouse click changed ui on foot"
-        print("click on foot: highlighted person ignored left clicks (unlocked and locked)")
+        assert talk, f"a click on the highlighted person did not open talk (looks={looks})"
+        first = min(talk)
+        assert first > 70 and probe[first]["ui"] == "talk", f"unexpected talk open at frame {first}"
+        assert probe[first - 1]["locked"] == "false", "the click on the person took the mouse"
+        print(f"click on foot: a free click on the person walked over and opened talk at frame {first}")
+
+        # ---- on foot, mouse locked to the view: a click uses what the middle of the view lights
+        probe, talk, _, err = run(
+            work, "foot-person-click-locked", 360, "1:mouse=5x5 " + click(40, "60x60") + " " + click(110, "60x60"),
+            AEGEAN_LEISURE="foot-person", AEGEAN_LOOK_TRACE="1", AEGEAN_CAPTURE_MINUTES="40",
+        )
+        assert talk and min(talk) > 110, f"a locked click on the lit person did not open talk (talk={sorted(talk)[:3]})"
+        print(f"click on foot: locked to the view, a click on the lit person opened talk at frame {min(talk)}")
 
         # ---- on foot: touch tap (without SLOPPY_TOUCH=1) walks over and talks
         probe, talk, _, err = run(
@@ -123,21 +145,19 @@ def main():
         assert bed != "none" and door != "none" and door_asleep != "none", f"room coords missing: bed={bed} door={door} door_asleep={door_asleep}"
         print(f"space in room: Tab+Space used bed, Space woke, Left+Space left by the door at frame {left}")
 
-        # ---- in a room: hovering and left-clicking the highlighted bed and door does nothing
+        # ---- in a room: clicking the bed lies down and sleeps; clicking the door wakes him and leaves
         script = " ".join([
             f"30:mouse={bed}",
             click(45, bed),
-            f"140:mouse={door}",
-            click(155, door),
+            click(520, door_asleep),
         ])
-        probe, _, room, _ = run(work, "room-click", 290, script, AEGEAN_LEISURE="stay-hotel")
+        probe, _, room, _ = run(work, "room-click", 1500, script, AEGEAN_LEISURE="stay-hotel")
         assert room[44]["hover"] == "0", f"bed not hovered before click: {room.get(44)}"
-        assert room[154]["hover"] == "3", f"door not hovered before click: {room.get(154)}"
-        assert all(room[f]["going"] == "-1" and room[f]["skip"] == "false" for f in range(40, 285)), (
-            f"mouse click triggered room movement or sleep: {[room[f] for f in range(40, 285) if room[f]['going'] != '-1' or room[f]['skip'] != 'false'][:3]}"
-        )
-        assert all(probe[f]["ui"] == "leisure" and probe[f]["leisure"] == "15" for f in range(40, 285)), "mouse click left room"
-        print(f"click in room: highlighted bed ({bed}) and door ({door}) ignored left clicks")
+        slept = next((f for f in sorted(room) if 60 <= f < 520 and room[f]["skip"] == "true"), None)
+        assert slept is not None, "a click on the bed did not sleep"
+        left = next((f for f in sorted(probe) if f > 520 and probe[f]["ui"] == "none"), None)
+        assert left is not None, f"a click on the door did not wake and leave the room (final={probe.get(1490)})"
+        print(f"click in room: the bed clicked slept at frame {slept}, the door clicked woke and left at frame {left}")
 
         # ---- in a room: touch-tapping the bed sleeps, and touch-tapping the door leaves (without SLOPPY_TOUCH=1)
         script = " ".join([
