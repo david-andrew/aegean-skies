@@ -1,0 +1,276 @@
+# The scene state of a call for help, from the launch at its yard to the pilot
+# aboard the rescue vessel or aircraft. Checkpoints keep the same transfer in progress.
+use 'radio_help.jo'
+from 'player_berth.jo' import me, pc, rope, offshore, vessel_mooring
+import 'living_types.jo' as lt
+use 'flight.jo'
+use 'planes.jo'
+use 'vessel_scene.jo'
+use 'vessel_types.jo'
+use 'vessels.jo'
+use 'vessel_view.jo'
+use 'sea_routes.jo'
+use 'combat.jo'
+from 'traffic.jo' import Traffic
+use 'rescued_rider.jo'
+use 'sea.jo'
+use 'folk.jo'
+use 'look.jo'
+use 'render_space.jo'
+use 'geography.jo'
+import 'settlements.jo' as settlement_registry
+import 'harbour_launch.jo' as launches
+
+sos = HelpCall()
+sos_serial = 0
+sos_wreck_tilt = quat_euler(0, 0, 0)     # (a wreck towed keeps its list: its tilt off level)
+aircraft_abandoned = (living_world: lt.World) -> bool: living_world.aircraft[living_world.people[living_world.player].craft].unattended
+
+leave_aircraft_for_recovery = (living_world: mut lt.World):
+    pilot = living_world.player
+    c = living_world.people[pilot].craft
+    living_world.aircraft[c].unattended = true
+    living_world.aircraft[c].operator = -1
+    trip = living_world.aircraft[c].trip
+    if trip >= 0:
+        living_world.trips[trip].state = .failed
+        living_world.trips[trip].terminal_minute = living_world.minute
+        living_world.aircraft[c].trip = -1
+    living_world.people[pilot].trip = -1
+
+repair_port = -1
+sos_tried: int[]                      # passing ships that could not get through, this call
+help_tow_at = vec3(0, 0, 0)           # the towed aircraft, following the line
+help_tow_h = 0.0
+
+beached_still = 0.0
+player_beached_stuck = () -> bool: craft_beached_stuck(pc.state) and beached_still >= 1.0
+
+help_need_now = (at_fuel_pier: () -> bool) -> HelpNeed:
+    if me.mode != .aboard or pc.spec.landplane: return .none
+    st = pc.state
+    need=help_need(st,pc.spec.fuel_capacity)
+    if need==.tow and not (st.crashed or st.capsized or st.engine_damage > 0.7 or st.hull_damage > 0.75) and not player_beached_stuck(): return .none
+    if need==.fuel and st.moored and (offshore!=none or at_fuel_pier()):return .none
+    need
+
+keep_help = () -> HelpCheckpoint:
+    HelpCheckpoint(repair_port=repair_port, call=sos, tow_at=help_tow_at, tow_heading=help_tow_h, wreck_tilt=sos_wreck_tilt,
+        from=help_from, in_water=help_in_water, swim_to=help_swim_to, swim_seconds=help_swim_s, tried=sos_tried)
+
+restore_help = (kept: HelpCheckpoint, vessels: mut VesselFleet, adrift_vessel: int, salvage: (int) -> void, search_tow: (vec3) -> void):
+    global sos, sos_tried, sos_serial, sos_wreck_tilt, help_tow_at, help_tow_h, help_from, help_in_water, help_swim_to, help_swim_s, help_still, beached_still
+    global vessel_mooring
+    global repair_port, yard_observer
+    yard_observer = vec2(1e9,1e9)
+    repair_port=kept.repair_port
+    sos=kept.call; sos_tried=kept.tried; sos_wreck_tilt=kept.wreck_tilt
+    help_tow_at=kept.tow_at; help_tow_h=kept.tow_heading; help_from=kept.from
+    help_in_water=kept.in_water; help_swim_to=kept.swim_to; help_swim_s=kept.swim_seconds; help_still=0.0; beached_still=0.0
+    if sos.vessel>=HELP_VESSEL and sos.vessel<YARD_LAUNCH: sos_serial=max(sos_serial,sos.vessel-HELP_VESSEL)
+    # Old checkpoints kept the launch and its line but dropped the call. Release the old tow and
+    # put its pilot back at the wreck with an active search, including saves taken aboard the launch.
+    old=[loop ship in vessels.ships: if ship.id>=HELP_VESSEL and ship.id<YARD_LAUNCH and ship.id!=sos.vessel and ship.id!=adrift_vessel: (ship.id,ship.lane)]
+    old_tow=false
+    loop pair in old:
+        k=sea_lane_index(vessels,pair.1)
+        if k>=0 and vessels.lanes[k].destination!=-1:old_tow=true
+        retire_vessel(vessels,pair.0)
+        if pair.1>=0:retire_sea_lane(vessels,pair.1)
+    if sos.salvage_port >= 0 and sos.by == .search and not pc.spec.landplane and not pc.state.on_ground:
+        # Replace an old abstract search with a departure from the actual yard.
+        yard = sos.salvage_port
+        sos = HelpCall()
+        salvage(yard)
+    if sos.stage==.none and ((old_tow and me.mode==.aboard and pc.state.moored) or (me.mode==.free and help_wreck() and pc.state.on_water)):
+        unmoor(pc.state); rope.tied=false; vessel_mooring=VesselMooring()
+        me.mode=.aboard; pc.placed=false
+        search_tow(pc.state.position)
+
+# A yard keeps the same working launch between jobs and across saves.
+const YARD_LAUNCH = HELP_VESSEL + 5000000
+yard_launch = (port: int, vessels: mut VesselFleet, living_world: lt.World) -> int:
+    id = YARD_LAUNCH + port
+    k = vessel_index(vessels, id)
+    if k >= 0: return k
+    berth = vessel_berth(port, .canal_launch) ?? return -1
+    owner = max(0, launches.harbour_account(living_world, port))
+    if not spawn_vessel(vessels, Vessel(id=id, kind=.canal_launch, owner=owner, position=vec3(berth.0.x,0,berth.0.y), status=.docked)): return -1
+    vessel_index(vessels, id)
+
+# A harbour launch lies in its berth before the pilot sees the yard. The vessel
+# renderer's longest sight range is 24 km. Only idle, berthed launches can
+# leave the local fleet outside that range; active or stranded boats keep their hull.
+yard_observer = vec2(1e9,1e9)
+survey_yards = (at: vec2, vessels: mut VesselFleet, living_world: lt.World):
+    global yard_observer
+    if length(at-yard_observer) < 1000.0: return
+    yard_observer = at
+    far = [loop v in vessels.ships: if v.id >= YARD_LAUNCH and v.id < YARD_LAUNCH+1000000 and v.id != sos.vessel and v.lane < 0 and v.status == .docked and length(v.position.xz-at) > 30000: v.id]
+    loop id in far: retire_vessel(vessels,id)
+    loop dx in -2..3:
+        loop dz in -2..3:
+            bin = geography_bin(f64(at.x)+f64(dx)*16000.0,f64(at.y)+f64(dz)*16000.0)
+            loop i in settlement_registry.settlement_bins.get(bin,[]):
+                place = settlement_registry.world_settlements[i]
+                if place.harbor.len() == 0: continue
+                berth = place.harbor[0].at
+                if abs(berth.y) <= 0.5 and length(berth.xz-at) < 27000: _ = yard_launch(place.id, vessels, living_world)
+
+help_wreck = () -> bool: pc.state.crashed or pc.state.capsized
+
+# The flight's base for a side (none outside a fight with homes).
+help_base = (side: int, battle: Battle) -> BattleHome?:
+    loop h in battle.homes:
+        if h.side == side: return h
+    none
+
+# Off the wreck: the pilot climbs across to `to` (the camera with them from now on).
+# (down off the wreck into the water, a swim across in the vest, and up the side: SWIM_PACE m/s)
+const SWIM_PACE = 1.4
+const DROP_OFF = 0.8
+help_from = vec3(0, 0, 0)
+help_in_water = vec3(0, 0, 0)
+help_swim_to = vec3(0, 0, 0)
+help_swim_s = 0.0
+help_board = (to: vec3, living_world: mut lt.World, battle: mut Battle, t: f64, player_model: () -> CraftModel,
+              swim_level: (f64, f64) -> f64, help_camera: () -> void):
+    global help_from, help_in_water, help_swim_to, help_swim_s
+    if me.mode == .aboard and sos.by == .pilot and sos.need == .tow:
+        leave_aircraft_for_recovery(living_world)
+        # The pilot swims across here. Hand the moving wreck to the same
+        # independent physics body as a bailout, without creating a second swimmer.
+        ci = combat_index(battle,living_world.people[living_world.player].craft)
+        if ci >= 0:
+            a = battle.actors[ci]
+            a.state = pc.state; a.bailed = true; a.external = false; a.present = true
+            a.status = .wreck; a.wreck_age = 0.0; a.gun.locked = true; a.pilot.trigger = false
+            battle.actors[ci] = a
+    sos.aboard = true; sos.climbed = t
+    at = if sos.need == .pickup: me.pos else: pc.state.position
+    across = vec3(to.x - at.x, 0, to.z - at.z)
+    way = normalize(across + vec3(0.0001, 0, 0))
+    help_in_water = vec3(at.x, 0, at.z)
+    if sos.need == .pickup:
+        help_in_water.y = f32(swim_level(f64(at.x), f64(at.z)))
+        help_from = help_in_water - vec3(0, 0.5, 0)
+        loop mut d in battle.descents:
+            if d.person == living_world.player and not d.released and d.phase == .swimming: d.released = true
+    else:
+        help_from = at + quat_rotate(pc.state.orientation, player_model().cockpit - vec3(0, 1.55, 0))
+        help_in_water += way * f32(pc.spec.span * 0.12 + 1.0)
+    help_swim_to = vec3(to.x, help_in_water.y, to.z) - way * f32(if sos.by == .wingman: 1.2 else: vessel_spec(sos.kind).beam * 0.5 + 0.4)
+    help_swim_s = f64(length(help_swim_to - help_in_water)) / SWIM_PACE
+    me.mode = .free
+    help_camera()
+    mouse_lock(false)
+
+# All the way across and up into the seat.
+help_aboard_done = (t: f64) -> bool: sos.aboard and t - sos.climbed > DROP_OFF + help_swim_s + CLIMB_ACROSS
+
+# The wingman carrying the pilot: where the second seat is (and the folk turn), and whether it is
+# up and away yet.
+# The aircraft come for the pilot: the wingman, or a pilot of the world passing (whether there is
+# one, its drawn state, its model, its span).
+help_traffic_index = (traffic: Traffic[]) -> int:
+    loop k in 0..traffic.len():
+        if traffic[k].craft == sos.who: return k
+    -1
+help_carrier = (battle: Battle, traffic: Traffic[]) -> (bool, CraftState, int, f64):
+    if sos.by == .wingman:
+        i = combat_index(battle, sos.who)
+        if i < 0: return (false, pc.state, 0, 0.0)
+        a = battle.actors[i]
+        return (true, combat_render_state(a, battle.render_alpha), a.model, a.spec.span)
+    if sos.by == .pilot:
+        k = help_traffic_index(traffic)
+        if k < 0: return (false, pc.state, 0, 0.0)
+        return (true, traffic[k].state, traffic[k].model, traffic[k].spec.span)
+    (false, pc.state, 0, 0.0)
+
+help_carrier_seat = (c: (bool, CraftState, int, f64), craft_models: CraftModel[], ride_seat: (CraftModel) -> vec3) -> (vec3, f64):
+    if not c.0: return (pc.state.position, 0.0)
+    st = c.1
+    m = craft_models[max(0, min(c.2, craft_models.len() - 1))]
+    (st.position + quat_rotate(st.orientation, rider_seat(ride_seat(m), false, c.3) - vec3(0, 1.55, 0)), heading(st))
+
+help_carrier_up = (c: (bool, CraftState, int, f64)) -> bool:
+    c.0 and not c.1.on_water and f64(c.1.position.y) > 100.0
+
+help_seat_pose = (vessels: VesselFleet, help_carrier_seat: () -> (vec3, f64)) -> (vec3, f64):
+    if sos.by == .wingman or sos.by == .pilot: return help_carrier_seat()
+    k = vessel_index(vessels, sos.vessel)
+    if k < 0: return (pc.state.position, 0.0)
+    boat_deck_seat(vessels.ships[k])
+
+help_passenger_at = (seat: vec3, t: f64) -> vec3:
+    age = t-sos.climbed
+    if age < DROP_OFF: return rider_climb_point(help_from,help_in_water-vec3(0,1.3,0),age/DROP_OFF)
+    if age < DROP_OFF+help_swim_s:
+        p = mix(help_in_water,help_swim_to,f32((age-DROP_OFF)/max(help_swim_s,0.1)))
+        return vec3(p.x,swell_at(f64(p.x),f64(p.z),t).x-0.5,p.z)
+    if age < DROP_OFF+help_swim_s+CLIMB_ACROSS:
+        return rider_climb_point(help_swim_to-vec3(0,1.3,0),seat-vec3(0,0.4,0),(age-DROP_OFF-help_swim_s)/CLIMB_ACROSS)
+    seat
+
+help_boat_seat_model = (vessel_view: VesselView) -> mat4?:
+    if sos.by == .wingman or sos.by == .pilot: return none
+    ship = vessel_view.poses.get(sos.vessel) ?? return none
+    ship*translation(boat_deck_seat_local(sos.kind))
+
+# The boatman stays with the hull at the helm and handles the line at the yard.
+rescue_boatman: Figure?
+draw_rescue_boatmen = (L: Light, vessels: VesselFleet, vessel_view: VesselView, t: f64):
+    global rescue_boatman
+    loop v in vessels.ships:
+        yard = v.id >= YARD_LAUNCH and v.id < YARD_LAUNCH+1000000
+        if (not yard and v.id != sos.vessel) or v.kind != .canal_launch or v.status == .sunk: continue
+        if length(v.position-scene_camera()) > 280: continue
+        hull = vessel_view.poses.get(v.id) ?? continue
+        if rescue_boatman == none: rescue_boatman = build_figure(.worker,4781)
+        working = v.id == sos.vessel and (sos.stage == .alongside or sos.stage == .warping)
+        hands = if working: vec2(f32(1.25+0.25*sin(t*3)),f32(1.25-0.25*sin(t*3))) else: vec2(-9,-9)
+        deck = vec3(0,f32(vessel_spec(v.kind).deck),-1.05)
+        draw_figure_at(rescue_boatman!,hull*translation(deck)*rotation_y(PI),0,0,L,t,arms=hands,render_local=true)
+        if v.id == sos.vessel and sos.stage == .warping:
+            # The crew hauls through the quay bollard; the other end leads to the Gull.
+            rail = transform_point(hull,deck+vec3(0.45,0.8,0.35))+render_origin(scene_camera())
+            draw_line3d(rail,rope.anchor,rgba(0.62,0.52,0.36,1),0.045)
+
+# The camera riding with a pilot taken off: behind the boat and to one side, the tow in view; or
+# behind the wingman's aircraft.
+help_camera = (free: mut FlyCamera, vessels: VesselFleet, t: f64, help_carrier: () -> (bool, CraftState, int, f64)):
+    eye = pc.state.position + vec3(0, 10, 20); look = pc.state.position
+    if sos.aboard and t - sos.climbed < DROP_OFF + help_swim_s:
+        # (the swim: from behind the swimmer, toward the boat or the float they swim for)
+        way = normalize(help_swim_to - help_in_water + vec3(0.0001, 0, 0))
+        k = clamp((t - sos.climbed - DROP_OFF) / max(help_swim_s, 0.1), 0.0, 1.0)
+        p = mix(help_in_water, help_swim_to, f32(k))
+        eye = p - way * 9.0 + vec3(-way.z, 0, way.x) * 3.0 + vec3(0, 5, 0)
+        look = p + way * 12.0 + vec3(0, 1, 0)
+    else if sos.by == .wingman or sos.by == .pilot:
+        c = help_carrier()
+        if not c.0: return
+        st = c.1
+        f = forward(st)
+        eye = st.position - f * 24.0 + vec3(0, 6, 0); look = st.position + f * 20.0
+    else:
+        k = vessel_index(vessels, sos.vessel)
+        if k < 0: return
+        v = vessels.ships[k]; spec = vessel_spec(v.kind)
+        f = vec3(f32(sin(v.yaw)), 0, f32(cos(v.yaw))); side = vec3(f.z, 0, -f.x)
+        seat = boat_deck_seat(v).0
+        # (high on the quarter, down on the after deck and the line running aft: the boat's own
+        # line, not the tow, which lags as she turns)
+        eye = seat + side * f32(spec.beam * 0.5 + 8.0) + f * 6.0 + vec3(0, 9, 0)
+        look = seat - f * 1.5
+    free.pos = eye
+    dir = normalize(look - eye)
+    free.yaw = atan2(-f64(dir.x), -f64(dir.z)); free.pitch = asin(f64(dir.y))
+
+# Stopped a while (seconds of it counted while near and slow).
+help_still = 0.0
+help_slow = (v: Vessel) -> bool:
+    global help_still
+    help_still = if v.speed < 0.2: help_still + 1.0 / 60.0 else: 0.0
+    help_still > 8.0
