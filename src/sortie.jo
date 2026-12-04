@@ -12,8 +12,9 @@ import 'living_types.jo' as data
 import 'living_far_aircraft.jo' as registry
 import 'living_far_news.jo' as news
 use 'patrol_supply.jo'
+from 'radio.jo' import radio_stations, radio_reception
+from 'pilot_radio.jo' import PILOT_RADIO_MIN_RECEPTION
 
-const SORTIE_ENGAGEMENT = 77000001
 const PATROL_MINUTE = 360               # 06:00, local time
 const PATROL_WINDOW = 120               # it goes out within two hours of that, or not that day
 const PATROL_SIZE = 3
@@ -165,19 +166,25 @@ patrol_steer = (now: f64, from: vec3, to: vec3, dt: f64) -> f64:
 # takes parts, a real pilot slot and the service purchase price, once under its key.
 patrol_register = (w: mut data.World, home: BattleHome, place: int, key: str) -> int[]:
     out: int[]
-    can_build=place in w.far.districts and w.far.districts[place].controller==home.side
+    # At commissioning the national service can order a hull and recruit its
+    # pilot at another domestic yard. Try the base first, then nearer yards.
+    outfitting=place in w.far.districts and w.far.districts[place].controller==home.side
+    yards=[loop id in w.far.harbors: if outfitting and w.far.districts[id].controller==home.side: id]
+    contexts=w.place_contexts
+    yards.sort((id: int): (if id==place: -1.0 else: f64(length(contexts[id].center-home.dock)),id))
     loop slot in 0..PATROL_SIZE:
         mark="{key}:{slot}"
         if mark in w.far.air_registrations:
             out.push(w.far.air_registrations[mark]); continue
-        if not can_build: continue
         stand=home.dock+home.step*f32(slot)
         occupied=false
         loop c in w.aircraft:
             if length(c.pose.pos-stand)<9.0: occupied=true
         if occupied: continue
-        purchase=registry.register_far_aircraft(w,place,.gull,w.far.treasury[home.side],mark,stand)
-        if purchase.craft>=0: out.push(purchase.craft)
+        loop yard in yards:
+            purchase=registry.register_far_aircraft(w,yard,.gull,w.far.treasury[home.side],mark,stand)
+            if purchase.craft>=0:
+                out.push(purchase.craft); break
     out
 
 # Take over the registered body at its own mooring, with the fuel it actually holds.
@@ -213,6 +220,7 @@ patrol_combatant = (w: mut data.World, craft: int, side: int, slot: int, leader:
 patrol_provision = (w: mut data.World, b: mut Battle, home: BattleHome, ids: int[], place: int) -> int[]:
     flight: int[]
     if not (place in w.far.districts) or w.far.districts[place].controller!=home.side: return flight
+    if not home.afloat: patrol_stock_shore(w,place,home.side)
     loop craft in ids:
         i=combat_index(b,craft)
         if i<0: continue
@@ -225,7 +233,8 @@ patrol_provision = (w: mut data.World, b: mut Battle, home: BattleHome, ids: int
             patrol_draw_bunkers(w,craft)
         else:
             w.far.air_homes[craft]=place
-            _=registry.fill_far_tank(w,craft,place,tank,w.far.treasury[home.side])
+            if w.war.shore_station==place: patrol_draw_bunkers(w,craft,shore=true)
+            if w.aircraft[craft].fuel_ml<tank: _=registry.fill_far_tank(w,craft,place,tank,w.far.treasury[home.side])
         a.state.fuel=f64(w.aircraft[craft].fuel_ml)/1000.0
         if w.aircraft[craft].fuel_ml>=tank/2:
             if flight.len()==0: a.pilot.leader=craft
@@ -331,6 +340,7 @@ patrol_outfit = (w: mut data.World, b: mut Battle, p: mut Sortie, models: CraftM
             model=if kalyran: IERAX_MODEL else: ORENTHIA_MODEL
             b.actors.push(patrol_combatant(w,id,side,slot,ids[0],h.heading,model,models))
         if kalyran and ids.len()>0: patrol_load_stores(w,place,side)
+        if not kalyran and ids.len()>0 and w.war.shore_station<0: patrol_stock_shore(w,place,side)
         if kalyran: p.flight_roster=ids
         else: p.foe_roster=ids
 
@@ -355,6 +365,7 @@ patrol_open_watch = (b: mut Battle, side: int):
 
 patrol_schedule = (w: mut data.World, b: mut Battle, p: mut Sortie, force: bool=false, exercise: bool=false):
     if p.station<0: return
+    new_minute=p.checked_minute!=w.minute
     p.checked_minute=w.minute
     day=data.day_index(w.minute); local=data.local_minute(w.minute)
     # Neither station waits for the other country's orders, stores, or aircraft.
@@ -362,11 +373,15 @@ patrol_schedule = (w: mut data.World, b: mut Battle, p: mut Sortie, force: bool=
     patrol_service(w,b,p,ierax,p.flight_roster)
     if patrol_can_receive(b,p.flight,ierax.centre): patrol_receive(w,p.station,p.orders)
     if let port=patrol_base(b,ORENTHIA_SIDE):
+        # When less than two full flights remain, the quay checks the market
+        # each hour. A tanker or cart can discharge between the dawn musters.
+        if new_minute and local%60==0 and w.war.shore_bunker.qty[4]*10<2*PATROL_SIZE*data.AIRFRAMES[0].tank_ml:
+            patrol_stock_shore(w,port.place,ORENTHIA_SIDE)
         patrol_service(w,b,p,port,p.foe_roster)
         if patrol_can_receive(b,p.foes,port.centre): patrol_receive(w,port.place,p.opposing_orders)
         if not exercise and p.opposing_orders.report>=0 and not p.opposing_orders.hostile and not p.foe_home:
             patrol_silence(b,p.foes); patrol_foe_go(p,b,false)
-        if (force or patrol_due(p.opposing_orders.hostile or exercise,local,day,p.foe_day)) and p.foe_home and patrol_at_berth(b,p.foes):
+        if (force or patrol_due(p.opposing_orders.hostile or exercise,local,day,p.foe_day)) and p.foe_home and patrol_returns_complete(b,p.foes):
             p.foe_day=day; p.foes=patrol_provision(w,b,port,p.foe_roster,port.place)
             if p.foes.len()>0:
                 p.foe_leg=0; p.foe_home=false; p.foe_launching=true; p.foe_launched=f64(b.tick)*COMBAT_DT
@@ -379,20 +394,42 @@ patrol_schedule = (w: mut data.World, b: mut Battle, p: mut Sortie, force: bool=
             send_home(b,IERAX_SIDE,false,false,SORTIE_ENGAGEMENT); p.stage=.home
         return
     if not force and not patrol_due(p.orders.hostile or exercise,local,day,p.day): return
-    if not patrol_at_berth(b,p.flight): return
+    if not patrol_returns_complete(b,p.flight): return
     p.day=day; p.flight=patrol_provision(w,b,ierax,p.flight_roster,p.station)
     if p.flight.len()==0: return
     p.leg=0; p.contact=false; p.quiet=0.0
     p.stage=.launching; p.launched=f64(b.tick)*COMBAT_DT
     patrol_open_watch(b,IERAX_SIDE)
     lead=combat_index(b,p.flight[0])
-    news.far_local_news(w,p.station,"ierax_patrol","The Ierax sent her dawn patrol up the coast. Passing pilots can call her on the wireless.",actor=b.actors[lead].person,country=IERAX_SIDE,severity=430)
+    patrol_signal_departure(w,p.station,b.actors[lead].person,ierax.centre)
+
+patrol_signal_departure = (w: mut data.World, station: int, person: int, ship: vec3):
+    # Both watches can copy the same transmission with its original date.
+    coast=radio_stations()[4]
+    sending=coast; sending.transmitter=ship
+    hour=f64(data.local_minute(w.minute))/60.0
+    naval_heard=station in w.far.districts and radio_reception(sending,coast.khz,w.place_contexts[station].center,hour)>=PILOT_RADIO_MIN_RECEPTION
+    coast_heard=coast.home in w.far.districts and radio_reception(sending,coast.khz,coast.transmitter,hour)>=PILOT_RADIO_MIN_RECEPTION
+    if not naval_heard and not coast_heard: return
+    origin=if naval_heard: station else: coast.home
+    message=news.far_local_news(w,origin,"ierax_patrol","The Ierax reports her seaplanes setting out for the northern strait.",actor=person,country=IERAX_SIDE,severity=430)
+    if message<0 or not coast_heard or origin==coast.home: return
+    copy=news.far_news_snapshot(w.far.news[message],w.minute)
+    copy.hops=1; copy.confidence=850
+    news.far_store_report(w,coast.home,copy)
+
 
 # Has every surviving member of this flight finished its own return?
-patrol_at_berth = (b: Battle, ids: int[]) -> bool:
+patrol_returns_complete = (b: Battle, ids: int[]) -> bool:
     loop craft in ids:
         i=combat_index(b,craft)
-        if i>=0 and b.actors[i].present and b.actors[i].status==.flying and not b.actors[i].pilot.home_done: return false
+        if i<0: continue
+        a=b.actors[i]
+        if not a.present or a.status!=.flying or a.pilot.home_done: continue
+        # A powerless hull that has settled on the water cannot complete its
+        # taxi. It remains there, with its crew. Other crews can muster again.
+        if a.state.on_water and a.state.fuel<=0 and length(a.state.velocity.xz)<1.0: continue
+        return false
     true
 
 patrol_has_aircraft = (b: Battle, ids: int[]) -> bool:
@@ -467,6 +504,18 @@ patrol_fly = (battle: mut Battle, patrol: mut Sortie, e: FlightEnv, dt: f64) -> 
                 i = combat_index(battle,c)
                 if i >= 0: battle.actors[i].pilot.formation = false
             words = "Machines to the {compass_word(seen_at - from)}! Orenthians. Go for them!"
+    # A wing breaking off stays together on its way back to its actual moorings.
+    # Catch the withdrawal before a distant aircraft can leave the simulated fight.
+    if patrol.stage in [SortieStage.launching, SortieStage.out, SortieStage.fighting, SortieStage.home]:
+        loop a in battle.actors:
+            if a.engagement!=SORTIE_ENGAGEMENT or a.human or a.status!=.flying or a.pilot.mode!=.withdrawing: continue
+            if a.side==ORENTHIA_SIDE: patrol_foe_go(patrol,battle,true)
+            if a.side==IERAX_SIDE and patrol.stage!=.home:
+                send_home(battle,IERAX_SIDE,true,false,SORTIE_ENGAGEMENT)
+                patrol.stage=.home
+                if patrol.contact: patrol_foe_go(patrol,battle,false)
+                words="Ierax flight, back to the ship."
+                break
     if patrol.stage == .fighting:
         # (the Orenthians seen off: none of them still fighting within eight kilometres for half a minute)
         touch = false; lost = 0; foes_lost = 0
@@ -491,7 +540,7 @@ patrol_fly = (battle: mut Battle, patrol: mut Sortie, e: FlightEnv, dt: f64) -> 
             send_home(battle, IERAX_SIDE, false, false, SORTIE_ENGAGEMENT); patrol.stage = .home
             patrol_foe_go(patrol,battle,false)
     if patrol.stage == .home:
-        if patrol.foe_home and patrol_at_berth(battle,patrol.flight) and patrol_at_berth(battle,patrol.foes):
+        if patrol.foe_home and patrol_returns_complete(battle,patrol.flight) and patrol_returns_complete(battle,patrol.foes):
             patrol.stage=.done
             battle.managed[IERAX_SIDE]=false; battle.managed[ORENTHIA_SIDE]=false
             patrol_leave(patrol,battle)

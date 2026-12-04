@@ -1,0 +1,262 @@
+# The replay pilot operates the same keyboard and gamepad event queue as
+# SLOPPY_INPUT. It never writes to the game, the clock, aircraft or dispatches.
+# Relative tracks keep the walk and room controls reproducible. The departure
+# waits for the two real receipts, whose delivery dates vary with the economy.
+import '../aegean.jo' as game
+use '../src/pilot.jo'
+use '../src/flight.jo'
+use '../src/sortie.jo'
+use '../src/combat.jo'
+use '../src/tender.jo'
+use '../src/rt_pad.jo'
+from '../src/living_types.jo' import local_minute
+from '../src/radio.jo' import radio_stations
+from '../src/radio_content.jo' import radio_public_news
+
+enum Stop: war_news, first_boarding, receiver, purchase, quay, first_table, late_morning, desk, book, door, checkout, second_table, dispatches, second_boarding, departure, water_run, crossing, rendezvous, invitation, escort, harbour, approach, taxi, ashore
+stop = Stop.war_news
+next_input = 1879
+nights = 0
+cast = 0
+contact_frame = -1
+finish = -1
+tracks: {str:(int, Key, bool)[]}
+last_stick = vec2(0,0)
+berth = vec3(134371.7,0,-71035.6)
+seaward = normalize(vec3(0.99,0,0.16))
+
+key_event = (frame: int, key: Key, down: bool):
+    __script.push((frame,int(key),down,vec2(f32(frame),0)))
+    print("PILOT_INPUT {frame}:{key}{if down: "+" else: "-"}")
+
+press = (frame: int, key: Key, duration: int=2):
+    key_event(frame,key,true)
+    key_event(frame+duration,key,false)
+
+read_tracks = ():
+    global tracks
+    keys: {str:Key}
+    loop key in [Key.shift, Key.s, Key.a, Key.d, Key.w, Key.f, Key.q, Key.escape, Key.right, Key.enter, Key.down, Key.r]:
+        keys["{key}"]=key
+    section=""
+    loop raw in split(str_from_bytes(embed("patrol_replay.input")),"\n"):
+        row=trim(raw)
+        if row=="" or row.starts_with("#"): continue
+        if row.starts_with("["):
+            section=row[1..row.len()-1); tracks[section]=[]
+            continue
+        loop token in split(row):
+            pair=split(token,":")
+            assert(pair.len()==2)
+            edge=pair[1]; key=edge[0..edge.len()-1)
+            assert(key in keys and (edge.ends_with("+") or edge.ends_with("-")))
+            tracks[section].push((to_int(pair[0]).unwrap(),keys[key],edge.ends_with("+")))
+
+play = (section: str, frame: int):
+    if tracks.len()==0: read_tracks()
+    loop edge in tracks[section]: key_event(frame+edge.0,edge.1,edge.2)
+
+advance = (target: Stop, delay: int=0):
+    global stop,next_input
+    stop=target; next_input=frame_number()+delay
+    print("PILOT_STOP f={frame_number()} stop={stop} minute={game.living_world.minute}")
+
+use_offer = (command: str) -> bool:
+    offers=if game.me.mode==.aboard: game.aboard_offers() else: game.observed_walk_offers()
+    loop offer in offers:
+        if offer.act==command:
+            press(frame_number()+1,offer.key)
+            return true
+    false
+
+wait_hour = (n: int):
+    global next_input
+    press(n+1,.w); next_input=n+100
+
+ashore_controls = (n: int):
+    global next_input,nights,cast
+    w=game.living_world
+    minute=local_minute(w.minute)
+    seated=game.ui==.leisure and game.leisure_ui==0 and not game.skip.active
+    match stop:
+        .war_news:
+            if not seated: return
+            # Schedule the harbour walk off a real notice on Orenthia National.
+            # The receipt separately requires the pilot to tune and hear it aboard.
+            bulletin=radio_public_news(w,radio_stations()[2])
+            if patrol_at_war(w) and bulletin.text.contains("Kalyra") and bulletin.text.contains("Orenthia"):
+                play("terrace-to-gull",n); advance(.first_boarding,1836)
+            else: wait_hour(n)
+        .first_boarding:
+            if use_offer("aboard"):
+                press(n+30,.comma,173); advance(.receiver,225)
+        .receiver:
+            radio=game.cockpit_radio
+            if radio.station==2 and radio.programme==.news and radio.content.text.contains("declared war") and radio.content.text.contains("Kalyra"):
+                play("buy-fuel",n); advance(.purchase,350)
+        .purchase:
+            if w.aircraft[w.people[w.player].craft].fuel_ml==80000:
+                press(n+1,.f); advance(.quay,80)
+        .quay:
+            if game.me.mode!=.walking: return
+            if game.ui==.leisure and game.leisure_ui==16:
+                press(n+1,.escape); next_input=n+90
+            else if game.ui==.none:
+                play("quay-to-terrace",n); advance(.first_table,1842)
+        .first_table:
+            if use_offer("leisure"): advance(.late_morning,45)
+        .late_morning:
+            if not seated: return
+            if minute>=670 and minute<1080:
+                play("terrace-to-desk",n); advance(.desk,701)
+            else: wait_hour(n)
+        .desk:
+            if game.ui==.none and use_offer("leisure"): advance(.book,145)
+        .book:
+            if game.ui==.leisure:
+                press(n+1,.n1); advance(.door,65)
+        .door:
+            if game.ui==.none and use_offer("leisure"):
+                play("room-rest",n); advance(.checkout,1830)
+        .checkout:
+            if game.stay.active or game.ui!=.none: return
+            nights+=1
+            if nights==1: advance(.desk,35)
+            else:
+                play("desk-to-terrace",n); advance(.second_table,645)
+        .second_table:
+            if use_offer("leisure"): advance(.dispatches,45)
+        .dispatches:
+            if not seated: return
+            if game.patrol.orders.hostile and game.patrol.opposing_orders.hostile and minute>=100 and minute<176:
+                play("terrace-to-gull",n); advance(.second_boarding,1836)
+            else: wait_hour(n)
+        .second_boarding:
+            if use_offer("aboard"): advance(.departure,40)
+        .departure:
+            if minute>=185 and game.me.mode==.aboard and game.pc.state.moored:
+                cast=n+1; play("takeoff",n); advance(.water_run)
+        else: pass
+
+# Convert the requested angular movement of the cockpit aim ring into an
+# ordinary stick deflection, including the standard dead zone and response.
+stick_axis = (v: f64) -> f64:
+    if abs(v)<0.006: return 0.0
+    sign(v)*(0.12+0.88*pow(min(abs(v),1.0),1/1.6))
+
+move_stick = (n: int, x: f64, y: f64):
+    global last_stick
+    stick=vec2(f32(round(x*100)/100),f32(round(y*100)/100))
+    if stick==last_stick: return
+    last_stick=stick
+    __script.push((n+1,-400,false,stick))
+    print("PILOT_INPUT {n+1}:lstick={stick.x:.2f}x{stick.y:.2f}")
+
+throttle = (n: int, target: f64):
+    change=clamp(target,-1.0,1.0)-game.pc.throttle
+    if abs(change)>=0.032:
+        press(n+1,if change>0: Key.shift else: Key.z,min(13,max(1,int(round(abs(change)*100)))))
+
+steer = (n: int, target: vec3, altitude: f64, look: f64=2300.0, grade: f64=0.1):
+    f=game.pc
+    delta=target-f.state.position
+    course=atan2(f64(delta.x),-f64(delta.z))
+    climb=atan2(clamp(altitude-f64(f.state.position.y),-look*grade,look*grade),look)
+    view=if f.screen_ready: normalize(f.screen_view) else: aim_dir(f)
+    up=if f.screen_ready: normalize(f.screen_up) else: vec3(0,1,0)
+    right=normalize(cross(view,up)); up=normalize(cross(right,view))
+    yaw=clamp(angle_delta(course,f.aim_heading),-0.30,0.30)
+    pitch=clamp(climb-f.aim_climb,-0.08,0.08)
+    h=f.aim_heading; a=f.aim_climb
+    tangent=vec3(f32(cos(h)),0,f32(sin(h)))*f32(yaw)+vec3(f32(-sin(h)*sin(a)),f32(cos(a)),f32(cos(h)*sin(a)))*f32(pitch)
+    move_stick(n,stick_axis(f64(dot(tangent,right))/0.36),stick_axis(f64(dot(tangent,up))/0.36))
+
+radio_call = (n: int, line: int) -> bool:
+    global next_input
+    if n<next_input: return false
+    if not game.rt.open:
+        press(n+1,.y); next_input=n+24; return false
+    keys:Key[]=[.n1,.n2,.n3,.n4,.n5,.n6,.n7,.n8,.n9]
+    loop i in 0..game.rt.lines.len():
+        if game.rt.lines[i]==line:
+            press(n+1,keys[i]); next_input=n+90; return true
+    press(n+1,.escape); next_input=n+120
+    false
+
+fly_with_patrol = (n: int):
+    state=game.pc.state; patrol=game.patrol
+    if patrol.flight.len()>0 and patrol.stage in [SortieStage.launching,SortieStage.out,SortieStage.fighting]:
+        index=combat_index(game.battle,patrol.flight[0])
+        if index>=0:
+            leader=game.battle.actors[index].state
+            forward=heading_vector(heading(leader)); right=vec3(-forward.z,0,forward.x)
+            target=if leader.on_water: TENDER_AT+vec3(-2500,0,-3500) else: leader.position+forward*450-right*100
+            gap=f64(length((state.position-leader.position).xz))
+            steer(n,target,if leader.on_water: 450.0 else: max(210.0,f64(leader.position.y)+25.0))
+            throttle(n,if gap>1800: 1.0 else: clamp(0.64+(gap-500)*0.00030,0.43,1.0))
+            return
+    radial=state.position-TENDER_AT
+    angle=atan2(f64(radial.z),f64(radial.x))+0.85
+    steer(n,TENDER_AT+vec3(f32(cos(angle)*2300),0,f32(sin(angle)*2300)),500.0)
+    throttle(n,0.72)
+
+water_taxi = (n: int):
+    global finish
+    state=game.pc.state
+    near=f64(length((state.position-berth).xz))
+    speed=f64(length(state.velocity.xz))
+    wanted=if near>200: 18.0 else: if near>40: 7.0 else: if near>5: 1.9 else: 0.0
+    turn=angle_delta(atan2(f64(berth.x-state.position.x),-f64(berth.z-state.position.z)),heading(state))
+    if near>6 and abs(turn)>0.035:
+        press(n+1,if turn>0: Key.d else: Key.a,min(14,max(2,int(round(abs(turn)*17)))))
+    if speed>wanted+0.25: press(n+1,.space,14)
+    lever=if speed>wanted+4: -1.0 else: if speed>wanted: 0.0 else: if near<40: 0.04 else: if near<80: 0.10 else: 0.22
+    throttle(n,lever)
+    if near<7 and speed<4 and use_offer("moor"):
+        advance(.ashore); finish=n+180
+
+air_controls = (n: int):
+    global stop,contact_frame
+    state=game.pc.state; p=game.patrol
+    match stop:
+        .water_run:
+            elapsed=n-cast
+            if elapsed==2360: move_stick(n,0.0,0.33)
+            if elapsed==2460 or elapsed==2809: move_stick(n,0.0,0.0)
+            if elapsed==2600: move_stick(n,-0.50,0.12)
+            if elapsed>=2850 and not state.on_water: advance(.crossing)
+        .crossing:
+            if length((state.position-TENDER_AT).xz)<3700: advance(.rendezvous)
+        .rendezvous:
+            if p.stage in [SortieStage.launching, SortieStage.out] and radio_call(n,RT_IERAX): stop=.invitation
+        .invitation:
+            if radio_call(n,RT_PATROL_JOIN): stop=.escort
+        .escort:
+            if p.joined>=0 and p.contact:
+                if contact_frame<0: contact_frame=n
+                if n-contact_frame>480 and radio_call(n,RT_PATROL_LEAVE): stop=.harbour
+        .harbour:
+            if p.joined<0 and length((state.position-(berth+seaward*8000)).xz)<700: advance(.approach)
+        .approach:
+            if state.on_water: move_stick(n,0,0); advance(.taxi)
+        else: pass
+    if n%15!=0: return
+    match stop:
+        .crossing:
+            high=length((state.position-TENDER_AT).xz)>26000
+            steer(n,TENDER_AT+vec3(-1000,0,-900),if high: 1150.0 else: 550.0,2100.0,0.24)
+        .rendezvous,.invitation,.escort: fly_with_patrol(n)
+        .harbour: steer(n,berth+seaward*8000,420.0); throttle(n,0.82)
+        .approach:
+            near=f64(length((state.position-berth).xz))
+            altitude=clamp((near-530.0)*0.062,0.25,420.0)
+            steer(n,berth-seaward*180,altitude,if near<1500: 375.0 else: 1050.0,0.12)
+            throttle(n,if near>3500: 0.48 else: if near>2600: 0.12 else: if near>1700: -0.35 else: -0.90)
+        .taxi: water_taxi(n)
+        else: pass
+
+tick = ():
+    n=frame_number()
+    if int(stop)<int(Stop.water_run):
+        if n>=next_input: ashore_controls(n)
+    else: air_controls(n)
