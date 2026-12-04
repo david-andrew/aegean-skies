@@ -1,0 +1,123 @@
+# The station's boats use the same surveyed lanes and stern tackle as a player's
+# salvage launch. The scene fleet owns their positions across saves. During a
+# time skip the caller advances only these boats, by the elapsed flight time.
+use 'vessel_types.jo'
+use 'vessels.jo'
+use 'sea_routes.jo'
+from 'radio_help.jo' import lane_advance, lane_left, tow_place, tow_stern, TOW_LINE
+use 'combat.jo'
+use 'flight.jo'
+
+const NAVAL_LAUNCH = 683000000
+enum LaunchDuty: alongside, outward, rigging, towing, warping, workshop, stores_out, loading, stores_home
+struct StationLaunch:
+    vessel: int
+    side: int
+    slot: int
+    berth: vec3
+    duty: LaunchDuty = .alongside
+    craft = -1
+    since = -1
+    retry = -1
+    tries = 0
+    destination = -1
+    berth_port = -1
+    waypoint = vec3(0,0,0)
+    reserve: int[]
+    bought = false
+
+struct PatrolYard:
+    launches: StationLaunch[]
+    # Men carried from the supporting port who are actually at the station.
+    relief: {int:int[]}
+    jobs: {int:int}                     # first minute the loss was reported
+    repairs = 0
+    replacements = 0
+    recruits = 0
+    tows = 0
+    deliveries = 0
+    assignments = 0
+    max_response = 0
+    checked = -1
+
+launch_name = (boat: StationLaunch) -> str:
+    if boat.side==1: ["Ierax cutter","Ierax pinnace","Ierax motor launch","Galene"][boat.slot]
+    else: ["Alkyon","Thetis","Daphne","Argo"][boat.slot]
+
+# Find the nearest navigable approach to a casualty or a quay. The same
+# clearance used by the sea-lane planner must fit here, even in the shallows.
+launch_water = (at: vec2, kind: VesselKind, attempt: int = 0) -> vec2?:
+    spec=vessel_spec(kind); width=spec.beam*0.5+2.0
+    loop gap in [0.0,6.0,12.0,20.0,30.0]:
+        loop n in 0..8:
+            angle=TAU*f64((n+attempt)%8)/8
+            q=at+vec2(f32(cos(angle)),f32(sin(angle)))*f32(gap)
+            if not sea_depth_ok(q,spec.draft): continue
+            clear=true
+            loop step in 0..8:
+                rad=TAU*f64(step)/8
+                if not sea_depth_ok(q+vec2(f32(cos(rad)),f32(sin(rad)))*f32(width),spec.draft): clear=false; break
+            if clear: return q
+            if gap==0.0: break
+    none
+
+launch_course = (f: mut VesselFleet, boat: mut StationLaunch, at: vec3, port: int, duty: LaunchDuty) -> bool:
+    k=vessel_index(f,boat.vessel)
+    if k<0: return false
+    v=f.ships[k]; finish=launch_water(at.xz,v.kind,boat.tries) ?? return false
+    old=v.lane; spec=vessel_spec(v.kind)
+    if length(v.position.xz-finish)>1.0:
+        lane=request_sea_lane(f,boat.berth_port,port,v.position.xz,finish,spec.draft,spec.beam*0.5+2.0)
+        if lane<0 or not set_vessel_route(f,v.id,lane): return false
+    else:
+        f.ships[k].lane= -1; f.ships[k].status=.docked
+    if old>=0 and old!=f.ships[k].lane: _=retire_sea_lane(f,old)
+    boat.waypoint=vec3(finish.x,0,finish.y); boat.berth_port=port; boat.duty=duty
+    true
+
+release_launch_lane = (f: mut VesselFleet,k: int):
+    lane=f.ships[k].lane
+    f.ships[k].lane= -1; f.ships[k].speed=0; f.ships[k].velocity=vec3(0,0,0)
+    f.ships[k].status=.docked
+    if lane>=0: _=retire_sea_lane(f,lane)
+
+# Return -1 for a blocked route, 0 underway, 1 alongside. Distance on each
+# validated leg uses metres per physical second in both ordinary play and rest.
+sail_launch = (f: mut VesselFleet, boat: StationLaunch, dt: f64, skipped: bool) -> int:
+    k=vessel_index(f,boat.vessel)
+    if k<0 or f.ships[k].health<=0: return -1
+    v=f.ships[k]
+    if v.lane<0: return if length(v.position.xz-boat.waypoint.xz)<2: 1 else: -1
+    li=sea_lane_index(f,v.lane)
+    if li<0 or f.lanes[li].status==.blocked: return -1
+    if f.lanes[li].status!=.ready: return 0
+    if v.status==.stopped: return -1
+    if not skipped:
+        if v.status!=.docked and v.status!=.anchored: return 0
+        release_launch_lane(f,k); return 1
+    speed=vessel_spec(v.kind).speed*(if boat.duty==.towing: 0.75 else: 1.0)
+    left=lane_left(f,v)
+    if left>0.005:
+        cruise=min(speed,max(0.5,sqrt(0.7*left)))
+        speed=min(cruise,v.speed+0.3*dt)
+        lane_advance(f,v.id,speed*dt,0.0)
+        f.ships[k].speed=speed
+    if left>speed*dt+0.005: return 0
+    release_launch_lane(f,k)
+    1
+
+# The painter is made fast on site. Haul the aircraft in behind the moving
+# stern and ultimately into its berth, at the same limits as the player's tow.
+haul_patrol_hull = (a: mut Combatant, v: Vessel, berth: vec3, h: f64, yard: bool, dt: f64) -> bool:
+    place=tow_place(v,TOW_LINE)
+    goal=if yard: berth else: place.0
+    goal.y=f32(if a.state.crashed or a.state.capsized: 0.35 else: a.spec.float_height)
+    gap=goal-a.state.position
+    travel=(v.speed+1.2)*dt
+    at=a.state.position
+    if length(gap)>0.0001: at+=normalize(gap)*f32(min(f64(length(gap)),travel))
+    before=heading(a.state)
+    direction=before+clamp(angle_delta(if yard: h else: place.1,before),-0.3*dt,0.3*dt)
+    a.previous=a.state.position; a.previous_point=craft_point(a.state); a.previous_rotation=a.state.orientation
+    moor(a.state,at,direction); a.state.on_water=true; a.render_ready=true
+    yard and length(gap)<=travel+0.05
