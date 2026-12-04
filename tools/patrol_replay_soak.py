@@ -5,7 +5,9 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from patrol_replay import PROBE, ROOT, headless_env
+from patrol_replay import ROOT, headless_env
+
+PROBE = ROOT / "tools/patrol_replay_probe.jo"
 
 
 def main():

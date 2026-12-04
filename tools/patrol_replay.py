@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Replay a fresh Porto Vecchio game through the war news, 129 km flight to the tender
 Ierax, radio-joined dawn patrol along the strait, and harbour landing & mooring at
-Lyravanoria — using strictly ordinary SLOPPY_INPUT events with zero state injection.
+Lyravanoria — using ordinary keyboard and gamepad inputs. The next flight follows real dispatch receipts.
 
 After baking the game assets, run:
     python3 tools/patrol_replay.py --out DIR
@@ -11,41 +11,39 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
+from functools import lru_cache
 from math import acos, degrees, dist, hypot, pi, remainder
 from pathlib import Path
 import shutil
 import subprocess
+from sys import intern
 import tempfile
 from time import monotonic
 
 from porto_replay import ROOT, headless_env
 
 TAPE = ROOT / "tools/patrol_replay.input"
-PROBE = ROOT / "tools/patrol_replay_probe.jo"
+PROBE = ROOT / "tools/patrol_replay_run.jo"
 PORTO = 0
 LYRAVANORIA = 26002
 LYRAVANORIA_DOCK = (134371.7, 0.0, -71035.6)
-LAST_FRAME = 105600
+FRAME_LIMIT = 320000
+RT_PATROL_LEAVE = "10"  # src/rt_pad.jo
 STUCK_WAIT_LIMIT = 900  # 15 s motionless without an explicit visible reason
 
 # Expected XFAIL seams:
 # - Known berth & hotel room seams from audit-1202-sol (dee8d063).
-# - Newly discovered free-play patrol/hotel seams (not fixed in this round).
 # Removing an exception turns that seam into an ordinary failure (and an unexpected
 # pass fails so retired seams are always noticed).
 EXPECTED_SEAMS: dict[str, str] = {
-    "hotel room entry (day 0)": "audit-1202-sol finding 9",
-    "hotel room exit (day 12)": "audit-1202-sol finding 9",
-    "boarding (day 12)": "audit-1202-sol finding 1",
-    "step ashore (day 12)": "audit-1202-sol finding 1",
-    "hotel room entry (day 12)": "audit-1202-sol finding 9",
-    "hotel room exit (day 23)": "audit-1202-sol finding 9",
-    "boarding (day 23)": "audit-1202-sol finding 1",
+    "hotel room entry": "audit-1202-sol finding 9",
+    "hotel room exit": "audit-1202-sol finding 9",
+    "boarding to refuel": "audit-1202-sol finding 1",
+    "step ashore after refuelling": "audit-1202-sol finding 1",
+    "terrace chair": "audit-1202-sol finding 11",
+    "boarding for dawn departure": "audit-1202-sol finding 1",
     "mooring (Lyravanoria)": "audit-1202-sol finding 1",
     "step ashore (Lyravanoria)": "audit-1202-sol finding 1",
-    "opposing patrol engagement": "new seam: Orenthessa fuel starves on Day 11 (zero Orenthian fuel producers, no bunker)",
-    "patrol roster strength": "new seam: Day 0 setup commissions 2 vs 2 instead of PATROL_SIZE=3 per side",
-    "hotel multi-night stay without re-charge": "new seam: staying inside Hotel Ancora room skips room_booking.until re-check",
     "far-harbour step-ashore placement": "new seam: port_landing skips non-remote far harbours; shore_point places pilot 5 m seaward over water",
 }
 
@@ -71,13 +69,25 @@ class Frame:
 
 def read_frames(path: Path) -> list[Frame]:
     frames: list[Frame] = []
+    previous: dict[str, str] = {}
     with path.open() as trace:
         for line in trace:
             if line.startswith("PATROL "):
-                frames.append(Frame(dict(tok.split("=", 1) for tok in line.split()[1:])))
+                # Weeks of waiting generate identical registry, berth and UI
+                # values on consecutive frames. Share them without dropping a frame.
+                fields = {}
+                for token in line.split()[1:]:
+                    key, value = token.split("=", 1)
+                    old = previous.get(key)
+                    fields[intern(key)] = old if value == old else value
+                frames.append(Frame(fields))
+                previous = fields
+            elif line.startswith("PILOT_END f=") and frames:
+                frames[-1].fields["tape_end"] = line.partition("=")[2].strip()
     return frames
 
 
+@lru_cache(maxsize=2)
 def parse_preg(raw: str) -> dict[int, tuple[bool, str, int, int, int, str, bool, tuple[float, float, float]]]:
     """Parse preg field: cid:in_reg:state:fuel_ml:hull:engine:bstat:bpres:x,y,z;..."""
     out = {}
@@ -104,6 +114,24 @@ def horizontal(a: tuple[float, float, float], b: tuple[float, float, float]) -> 
     return hypot(a[0] - b[0], a[2] - b[2])
 
 
+def contact_range(frame: Frame) -> float:
+    registry = parse_preg(frame["preg"])
+
+    def airborne(roster: str):
+        for token in roster.split(","):
+            if not token:
+                continue
+            body = registry.get(int(token))
+            if body is None:
+                continue
+            registered, state, _, _, _, status, present, at = body
+            if registered and present and status == "flying" and state == "airborne" and at[1] > 30:
+                yield at
+
+    distances = (dist(a, b) for a in airborne(frame["pflight"]) for b in airborne(frame["pfoes"]))
+    return min(distances, default=float("inf"))
+
+
 def cam_jump(before: Frame, now: Frame) -> tuple[float, float]:
     c0, c1 = before.point("cam"), now.point("cam")
     d0, d1 = before.point("camdir"), now.point("camdir")
@@ -128,7 +156,7 @@ class Receipt:
         if status == "FAIL":
             self.failed = True
 
-    def reach(self, label: str, predicate, detail, *, after: int = 0, within: int = LAST_FRAME) -> Frame:
+    def reach(self, label: str, predicate, detail, *, after: int = 0, within: int = FRAME_LIMIT) -> Frame:
         hi = min(after + within, len(self.frames) - 1)
         for frame in self.frames[after:hi + 1]:
             if predicate(frame):
@@ -178,7 +206,7 @@ def check_frames(receipt: Receipt, seam_frames: dict[int, set[str]], *, check_ca
         receipt.record("FAIL", "patrol registry", opening, "no patrol aircraft registered at opening")
         return
 
-    refuel_start = receipt.events.get("hear war news (ORN 940 kc)", -1)
+    refuel_start = receipt.events.get("board to refuel", -1)
     refuel_done = receipt.events.get("refuel at Porto pier", -1)
     stuck_frames = 0
     post_skip = 0
@@ -234,6 +262,9 @@ def check_frames(receipt: Receipt, seam_frames: dict[int, set[str]], *, check_ca
             for cid in roster_ids:
                 if cid not in preg or not preg[cid][0]:
                     problem = f"patrol aircraft {cid} missing from living_world.aircraft registry"
+                    break
+                if preg[cid][5] == "escaped":
+                    problem = f"based patrol aircraft {cid} escaped the simulation instead of returning"
                     break
                 px, py, pz = preg[cid][7]
                 if hypot(px, pz) < 50.0:
@@ -320,8 +351,8 @@ def validate(frames: list[Frame], *, check_camera: bool = True) -> Receipt:
         receipt.lines.append("FAIL  no frame telemetry")
         receipt.failed = True
         return receipt
-    if frames[-1].n != LAST_FRAME:
-        receipt.record("FAIL", "complete tape", frames[-1], f"expected final frame {LAST_FRAME}, got {frames[-1].n}")
+    if frames[-1].fields.get("tape_end") != str(frames[-1].n):
+        receipt.record("FAIL", "complete tape", frames[-1], "the pilot did not finish before the replay deadline")
 
     by_n = {f.n: f for f in frames}
     seam_frames: dict[int, set[str]] = {}
@@ -353,112 +384,87 @@ def validate(frames: list[Frame], *, check_camera: bool = True) -> Receipt:
             lambda f: f"stock worn Gull (24 L, ¤120, hull=650, eng=550), roster={sorted(parse_preg(f['preg']))}",
             within=1,
         )
-        roster_ids = sorted(parse_preg(opening["preg"]).keys())
-        receipt.seam(
-            "patrol roster strength", opening,
-            f"only {len(roster_ids)} aircraft commissioned ({roster_ids}) vs 6 expected (3 per side)"
-            if len(roster_ids) < 6 else "",
-        )
+        registry = parse_preg(opening["preg"])
+        kalyran = {int(i) for i in opening["kregistry"].split(",") if i}
+        orenthian = {int(i) for i in opening["oregistry"].split(",") if i}
+        complete = (len(kalyran) == len(orenthian) == 3 and kalyran.isdisjoint(orenthian)
+                    and kalyran | orenthian == set(registry)
+                    and all(body[0] and body[6] for body in registry.values()))
+        receipt.record("PASS" if complete else "FAIL", "patrol roster strength", opening,
+                       f"Kalyran registrations {sorted(kalyran)}, Orenthian registrations {sorted(orenthian)}")
 
-        # Chapter 1a: Hotel Ancora booking #1 & sleep to Day 12 war outbreak.
-        room1_in = receipt.reach(
-            "hotel room #1",
-            lambda f: f.yes("stay") and int(f["purse"]) == 11400,
-            "paid ¤6 at Hotel Ancora desk and entered sea room",
-            after=opening.n, within=2200,
-        )
-        mark_seam("hotel room entry (day 0)", room1_in)
+        # Each room has its own ledger payment and checkout. Walking to the
+        # door is measured separately from the paid rest.
+        bookings = []
+        room_exits = []
+        checkouts = 0
+        for before, now in zip(frames, frames[1:]):
+            if int(now["book_until"]) > max(0, int(before["book_until"])):
+                if int(before["purse"]) - int(now["purse"]) != 600:
+                    receipt.record("FAIL", "room payment", now, "renewal did not debit the six-drachma room tariff")
+                bookings.append(now)
+            if now.yes("stay") and not before.yes("stay"):
+                if int(now["minute"]) >= int(now["book_until"]):
+                    receipt.record("FAIL", "room entitlement", now, "entered the room after the booking ended")
+                mark_seam("hotel room entry", now)
+            if before.yes("stay") and not now.yes("stay"):
+                mark_seam("hotel room exit", now)
+                room_exits.append(now)
+                if int(now["minute"]) >= int(before["book_until"]):
+                    checkouts += 1
+            if now.yes("stay") and int(now["minute"]) > int(now["book_until"]):
+                if now.yes("skip") or int(now["minute"]) - int(now["book_until"]) > 3:
+                    receipt.record("FAIL", "hotel multi-night stay without re-charge", now, "rest or residence continued after checkout")
+                    break
+            if before["ui"] == "none" and now["ui"] == "leisure" and now["lui"] == "0":
+                mark_seam("terrace chair", now)
+        if len(bookings) != 2 or len(room_exits) != 2 or checkouts != 2:
+            receipt.record("FAIL", "hotel multi-night stay without re-charge", opening,
+                           f"{len(bookings)} charges, {len(room_exits)} departures, {checkouts} at checkout")
+        else:
+            receipt.record("PASS", "hotel multi-night stay without re-charge", room_exits[-1],
+                           f"{len(bookings)} bookings at ¤6 each; the pilot walked out at checkout")
 
-        war12 = receipt.reach(
-            "war declared (day 12)",
-            lambda f: f.yes("war12") and f.yes("pford") and int(f["day"]) == 12,
-            lambda f: f"Orenthia–Kalyra war live on Day {f['day']} at lmin={f['lmin']}",
-            after=room1_in.n, within=15000,
+        war = receipt.reach(
+            "Kalyra and Orenthia at war", lambda f: f.yes("war12"),
+            lambda f: f"bilateral declaration on day {f['day']} at local minute {f['lmin']}",
         )
-        overstay = next((f for f in frames[room1_in.n:war12.n + 1] if f.yes("stay") and int(f["book_until"]) > 0 and int(f["minute"]) > int(f["book_until"]) + 60), None)
-        receipt.seam(
-            "hotel multi-night stay without re-charge", overstay or war12,
-            f"stayed in room past booking expiry (minute={overstay['minute']} > book_until={overstay['book_until']}) on a single ¤6 payment"
-            if overstay else "",
+        board = receipt.reach(
+            "board to refuel", lambda f: f["mode"] == "aboard" and f.yes("moored"),
+            "boarded the Gull at Porto", after=opening.n,
         )
-
-        room1_out = receipt.reach(
-            "exit hotel room (day 12)",
-            lambda f: not f.yes("stay"),
-            lambda f: f"woke Day {f['day']} lmin={f['lmin']} and exited to Porto quay",
-            after=war12.n, within=2000,
-        )
-        mark_seam("hotel room exit (day 12)", room1_out)
-
-        # Chapter 1b: Board Gull, hear live ORN 940 kc war news, refuel to 80 L, step ashore.
-        board12 = receipt.reach(
-            "board Gull (day 12)",
-            lambda f: f["mode"] == "aboard" and f.yes("moored"),
-            "boarded moored Gull at Porto Vecchio",
-            after=room1_out.n, within=2500,
-        )
-        mark_seam("boarding (day 12)", board12)
-
+        mark_seam("boarding to refuel", board)
         war_news = receipt.reach(
             "hear war news (ORN 940 kc)",
-            lambda f: f["rcall"] == "ORN" and f["rprog"] == "news" and "declared_war_on_Kalyra" in f["rtext"],
-            lambda f: f"tuned {f['rkhz']} kc {f['rcall']} NEWS: {f['rtext'][:72]}",
-            after=board12.n, within=500,
+            lambda f: f["rcall"] == "ORN" and f["rprog"] == "news" and not f.yes("rmuted")
+            and all(word in f["rtext"] for word in ("Orenthia", "declared_war", "Kalyra")),
+            lambda f: f"{f['rcall']} at {f['rkhz']} kc: {f['rtext']}",
+            after=war.n,
         )
-
         refueled = receipt.reach(
             "refuel at Porto pier",
-            lambda f: int(f["ml"]) == 80000 and int(f["purse"]) < int(board12["purse"]) and f["ui"] == "none",
-            lambda f: f"tank full 80.0 L, purse {board12['purse']} -> {f['purse']} lepta",
-            after=war_news.n, within=600,
+            lambda f: int(f["ml"]) == 80000 and int(f["purse"]) < int(board["purse"]) and f["ui"] == "none",
+            lambda f: f"80 L aboard, purse {board['purse']} -> {f['purse']} lepta", after=board.n,
         )
-
-        ashore12 = receipt.reach(
-            "step ashore (day 12)",
-            lambda f: f["mode"] == "walking" and int(f["place"]) == PORTO,
-            "stepped ashore onto Porto quay after refuelling",
-            after=refueled.n, within=300,
+        ashore = receipt.reach(
+            "step ashore after refuelling", lambda f: f["mode"] == "walking" and int(f["place"]) == PORTO,
+            "the pilot stepped onto the Porto quay", after=refueled.n, within=8000,
         )
-        mark_seam("step ashore (day 12)", ashore12)
-
-        # Chapter 1c: Return to Hotel Ancora, book room #2, sleep to Day 23 when orders arrive.
-        room2_in = receipt.reach(
-            "hotel room #2",
-            lambda f: f.yes("stay") and int(f["purse"]) == int(refueled["purse"]) - 600,
-            lambda f: f"waited for 07:00 desk, paid second ¤6 (purse={f['purse']}), entered room",
-            after=ashore12.n, within=2600,
+        mark_seam("step ashore after refuelling", ashore)
+        orders = receipt.reach(
+            "both patrols have received orders", lambda f: f.yes("pord") and f.yes("pford") and f.yes("war12"),
+            lambda f: f"orders acknowledged at both stations, day {f['day']} local minute {f['lmin']}",
+            after=war.n,
         )
-        mark_seam("hotel room entry (day 12)", room2_in)
-
-        pord = receipt.reach(
-            "patrol ordered hostile (day 23)",
-            lambda f: f.yes("pord") and f.yes("war12"),
-            lambda f: f"war_declared reached Ardevanti on Day {f['day']} lmin={f['lmin']}",
-            after=room2_in.n, within=14000,
+        boarding = receipt.reach(
+            "board for dawn departure", lambda f: f["mode"] == "aboard" and f.yes("moored") and int(f["ml"]) == 80000,
+            "boarded the same fully fuelled Gull", after=ashore.n,
         )
-
-        room2_out = receipt.reach(
-            "exit hotel room (day 23)",
-            lambda f: not f.yes("stay"),
-            lambda f: f"woke Day {f['day']} lmin={f['lmin']} for dawn departure",
-            after=pord.n, within=2000,
-        )
-        mark_seam("hotel room exit (day 23)", room2_out)
-
-        board23 = receipt.reach(
-            "board Gull (day 23)",
-            lambda f: f["mode"] == "aboard" and int(f["ml"]) == 80000,
-            lambda f: f"boarded full 80 L Gull on Day {f['day']} lmin={f['lmin']}",
-            after=room2_out.n, within=2500,
-        )
-        mark_seam("boarding (day 23)", board23)
-
-        # Chapter 2: Cast off from Porto Vecchio and fly 129 km ENE to tender Ierax.
+        mark_seam("boarding for dawn departure", boarding)
         cast_off = receipt.reach(
-            "cast off (day 23)",
-            lambda f: not f.yes("moored") and f.yes("water"),
-            lambda f: f"released line at Porto Vecchio, fuel={float(f['fuel']):.2f} L",
-            after=board23.n, within=2400,
+            "cast off at Porto", lambda f: not f.yes("moored") and f.yes("water"),
+            lambda f: f"left the quay on day {f['day']} at local minute {f['lmin']}, fuel {f['fuel']} L",
+            after=boarding.n, within=15000,
         )
         airborne = receipt.reach(
             "airborne from Porto",
@@ -470,15 +476,15 @@ def validate(frames: list[Frame], *, check_camera: bool = True) -> Receipt:
             "arrive off Ierax",
             lambda f: float(f["tdist"]) < 4000.0 and float(f["fuel"]) < float(airborne["fuel"]) - 15.0,
             lambda f: f"129 km ENE crossing complete: tdist={f['tdist']} m, lmin={f['lmin']}, fuel={float(f['fuel']):.2f} L",
-            after=airborne.n, within=36000,
+            after=airborne.n, within=41000,
         )
 
-        # Chapter 3: Dawn patrol launches, radio join, fly all 4 legs of IERAX_BEAT.
+        # Fly alongside the dawn patrol until the two wings meet.
         launched = receipt.reach(
             "dawn patrol launch",
-            lambda f: f["pstage"] == "launching" and int(f["pday"]) == 23 and f["pflight"] == "8,9",
+            lambda f: f["pstage"] == "launching" and f["pday"] == cast_off["day"] and f["pflight"] and f.yes("pord"),
             lambda f: f"06:00 patrol launching (pflight={f['pflight']}, pfoes={f['pfoes'] or 'none'}, pfday={f['pfday']})",
-            after=ierax_arr.n, within=2000,
+            after=ierax_arr.n, within=10000,
         )
         rt_ierax = receipt.reach(
             "radio Ierax (RT_IERAX)",
@@ -498,53 +504,44 @@ def validate(frames: list[Frame], *, check_camera: bool = True) -> Receipt:
             lambda f: f"wing-to-wing with Ierax 1 (pdist={f['pdist']} m, leg={f['pleg']})",
             after=rt_join.n, within=10000,
         )
-        leg1 = receipt.reach(
-            "patrol leg 1 (north coast)",
-            lambda f: f["pstage"] == "out" and f["pleg"] == "1" and f["pjoined"] == "0",
-            lambda f: f"turned east along north coast (pdist={f['pdist']} m)",
-            after=rt_join.n, within=8000,
-        )
-        leg2 = receipt.reach(
-            "patrol leg 2 (strait north)",
-            lambda f: f["pstage"] == "out" and f["pleg"] == "2" and f["pjoined"] == "0",
-            lambda f: f"approaching strait entry (pdist={f['pdist']} m)",
-            after=leg1.n, within=6000,
-        )
-        leg3 = receipt.reach(
-            "patrol leg 3 (down the strait)",
-            lambda f: f["pstage"] == "out" and f["pleg"] == "3" and f["pjoined"] == "0",
-            lambda f: f"flying south down the eastern strait (pdist={f['pdist']} m)",
-            after=leg2.n, within=6000,
-        )
-        beat_done = receipt.reach(
-            "patrol beat complete",
-            lambda f: f["pstage"] == "home" and f["pleg"] == "4",
-            lambda f: f"completed all 4 legs (toast={f['toast']}, said={f['said']}, fuel={float(f['fuel']):.2f} L)",
-            after=leg3.n, within=12000,
+        contact = receipt.reach(
+            "opposing patrol engagement",
+            lambda f: f["pstage"] == "fighting" and f.yes("pcontact") and f["pjoined"] == "0"
+            and f.yes("pord") and f.yes("pford") and f["pfday"] == f["pday"]
+            and float(f["pdist"]) > 0 and dist(f.point("plane"), f.point("lpos")) < 6000 and contact_range(f) <= 6001,
+            lambda f: f"two airborne patrols {contact_range(f):.0f} m apart, "
+                      f"escort {dist(f.point('plane'), f.point('lpos')):.0f} m from Ierax leader on leg {f['pleg']}",
+            after=max(formed.n, orders.n), within=27000,
         )
 
-        # Verify whether an opposing patrol actually engaged during the patrol.
-        fought = any(f["pstage"] == "fighting" or f.yes("pcontact") or bool(f["pfoes"]) for f in frames[launched.n:beat_done.n + 1])
-        receipt.seam(
-            "opposing patrol engagement", beat_done,
-            f"pford=true & pfday={beat_done['pfday']} but pfoes stayed empty and pcontact=false (zero Orenthian fuel)"
-            if not fought else "",
-        )
+        # Crews break formation when they sight one another. Verify every leg
+        # they actually flew before this contact, including its order.
+        turns = ["north coast", "strait north", "down the strait"]
+        previous = rt_join.n
+        for leg in range(1, int(contact["pleg"]) + 1):
+            reached = receipt.reach(
+                f"patrol leg {leg} ({turns[leg-1]})",
+                lambda f: int(f["pleg"]) == leg and f["pjoined"] == "0",
+                lambda f: f"escort {f['pdist']} m from the leader",
+                after=previous, within=contact.n - previous,
+            )
+            previous = reached.n
 
         # Chapter 4: Leave patrol by radio, glide to Lyravanoria (26002), splash down & moor.
         rt_leave = receipt.reach(
             "radio leave patrol (RT_PATROL_LEAVE)",
-            lambda f: f["pjoined"] == "-1",
+            lambda f: f["pjoined"] == "-1" and f["mode"] == "aboard" and f.n > 0 and by_n[f.n - 1]["pjoined"] == "0"
+            and by_n[f.n - 1].yes("rt") and RT_PATROL_LEAVE in by_n[f.n - 1]["rt_lines"].split(","),
             "signed off from patrol cleanly by R/T",
-            after=beat_done.n, within=400,
+            after=contact.n, within=22000,
         )
         splash = receipt.reach(
             "splashdown at Lyravanoria",
-            lambda f: f.yes("water") and not f.yes("crashed") and not f.yes("capsized")
+            lambda f: f.yes("water") and not by_n[f.n - 1].yes("water") and not f.yes("crashed") and not f.yes("capsized")
             and horizontal(f.point("plane"), LYRAVANORIA_DOCK) < 600.0,
             lambda f: f"clean water touchdown {horizontal(f.point('plane'), LYRAVANORIA_DOCK):.0f} m from dock 0, "
                       f"hull={f['hull']}, fuel={float(f['fuel']):.2f} L",
-            after=rt_leave.n, within=5000,
+            after=rt_leave.n, within=15000,
         )
         moored = receipt.reach(
             "moor at Lyravanoria harbour",
@@ -552,7 +549,7 @@ def validate(frames: list[Frame], *, check_camera: bool = True) -> Receipt:
             and int(f["port_place"]) == LYRAVANORIA and int(f["fplace"]) == LYRAVANORIA,
             lambda f: f"moored and ashore at Lyravanoria ({f['port_place']}), fuel={float(f['fuel']):.2f} L, "
                       f"whull={f['whull']}, weng={f['weng']}",
-            after=splash.n, within=1200,
+            after=splash.n, within=5200,
         )
         mark_seam("mooring (Lyravanoria)", moored, kind="moor")
         mark_seam("step ashore (Lyravanoria)", moored, kind="ashore")
@@ -564,7 +561,6 @@ def validate(frames: list[Frame], *, check_camera: bool = True) -> Receipt:
             if px > LYRAVANORIA_DOCK[0] + 1.0 else "",
         )
         # Also silence the 1-frame camera jump on mooring/step-ashore since both occur on the same frame.
-        _ = formed
     except MissingStage as exc:
         receipt.lines.append(f"Later stages not reached after {exc}.")
 
@@ -573,10 +569,11 @@ def validate(frames: list[Frame], *, check_camera: bool = True) -> Receipt:
 
 
 def input_tape() -> str:
-    events: list[str] = []
-    for line in TAPE.read_text().splitlines():
-        events.extend(line.partition("#")[0].split())
-    return " ".join(events)
+    # Sloppy reads the initial walk directly. Later tracks are played relative
+    # to their stops through the same input queue by patrol_replay_driver.jo.
+    opening = TAPE.read_text().split("[opening]", 1)[1].split("[", 1)[0]
+    return " ".join(opening.split())
+
 
 
 def run_probe(probe: Path, out: Path, trace: Path, *, shots: Path | None = None,
@@ -585,7 +582,7 @@ def run_probe(probe: Path, out: Path, trace: Path, *, shots: Path | None = None,
     env.update(
         SLOPPY_SEED="5",
         SLOPPY_FIXED_STEP="1",
-        SLOPPY_FRAMES=str(LAST_FRAME),
+        SLOPPY_FRAMES=str(FRAME_LIMIT),
         SLOPPY_INPUT=input_tape(),
         AEGEAN_QUALITY="low",
     )
@@ -605,7 +602,7 @@ def run_probe(probe: Path, out: Path, trace: Path, *, shots: Path | None = None,
         env["SLOPPY_SAVE_DIR"] = save_dir
         subprocess.run(
             [probe], cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
-            timeout=1800 if shots else 600, check=True,
+            timeout=2400, check=True,
         )
     return read_frames(trace)
 
@@ -649,19 +646,20 @@ def record_clip(probe: Path, out: Path, baseline: Receipt) -> None:
         ("Arrival off the tender Ierax and 06:00 dawn patrol launch", (
             (ev["dawn patrol launch"] - 120, ev["radio Ierax (RT_IERAX)"] + 120, 2),
         )),
-        ("Radio join (RT_PATROL_JOIN) and formation flight with Ierax 1 & 2", (
+        ("Joining the Ierax flight, forming up and sighting the Orenthian patrol", (
             (ev["radio join patrol (RT_PATROL_JOIN)"] - 60, ev["radio join patrol (RT_PATROL_JOIN)"] + 180, 2),
             (closest_f - 120, closest_f + 180, 2),
+            (ev["opposing patrol engagement"] - 90, ev["opposing patrol engagement"] + 180, 2),
         )),
         ("Splashdown and mooring at Lyravanoria harbour", (
             (ev["splashdown at Lyravanoria"] - 180, ev["splashdown at Lyravanoria"] + 180, 2),
-            (ev["moor at Lyravanoria harbour"] - 180, min(LAST_FRAME, ev["moor at Lyravanoria harbour"] + 120), 2),
+            (ev["moor at Lyravanoria harbour"] - 180, min(baseline.frames[-1].n, ev["moor at Lyravanoria harbour"] + 120), 2),
         )),
     )
     required = (
         ("hear war news (ORN 940 kc)", "refuel at Porto pier"),
         ("dawn patrol launch", "radio Ierax (RT_IERAX)"),
-        ("radio join patrol (RT_PATROL_JOIN)",),
+        ("radio join patrol (RT_PATROL_JOIN)", "opposing patrol engagement"),
         ("splashdown at Lyravanoria", "moor at Lyravanoria harbour"),
     )
     with tempfile.TemporaryDirectory(prefix="patrol-frames-", dir=out) as pending:
