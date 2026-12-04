@@ -1,0 +1,190 @@
+# Each patrol mooring has a named launch. A casualty call survives a ceasefire.
+use 'sortie.jo'
+use 'patrol_launch.jo'
+use 'patrol_launch_fuel.jo'
+use 'radio_help.jo'
+use 'vessels.jo'
+use 'sea_routes.jo'
+use 'vessel_types.jo'
+use 'combat.jo'
+use 'flight.jo'
+import 'living_types.jo' as lt
+from 'living_money.jo' import transfer
+from 'living_far_news.jo' import far_local_news
+
+station_boats = (w: lt.World, b: Battle, p: mut Sortie, fleet: mut VesselFleet):
+    loop home in b.homes:
+        if home.side not in [IERAX_SIDE,ORENTHIA_SIDE]: continue
+        loop slot in 0..PATROL_SIZE:
+            id=NAVAL_LAUNCH+home.side*10+slot
+            k=vessel_index(fleet,id)
+            if k>=0: continue
+            kind=VesselKind.motor_caique
+            stand=home.dock+home.step*f32(slot)+home.out*14
+            if home.afloat:
+                # Cutters lie at the port rail, inside the line of flying boat moorings.
+                rail=(vessel_spec(.seaplane_tender).beam+vessel_spec(kind).beam)*0.5+2.0
+                stand=home.centre+home.out*f32(rail)+normalize(home.step)*f32((f64(slot)-1.0)*20.0)
+            safe: vec2?=none
+            loop off in [0.0,60.0,150.0,350.0]:
+                safe=launch_water((stand+home.out*f32(off)).xz,kind)
+                if safe!=none: break
+            if safe==none: continue
+            at=vec3(safe!.x,0,safe!.y)
+            if not spawn_vessel(fleet,Vessel(id=id,kind=kind,owner=w.far.treasury[home.side],side=100+home.side,position=at,status=.docked)): continue
+            named=false
+            loop boat in p.yard.launches: if boat.vessel==id: named=true
+            if not named: p.yard.launches.push(StationLaunch(id,home.side,slot,at,berth_port=home.place))
+
+patrol_loss = (a: Combatant) -> bool:
+    if a.naval_secured or a.state.moored: return false
+    if a.status==.wreck: return true
+    if a.status==.disabled: return a.state.crashed or a.state.on_water
+    a.status==.flying and a.state.on_water and a.state.fuel<0.01
+
+yard_notice = (w: mut lt.World, p: Sortie, h: BattleHome, a: Combatant, text: str):
+    port=if h.afloat: p.station else: h.place
+    _=far_local_news(w,port,"naval_yard",text,actor=a.person,country=h.side,severity=280)
+
+# A returned cutter may be at its own rail berth or alongside the aircraft
+# boom with the line still aboard. Both have access to station stores.
+at_station_boat = (h: BattleHome,boat: StationLaunch,at: vec2) -> bool:
+    length(at-boat.berth.xz)<=16 or length(at-(h.dock+h.step*f32(boat.slot)).xz)<=36
+
+# Report the casualty from the aircraft's actual position. A launched boat
+# cannot attach a line until its surveyed course brings it alongside.
+report_patrol_loss = (w: mut lt.World,b: mut Battle,p: mut Sortie,f: mut VesselFleet,boat: mut StationLaunch,h: BattleHome):
+    ids=if h.afloat: p.flight_roster else: p.foe_roster
+    if boat.slot>=ids.len(): return
+    i=combat_index(b,ids[boat.slot])
+    if i<0: return
+    a=b.actors[i]
+    if not patrol_loss(a): return
+    if not a.state.on_water and (a.state.position.y>6 or launch_water(a.state.position.xz,.motor_caique)==none): return
+    if not (a.craft in p.yard.jobs): p.yard.jobs[a.craft]=w.minute
+    k=vessel_index(f,boat.vessel)
+    if k<0: return
+    v=f.ships[k]; dx=a.state.position-v.position
+    along=help_alongside(a.state.position,v.position,a.spec.span,vessel_spec(v.kind).length)
+    port=if h.afloat: p.station else: h.place
+    fee=tow_fee(f64(length(dx.xz)),true)
+    if w.accounts[w.far.treasury[h.side]].cents<fee: return
+    # Load for both passages at the berth, allowing for a way round a headland.
+    # Orders can still be worked after a ceasefire from the same paid stock.
+    if at_station_boat(h,boat,v.position.xz):
+        fuel=int(ceil(f64(length(dx.xz))*0.6*2.8/10.0))+500
+        fill_launch(w,boat.side,boat.vessel,min(24000,fuel))
+    if w.war.launch_fuel.get(boat.vessel,lt.FarStock()).qty[4]<=0: return
+    if not launch_course(f,boat,along,-1,.outward): return
+    if not transfer(w,w.far.treasury[h.side],w.far.districts[port].household_account,fee,.repair,a.craft): return
+    boat.craft=a.craft; boat.since=w.minute; p.yard.assignments+=1
+    p.yard.max_response=max(p.yard.max_response,w.minute-p.yard.jobs[a.craft])
+    yard_notice(w,p,h,a,"{launch_name(boat)} has put out to bring aircraft {a.craft} home.")
+
+# Try another side of a quay if the nearest strip of water ends at a pier.
+berth_course = (f: mut VesselFleet,boat: mut StationLaunch,h: BattleHome,slot: int,duty: LaunchDuty) -> bool:
+    berth=h.dock+h.step*f32(slot)
+    reach=24.0
+    loop i in 0..8:
+        turn=[0,1,-1,2,-2,3,-3,4][(i+boat.tries)%8]*PI/4
+        way=h.out*f32(cos(turn))+vec3(-h.out.z,0,h.out.x)*f32(sin(turn))
+        q=launch_water((berth+way*f32(reach)).xz,.motor_caique) ?? continue
+        if length(q-berth.xz)>reach+9: continue
+        if launch_course(f,boat,vec3(q.x,0,q.y),h.place,duty): return true
+    false
+
+work_launch = (w: mut lt.World,b: mut Battle,p: mut Sortie,f: mut VesselFleet,boat: mut StationLaunch,h: BattleHome,dt: f64,minute: bool,skipped: bool):
+    if boat.duty==.alongside:
+        if minute: report_patrol_loss(w,b,p,f,boat,h)
+        return
+    k=vessel_index(f,boat.vessel); i=combat_index(b,boat.craft)
+    if k<0 or i<0: return
+    a=b.actors[i]; v=f.ships[k]; berth=h.dock+h.step*f32(boat.slot)
+    if boat.duty==.rigging:
+        if w.minute<=boat.since: return
+        if berth_course(f,boat,h,boat.slot,.towing):
+            f.ships[k].desired_speed=0.75
+        return
+    if boat.duty==.warping:
+        if haul_patrol_hull(a,boat,v,berth,h.heading,true,dt):
+            boat.duty=.alongside; boat.since=w.minute; p.yard.tows+=1
+            p.yard.jobs.remove(a.craft); boat.craft= -1
+            a.pilot.home_done=true; a.pilot.home_turn=boat.slot
+            a.pilot.mode=.homeward; a.pilot.trigger=false; a.gun.locked=true
+            # A sound but dry aircraft can be provisioned at the next muster.
+            # A wreck remains secured at its berth with its original damage.
+            a.naval_secured=a.status!=.flying or a.state.crashed or a.state.capsized
+            w.aircraft[a.craft].state=if a.naval_secured: lt.CraftState.wrecked else: lt.CraftState.moored
+            w.aircraft[a.craft].pose=lt.Pose(pos=a.state.position,rot=a.state.orientation)
+            if not a.bailed: w.people[a.person].pose=w.aircraft[a.craft].pose
+        b.actors[i]=a; return
+    arrival=sail_launch(f,boat,dt,skipped); v=f.ships[k]
+    if arrival<0:
+        if not minute or w.minute<boat.retry: return
+        release_launch_lane(f,k); boat.tries+=1; boat.retry=w.minute+30
+        if boat.duty==.outward:
+            to=help_alongside(a.state.position,v.position,a.spec.span,vessel_spec(v.kind).length)
+            _=launch_course(f,boat,to,-1,.outward)
+        else: _=berth_course(f,boat,h,boat.slot,.towing)
+        return
+    if boat.duty==.outward and arrival>0:
+        if length((v.position-a.state.position).xz)>TOW_LINE+a.spec.span:
+            to=help_alongside(a.state.position,v.position,a.spec.span,vessel_spec(v.kind).length)
+            _=launch_course(f,boat,to,-1,.outward); return
+        if length(a.state.velocity.xz)>3.0: return
+        boat.duty=.rigging; boat.since=w.minute
+        a.naval_secured=true; a.present=true; a.wreck_age=min(a.wreck_age,60.0)
+        boat.tow_heading=heading(a.state)
+        boat.tilt=quat_mul(quat_inverse(quat_euler(0,-boat.tow_heading,0)),a.state.orientation)
+        moor_at_waterline(a.state,a.state.position,0); a.pilot.trigger=false
+        b.actors[i]=a
+    else if boat.duty==.towing:
+        _=haul_patrol_hull(a,boat,v,berth,h.heading,false,dt)
+        b.actors[i]=a
+        if arrival>0: boat.duty=.warping; f.ships[k].desired_speed=1.0
+
+service_patrol_station = (w: mut lt.World,b: mut Battle,p: mut Sortie,f: mut VesselFleet,dt: f64,skipped: bool=false):
+    if p.station<0 or dt<=0: return
+    minute=w.minute!=p.yard.checked
+    p.yard.checked=w.minute
+    if p.yard.launches.len()<b.homes.len()*PATROL_SIZE and minute: station_boats(w,b,p,f)
+    loop n in 0..p.yard.launches.len():
+        boat=p.yard.launches[n]
+        home=patrol_base(b,boat.side) ?? continue
+        if boat.duty!=.alongside or minute:
+            k=vessel_index(f,boat.vessel)
+            if k<0: continue
+            at=f.ships[k].position.xz
+            if let previous=boat.meter_at: boat.burn_ml+=f64(length(at-previous))*0.6
+            boat.meter_at=at
+            if boat.burn_ml>=10:
+                boat.burn_ml-=f64(burn_launch(w,boat.vessel,int(boat.burn_ml/10))*10)
+            oil=w.war.launch_fuel.get(boat.vessel,lt.FarStock()).qty[4]
+            if minute and oil<1500 and at_station_boat(home,boat,at):
+                if boat.craft>=0 or (if home.afloat: p.orders.hostile else: p.opposing_orders.hostile):
+                    fill_launch(w,boat.side,boat.vessel,6000)
+                    oil=w.war.launch_fuel.get(boat.vessel,lt.FarStock()).qty[4]
+            if oil==0 and boat.duty in [LaunchDuty.outward,LaunchDuty.towing]:
+                f.ships[k].desired_speed=0; p.yard.launches[n]=boat; continue
+            if oil>0 and f.ships[k].desired_speed==0: f.ships[k].desired_speed=if boat.duty==.towing: 0.75 else: 1.0
+        work_launch(w,b,p,f,boat,home,dt,minute,skipped)
+        p.yard.launches[n]=boat
+        if boat.craft>=0:
+            i=combat_index(b,boat.craft)
+            if i>=0 and b.actors[i].naval_secured:
+                a=b.actors[i]; c=w.aircraft[a.craft]
+                c.previous_pos=c.pose.pos; c.pose=lt.Pose(pos=a.state.position,rot=a.state.orientation)
+                c.state=if a.state.crashed or a.status==.wreck: lt.CraftState.wrecked else: lt.CraftState.moored
+                w.aircraft[a.craft]=c
+                if not a.bailed: w.people[a.person].pose=c.pose
+
+draw_patrol_towlines = (p: Sortie,b: Battle,f: VesselFleet,eye: vec3):
+    loop boat in p.yard.launches:
+        if boat.duty!=.towing and boat.duty!=.warping: continue
+        i=combat_index(b,boat.craft); k=vessel_index(f,boat.vessel)
+        if k<0 or i<0 or length(f.ships[k].position-eye)>1800: continue
+        a=b.actors[i]; stern=tow_stern(f.ships[k])
+        bow=a.state.position+forward(a.state)*f32(a.spec.span*0.18)
+        mid=(stern+bow)*0.5; mid.y=max(0.1,mid.y-0.45)
+        colour=rgb(0.38,0.30,0.19)
+        draw_line3d(stern,mid,colour,0.05); draw_line3d(mid,bow,colour,0.05)
