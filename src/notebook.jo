@@ -21,7 +21,7 @@ struct Notebook:
     standing: str[]                 # the player's standing with each country and port (the game fills it)
     open = false
     draft = ""
-    page = 0
+    page = -1                       # (the spread open: -1 where it falls open, else counted from the first)
     fresh = false                   # (just opened: the key that opened it is not written)
 
 load_notebook = () -> Notebook:
@@ -49,9 +49,52 @@ has_notice = (n: Notebook, job: int) -> bool:
         if x.job == job: return true
     false
 
+# ---------------- its pages ----------------
+# The notes fill spreads from the first (two pages each, `per` lines a page); the current work (the
+# errands in hand, the standing) has its own spread or spreads after them. It falls open at the
+# current work when there are errands in hand, else at the latest notes; the page turned to is kept
+# while it is open, and through a pause (U4).
+
+# how many spreads the notes take (at least one), and the current work
+notebook_spreads = (notes: int, now: int, per: int) -> (int, int):
+    each = max(1, per * 2)
+    ((max(notes, 1) + each - 1) / each, (now + each - 1) / each)
+
+# the spread it falls open at: the current work's first if there is any work in hand, else the
+# notes' last
+notebook_falls_open = (notes: int, now: int, per: int, work: bool) -> int:
+    h, k = notebook_spreads(notes, now, per)
+    if work and k > 0: h else: h - 1
+
+# the spread to show for `page` (-1: where it falls open), within the book
+notebook_spread = (page: int, notes: int, now: int, per: int, work: bool) -> int:
+    h, k = notebook_spreads(notes, now, per)
+    if page < 0: return notebook_falls_open(notes, now, per, work)
+    clamp(page, 0, h + k - 1)
+
+# Loading a slot: the notebook as it was saved with it, and the lines the player wrote by hand
+# since (kept under the slot's own key) put back after it: the world's log lines go back with the
+# world, the player's own words are never lost.
+notebook_resume = (saved: Note[], kept: Note[]) -> Note[]:
+    out = saved
+    loop x in kept:
+        if x.job != -1: continue
+        found = false
+        loop y in saved:
+            if y.job == -1 and y.text == x.text and y.at == x.at: found = true
+        if not found: out.push(x)
+    out
+
 # the notebook open: its pages, and a line to write on. Typing goes into the draft; Enter writes
-# it in; Escape or J closes it. (Returns true while it has the keyboard.)
+# it in; Escape, or J with nothing being written, closes it (the game's paper rule,
+# src/player_intents.jo paper_step). (Returns true while it has the keyboard.)
 notebook_close_at = vec2(0, 0)     # (where its Close button was drawn, on the screen: for tests)
+struct NotebookView:
+    spread = 0
+    total = 1
+    notes = 1                       # (spreads of notes; the current work's after them)
+    per = 1
+notebook_view = NotebookView()      # (the spread drawn last, for tests and captures)
 notebook_panel = (fonts: Fonts, n: mut Notebook, now: str) -> bool:
     if not n.open: return false
     # writing (not the J that opened it, typed the same frame)
@@ -63,11 +106,12 @@ notebook_panel = (fonts: Fonts, n: mut Notebook, now: str) -> bool:
     n.draft = n.draft + typed
     if not pad.on and key_typed(.backspace) and n.draft.len() > 0:
         n.draft = n.draft[0..n.draft.len() - 1]
+    wrote = false
     if not pad.on and mkey(.enter) and n.draft.len() > 0:
         n.notes.push(Note(n.draft, now))
         n.draft = ""
         save_notebook(n)
-    if mkey(.escape): n.open = false
+        wrote = true
     # (drawn larger on a small screen, so its type reads: laid out in the screen's units over kz)
     kz = readable_k(15.0)
     push_transform(); scale(kz, kz)
@@ -102,7 +146,8 @@ notebook_panel = (fonts: Fonts, n: mut Notebook, now: str) -> bool:
     global notebook_close_at
     notebook_close_at = vec2(f32((x + w - 52.0) * kz), f32((y + 25.0) * kz))
     if not pad.on: ptext("Esc", vec2(f32(x + w - 132), f32(y + 18)), 14, LIGHT_INK)
-    # the notes, newest last, flowing down the left page then the right
+    # the notes, oldest first, flowing down the left page then the right, spread by spread; then
+    # the current work on its own spread
     col_w = w * 0.5 - 50.0
     lines: (str, bool)[]
     loop note in n.notes:
@@ -114,25 +159,53 @@ notebook_panel = (fonts: Fonts, n: mut Notebook, now: str) -> bool:
         else:
             loop l in wrap_text("{note.at}: {note.text}", col_w, 16): lines.push((l, false))
         lines.push(("", false))
+    work: (str, bool)[]
     if n.live.len() > 0:
-        lines.push(("Current errands",true))
+        work.push(("Current errands",true))
         loop status in n.live:
-            loop l in wrap_text(status,col_w,16): lines.push((l,false))
-        lines.push(("",false))
+            loop l in wrap_text(status,col_w,16): work.push((l,false))
+        work.push(("",false))
     if n.standing.len() > 0:
-        lines.push(("Standing",true))
+        work.push(("Standing",true))
         loop l0 in n.standing:
-            loop l in wrap_text(l0,col_w,16): lines.push((l,false))
-        lines.push(("",false))
-    per = int((h - 110.0) / 26.0)
-    first = max(0, lines.len() - per * 2)
-    loop k in first..lines.len():
-        i = k - first
+            loop l in wrap_text(l0,col_w,16): work.push((l,false))
+        work.push(("",false))
+    per = max(1, int((h - 110.0) / 26.0))
+    hist_n, work_n = notebook_spreads(lines.len(), work.len(), per)
+    total = hist_n + work_n
+    if wrote or n.page == -2: n.page = hist_n - 1
+    spread = notebook_spread(n.page, lines.len(), work.len(), per, n.live.len() > 0)
+    # (turning: the buttons; Page Up and Page Down; a controller's LB and RB. Not the arrows: they
+    # may be flying her while the notebook is open)
+    turn = 0
+    if mkey(.page_up): turn = -1
+    if mkey(.page_down): turn = 1
+    set_font(fonts.ui)
+    bx = x + w * 0.5
+    if spread > 0 and hud_button(Rect(bx - 196.0, y + 10.0, 110.0, 30.0), "< Earlier"): turn = -1
+    if spread < total - 1 and hud_button(Rect(bx + 86.0, y + 10.0, 110.0, 30.0), "Later >"): turn = 1
+    here = notebook_falls_open(lines.len(), work.len(), per, n.live.len() > 0)
+    if spread != here and total > 1 and hud_button(Rect(x + 150.0, y + 10.0, 92.0, 30.0), if here >= hist_n: "Errands" else: "Latest"): n.page = here; spread = here
+    if turn != 0:
+        spread = clamp(spread + turn, 0, total - 1)
+        n.page = spread
+    label = if spread >= hist_n: "the work in hand" else: "pages {spread * 2 + 1}-{spread * 2 + 2} of {hist_n * 2}"
+    text_centered(label, vec2(f32(bx), f32(y + 26)), 14, LIGHT_INK)
+    global notebook_view
+    notebook_view = NotebookView(spread, total, hist_n, per)
+    shown: (str, bool)[]
+    if spread < hist_n:
+        first = spread * per * 2
+        loop k in first..min(lines.len(), first + per * 2): shown.push(lines[k])
+    else:
+        first = (spread - hist_n) * per * 2
+        loop k in first..min(work.len(), first + per * 2): shown.push(work[k])
+    loop i in 0..shown.len():
         col = i / per
         row = i % per
         lx = x + 24.0 + f64(col) * w * 0.5
         ly = y + 56.0 + f64(row) * 26.0
-        l, pinned = lines[k]
+        l, pinned = shown[i]
         if pinned:
             circle(vec2(f32(lx + 4), f32(ly + 12)), 4, STAMP)
             ptext(l, vec2(f32(lx + 14), f32(ly + 4)), 17, rgba(0.35, 0.18, 0.08, 1))
@@ -146,6 +219,7 @@ notebook_panel = (fonts: Fonts, n: mut Notebook, now: str) -> bool:
             n.notes.push(Note(n.draft, now))
             n.draft = ""
             save_notebook(n)
+            n.page = -2                 # (shown at the next frame: the spread with the new line)
     else:
         rect_rounded(x + 20, wy - 6, w - 40, 34, 4, rgba(1, 1, 1, 0.5))
         cursor = if int(elapsed() * 2.0) % 2 == 0: "|" else: ""
