@@ -110,15 +110,18 @@ def run_margins(binary: Path) -> dict:
             raise RuntimeError(f"Margins probe failed (rc={res.returncode}): {res.stderr[-800:]}")
         spec = {}
         chains: list[dict[str, str]] = []
+        patrol_staging = {}
         market = {}
         for line in res.stdout.splitlines():
             if line.startswith("MARGIN_SPEC "):
                 spec = parse_kv(line)
             elif line.startswith("MARGIN_CHAIN "):
                 chains.append(parse_kv(line))
+            elif line.startswith("MARGIN_PATROL_STAGING "):
+                patrol_staging = parse_kv(line)
             elif line.startswith("MARGIN_MARKET "):
                 market = parse_kv(line)
-        return {"spec": spec, "chains": chains, "market": market}
+        return {"spec": spec, "chains": chains, "patrol_staging": patrol_staging, "market": market}
 
 
 @dataclass
@@ -410,6 +413,8 @@ def format_markdown(summary: dict, margins: dict | None) -> str:
         lines.append("")
         for row in margins["chains"]:
             lines.append("- `" + " ".join(f"{k}={v}" for k, v in row.items()) + "`")
+        if margins.get("patrol_staging"):
+            lines.append("- `patrol_staging " + " ".join(f"{k}={v}" for k, v in margins["patrol_staging"].items()) + "`")
         if margins.get("market"):
             lines.append("- `market " + " ".join(f"{k}={v}" for k, v in margins["market"].items()) + "`")
     return "\n".join(lines)
