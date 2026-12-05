@@ -3421,6 +3421,25 @@ The living world is the simulation of people, goods, money, news and war that ru
 you watch (`docs/SIM_SPEC.md`, `src/living_*.jo`).
 
 
+### Invitation
+
+- **Aliases:** a letter for the pilot, the cousin's letter, the name-day, the club's call.
+- **Definition:** what a useful deed of the pilot's leads to, later and further off. Medicine brought
+  to someone: days later a letter from them, held at whatever harbour office the pilot steps ashore
+  at, about a cousin who keeps a harbour up the coast. A fishing boat brought home: the skipper looks
+  out for the pilot in his town and asks him to his sister's name-day. A place at an air meet:
+  another town's flying club asks him over, in the paper and by letter. Each names the way (a
+  bearing and a town on it) and is made good by its host, who comes over to the pilot when he walks
+  into the town and puts him up for the night.
+- **Code:** `src/invitations.jo` (the world's side: written from the pilot's deeds, saved in
+  `World.invites`), `src/scene_seek.jo` (the one with something for him coming over),
+  `aegean.jo invite_frame` (handing over, the notebook line, the welcome and the spare room).
+- **Rules:** no marker and no closing deadline: a letter waits until collected; a host knows the
+  pilot however late he comes. One of each kind waits at a time, and a sender writes once. A
+  destination is 18-70 km off (about 30 km preferred), so a wandering pilot on one tank gets there
+  and back. `tests/invitations_test.jo`; `tools/invite_probe.jo` fires one from the Porto
+  medicine delivery.
+
 ### Path desk
 
 - **Aliases:** shared path search, walking-path budget.
