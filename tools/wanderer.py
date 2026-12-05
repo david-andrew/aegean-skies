@@ -34,6 +34,31 @@ BREADCRUMBS = [
     ("newsreel", "Newsreel film-company hook", ["paper", "talk", "board", "active"]),
 ]
 
+FIRST_HOUR_EVENTS = [
+    ("first_heard", "First remark heard"),
+    ("first_job_heard", "First job heard of"),
+    ("first_paid_job", "First job taken"),
+    ("first_takeoff", "First take-off"),
+    ("first_paid_takeoff", "First take-off with a job"),
+    ("first_delivery", "First delivery"),
+]
+
+JOB_CHANNELS = [
+    ("eleni_callout", "Eleni's call-out"),
+    ("board", "Board"),
+    ("talk", "Talk"),
+    ("paper_stand", "Paper stand"),
+]
+
+
+def parse_detail(detail: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for part in detail.split(","):
+        if ":" in part:
+            k, v = part.split(":", 1)
+            out[k] = v
+    return out
+
 
 def parse_kv(line: str) -> dict[str, str]:
     out: dict[str, str] = {}
@@ -115,6 +140,7 @@ def run_seed(
     max_frames: int,
     welcome: bool,
     timeout_s: int,
+    newcomer: bool = False,
 ) -> SeedResult:
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix=f"wander-s{seed}-") as td:
@@ -124,6 +150,8 @@ def run_seed(
         env["WANDER_MAX_FRAMES"] = str(max_frames)
         if welcome:
             env["AEGEAN_WELCOME"] = "1"
+        if newcomer:
+            env["WANDER_NEWCOMER"] = "1"
         try:
             res = subprocess.run(
                 [str(binary)],
@@ -229,6 +257,50 @@ def summarize(results: list[SeedResult]) -> dict:
         agg["crashed_seeds"] = sum(1 for r in ok if r.stats.get("crashed") == "true")
         agg["wall_s_median"] = round(statistics.median([r.wall_s for r in ok]), 1)
 
+    # First-hour / newcomer event timings (fixed-step 60 Hz -> real_min = frame / 3600.0)
+    fh_per_seed: list[dict] = []
+    fh_medians: dict[str, dict] = {}
+    job_channel_counts: dict[str, int] = {k: 0 for k, _ in JOB_CHANNELS}
+    heard_channel_counts: dict[str, int] = {k: 0 for k, _ in JOB_CHANNELS}
+    for r in ok:
+        ev_map: dict[str, dict] = {}
+        for ev in r.events:
+            k = ev.get("kind", "")
+            if k and k not in ev_map:
+                fr = int(ev.get("frame", "-1"))
+                ev_map[k] = {
+                    "frame": fr,
+                    "real_min": round(fr / 3600.0, 2) if fr >= 0 else None,
+                    "real_s": round(fr / 60.0, 1) if fr >= 0 else None,
+                    "day": int(ev.get("day", "-1")),
+                    "lmin": int(ev.get("lmin", "-1")),
+                    "detail": parse_detail(ev.get("detail", "")),
+                    "raw_detail": ev.get("detail", ""),
+                }
+        job_src = ev_map.get("first_paid_job", {}).get("detail", {}).get("source", "")
+        if job_src in job_channel_counts:
+            job_channel_counts[job_src] += 1
+        heard_ch = ev_map.get("first_job_heard", {}).get("detail", {}).get("channel", "")
+        if heard_ch in heard_channel_counts:
+            heard_channel_counts[heard_ch] += 1
+        fh_per_seed.append({
+            "seed": r.seed,
+            "events": ev_map,
+            "first_job_channel": job_src or None,
+            "first_job_heard_channel": heard_ch or None,
+        })
+    for ek, elabel in FIRST_HOUR_EVENTS:
+        mins = [row["events"][ek]["real_min"] for row in fh_per_seed if ek in row["events"] and row["events"][ek]["real_min"] is not None]
+        fh_medians[ek] = {
+            "label": elabel,
+            "count": len(mins),
+            "total": len(ok),
+            "rate": len(mins) / len(ok) if ok else 0.0,
+            "median_min": round(statistics.median(mins), 2) if mins else None,
+            "min_min": round(min(mins), 2) if mins else None,
+            "max_min": round(max(mins), 2) if mins else None,
+        }
+
     return {
         "seeds_total": n,
         "seeds_ok": len(ok),
@@ -236,6 +308,12 @@ def summarize(results: list[SeedResult]) -> dict:
         "breadcrumbs": breadcrumbs,
         "world_availability": avail,
         "activity": agg,
+        "first_hour": {
+            "medians": fh_medians,
+            "first_job_channels": job_channel_counts,
+            "first_job_heard_channels": heard_channel_counts,
+            "per_seed": fh_per_seed,
+        },
     }
 
 
@@ -280,6 +358,48 @@ def format_markdown(summary: dict, margins: dict | None) -> str:
             )
         lines.append("")
 
+    fh = summary.get("first_hour")
+    if fh and fh.get("per_seed"):
+        ch_labels = dict(JOB_CHANNELS)
+        lines.append("## First-Hour Discovery (Real Minutes at 60 Hz Fixed-Step)")
+        lines.append("")
+        lines.append("| Milestone | Reached | Rate | Median (min) | Min–Max (min) |")
+        lines.append("| --- | ---: | ---: | ---: | ---: |")
+        for ek, elabel in FIRST_HOUR_EVENTS:
+            m = fh["medians"][ek]
+            med = f"{m['median_min']:.2f}" if m["median_min"] is not None else "—"
+            rng = f"{m['min_min']:.2f}–{m['max_min']:.2f}" if m["min_min"] is not None else "—"
+            lines.append(f"| {elabel} | {m['count']}/{m['total']} | {m['rate']*100:.0f}% | {med} | {rng} |")
+        lines.append("")
+        jc = fh.get("first_job_channels", {})
+        hc = fh.get("first_job_heard_channels", {})
+        jc_str = ", ".join(f"{ch_labels[k]}: {jc.get(k, 0)}/{n_ok}" for k, _ in JOB_CHANNELS)
+        hc_str = ", ".join(f"{ch_labels[k]}: {hc.get(k, 0)}/{n_ok}" for k, _ in JOB_CHANNELS)
+        lines.append(f"**Channel that brought the first job**: {jc_str}.")
+        lines.append(f"**First channel where a job was heard of**: {hc_str}.")
+        wiped = [row["events"]["callout_wiped"]["real_min"] for row in fh["per_seed"] if "callout_wiped" in row["events"] and row["events"]["callout_wiped"].get("real_min") is not None]
+        if wiped:
+            lines.append(
+                f"**Diagnostic (`callout_wiped`)**: {len(wiped)}/{n_ok} seeds triggered a waiting-load call-out at 7–12 m "
+                f"(median {statistics.median(wiped):.2f} min) that was cleared on the same frame before draw by `pilot_reply_frame`'s 7 m listener check (`aegean.jo:850` vs `17710`)."
+            )
+        lines.append("")
+        lines.append("| Seed | Remark heard | Job heard (min / ch) | Job taken (min / ch) | Take-off | Paid take-off | Delivery |")
+        lines.append("| ---: | ---: | --- | --- | ---: | ---: | ---: |")
+        def fmt_m(row: dict, key: str) -> str:
+            ev = row["events"].get(key)
+            return f"{ev['real_min']:.2f}" if ev and ev.get("real_min") is not None else "—"
+        for row in fh["per_seed"]:
+            h_ch = ch_labels.get(row.get("first_job_heard_channel") or "", row.get("first_job_heard_channel") or "—")
+            j_ch = ch_labels.get(row.get("first_job_channel") or "", row.get("first_job_channel") or "—")
+            jh = f"{fmt_m(row, 'first_job_heard')} ({h_ch})" if "first_job_heard" in row["events"] else "—"
+            jt = f"{fmt_m(row, 'first_paid_job')} ({j_ch})" if "first_paid_job" in row["events"] else "—"
+            lines.append(
+                f"| {row['seed']} | {fmt_m(row, 'first_heard')} | {jh} | {jt} | "
+                f"{fmt_m(row, 'first_takeoff')} | {fmt_m(row, 'first_paid_takeoff')} | {fmt_m(row, 'first_delivery')} |"
+            )
+        lines.append("")
+
     if margins and margins.get("chains"):
         spec = margins.get("spec", {})
         lines.append(
@@ -305,6 +425,7 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=4, help="Parallel seed worker threads")
     ap.add_argument("--timeout", type=int, default=600, help="Per-seed wall-clock timeout (s)")
     ap.add_argument("--no-welcome", action="store_true", help="Disable AEGEAN_WELCOME=1")
+    ap.add_argument("--newcomer", action="store_true", help="Run in newcomer mode (walk/linger, learn of board before using it, fly claimed jobs)")
     ap.add_argument("--margins-only", action="store_true", help="Only run live-engine margins probe")
     ap.add_argument("--out", type=Path, default=None, help="Directory to write summary.json and summary.md")
     ap.add_argument("--smoke", action="store_true", help="Run smoke assertions for CI")
@@ -328,7 +449,7 @@ def main() -> int:
         with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
             futs = {
                 pool.submit(
-                    run_seed, binary, s, args.days, args.max_frames, not args.no_welcome, args.timeout
+                    run_seed, binary, s, args.days, args.max_frames, not args.no_welcome, args.timeout, args.newcomer
                 ): s
                 for s in seeds
             }
@@ -360,6 +481,7 @@ def main() -> int:
                     "days": args.days,
                     "max_frames": args.max_frames,
                     "welcome": not args.no_welcome,
+                    "newcomer": args.newcomer,
                 },
                 "margins": margins,
                 "summary": summary,

@@ -31,12 +31,26 @@ clean_word = (s: str) -> str:
     replace(replace(replace(replace(s, " ", "_"), "|", "/"), "=", ":"), "\n", "_")
 
 found_keys: {str: bool}
+first_seen: {str: bool}
+first_board_lead = ""
+callout_seen_on_screen = false
+last_ui_kind = ""
 last_day_logged = -1
 last_ui_talk_line = ""
 last_paper_frame = -100
 last_board_frame = -100
 war_first_minute = -1
 war_radio_checked = false
+
+first_event = (kind: str, detail: str = ""):
+    if kind in first_seen: return
+    first_seen[kind] = true
+    w = game.living_world
+    d = day_index(w.minute)
+    lm = local_minute(w.minute)
+    place = w.people[w.player].place
+    extra = if detail != "": " detail={clean_word(detail)}" else: ""
+    print("WANDER_EVENT kind={kind} day={d} minute={w.minute} lmin={lm} frame={frame_number()} place={place}{extra}")
 
 record_found = (kind: str, channel: str, detail: str):
     key = "{kind}:{channel}"
@@ -74,6 +88,13 @@ paper_has_hotel = (p: Paper) -> bool:
 paper_has_newsreel = (p: Paper) -> bool:
     paper_has(p, "newsreel") or paper_has(p, "film unit") or paper_has(p, "film company") or paper_has(p, "cameraman")
 
+paper_has_job_notice = (p: Paper) -> bool:
+    if let lead = p.lead:
+        if lower(lead.head).starts_with("wanted:") or lower(lead.body).contains("apply to "): return true
+    loop item in p.pieces:
+        if lower(item.head).starts_with("wanted:") or lower(item.body).contains("apply to "): return true
+    false
+
 count_owned_maps = (w: World) -> int:
     n = 0
     loop copy in w.maps.copies.values():
@@ -97,12 +118,84 @@ count_active_ads = (w: World) -> (int, int):
     (total, porto)
 
 observe_frame = ():
-    global last_day_logged, last_ui_talk_line, last_paper_frame, last_board_frame, war_first_minute
+    global last_day_logged, last_ui_talk_line, last_paper_frame, last_board_frame, war_first_minute, first_board_lead, callout_seen_on_screen, last_ui_kind
     w = game.living_world
     p = w.people[w.player]
     c = p.craft
     day = day_index(w.minute)
     n = frame_number()
+
+    # Track UI source before handling so job claims know whether they came from talk or board
+    if game.ui == .talk: last_ui_kind = "talk"
+    else if game.ui == .board: last_ui_kind = "board"
+
+    # First-hour / newcomer probe events (strictly read-only; frames are fixed-step 1/60 s)
+    if game.town_speech.speaker >= 0:
+        sp = game.town_speech.speaker
+        who = if sp < w.people.len(): w.people[sp].name else: "{sp}"
+        tag = game.town_speech.turn.tag
+        first_event("first_heard", "who={who},tag={tag}")
+        if tag.starts_with("load:"):
+            callout_seen_on_screen = true
+            first_event("heard_of_board", "channel=eleni_callout,who={who},tag={tag}")
+            first_event("first_job_heard", "channel=eleni_callout,who={who},tag={tag}")
+            if first_board_lead == "": first_board_lead = "eleni_callout"
+        else if lower(game.town_speech.turn.opening).contains("board"):
+            first_event("heard_of_board", "channel=remark,who={who}")
+
+    # Diagnostic: detect if a waiting-load call-out was committed to town_chat history at 7-12 m
+    # but wiped before draw() by pilot_reply_frame's 7 m listener check (aegean.jo:850 vs 17710).
+    if not callout_seen_on_screen and not ("callout_wiped" in first_seen):
+        loop cv in game.presentation.town_chat:
+            if cv.opening.starts_with("load:"):
+                who_w = if cv.speaker >= 0 and cv.speaker < w.people.len(): w.people[cv.speaker].name else: "{cv.speaker}"
+                first_event("callout_wiped", "who={who_w},tag={cv.opening}")
+                break
+
+    if game.ui == .board:
+        first_event("first_board", "place={game.ui_place}")
+        b_jobs = count_porto_jobs(w)
+        if game.ui_place != 0 or b_jobs.0 > 0:
+            first_event("first_job_heard", "channel=board,place={game.ui_place}")
+
+    if game.ui == .talk:
+        who_t = if game.ui_folk >= 0 and game.ui_folk < game.folks.len(): w.people[game.folks[game.ui_folk].person].name else: "unknown"
+        first_event("first_talk", "who={who_t}")
+        low_t = lower(game.ui_line)
+        if low_t.contains("board"):
+            first_event("heard_of_board", "channel=talk,who={who_t}")
+            if first_board_lead == "": first_board_lead = "talk"
+        has_work_offer = false
+        loop lbl in game.talk_option_labels:
+            ll = lower(lbl)
+            if ll.contains("across town") or ll.contains("on foot"): continue
+            if ll.contains("arrange carrying") or ll.contains("arrange the carrying") or ll.starts_with("fly "):
+                has_work_offer = true; break
+        if has_work_offer or low_t.contains("medicine") or low_t.contains("delivery") or low_t.contains("work for a pilot") or low_t.contains("up on the board"):
+            first_event("first_job_heard", "channel=talk,who={who_t}")
+
+    if game.ui == .leisure and game.leisure_ui == 9 and game.leisure.sitting == "":
+        first_event("first_paper_stand", "place={p.place}")
+        if paper_has_job_notice(game.paper_today):
+            first_event("first_job_heard", "channel=paper_stand,place={p.place}")
+            if first_board_lead == "": first_board_lead = "paper_stand"
+
+    claimed_jid = -1
+    claimed_dest = -1
+    claimed_loaded = false
+    loop j in w.jobs.values():
+        if j.carrier == w.player and (j.state == .claimed or j.state == .delivered):
+            if j.state == .claimed and claimed_jid < 0:
+                claimed_jid = j.id; claimed_dest = j.destination; claimed_loaded = j.loaded
+            src = if last_ui_kind == "talk": (if first_board_lead == "paper_stand": "paper_stand" else: "talk") else: (if first_board_lead != "": first_board_lead else: "board")
+            first_event("first_paid_job", "source={src},job={j.id},origin={j.origin},dest={j.destination},reward={j.reward_cents}")
+            if j.state == .delivered:
+                first_event("first_delivery", "job={j.id},origin={j.origin},dest={j.destination},paid={j.paid_cents}")
+
+    if game.me.mode == .aboard and not game.pc.state.on_water and not game.pc.state.on_ground and not game.pc.state.moored and not game.pc.state.crashed and game.pc.state.position.y > 4.0:
+        first_event("first_takeoff", "place={p.place},carrying={claimed_jid >= 0}")
+        if claimed_jid >= 0:
+            first_event("first_paid_takeoff", "job={claimed_jid},dest={claimed_dest},loaded={claimed_loaded}")
 
     if war_first_minute < 0 and patrol_at_war(w):
         war_first_minute = w.minute
@@ -401,5 +494,9 @@ update = (dt: f64):
     observe_frame()
 
 draw = ():
-    if (game.ui != .none or game.rt.open or game.stay.active or game.title.open or frame_number() < 4) and not game.skip.active:
+    n = frame_number()
+    # Keep screen camera axes live for airborne stick steering (screen_aim) and on-foot look rays (foot_look/paper stand).
+    # With AEGEAN_NO_WORLD=1 at 64x36 this only updates the camera matrices and HUD overlays.
+    live_cam = (game.me.mode == .aboard and not game.pc.state.moored and n % 5 == 0) or (game.me.mode == .walking and n % 10 == 0)
+    if (game.ui != .none or game.rt.open or game.stay.active or game.title.open or n < 4 or live_cam) and not game.skip.active:
         base_draw()
