@@ -3755,8 +3755,8 @@ open home-board jobs exist at that minute, and none did when the glossary's imag
 
 - **Aliases:** someone on the quay with an errand, Eleni's medicine, the first hour's reason to fly.
 - **Definition:** a sender whose own load sits at their harbour's store or on its quay, posted for
-  a pilot and taken by nobody, and wanted at the other end within half a day, says so aloud when
-  the pilot passes close, once a day, from seven in the morning till eight in the evening (not
+  a pilot and taken by nobody, and wanted at the other end within half a day, calls it out when
+  the pilot comes within about twelve metres and isn't hurrying, before anyone nearer speaks, once a day, from seven in the morning till eight in the evening (not
   while the harbour is shut): what it is, for whom, which way the other harbour lies, and that it
   is up on the board ("Maria's waiting on this medicine at Agios Nikolaos, over to the east, and
   not a pilot about. It's up on the board."). Said ahead of small talk, with no roll, and never at
