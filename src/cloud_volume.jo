@@ -481,8 +481,9 @@ cloud_paint = (local_normal: vec3, p: vec3, world: vec3, ray: vec3, mpp: f32, i:
     distance = length(world-u.cam)
     # (clouds keep their cream through the haze longer than the land does)
     air = 1.0-exp(-distance*max(u.fog,0.000001)*0.14)
-    # (the haze over a cloud half desaturated: a cyan cast flattened far towers' two values)
-    mix(light,mix(i.air,vec3(dot(i.air,vec3(0.2126,0.7152,0.0722))),0.75),air)
+    # (the haze over a cloud is pre-desaturated on the CPU by cloud_air_color: 75% grey by day
+    # so far towers stay cream/slate, relaxing into the warm glow band at dusk)
+    mix(light,i.air,air)
 
 volume_fs = (i: VolumeOut, u: VolumeParams) -> vec4:
     # Only ambiguous reconstruction pixels are marched again at full resolution.
@@ -709,7 +710,7 @@ cloud_cumulus_paint = (local_normal: vec3, p: vec3, world: vec3, ray: vec3, mpp:
     light *= 1.0+stroke*0.08
     distance = length(world-u.cam)
     air = 1.0-exp(-distance*max(u.fog,0.000001)*0.14)
-    mix(light,mix(i.air,vec3(dot(i.air,vec3(0.2126,0.7152,0.0722))),0.75),air)
+    mix(light,i.air,air)
 
 cloud_cumulus_hit = (p: vec3, world: vec3, ray: vec3, t: f32, leave: f32, fade: vec2, seed: f32, mpp: f32, i: VolumeOut, u: VolumeParams) -> vec4:
     path = max(leave-t,0.0)
@@ -1206,6 +1207,36 @@ volume_bounds = (v: CloudVolume, cam: vec3, vp: mat4) -> vec4:
     pad = world_drop(vec2(distance_xz + reach, 0)) - world_drop(vec2(distance_xz, 0))
     _volume_bounds_with(v, v.center, cam, vp, vec2(cos(v.heading), sin(v.heading)), pad)
 
+# Far-cloud aerial target (evaluated once per cloud on the CPU): matches the sky behind the cloud,
+# including the twilight glow band when present. Keeps the 75% grey desaturation in clear daytime
+# (so far towers stay cream/slate rather than cyan) and relaxes it at dusk so distant clouds melt
+# into the warm sunset horizon instead of turning grey-lavender.
+cloud_air_color = (dir: vec3, cam_y: f32, L: Light) -> vec3:
+    air = sky_air_color(dir.y, cam_y, L.sun_dir.y, L.sky_top, L.sky_horizon, L.haze)
+    if L.afterglow.x > 0.001:
+        h = max(cam_y, 0.0)
+        dip = sqrt(h * (2.0 * f32(EARTH_RADIUS) + h)) / (f32(EARTH_RADIUS) + h)
+        g = glow_band_at(dir, dip, L.afterglow, L.glow_low, L.glow_high, L.glow_belt)
+        air = air * (1.0 - g.w) + g.xyz
+    desat = 0.75 * (1.0 - clamp(L.afterglow.x * 0.85, 0.0, 0.85))
+    mix(air, vec3(dot(air, vec3(0.2126, 0.7152, 0.0722))), desat)
+
+# Cloud shaded-body colour (evaluated once per frame on the CPU): keeps the painted slate untouched
+# at clear midday, blends toward the approved sunset shade as sunset builds, and gently harmonizes
+# with the live sky and air palette during golden hour or hazy/dusty air while preserving value contrast.
+cloud_paint_shade_of = (base_shade: vec3, L: Light) -> vec3:
+    s = mix(base_shade, L.sunset_shade, L.sunset)
+    el = f64(normalize(L.sun_dir).y)
+    haze_w = f32(clamp(f64(L.turbidity) / 1.4, 0.0, 1.0)) * 0.5
+    golden_w = f32((1.0 - smoothstep(0.10, 0.40, el)) * smoothstep(-0.15, 0.05, el)) * (1.0 - L.sunset) * 0.45
+    w = clamp(haze_w + golden_w, 0.0, 0.65)
+    if w <= 0.0001: return s
+    live = mix(L.shade, mix(L.sky_top, L.sky_horizon, 0.4), 0.35)
+    s_lum = dot(s, vec3(0.2126, 0.7152, 0.0722))
+    l_lum = max(dot(live, vec3(0.2126, 0.7152, 0.0722)), 0.01)
+    live = live * clamp(s_lum / l_lum, 0.55, 1.45)
+    mix(s, live, w)
+
 draw_cloud_volumes = (clouds: CloudVolume[], L: Light):
     global volume_visible, volume_instances, volume_instances_ring, volume_instances_slot, volume_color, volume_weather_small,volume_rain_small,volume_occluders,volume_occluder_local,volume_occluder_yaw,volume_occluder_pad
     if not __post_active or scene_depth().id == 0: return
@@ -1282,7 +1313,7 @@ draw_cloud_volumes = (clouds: CloudVolume[], L: Light):
             if not (rel_cam.x >= box_lo.x and rel_cam.x <= box_hi.x and rel_cam.y >= box_lo.y and rel_cam.y <= box_hi.y and rel_cam.z >= box_lo.z and rel_cam.z <= box_hi.z):
                 sh_kind = 0
         composite_low = min(composite_low,rect.xy); composite_high = max(composite_high,rect.zw)
-        air = sky_air_color(normalize(render_world(v.center,cam)-cam).y,cam.y,L.sun_dir.y,L.sky_top,L.sky_horizon,L.haze)
+        air = cloud_air_color(normalize(render_world(v.center,cam)-cam),cam.y,L)
         instances.push(VolumeInstance(rect, local_center, v.extent, vec4(yaw.x, yaw.y, v.shape, v.tone), v.weather,v.growth,air,cloud_stamp_slab(int(v.stamp)),cloud_stamp_voxels(int(v.stamp),v.mirror)))
         inst_kinds.push(sh_kind)
     volume_occluders = selected
@@ -1328,10 +1359,9 @@ draw_cloud_volumes = (clouds: CloudVolume[], L: Light):
     # (the low tier keeps the strokes and bands, not the brushed silhouettes:
     # their noise at every march step near a surface cost redfox about 0.3 ms)
     p.paint = vec2(if render_quality.tier == 0: 0.0 else: cloud_paint_switches.x,cloud_paint_switches.y)
-    p.paint_light = volume_paint_light; p.paint_shade = volume_paint_shade
-    # (while the sun is on the water the shaded sides and bases take the sunset's shade,
-    # their lit edges its light: provisional tint from L.sunset_shade)
-    p.paint_shade = mix(p.paint_shade, L.sunset_shade, L.sunset)
+    p.paint_light = volume_paint_light
+    # (clear midday stays on volume_paint_shade; sunset, golden hour and hazy/dusty air harmonize on CPU)
+    p.paint_shade = cloud_paint_shade_of(volume_paint_shade, L)
     sun_clip = vp * vec4(L.sun_dir, 0)
     sun_uv = sun_clip.xy / max(sun_clip.w, 0.0001) * 0.5 + vec2(0.5, 0.5)
     # Moist air makes breaks visible outside the golden hour too. The same
