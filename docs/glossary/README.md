@@ -755,8 +755,17 @@ On the rivers branch until it lands.
   shelf, the colours on a board, trestles, drums, a ladder and a painted sign; an apron in front;
   and a **berth** on the water where the aircraft lies nose-in to the deck. The town's mechanic
   works there mornings (7:00 to 12:30) and from three till six.
+- **Finding it** (it is the harbour's fitter's shed too):
+  - A sign on a post where the town's quay comes to the deck, both faces: "MECHANIC / REPAIRS &
+    PAINT".
+  - An engine out on its stand inside the open front, being worked on.
+  - With her engine under 65%, people in the harbour may name the mechanic and the shed in
+    passing ("Your engine's coughing. Paolo sees to engines: the shed on the water, with the
+    sign.").
+  - At her mooring, the aircraft's own menu (G) has "Ask the fitter at the shed to look her over",
+    which walks him to the bench.
 - **The visit:** tapping the workshop's bench or the painter walks the pilot over; the talk
-  offers "I'd like her painted". The painter brings the aircraft round to the berth (a few
+  offers "I'd like her painted" and, at the shed, "Could you look her over?" (the repair desk). The painter brings the aircraft round to the berth (a few
   minutes pass), and the shop's **panel** opens: the painter's card (name, price and time for
   what is changed) over the paint's four tabs, at the side of the screen (along the bottom of
   one held upright), the view turning round the aircraft with a drag beside it. The paint chosen
@@ -3742,6 +3751,25 @@ open home-board jobs exist at that minute, and none did when the glossary's imag
   a load); `AEGEAN_LEISURE=lead-ride` (he has walked up to the one who wants the lift).
 
 
+### A load waiting on its quay
+
+- **Aliases:** someone on the quay with an errand, Eleni's medicine, the first hour's reason to fly.
+- **Definition:** a sender whose own load sits at their harbour's store or on its quay, posted for
+  a pilot and taken by nobody, and wanted at the other end within half a day, calls it out when
+  the pilot comes within about twelve metres and isn't hurrying, before anyone nearer speaks, once a day, from seven in the morning till eight in the evening (not
+  while the harbour is shut): what it is, for whom, which way the other harbour lies, and that it
+  is up on the board ("Maria's waiting on this medicine at Agios Nikolaos, over to the east, and
+  not a pilot about. It's up on the board."). Said ahead of small talk, with no roll, and never at
+  a table. Their day doesn't change for it: in a new game this is Eleni, at her store on Porto's
+  waterfront by the harbour as the game opens. Once the load is taken, by the pilot or anyone,
+  it is no longer said. Nothing is marked and guidance stays off.
+- **Code:** `src/waiting_load.jo` (`waiting_load`, `waiting_load_said`); `town_chat` in
+  `src/town_chat.jo`; `tests/waiting_load_test.jo`.
+- **A tired engine:** a mechanic in the pilot's harbour, met in passing while her engine is under
+  65%, may remark on it and the shed ("That engine of yours sounds tired. Bring her round to the
+  shed some morning."), one of their small-talk openings. At the shed's bench, the mechanic's talk
+  has "Could you look her over?", which opens the repair desk.
+
 ### Errands of the islands
 
 - **Aliases:** the mail, the papers, the ice run, the sponges, the nurse; period work.
@@ -4158,7 +4186,17 @@ of it. There are no needs meters and no penalties, ever (`docs/leisure.md`).
   has heard. It carries the harbour's and its people's news, telegrams (far reports), shortages,
   the market's prices with the latest word of them elsewhere, the harbour office's weather, and
   posted work and air meets as notices. It is read-only, and bought once a day.
-- **Code:** `src/newspaper.jo`, `src/newspaper_view.jo`; `leisure_buy_paper` in `src/leisure.jo`.
+- **Where it is found:**
+  - On the coffee house's table, as before.
+  - On a **paper stand** beside every core harbour's notice board: a slanted wooden tray on two
+    legs with the folded papers in it and an honesty box. That harbour's paper, the coin going to
+    its market.
+  - On a stand on the street beside the Hotel Ancora's door (the hotel's paper).
+  - The stands are used like anything else (Space, a click, a tap): he walks over, a coin goes in
+    once a day, and the paper opens there. Read again the same day for nothing. No key to know.
+- **Code:** `src/newspaper.jo`, `src/newspaper_view.jo`; `leisure_buy_paper` and
+  `paper_from_stand` in `src/leisure.jo`; `paper_stand_mesh`, `paper_stand_spots`,
+  `paper_stand_open`, `hotel_paper_at` in `aegean.jo`.
 - **Capture:** `AEGEAN_LEISURE=paper` (`AEGEAN_PAPER_SCROLL=<px>`).
 
 ### Dock fishing
@@ -4228,7 +4266,8 @@ of it. There are no needs meters and no penalties, ever (`docs/leisure.md`).
 
 - **Aliases:** using the thing itself, walking over to it, the look highlight, the gleam.
 - **Definition:** the game's standing preference is the thing in the world over a button or a card.
-  On foot, these are looked at and used with Space (or tapped on touch input), instead of their cards:
+  On foot, these are used by one rule, instead of their cards: Space uses what is highlighted, a
+  click on the thing does the same, and so does a tap on touch input:
   - one's own aircraft at her mooring: the cockpit ("Climb aboard"), and the engine ("Work on her");
   - the pilot's table and the bar's stool ("Sit", "Sit at the bar");
   - the hotel's desk ("Ask for a room") and the barber's chair ("A shave");
@@ -4264,12 +4303,16 @@ of it. There are no needs meters and no penalties, ever (`docs/leisure.md`).
   the box's outline for everything (for measuring what the shape costs). It goes
   by where the camera looks, not where he faces: a ray from the camera through the middle of the
   screen, or a thing within about three and a half degrees of it, the one nearest the ray first,
-  then the nearest one. His own body never counts. Space uses it, whether the mouse is locked to the
-  view or not; a mouse click never interacts with things in the world (on foot it only takes the
-  mouse for the view). There is no pointer on foot. On touch input, a tap on any thing still goes to
-  it (gated on actual touches, not the platform), and on a touch screen the looked-at thing is lit
-  as well. Seated, the band's stand, the jar, the board and the paper are pointed at with the mouse
-  free and used with Space (or tapped on touch input), and a small label over the thing says
+  then the nearest one. His own body never counts. With the mouse free, a thing the pointer is
+  moved onto is lit instead, while the pointer stays on it (`foot_pick`, `foot_pointer_lit`); a
+  pointer lying still lights nothing that the view carries under it. Space uses the lit thing, whether the mouse is
+  locked to the view or not. A click uses it too: with the mouse free, only a click on the thing
+  itself (a click anywhere else takes the mouse for the view); with the mouse locked, the lit thing
+  in the middle of the view. On touch input, a tap on any thing goes to it (gated on actual
+  touches, not the platform), and on a touch screen the looked-at thing is lit as well. The picnic
+  basket and the springs' steps are clicked the same way (`click_at`). Seated, the band's stand,
+  the jar, the board and the paper are pointed at with the mouse free and used with Space, a click
+  (a press and a let-go in the same place: a drag turns the view) or a tap, and a small label over the thing says
   what it does (`draw_thing_label`). A touch screen has no hover. When the view comes to rest, the things near
   and in view catch the light for a moment instead, and again every eight seconds while it stays
   still: a small four-pointed glint with no words (`gleam_step`, `gleam_now`, `draw_gleams`). This
@@ -4340,8 +4383,8 @@ of it. There are no needs meters and no penalties, ever (`docs/leisure.md`).
   - **Time passes visibly**: the living world's clock runs a few minutes a frame, the light at the
     window turns, a small clock shows it, the lamp is lit after dark and out while asleep.
 - **By its things, not buttons:** there is no button bar in a room. One highlights the thing itself
-  and presses Space (or uses the arrows / d-pad with Space, Enter or A, or taps it on touch input;
-  mouse clicks do not interact with room objects, and dragging still orbits the view)
+  and presses Space or clicks it (or uses the arrows / d-pad with Space, Enter or A, or taps it on
+  touch input; a click is a press and a let-go in the same place, and dragging still orbits the view)
   (`src/room_walk.jo`): the bed, the chair (at a family's, one's place at their table), the
   hotel's French window, or the door.
   - **Getting there:** the pilot gets up out of the chair or the bed by degrees, walks round the
@@ -4354,7 +4397,7 @@ of it. There are no needs meters and no penalties, ever (`docs/leisure.md`).
     (`room_bed_edge`; the figure's posture 7, lying back from sitting; `ROOM_LIE_SECONDS` for the
     three). Getting up is the same the other way.
   - **The bed:** lying down sleeps until morning of an evening or at night, else rests until the
-    evening (`room_sleep_until`). A touch tap on a thing wakes him, and once he's up he goes
+    evening (`room_sleep_until`). A click or a touch tap on a thing wakes him, and once he's up he goes
     there. A key wakes him only (Back or Escape among them, never also the way out). He stays
     lying until he's sent somewhere: the bed used again, or Back, gets him up in the room.
   - **The night paid for:** the room is his until eleven the next morning. The desk then offers
