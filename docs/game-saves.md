@@ -157,7 +157,11 @@ query names it.
   Captures and debug: `AEGEAN_SEABED=<town>|"x z"` puts the bronze hand in the clearest bay near
   there at 12 m with a sponge divers' caique anchored over it (`AEGEAN_DIVE_AT` sets where the
   diver is in his round, `AEGEAN_SEABED_TRACE` prints what is applied and where the diver is); the
-  pause menu's Place page does the same at the nearest bay, and ends them.
+  pause menu's Place page does the same at the nearest bay, raises the find, and ends them.
+  Raising it is the boat's `lift` (the minute her crew began); once it is laid on her deck the
+  find's `on` names her, so the ledger says who holds it and it goes where she goes. A save made
+  mid-lift raises it again from the start on load. `AEGEAN_LIFT_AT=<s>` begins the lift that far
+  in (about 25 s the diver back aboard, 60 s breaking the surface, 75 s hanging, 100 s aboard).
 
 Capture folds a **copy** of traffic, daily life, portage, far transport and player ownership; it
 never releases a live scene lease to save. Club aircraft are checkpointed under their separate
