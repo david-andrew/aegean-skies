@@ -37,6 +37,10 @@ use '../src/air_events.jo'
 use '../src/air_race.jo'
 use '../src/debugmenu.jo'
 import '../src/living_jobs.jo' as jobs
+import '../src/aircraft_sales.jo' as sales
+use '../src/eclipse.jo'
+use '../src/camera_blend.jo'
+use '../src/spoken_view.jo'
 
 finish_settlement_registry()
 base_update:(f64)->void=game.update
@@ -61,10 +65,16 @@ loaded=()->bool:game.game_save_command=="" and not game.game_save_status().busy
 
 pressing=false
 key_down=false
+held_down=false
+held_key: Key? = none
+held_frames = 0
 # A key pressed for one frame, as the touch pad's buttons press them
 press_key=(k:Key):
     global key_down
     game.pad.pressed.push(k);key_down=true
+hold_key=(k:Key, n:int):
+    global held_key, held_frames
+    held_key = k; held_frames = n
 # The k-th thing on offer chosen, as a controller's button chooses it (for the next update only).
 press=(act:str)->bool:
     global pressing
@@ -86,13 +96,20 @@ walk_to=(p:vec3,back:f64=2.0):
     game.walker_point=world_point(game.me.pos)
 
 update = (dt: f64):
-    global frames,waited,pressing,key_down
+    global frames,waited,pressing,key_down,held_down,held_key,held_frames
     audit_finger()
+    if held_frames > 0:
+        if let hk = held_key:
+            game.pad.held.push(hk);held_down=true
+        held_frames -= 1
+        if held_frames <= 0: held_key = none
     base_update(dt)
     if pressing:
         ctl.choice=-1;pressing=false
     if key_down:
         game.pad.pressed=[];key_down=false
+    if held_down:
+        game.pad.held=[];held_down=false
     frames+=1;waited+=1
     assert(frames<limit,"PLAYTEST {case}: stuck at stage {stage}: {state_text()} offers {offers_text()}")
     if game.game_saves.error!="":
@@ -124,6 +141,7 @@ update = (dt: f64):
     if case=="dry":dry_case()
     if case=="bail" or case=="bail-canal" or case=="bail-sea":bail_case()
     if case.starts_with("audit-"):audit_case()
+    if case.starts_with("r3-"):r3_case()
 
 # Slot 1 is an occupied, paid hotel room. In the second process slot 2 is
 # saved before loading it, to catch a booking leaking into an unrelated world.
@@ -785,6 +803,10 @@ bail_case = ():
         bail_engagement = game.battle.actors[index].engagement
         note("bailing out: side {bail_side} engagement {bail_engagement} at {game.pc.state.position}")
         press_key(.t)
+        next(10)
+    else if stage == 10:
+        if waited < 1: return
+        press_key(.t)
         next(1)
     else if stage == 1:
         if not bail_wet:
@@ -1248,3 +1270,244 @@ audit_case=():
         note("loaded mid-{audit_saved_stage} via Game page: {audit_status()}")
         assert(game.sos.stage==audit_saved_stage,"tow or rescue lost on load")
         next(5)
+
+# ---------------- play-fixes-r3 regression cases ----------------
+r3_cam_from = CameraPose()
+r3_line_before = ""
+r3_sale_ad_idx = -1
+
+r3_case = ():
+    global r3_cam_from, r3_line_before, r3_sale_ad_idx
+    w = game.living_world
+    if case == "r3-bail":
+        # B#1: calm healthy floating aircraft never offers/allows bail; airborne single-tap does not bail; hold >= 0.85s bails.
+        if stage == 0:
+            if waited < 10: return
+            game.me.mode = .aboard
+            game.pc.state.moored = false
+            game.pc.state.on_water = true
+            game.pc.state.on_ground = false
+            game.pc.state.crashed = false
+            game.pc.state.capsized = false
+            game.pc.state.velocity = vec3(0, 0, 0)
+            game.pc.state.damage = game.DamageState()
+            game.pc.state.hull_damage = 0.0
+            game.pc.state.engine_damage = 0.0
+            ci = combat_index(game.battle, w.people[w.player].craft)
+            if ci >= 0: game.battle.actors[ci].fire = 0.0
+            assert(not has_offer("bail-out"), "calm floating healthy aircraft offered bail-out")
+            press_key(.t)
+            hold_key(.t, 60)
+            next(1)
+        else if stage == 1:
+            if waited < 65: return
+            assert(game.me.mode == .aboard and not game.pc.state.crashed,
+                "calm floating healthy aircraft bailed out on T: mode={game.me.mode} crashed={game.pc.state.crashed}")
+            # Now put aircraft airborne and single-tap T: must NOT bail out on unconfirmed tap
+            game.pc.state.position = vec3(game.pc.state.position.x, 220.0, game.pc.state.position.z)
+            game.pc.state.precise_ready = false
+            game.pc.state.on_water = false
+            game.pc.state.on_ground = false
+            game.pc.state.velocity = heading_vector(heading(game.pc.state)) * 45.0
+            press_key(.t)
+            next(2)
+        else if stage == 2:
+            if waited < 15: return
+            assert(game.me.mode == .aboard, "airborne single-tap T bailed out without hold/confirmation")
+            # Now hold T deliberately for 65 frames (~1.08 s) without a second tap while airborne: MUST bail out
+            hold_key(.t, 65)
+            next(3)
+        else if stage == 3:
+            if game.me.mode == .descent:
+                print("PLAYTEST PASS {case}: calm-floating blocked, airborne tap blocked, deliberate hold bailed")
+                quit()
+            assert(waited < 90, "airborne deliberate hold T did not bail out: mode={game.me.mode}")
+    else if case == "r3-wreck-wait":
+        # B#11: wrecked/capsized aboard after calling for help must offer F: wait for the boat (pickup-wait).
+        if stage == 0:
+            if waited < 10: return
+            game.me.mode = .aboard
+            game.pc.state.moored = false
+            game.pc.state.on_water = true
+            game.pc.state.crashed = true
+            game.pc.state.capsized = true
+            game.pc.state.velocity = vec3(0, 0, 0)
+            # Place out on open sea off Porto Vecchio
+            h = w.harbors[0]
+            sea_at = h.center + h.out * 600.0
+            game.pc.state.position = vec3(sea_at.x, 0.2, sea_at.z)
+            game.pc.state.precise_ready = false
+            next(1)
+        else if stage == 1:
+            if waited < 5: return
+            assert(has_offer("wreck-call"), "wrecked aboard missing wreck-call: {offers_text()}")
+            assert(press("wreck-call"), "failed to trigger wreck-call")
+            next(2)
+        else if stage == 2:
+            if game.sos.stage == .none or game.sos.stage == .routing: return
+            assert(has_offer("pickup-wait"), "wrecked aboard after calling help missing F: wait for the boat: stage={game.sos.stage} offers={offers_text()}")
+            o = game.offers_now()
+            found_f = false
+            loop e in o:
+                if e.act == "pickup-wait" and e.key == .f: found_f = true
+            assert(found_f, "pickup-wait not bound to F: {offers_text()}")
+            print("PLAYTEST PASS {case}: wrecked aboard offers F: wait for the boat")
+            quit()
+    else if case == "r3-patrol-rt":
+        # A#12: civilian pilot joining military patrol in free play must NOT get the 5 commander orders (0..4).
+        if stage == 0:
+            if waited < 15: return
+            game.me.mode = .aboard
+            game.pc.state.moored = false
+            game.pc.state.on_water = false
+            game.pc.state.position = vec3(1000.0, 350.0, -5500.0)
+            game.pc.state.precise_ready = false
+            game.battle.enabled = true
+            me_i = combat_index(game.battle, w.people[w.player].craft)
+            assert(me_i >= 0, "player missing from battle.actors")
+            game.battle.actors[me_i].side = 1
+            game.battle.actors[me_i].engagement = 77
+            # Add a flying military wingman on the same side & engagement
+            wing = game.battle.actors[me_i]
+            wing.craft = 999
+            wing.human = false
+            wing.status = .flying
+            wing.present = true
+            game.battle.actors.push(wing)
+            game.patrol.joined = 0
+            lines = game.rt_lines()
+            loop cmd in 0..5:
+                assert(not lines.contains(cmd), "civilian pilot in military patrol received commander order {cmd}: lines={lines}")
+            assert(lines.contains(RT_PATROL_LEAVE), "expected RT_PATROL_LEAVE in lines={lines}")
+            print("PLAYTEST PASS {case}: civilian patrol lines={lines} (no commander orders)")
+            quit()
+    else if case == "r3-y-and-talk":
+        # A#15: Y on foot gives toast feedback (not silent), and early 1/2 press in talk is not dropped by heard.ready.
+        if stage == 0:
+            if waited < 15: return
+            assert(game.me.mode == .walking and game.ui == .none)
+            game.toast = ""
+            game.toast_until = -1.0
+            press_key(.y)
+            next(1)
+        else if stage == 1:
+            if waited < 3: return
+            assert(game.toast != "", "pressing Y on foot was completely silent (toast empty)")
+            # Walk up to Eleni Vassiliou (person 1) or nearest folk and open talk
+            assert(game.folks.len() > 0, "no folks in Porto Vecchio")
+            best = 0
+            loop k in 0..game.folks.len():
+                if game.folks[k].person == 1: best = k; break
+            walk_to(game.folks[best].pos, 1.8)
+            next(2)
+        else if stage == 2:
+            if waited < 5: return
+            if game.ui != .talk:
+                assert(press("talk"), "no talk offer near folk: {offers_text()}")
+                return
+            r3_line_before = game.ui_line
+            next(3)
+        else if stage == 3:
+            # Verify speech is STILL streaming (within first 0.12 s, not heard.ready) when we press 1!
+            heard = spoken_peek("talk", game.ui_line)
+            if waited == 6:
+                assert(not heard.done and not heard.ready, "expected talk line still streaming at frame 6 (got ready=true, line='{game.ui_line}')")
+                press_key(.n1)
+                next(4)
+        else if stage == 4:
+            if waited < 4: return
+            heard = spoken_peek("talk", game.ui_line)
+            assert(heard.done and heard.ready,
+                "early 1 press at 0.10 s while streaming was dropped: done={heard.done} ready={heard.ready} line='{game.ui_line}'")
+            press_key(.n1)
+            next(5)
+        else if stage == 5:
+            if waited < 10: return
+            assert(game.ui_line != r3_line_before or game.ui != .talk,
+                "1 press after line finished did not choose reply: ui_line stayed '{game.ui_line}'")
+            print("PLAYTEST PASS {case}: Y on foot toasted and early 1 press finished stream & enabled reply")
+            quit()
+    else if case == "r3-market":
+        # B#7 & A#4: viewing shows options with reason when aircraft_exchange_reason != "" and disables unaffordable cash options.
+        if stage == 0:
+            if waited < 15: return
+            # Retire craft 5's owner (same fixture as tools/aircraft_sale_fixture.jo) directly on game.living_world
+            seller = game.living_world.aircraft[5].owner
+            game.living_world.people[seller].age = 62
+            game.living_world.people[seller].next_decision_minute = game.living_world.minute + 120
+            sid = sales.sale_list(game.living_world, 5)
+            assert(sid >= 0, "could not list aircraft for market test")
+            agent = sales.sale_viewing(game.living_world, sid)
+            assert(agent >= 0, "could not arrange viewing")
+            r3_sale_ad_idx = sales.sale_ad_index(game.living_world, sid)
+            ad = game.living_world.aircraft_sales.listings[r3_sale_ad_idx]
+            at = sales.sale_quay(game.living_world, ad.place, ad.dock)
+            game.me.mode = .walking
+            game.me.pos = vec3(at.x, f32(game.walk_height(game.towns, f64(at.x), f64(at.z))), at.z)
+            game.walker_point = world_point(game.me.pos)
+            game.living_world.people[game.living_world.player].place = ad.place
+            game.living_world.people[agent].place = ad.place
+            if not game.living_world.places[ad.place].residents.contains(agent): game.living_world.places[ad.place].residents.push(agent)
+            game.living_world.people[agent].pose.pos = game.me.pos + vec3(1.2, 0, 0)
+            game.sync_folk(game.folks, game.living_world, game.towns)
+            fk = game.folk_of(agent)
+            assert(fk >= 0, "viewing agent {agent} missing from folks at place {ad.place}")
+            game.folks[fk].pos = game.me.pos + vec3(1.2, 0, 0)
+            # Break exchange condition: player's own craft is unmoored -> aircraft_exchange_reason != ""
+            game.pc.state.moored = false
+            next(1)
+        else if stage == 1:
+            ad = game.living_world.aircraft_sales.listings[r3_sale_ad_idx]
+            fk = game.folk_of(ad.agent)
+            if fk >= 0:
+                game.folks[fk].pos = game.me.pos + vec3(1.2, 0, 0)
+                game.living_world.people[ad.agent].pose.pos = game.folks[fk].pos
+            if waited < 5: return
+            if game.ui != .talk:
+                assert(press("talk"), "no talk offer at viewing: {offers_text()}")
+                return
+            if waited < 15: return
+            assert(game.talk_option_labels.len() > 0, "B#7: viewing blanked talk options when aircraft_exchange_reason != ''")
+            joined = join(game.talk_option_labels, " | ")
+            assert(joined.contains("cash") or joined.contains("down"), "B#7: viewing hid buy options (person={game.folks[game.ui_folk].person} agent={ad.agent}): {joined}")
+            assert(joined.contains("fast") or joined.contains("moor") or joined.contains("berth"), "B#7: viewing omitted refusal reason: {joined}")
+            # Now test A#4: with player's craft moored at viewing harbour and only enough funds for deposit,
+            # cash option must stay disabled (pressing 1 does not buy or close talk) while finance option is enabled.
+            game.pc.state.moored = true
+            game.living_world.accounts[game.living_world.people[game.living_world.player].account].cents = sales.sale_deposit(ad.price)
+            press_key(.n1)
+            next(2)
+        else if stage == 2:
+            ad = game.living_world.aircraft_sales.listings[r3_sale_ad_idx]
+            fk = game.folk_of(ad.agent)
+            if fk >= 0:
+                game.folks[fk].pos = game.me.pos + vec3(1.2, 0, 0)
+                game.living_world.people[ad.agent].pose.pos = game.folks[fk].pos
+            if waited < 8: return
+            assert(game.living_world.people[game.living_world.player].craft != ad.craft, "A#4: unaffordable cash option was selectable!")
+            print("PLAYTEST PASS {case}: viewing shows options with reason when blocked and disables unaffordable cash")
+            quit()
+    else if case == "r3-eclipse-and-fish":
+        # A#11: eclipse debug forcing shifts clock to visible time; B#14: fishing_begin uses smooth camera blend.
+        if stage == 0:
+            if waited < 15: return
+            # Start in daytime (~09:30); force lunar-total (choice 13) -> clock must move to night!
+            game.eclipse_debug_set(13, game.eclipse_world_minute(), game.me.pos)
+            h_lunar = game.sky_hour()
+            assert(h_lunar >= 20.5 or h_lunar < 5.0, "A#11: forcing lunar-total left clock in daytime: {h_lunar:.2}")
+            # Force solar total (choice 6) -> clock must move to midday!
+            game.eclipse_debug_set(6, game.eclipse_world_minute(), game.me.pos)
+            h_solar = game.sky_hour()
+            assert(h_solar >= 8.5 and h_solar <= 16.5, "A#11: forcing solar total left clock outside daytime: {h_solar:.2}")
+            game.eclipse_debug_set(-1, game.eclipse_world_minute(), game.me.pos)
+            # B#14: capture camera pose before fishing_begin and verify frame-1 move is bounded (smooth blend)
+            r3_cam_from = game.cam_pose_now()
+            game.fishing_begin()
+            next(1)
+        else if stage == 1:
+            now_pose = game.cam_pose_now()
+            dp = f64(length(world_delta(now_pose.eye, r3_cam_from.eye)))
+            ang = acos(clamp(f64(dot(normalize(now_pose.dir), normalize(r3_cam_from.dir))), -1.0, 1.0)) * 180.0 / PI
+            assert(dp < 1.0 and ang < 10.0, "B#14: fishing_begin snapped camera dp={dp:.2} m, ang={ang:.1} deg in 1 frame")
+            print("PLAYTEST PASS {case}: eclipse clock shifted and fishing camera blended (dp={dp:.2} m, ang={ang:.1} deg)")
+            quit()

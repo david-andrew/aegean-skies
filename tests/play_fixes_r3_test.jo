@@ -1,0 +1,288 @@
+# Regression tests for play-fixes-r3 (written TDD: each verified to FAIL before its fix).
+use '../src/world.jo'
+use '../src/geography.jo'
+use '../src/sea.jo'
+use '../src/water_field.jo'
+use '../src/settlements.jo'
+use '../src/settlement_ports.jo'
+use '../src/lake_data.jo'
+use '../src/lake_ports.jo'
+use '../src/mooring.jo'
+use '../src/objects.jo'
+use '../src/flight.jo'
+use '../src/pilot.jo'
+use '../src/planes.jo'
+use '../src/player_intents.jo'
+use '../src/player_mooring.jo'
+use '../src/player_berth.jo'
+use '../src/vessel_types.jo'
+use '../src/living_geometry.jo'
+use '../src/living_types.jo'
+use '../src/living_seed.jo'
+use '../tools/aircraft_sale_fixture.jo'
+use '../src/living_travel.jo'
+use '../src/traffic.jo'
+use '../src/eclipse.jo'
+use '../src/eclipse_talk.jo'
+use '../src/combat.jo'
+use '../src/aircraft_sales.jo'
+use '../src/fishing_scene.jo'
+use '../src/bar_scene.jo'
+use '../src/world_point.jo'
+
+_r3_world_ready = false
+_r3_init_world = ():
+    global _r3_world_ready, geography_enabled
+    if _r3_world_ready: return
+    assert(load_land(embed('../assets/terrain.bin')))
+    assert(load_geography(embed('../assets/world.bin')))
+    geography_enabled = true
+    init_settlements()
+    _r3_world_ready = true
+
+test "A#13 closing a UI panel preserves last_walk_page key slots on the same spot":
+    # Step 1: notices + leisure + fish-buy-bucket (leisure gets G because notices has F and fish has R)
+    a: Offer[]
+    offer_add(a, "notices", "read the harbour notices", .f)
+    offer_add(a, "leisure", "fish from the dock", .f)
+    offer_add(a, "fish-buy-bucket", "buy a bucket", .r)
+    _ = current_offer_page(a, true)
+    # Step 2: walk closer to water edge so swim (.g) enters reach; sticky memory keeps leisure on G and puts swim on T
+    b: Offer[]
+    offer_add(b, "notices", "read the harbour notices", .f)
+    offer_add(b, "leisure", "fish from the dock", .f)
+    offer_add(b, "fish-buy-bucket", "buy a bucket", .r)
+    offer_add(b, "swim", "go for a swim", .g)
+    before = current_offer_page(b, true)
+    assert(before[1].act == "leisure" and before[1].key == .g and before[3].act == "swim" and before[3].key == .t)
+    # Step 3: open & close a UI panel (board/talk/chart) without moving: suppressed=true preserves last_walk_page
+    _ = current_offer_page([], true, true)
+    after = current_offer_page(b, true)
+    assert(before.len() == after.len())
+    loop k in 0..before.len():
+        assert(before[k].act == after[k].act and before[k].key == after[k].key,
+            "key slot shuffled after panel close for {before[k].act}: {before[k].key} -> {after[k].key}")
+    # Step 4: walking across empty ground (suppressed=false, all=[]) DOES clear last_walk_page so a new place gets fresh F
+    _ = current_offer_page([], true, false)
+    terrace: Offer[]
+    offer_add(terrace, "leisure", "sit at a table on the terrace", .f)
+    fresh = current_offer_page(terrace, true)
+    assert(fresh.len() == 1 and fresh[0].act == "leisure" and fresh[0].key == .f,
+        "walking across empty ground did not clear last_walk_page: got {fresh[0].key}")
+
+_haul_test_berth = (label: str, dock: vec3, out_dir: vec2, level: f64):
+    global pc, line, rope, was_moored
+    model = build_craft(Craft.gull, LIVERIES[0])
+    # Place Gull 11.5 m seaward of dock along out_dir, floating at water level
+    start = vec3(dock.x + out_dir.x * 11.5, f32(level), dock.z + out_dir.y * 11.5)
+    h = atan2(f64(out_dir.x), -f64(out_dir.y))
+    pc = make_flyer(.gull, 0, model.contacts, start, h)
+    pc.state.moored = false
+    pc.state.on_water = true
+    pc.state.position = vec3(start.x, f32(level + pc.spec.float_height), start.z)
+    pc.state.precise = world_point(pc.state.position)
+    pc.state.published = pc.state.position
+    pc.state.precise_ready = true
+    pc.state.velocity = vec3(0, 0, 0)
+    pc.throttle = 0.0
+    line = MooringLine()
+    rope = Rope()
+    was_moored = false
+    toasts: str[] = []
+    # Force a haul directly toward the dock (as throw_line does once line lands on bollard)
+    fast = dock - vec3(out_dir.x, 0, out_dir.y) * 2.0 + vec3(0, 1.5, 0)
+    line = MooringLine(stage = "haul", berth = dock, target = dock, fast = fast, from = start, land = fast, end = fast)
+    made = false
+    vessels = VesselFleet()
+    env = flight_env(0.0, start)
+    env.wind = vec3(0, 0, 0)
+    dt = 1.0 / 60.0
+    loop step_i in 0..1200:
+        _ = haul_line_step(dt, [], vessels, (b: PlayerBerth) -> bool:
+            made = true
+            moor(pc.state, vec3(dock.x, f32(level + pc.spec.float_height), dock.z), h)
+            true
+        , (m: str): toasts.push(m))
+        if made: break
+        if toasts.len() > 0: break
+        step(pc.spec, pc.state, Controls(throttle = 0.0), env, dt)
+    wp = craft_point(pc.state)
+    rem = hypot(f64(dock.x) - wp.x, f64(dock.z) - wp.z)
+    assert(made, "haul failed at {label} (rem={rem:.3} m, toasts={toasts}, stage={line.stage}, stall={line.stall:.2})")
+
+test "B#3 & A#3 thrown-line haul completes at Thalvoneli and every lake and settlement berth":
+    _r3_init_world()
+    # 1. All settlement lakes (Olythoria + Thalvoneli, both berths each)
+    tested = 0
+    loop lake in SETTLEMENT_LAKES:
+        s = world_settlements[settlement_by_id[lake.id]]
+        loop k in 0..s.harbor.len():
+            d = s.harbor[k]
+            approach = normalize(d.buoy.xz - d.at.xz)
+            _haul_test_berth("lake {s.name} berth {k}", d.at, approach, lake.level)
+            tested += 1
+    assert(tested >= 4, "expected at least 4 lake berths, tested {tested}")
+    # 2. All core harbours
+    hs = build_harbors()
+    loop p in 0..hs.len():
+        h = hs[p]
+        out2 = vec2(h.out.x, h.out.z)
+        loop k in 0..h.docks.len():
+            _haul_test_berth("core {SETTLEMENTS[p].name} berth {k}", h.docks[k], out2, 0.0)
+            tested += 1
+    # 3. ALL remote settlement harbours (every berth!)
+    far_tested = 0
+    loop s in world_settlements:
+        if not s.remote_harbor or s.harbor.len() == 0: continue
+        if lake_town(s.id): continue
+        loop k in 0..s.harbor.len():
+            d = s.harbor[k]
+            approach = normalize(d.buoy.xz - d.at.xz)
+            _haul_test_berth("settlement {s.name} ({s.id}) berth {k}", d.at, approach, f64(d.at.y))
+            far_tested += 1
+    assert(far_tested >= 10, "expected >=10 remote settlement berths tested, got {far_tested}")
+
+test "A#4 NPC arrival at Kalamos berth 1 and 2 and other core docks moors facing open water":
+    _r3_init_world()
+    w = sale_fixture()
+    model = build_craft(.ibis, LIVERIES[0])
+    # Test Kalamos (place=1) docks 0 and 1, plus Porto Vecchio (0) dock 1
+    loop pair in [(1, 0), (1, 1), (0, 1)]:
+        place = pair.0; dock = pair.1
+        h = w.harbors[place]
+        # Free the dock if occupied
+        loop k in 0..w.aircraft.len():
+            if w.aircraft[k].place == place and w.aircraft[k].dock == dock:
+                w.aircraft[k].place = -1; w.aircraft[k].dock = -1
+        c = 3
+        actor = w.aircraft[c].owner
+        # Simulate an NPC arriving shoreward (-h.out) into the dock via commit_arrival
+        trip_id = 900 + place * 10 + dock
+        w.trips[trip_id] = Trip(id = trip_id, actor = actor, craft = c, mode = .aircraft, state = .active,
+            origin = 0, destination = place, origin_dock = 0, claimed_dock = dock,
+            reason = Reason(purpose = .delivery, actor = actor, origin = 0, destination = place))
+        w.aircraft[c].trip = trip_id
+        w.aircraft[c].state = .taxi
+        w.aircraft[c].place = -1; w.aircraft[c].dock = -1
+        w.aircraft[c].move_owner = .abstract_world
+        w.aircraft[c].pose = Pose(pos = h.docks[dock], rot = facing(-h.out))
+        rev = w.aircraft[c].revision
+        assert(commit_arrival(w, trip_id, place, dock, rev), "commit_arrival failed for place={place} dock={dock}")
+        # World record pose must face seaward (+h.out), never shoreward
+        world_nose = quat_rotate(w.aircraft[c].pose.rot, vec3(0, 0, -1))
+        assert(dot(world_nose, h.out) > 0.99, "world pose at place={place} dock={dock} faces shore: dot={dot(world_nose, h.out):.2}")
+        # Projected Traffic must also face seaward (+h.out)
+        tr = Traffic(craft = c, spec = craft_spec(.ibis, model.contacts))
+        traffic_projection(tr, w)
+        assert(tr.state.moored and dot(forward(tr.state), h.out) > 0.99,
+            "traffic pose at place={place} dock={dock} faces shore: dot={dot(forward(tr.state), h.out):.2}")
+
+test "A#11 townsfolk eclipse_talk_lines notices forced solar and lunar eclipses":
+    # Pick a quiet day with no real calendar eclipse nearby
+    quiet_min = 0
+    eclipse_force_off()
+    assert(eclipse_talk_lines(quiet_min, 570, 2, 0.0, 0.0, 5).len() == 0, "expected no calendar eclipse talk on day 0")
+    # Force a solar total eclipse -> townsfolk must remark on it!
+    eclipse_force_phase("total", f64(quiet_min), 0.0, 0.0)
+    solar_lines = eclipse_talk_lines(quiet_min, 570, 2, 0.0, 0.0, 5)
+    assert(solar_lines.len() > 0, "townsfolk ignored forced solar eclipse")
+    # Force a lunar total eclipse -> townsfolk must remark on it!
+    eclipse_force_phase("lunar-total", f64(quiet_min), 0.0, 0.0)
+    lunar_lines = eclipse_talk_lines(quiet_min, 570, 2, 0.0, 0.0, 5)
+    assert(lunar_lines.len() > 0, "townsfolk ignored forced lunar eclipse")
+    eclipse_force_off()
+
+test "B#14 fishing_here rejects spots where a moored caique lies directly in the cast path":
+    _r3_init_world()
+    w = sale_fixture()
+    # Stand on a flat quay edge facing open water at (0, 1.2, 0) with deep water ahead
+    # Use Porto Vecchio's actual town waterfront (out = towns[0].out)
+    h = w.harbors[0]
+    quay_spot = h.center + vec3(h.out.x, 0, h.out.z) * 18.0 + vec3(0, 1.2, 0)
+    me.mode = .walking
+    me.pos = quay_spot
+    me.yaw = atan2(f64(h.out.x), f64(h.out.z))
+    # Park player's own craft far away so near_own_craft is false
+    pc.state.position = quay_spot + vec3(500, 0, 500)
+    pc.state.moored = true
+    # Place a moored caique directly 5.5 m ahead in the cast line (fishing_float casts to 6.5 m)
+    ahead = fishing_ahead()
+    boat_at = quay_spot + ahead * 5.5
+    boat_at.y = 0.0
+    tw = Town(name = "Porto Vecchio", center = h.center, out = vec2(h.out.x, h.out.z), boats = [Boat(at = boat_at, head = ahead)])
+    hotel = HotelScene()
+    assert(not fishing_here(w, hotel, [tw], []), "fishing_here allowed casting straight into a moored caique 5.5 m ahead")
+
+test "B#1 bail_eligible and bail_hold_step gate calm floating aircraft and require deliberate hold":
+    calm = CraftState(on_water = true, on_ground = false, moored = false, crashed = false, capsized = false, hull_damage = 0.0)
+    assert(not bail_eligible(calm, 0.0), "calm floating healthy aircraft must never be bail-eligible")
+    moored_air = CraftState(on_water = false, on_ground = false, moored = true)
+    assert(not bail_eligible(moored_air, 1.0), "moored aircraft must never be bail-eligible")
+    parked = CraftState(on_water = false, on_ground = true, moored = false)
+    assert(not bail_eligible(parked, 0.0), "healthy parked landplane must not be bail-eligible")
+    assert(bail_eligible(parked, 0.5), "burning aircraft must be bail-eligible")
+    airborne = CraftState(on_water = false, on_ground = false, moored = false)
+    assert(bail_eligible(airborne, 0.0), "airborne aircraft must be bail-eligible")
+    sinking = CraftState(on_water = true, crashed = true, capsized = false)
+    assert(bail_eligible(sinking, 0.0), "sinking/crashed aircraft on water must be bail-eligible")
+    # Deliberate hold or second press: single tap fails; continuous hold >= BAIL_HOLD_SECONDS triggers; second tap confirms
+    h = BailHold()
+    dt = 1.0 / 60.0
+    assert(not bail_hold_step(h, true, true, true, dt))
+    assert(not bail_hold_step(h, true, false, false, dt) and h.held == 0.0 and h.confirm > 0.0)
+    # Second tap within confirm window triggers immediately
+    assert(bail_hold_step(h, true, true, true, dt), "second T press within confirm window failed to trigger bail-out")
+    # Expired confirm window requires fresh hold or second press
+    h_exp = BailHold()
+    assert(not bail_hold_step(h_exp, true, true, true, dt))
+    loop k in 0..160:
+        assert(not bail_hold_step(h_exp, true, false, false, dt))
+    assert(h_exp.confirm == 0.0)
+    assert(not bail_hold_step(h_exp, true, true, true, dt), "expired confirm window should not bail on single tap")
+    # Continuous hold without a second press triggers after BAIL_HOLD_SECONDS
+    h_hold = BailHold()
+    assert(not bail_hold_step(h_hold, true, true, true, dt))
+    triggered = false
+    loop k in 0..60:
+        if bail_hold_step(h_hold, true, false, true, dt): triggered = true; break
+    assert(triggered, "deliberate 1.0 s hold failed to trigger bail-out")
+    # Holding or double-pressing while ineligible (calm floating) never triggers
+    h2 = BailHold()
+    loop k in 0..120:
+        assert(not bail_hold_step(h2, false, k % 5 == 0, true, dt))
+
+test "B#7 & A#4 sale_viewing_choices shows blocked options with reasons and marks unaffordable cash disabled":
+    w = sale_fixture()
+    ad = w.aircraft_sales.listings[0]
+    feet = w.people[w.player].pose.pos
+    # When exchange_reason != "", options are STILL returned with the exchange reason attached (never blanked)
+    blocked = sale_viewing_choices(w, ad, feet, "Make your aircraft fast first.")
+    assert(blocked.len() >= 2, "expected cash and finance options when exchange blocked, got {blocked.len()}")
+    loop ch in blocked:
+        assert(ch.reason == "Make your aircraft fast first." and ch.words.contains("Make your aircraft fast first."))
+    # When player can only afford deposit (not cash), cash option is shown with price reason (disabled) and finance is enabled
+    wallet = w.people[w.player].account
+    w.accounts[wallet].cents = sale_deposit(ad.price)
+    mixed = sale_viewing_choices(w, ad, feet, "")
+    assert(mixed.len() >= 2)
+    cash_found = false; fin_found = false
+    loop ch in mixed:
+        if ch.option == 0:
+            cash_found = true
+            assert(ch.reason.contains("cash price") and ch.words.contains("cash price"), "cash option missing refusal reason: {ch.words}")
+        if ch.option == 1:
+            fin_found = true
+            assert(ch.reason == "", "affordable finance option unexpectedly disabled: {ch.reason}")
+    assert(cash_found and fin_found)
+
+test "A#11 eclipse_visible_hour shifts midday lunar to night and midnight solar to midday":
+    eclipse_force_phase("lunar-total", 0.0, 0.0, 0.0)
+    h_lun = eclipse_visible_hour(eclipse_forced, 11.5)
+    assert(h_lun != none and (h_lun! >= 20.5 or h_lun! < 5.0), "midday lunar should shift to night, got {h_lun}")
+    assert(eclipse_visible_hour(eclipse_forced, 23.0) == none, "already-night lunar needs no shift")
+    eclipse_force_phase("total", 0.0, 0.0, 0.0)
+    h_sol = eclipse_visible_hour(eclipse_forced, 23.5)
+    assert(h_sol != none and h_sol! >= 8.5 and h_sol! <= 16.5, "midnight solar should shift to midday, got {h_sol}")
+    assert(eclipse_visible_hour(eclipse_forced, 12.0) == none, "already-midday solar needs no shift")
+    eclipse_force_off()
+

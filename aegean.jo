@@ -4959,18 +4959,26 @@ seat_orbit_step = (dt: f64):
     follow.distance = clamp(follow.distance * zoom, 1.4, 7.0)
 
 
-fishing_here = () -> bool: fishing_here(living_world, hotel, towns, folks)
+fishing_here = () -> bool: fishing_here(living_world, hotel, towns, folks, vessels)
 
 fishing_begin = ():
     global ui, leisure_ui, leisure_line, angling
+    from = cam_pose_now()
     angling = Angling(place = living_world.people[living_world.player].place)
     ui = .leisure; leisure_ui = 10; leisure_line = ""
     fishing_begin(follow, towns)
+    follow.placed = false
+    update_player_follow(0.0, input = false)
+    camera_blend_start(cam_blend, from, 0.75)
 
 fishing_end = ():
     global ui
+    from = cam_pose_now()
     fishing_end(living_world, notebook, follow)
     ui = .none
+    follow.placed = false
+    update_player_follow(0.0, input = false)
+    camera_blend_start(cam_blend, from, 0.55)
 
 draw_fishing = ():
     if ui == .leisure and leisure_ui == 10: draw_fishing(t)
@@ -7970,17 +7978,20 @@ free.speed = 120.0
 capture_sky_start = to_float(env("AEGEAN_HOUR") ?? "")
 if capture_sky_start==none and env("AEGEAN_HOUR_RATE")!=none: capture_sky_start=live_hour()
 debug_sky_preview: f64?
+eclipse_sky_hour: f64?
+eclipse_sky_t = 0.0
 # AEGEAN_HOUR_RATE: hours of the day per second (captures: a dusk in seconds); by default 1/240 (one game hour per four real minutes)
 hour_rate = to_float(env("AEGEAN_HOUR_RATE") ?? "") ?? (1.0 / f64(lt.TICKS_PER_MINUTE))
 t = 0.0
 # The World page previews the light while paused. Capture clocks also stay outside the save.
 sky_hour = () -> f64:
     if let preview=debug_sky_preview: return preview
+    if let eh=eclipse_sky_hour: return ((eh+(t-eclipse_sky_t)*hour_rate)%24.0+24.0)%24.0
     if let start=capture_sky_start: return ((start+t*hour_rate)%24.0+24.0)%24.0
     live_hour()
 
 hud_clock_text = () -> str:
-    if debug_sky_preview != none or capture_sky_start != none:
+    if debug_sky_preview != none or eclipse_sky_hour != none or capture_sky_start != none:
         m = int(floor(sky_hour() * 60.0)) % 1440
         if m < 0: m += 1440
         return "{m / 60:02}:{m % 60:02}"
@@ -8949,12 +8960,22 @@ eclipse_debug_labels = () -> str[]:
     out.push("Next real one, here")
     out
 eclipse_debug_set = (choice: int, minute: f64, at: vec3):
-    global eclipse_debug_choice
+    global eclipse_debug_choice, debug_sky_preview, eclipse_sky_hour, eclipse_sky_t
     eclipse_debug_choice = choice
+    debug_sky_preview = none
     x = f64(at.x) / 1000.0; z = f64(at.z) / 1000.0
-    if choice < 0: eclipse_force_off()
-    else if choice < ECLIPSE_PHASES.len(): eclipse_force_phase(ECLIPSE_PHASES[choice], minute, x, z)
-    else: eclipse_force_row(max(eclipse_next_row(minute), 0), 40.0, minute, x, z)
+    if choice < 0:
+        eclipse_force_off()
+        eclipse_sky_hour = none
+        return
+    apply_now = (m: f64):
+        if choice < ECLIPSE_PHASES.len(): eclipse_force_phase(ECLIPSE_PHASES[choice], m, x, z)
+        else: eclipse_force_row(max(eclipse_next_row(m), 0), 40.0, m, x, z)
+    apply_now(minute)
+    if let want_h = eclipse_visible_hour(eclipse_forced, sky_hour()):
+        eclipse_sky_hour = want_h
+        eclipse_sky_t = t
+        apply_now(eclipse_world_minute())
 eclipse_world_minute = () -> f64: eclipse_minute(living_world.minute, sky_hour(), lt.local_minute(living_world.minute))
 # the gazetteer the newspaper's and people's eclipse talk names places from: the home places and
 # the map's towns, once the town registry is ready
@@ -13846,6 +13867,7 @@ update_rescue = ():
 # plate's tap, the controller's R/T button), then a number, Y again to step, F to send.
 rt_flight = () -> int:
     if newsreel_engagement(battle) or (reel.live and reel.active): return 0
+    if active_scenario == "" and patrol.joined >= 0: return 0
     me_i = combat_index(battle, living_world.people[living_world.player].craft)
     if me_i < 0 or not battle.enabled: return 0
     n = 0
@@ -16183,9 +16205,11 @@ hotel_desk_shut = () -> bool:
 _walk_offers_frame = -1
 _walk_offers_valid = false
 _walk_offers_kept: Offer[] = []
+walk_offers_suppressed = () -> bool:
+    ui != .none or skip.active or presentation.thermal.active or paused or show_chart or notebook.open or gaze.active or way_on(stay_way)
 walk_offers = () -> Offer[]:
     global _walk_offers_frame, _walk_offers_valid, _walk_offers_kept
-    if me.mode != .walking or ui != .none or skip.active or presentation.thermal.active or paused or show_chart or notebook.open or gaze.active or way_on(stay_way): return []
+    if me.mode != .walking or walk_offers_suppressed(): return []
     if sos.by == .search:
         if sos.stage == .coming: return [Offer(.f,"wait for a search boat ({help_eta_words(sos.eta)})","search-wait")]
         return []
@@ -16267,7 +16291,13 @@ _walk_offers_now = () -> Offer[]:
         offer_add(o,"shore-help","fire a distress flare for a search boat",.r)
     o
 
-# aboard, on the water (a wreck has only R, to be towed home: its own card)
+bail_hold = BailHold()
+player_bail_eligible = () -> bool:
+    ci = combat_index(battle, living_world.people[living_world.player].craft)
+    if ci < 0: return false
+    bail_eligible(pc.state, battle.actors[ci].fire)
+
+# aboard, on the water (a wreck has R to call for help, F to wait once help is coming, and hold T to bail)
 aboard_offers = () -> Offer[]:
     o: Offer[]
     st = pc.state
@@ -16279,6 +16309,11 @@ aboard_offers = () -> Offer[]:
         if sos.stage == .none:
             if pc.spec.landplane: offer_add(o,"fetch","send for the aerodrome lorry",.r)
             else: offer_add(o,"wreck-call","call for help",.r)
+        else if sos.stage == .coming or sos.stage == .towing:
+            words = if sos.by == .search: "wait for a search boat ({help_eta_words(sos.eta)})" else: "wait for the boat"
+            offer_add(o, "pickup-wait", words, .f)
+        if player_bail_eligible() and not pc.spec.landplane:
+            offer_add(o, "bail-out", "bail out", .t, hold = true)
         return o
     if rescue_act == 1: offer_add(o, "rescue", offer_words(rescue_prompt()))
     # (anyone rescued aboard, let out onto the Ierax: up from a boom's end, across a brow, or off
@@ -16314,6 +16349,10 @@ aboard_offers = () -> Offer[]:
         offer_add(o, "tender-lower", "be lowered over the side")
     race = race_offer_here()
     if race >= 0: offer_add(o, "race", offer_words(race_offer_text(air_events, living_world, race)))
+    ci_bail = combat_index(battle, living_world.people[living_world.player].craft)
+    if ci_bail >= 0 and bail_eligible(st, battle.actors[ci_bail].fire):
+        urgent = battle.actors[ci_bail].fire > 0.0 or st.hull_damage >= 0.5 or not st.damage.parts[int(PartId.engine)].attached or bail_hold.held > 0.0
+        if urgent: offer_add(o, "bail-out", "bail out", .t, hold = true)
     o
 
 descent_offers = () -> Offer[]:
@@ -16332,7 +16371,7 @@ all_offers_now = () -> Offer[]:
     if title.open: return []
     if me.mode == .aboard: aboard_offers() else: if me.mode == .descent: descent_offers() else: walk_offers()
 
-offers_now = () -> Offer[]: current_offer_page(all_offers_now(), me.mode == .walking)
+offers_now = () -> Offer[]: current_offer_page(all_offers_now(), me.mode == .walking, walk_offers_suppressed())
 
 # Hand the same aircraft back to the pilot after the tow or the repair.
 rebind_player_combatant = ():
@@ -16459,7 +16498,7 @@ shown_offers = (o: Offer[]) -> Offer[]:
 
 # the cards, stacked up from where the single card stood (the first nearest the bottom)
 draw_offers = (all: Offer[], bottom: f64, hide_visible: bool = false):
-    page = current_offer_page(all, me.mode == .walking)
+    page = current_offer_page(all, me.mode == .walking, walk_offers_suppressed())
     o = if hide_visible: shown_offers(page) else: page
     controller_offers(if o.len() == 0: 0 else: offer_slot(o[o.len() - 1], o.len() - 1, controller_walk()) + 1)
     loop k in 0..o.len():
@@ -17016,6 +17055,8 @@ update_frame = (dt: f64, saves: bool = true):
         wireless_controls_step(dt, t, cockpit_radio, living_world.minute, pilot_radio, dbg.opts.radio_volume, pilot_radio_trace)
         rt_tick()
     else:
+        if me.mode == .walking and ui == .none and not notebook.open and not show_chart and not typing and not paused and vpressed(.y):
+            say_toast("No wireless set on foot — the R/T is aboard your aircraft.")
         _ = radio.radio_hold_tune(cockpit_radio,0,0)
         global radio_knob
         radio_knob.turning = 0
@@ -17133,7 +17174,7 @@ update_frame = (dt: f64, saves: bool = true):
     if capture_after=="orders" and active_scenario=="strait": orders_capture_step()
     if me.mode == .aboard and frame_number() % 30 == 15 and not paused and not show_chart and ui == .none: meet_fuel_step()
     race_k = race_offer_here()
-    race_go = race_k >= 0 and offer_pressed(all_offers_now(), me.mode == .walking) == "race" and not typing
+    race_go = race_k >= 0 and offer_pressed(all_offers_now(), me.mode == .walking, walk_offers_suppressed()) == "race" and not typing
     race_action_for_update(world_held(), me.mode, race_k >= 0, race_go)
     if race_go:
         if player_air_entry(air_events.meets[race_k], living_world.player) != none:
@@ -17370,7 +17411,8 @@ update_frame = (dt: f64, saves: bool = true):
                   living_world.people[living_world.player].pose.rot = lt.facing(vec3(f32(sin(me.yaw)),0,f32(cos(me.yaw))))
               # what can be done here: one action per key press (walk_offers)
               offers = if talk_afoot: [] else: walk_offers()
-              act = if typing: "" else: offer_pressed(offers, true)
+              walk_suppressed = talk_afoot or walk_offers_suppressed()
+              act = if typing: "" else: offer_pressed(offers, true, walk_suppressed)
               selected: FootThing? = none
               if act == "" and foot_goal_arrived:
                   if let th = foot_selected:
@@ -17390,7 +17432,7 @@ update_frame = (dt: f64, saves: bool = true):
               if foot_goal_arrived and foot_goal >= 0:
                   # Reached the final anchor but the offer is not available here (e.g. closed or occupied).
                   foot_cancel(true)
-              if offer_held(offers, "haul", true):
+              if offer_held(offers, "haul", true, walk_suppressed):
                   global _walk_offers_valid
                   haul_in(dt); _walk_offers_valid = false
               if act != "" or pad_talk:
@@ -17552,13 +17594,18 @@ update_frame = (dt: f64, saves: bool = true):
                 if length(pc.state.position-tw.center)<1200 and pc.state.position.y<300:protected=true
             gun_safety(pc,protected,vpressed(.g) and not typing)
             ci=combat_index(battle,living_world.people[living_world.player].craft)
-            if vpressed(.t) and not typing and not pc.state.moored and ci>=0:
+            can_bail = ci >= 0 and not typing and ui == .none and not paused and not show_chart and not notebook.open and bail_eligible(pc.state, battle.actors[ci].fire)
+            t_pressed = vpressed(.t)
+            show_bail_hint = can_bail and t_pressed and bail_hold.confirm <= 0.0
+            if bail_hold_step(bail_hold, can_bail, t_pressed, vdown(.t), dt):
                 battle.actors[ci].state=pc.state
                 if bail_combatant(battle,ci):
                     leave_aircraft_for_recovery()
                     me.mode=.descent;pc.cockpit_view=false
                     me.pos=battle.descents[battle.descents.len()-1].position;follow.placed=false
                     descent_camera=DescentCamera(look=follow_camera(distance=9.0,yaw=-heading(pc.state),pitch=0.0,height=1.9),eye=scene_camera())
+            else if show_bail_hint:
+                say_toast("Hold T or press T again to bail out")
             before = pc.state.velocity
             set_drag_scale(if dbg.no_drag: 0.0 else: 1.0)
             # (the sandbox's switches, round the player's own step only: nothing breaks, nothing is burnt)
@@ -17748,6 +17795,7 @@ update_frame = (dt: f64, saves: bool = true):
             else if act == "fetch": fetch_home()
             else if act == "yard-repair": recovery_repair()
             else if act == "wreck-call": help_call(not help_in_reach())
+            else if act == "pickup-wait": help_wait()
             else if act == "tender-fuel": tender_fuel()
             else if act == "tender-duty": say_toast("The duty officer: {patrol_answer()}")
             else if act == "tender-bunk": tender_bunk()
@@ -20024,6 +20072,7 @@ draw_ui = ():
             if way_offer: answers.push("Where is...?")
             sale_start=answers.len()
             sale_opts: int[]
+            sale_disabled: bool[]
             sale_id= -1
             viewing=sales.sale_meeting(living_world,f.person)
             at_viewing = false
@@ -20031,17 +20080,18 @@ draw_ui = ():
                 ad=living_world.aircraft_sales.listings[viewing]
                 sale_id=ad.id
                 at=sales.sale_quay(living_world,ad.place,ad.dock)
-                at_viewing = length(me.pos-at)<=5 and length(living_world.people[f.person].pose.pos-at)<=4
-                if at_viewing and aircraft_exchange_reason(living_world.people[living_world.player].craft,ad.craft) == "":
-                    loop choice in sales.sale_choices(living_world,ad,me.pos):
-                        sale_opts.push(choice.option); answers.push(choice.words)
+                at_viewing = length((me.pos-at).xz)<=5 and length((f.pos-at).xz)<=4
+                if at_viewing:
+                    ex_reason = aircraft_exchange_reason(living_world.people[living_world.player].craft,ad.craft)
+                    loop choice in sales.sale_viewing_choices(living_world,ad,me.pos,ex_reason):
+                        sale_opts.push(choice.option); sale_disabled.push(choice.reason != ""); answers.push(choice.words)
             leave_words = if ui_turn.effect == "fare_wait" and wait_at >= 0: "Right away." else: "Goodbye."
             answers.push(leave_words)
             # (no panel: what he can say is in small bubbles beside his head, each as he would
             # say it; their line is over their own head, draw_talk_bubbles. They come once the
             # line is whole)
             heard = spoken_peek("talk", ui_line)
-            says = [loop k in 0..answers.len() - 1: (if k >= nrep and k < ntop: pilot_asks(topics[k - nrep].topic) else: if k < nerr: answers[k] else: pilot_says(answers[k]))]
+            says = [loop k in 0..answers.len() - 1: (if k >= nrep and k < ntop: pilot_asks(topics[k - nrep].topic) else: if k < nerr or (k >= sale_start and k < sale_start + sale_opts.len()): answers[k] else: pilot_says(answers[k]))]
             their_x = -1.0
             if let at = world_to_screen(folk_view_position(f) + vec3(0, 1.5, 0)): their_x = f64(at.x)
             mine = talk_pilot_feet() + vec3(0, if leisure.sitting != "": 1.2 else: 1.65, 0)
@@ -20054,10 +20104,12 @@ draw_ui = ():
             since = if talk_bubbles.whole_at >= 0.0: t - talk_bubbles.whole_at else: 0.0
             strength = [loop k in 0..says.len(): (if k >= nerr and k < nrep: reply_strength(since) else: 1.0)]
             if nrep > nerr and since > REPLY_WAIT: ui_turn.replies = []
+            disabled_all = [loop k in 0..says.len(): k >= sale_start and k < sale_start + sale_disabled.len() and sale_disabled[k - sale_start]]
             global talk_options, talk_option_labels
             # An arranged transaction or a waiting fare has its own replies.
             shown = says
             opacity = strength
+            disabled_shown = disabled_all
             display_order: int[]
             focused = at_viewing or ui_turn.effect in ["fare_wait","signed_aircraft"]
             if focused:
@@ -20065,9 +20117,10 @@ draw_ui = ():
                 else if ui_turn.effect == "fare_wait" and wait_at >= 0: display_order = [wait_at]
                 shown = [loop i in display_order: says[i]]
                 opacity = [loop i in display_order: strength[i]]
+                disabled_shown = [loop i in display_order: disabled_all[i]]
             talk_options = shown.len()
             talk_option_labels = shown
-            c = reply_bubbles(fonts, mine, shown, leave_words, said_fade(heard), heard.ready, their_x, keep_off, opacity, pin_key = "talk:{f.person}")
+            c = reply_bubbles(fonts, mine, shown, leave_words, said_fade(heard), heard.ready, their_x, keep_off, opacity, pin_key = "talk:{f.person}", disabled = disabled_shown)
             if focused and c >= 0: c = if c == shown.len(): answers.len()-1 else: display_order[c]
             if vpressed(.escape) or ctl_talk(.escape):
                 if scene_guiding(f.person):
