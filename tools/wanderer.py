@@ -323,7 +323,7 @@ def summarize(results: list[SeedResult]) -> dict:
             "joined": f.get("joined", {}).get("day"),
             "wrapped": f.get("wrapped", {}).get("detail"),
         })
-    reachable = [row for row in film_rows if row["first_day"] is not None and row["days"] > row["first_day"] + 1]
+    reachable = [row for row in film_rows if row["first_day"] is not None and row["days"] >= row["first_day"] + 1]
     film = {
         "per_seed": film_rows,
         "seeds_past_shoot": len(reachable),
@@ -439,7 +439,7 @@ def format_markdown(summary: dict, margins: dict | None) -> str:
         lines.append("## The Film Company (Newsreel) in Ordinary Play")
         lines.append("")
         lines.append(
-            f"Of {k} seeds that lived past the film company's shoot mornings: heard of it in time {film['heard']}/{k}, "
+            f"Of {k} seeds that lived past the film company's first shoot morning: heard of it in time {film['heard']}/{k}, "
             f"over the yacht while they shot {film['over_yacht']}/{k}, in the picture {film['joined']}/{k}, to the wrap {film['wrapped']}/{k}."
         )
         lines.append("")
