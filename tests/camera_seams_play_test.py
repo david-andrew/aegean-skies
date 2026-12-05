@@ -150,12 +150,14 @@ def main():
             "1:mouse=5x5",
             AEGEAN_LEISURE="order",
         )
-        dp5, ang5 = check_smooth("bar_served", rows, 1950, 2195, max_dp_lim=0.25, max_ang_lim=4.0)
+        # (the drink is poured in moments now: set down about 22 s after the order, the nudge
+        # from about frame 1330)
+        dp5, ang5 = check_smooth("bar_served", rows, 1250, 1600, max_dp_lim=0.25, max_ang_lim=4.0)
         # Confirm camera actually nudged (moved > 0.25 m from its seated baseline) and settled back
-        base_r = next(r for r in rows if r[0] == 1950)
+        base_r = next(r for r in rows if r[0] == 1250)
         peak_shift = max(
             math.sqrt((r[3] - base_r[3])**2 + (r[4] - base_r[4])**2 + (r[5] - base_r[5])**2)
-            for r in rows if 1980 <= r[0] <= 2180
+            for r in rows if 1280 <= r[0] <= 1580
         )
         assert peak_shift > 0.25, f"bar_served: expected smooth tabletop nudge, peak_shift={peak_shift:.3f}m"
         print(f"bar_served: ok (max_dp={dp5:.3f}m, max_ang={ang5:.1f}deg, peak_shift={peak_shift:.2f}m)")
