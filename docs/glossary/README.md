@@ -4621,7 +4621,7 @@ of it. There are no needs meters and no penalties, ever (`docs/leisure.md`).
   he stays sat; one who wants can get up and walk over). A few things have a button beside them,
   in the talk replies' pill with its key in a dark badge, a short leader line to the thing: each
   dish or glass ("Eat"/"Drink", 1 to 6, filled as far as there is still of it, held to eat or
-  drink; the one in hand follows the hand), the menu card ("Read", M), "Put it down" (Esc) beside
+  drink; the one in hand follows the hand), the menu card ("Read", B), "Put it down" (Esc) beside
   the hand holding something, else "Get up" (Esc) beside the pilot; and "Wait an hour" (W), which
   is nothing's, a free button low on the screen with no leader. Getting up is only ever chosen. The tip jar is not
   used from a seat.
