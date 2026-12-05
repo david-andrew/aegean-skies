@@ -5573,14 +5573,14 @@ advances the person's route on its fixed clock.
 
 ### Night landfall at Porto Vecchio
 
-- **Aliases:** Porto Point light, the lighthouse, the keeper, the pierhead lamp, the fairway buoy,
+- **Aliases:** the islet light, the lighthouse, the keeper, the pierhead lamp, the fairway buoy,
   light characters, sea marks.
 - **Definition:** Porto Vecchio's lights, each with its period character, so a pilot reading the
   1924 sheet can tell the harbour at night and find the way in.
-  - **Porto Point lighthouse**, "Fl. 5s": one white flash of 0.7 s every five seconds, seen to
-    about 24 km. A white tower with a gallery and a black lantern stands on the headland nearest
-    the approach (`sea_headland`: land with the sea round most of it), with the keeper's
-    cottage landward.
+  - **The islet lighthouse**, "Fl. 5s": one white flash of 0.7 s every five seconds, seen to
+    about 24 km. A white tower with a gallery and a black lantern stands on the land nearest the
+    approach with the sea round most of it (`sea_headland`): at Porto, the small islet some 1.3 km
+    east of the pierhead. The keeper's cottage is beside it.
   - **The pierhead lamp**, "F.R.": a fixed red lantern on an iron post beside the storm-signal
     mast at the seaward end of the quay, seen to about 6 km.
   - **The fairway buoy**, "Fl. 2s": a red-and-white safe-water pillar buoy 320 m out on the line
