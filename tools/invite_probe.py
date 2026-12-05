@@ -2,8 +2,9 @@
 """An invitation fired from ordinary play.
 
 Plays the Porto medicine delivery (tools/porto_replay.input), lets three days pass at Agios
-Nikolaos as a stay would, then walks the pilot about the town with pauses. Checks that the
-delivery wrote the cousin's letter, that it arrived, and that the harbour office's clerk came over
+Nikolaos as a stay would, then walks the pilot about the town with pauses until someone tells
+him who has a letter for him, and then to them. Checks that the delivery wrote the cousin's
+letter, that it arrived, that word of it was passed, and that the harbour office's clerk came over
 and handed it to the pilot (the notebook keeps its words, with the way and a town on it).
 
     python3 tools/invite_probe.py --out DIR [--probe BIN]
@@ -73,6 +74,8 @@ def main() -> int:
     check(written is not None, "the recipient writes", written["invites"] if written else "no invitation")
     ready = next((r for r in rows if ":cousin:ready:" in r.get("invites", "")), None)
     check(ready is not None, "the letter arrives", f"f={ready['f']} minute={ready['minute']}" if ready else "never")
+    word = next((r for r in rows if r.get("told") == "true"), None)
+    check(word is not None, "word passed of it", f"f={word['f']}" if word else "nobody said")
     called = next((r for r in rows if r.get("seek", "-1") != "-1"), None)
     check(called is not None, "the clerk comes over", f"f={called['f']} person {called['seek']}" if called else "nobody")
     told = next((r for r in rows if ":cousin:told:" in r.get("invites", "")), None)
