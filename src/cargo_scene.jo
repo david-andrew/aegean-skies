@@ -90,14 +90,20 @@ struct WalkSearch:
     node_at: vec3
     direction = 0                 # its next neighbour, 0..7
     path: vec3[]
+    partial = false               # (a player's tap) no way all the way: walk to the nearest point toward it
+    nearest = -1                  # (the node nearest the goal so far, and how near)
+    nearest_d = 1e30
+    was_partial = false           # (the path found ends short of the goal, at the nearest reachable point)
+    margin = 0.0                  # (m about the start and the goals the grid reaches: 0 the usual 25 m or so)
 
 _WALK_DIRECTIONS = [vec2(1, 0), vec2(0, 1), vec2(-1, 0), vec2(0, -1), vec2(1, 1), vec2(-1, 1), vec2(-1, -1), vec2(1, -1)]
 
 walk_search = (from: vec3, target: vec3) -> WalkSearch: WalkSearch(from=from,target=target,segment_at=from)
 
-walk_search_approach = (from: vec3, goals: vec3[], cell: f64 = 0.75, goal_reach: f64 = 1.6, max_nodes: int = 8000) -> WalkSearch:
+walk_search_approach = (from: vec3, goals: vec3[], cell: f64 = 0.75, goal_reach: f64 = 1.6, max_nodes: int = 8000, partial: bool = false) -> WalkSearch:
     t0 = if goals.len() > 0: goals[0] else: from
-    WalkSearch(from=from, target=t0, goals=goals, goal_reach=goal_reach, max_nodes=max_nodes, smooth=true, segment_at=from, cell=cell)
+    # (a player's tap may need to go a long way round, back along a pier or up a stair: a wider grid)
+    WalkSearch(from=from, target=t0, goals=goals, goal_reach=goal_reach, max_nodes=max_nodes, smooth=true, segment_at=from, cell=cell, partial=partial, margin=if partial: 60.0 else: 0.0)
 
 _walk_point_valid = (towns: Town[], target: vec3) -> bool:
     if not finite_living_point(target): return false
@@ -121,7 +127,7 @@ _walk_search_grid = (s: mut WalkSearch):
     loop g in s.goals:
         min_dx = min(min_dx, f64(g.x - from.x)); max_dx = max(max_dx, f64(g.x - from.x))
         min_dz = min(min_dz, f64(g.z - from.z)); max_dz = max(max_dz, f64(g.z - from.z))
-    pad = if cell >= 1.4: 24 else: 34
+    pad = if s.margin > 0.0: int(ceil(s.margin / cell)) else: if cell >= 1.4: 24 else: 34
     s.xmin = int(floor(min_dx / cell)) - pad; s.xmax = int(ceil(max_dx / cell)) + pad
     s.zmin = int(floor(min_dz / cell)) - pad; s.zmax = int(ceil(max_dz / cell)) + pad
     s.nx = s.xmax - s.xmin + 1
@@ -142,6 +148,11 @@ _walk_search_grid = (s: mut WalkSearch):
 
 _walk_search_finish = (towns: Town[], s: mut WalkSearch):
     s.stage=3
+    # (no way all the way: to the reachable point nearest it, when that is a step or more nearer)
+    if s.goal < 0 and s.partial and s.nearest >= 0 and s.nearest_d < _walk_goal_dist(s, s.from) - 1.0:
+        s.goal = s.nearest
+        s.target = if s.use_flat: s.flat_pos[s.nearest] else: s.positions[s.nearest]
+        s.was_partial = true
     if s.goal < 0:
         s.path=[]
         s.flat_parent=[]; s.flat_pos=[]; s.flat_cost=[]; s.flat_closed=[]
@@ -192,8 +203,10 @@ walk_search_step = (towns: Town[], s: mut WalkSearch, budget_ms: f64) -> bool:
             valid: vec3[]
             loop g in s.goals:
                 if _walk_point_valid(towns, g): valid.push(g)
-            if valid.len() == 0: s.stage=3; s.path=[]; return true
-            s.goals = valid; s.target = valid[0]
+            if valid.len() == 0 and not s.partial: s.stage=3; s.path=[]; return true
+            # (none of them can be stood on, in deep water or a wall: a tap still walks him as near
+            # as he can get)
+            if valid.len() > 0: s.goals = valid; s.target = valid[0]
         else:
             target=s.target
             if not finite_living_point(target):
@@ -235,6 +248,9 @@ walk_search_step = (towns: Town[], s: mut WalkSearch, budget_ms: f64) -> bool:
                     s.closed[id]=true
                 s.at+=1
                 p = if flat: s.flat_pos[id] else: s.positions[id]
+                if s.partial:
+                    dg = _walk_goal_dist(s, p)
+                    if dg < s.nearest_d: s.nearest = id; s.nearest_d = dg
                 if not has_multi:
                     if f64(length(p.xz - target.xz)) < s.goal_reach and _cargo_segment(towns, p, target): s.goal = id; break
                 else:
@@ -285,6 +301,17 @@ approach_walk_path = (towns: Town[], from: vec3, goals: vec3[], cell: f64 = 0.75
     loop not walk_search_step(towns, s, 1e30): pass
     s.path
 
+# (tests) whether a straight leg walks as the pilot walks
+walk_leg_clear = (towns: Town[], a: vec3, b: vec3) -> bool: _cargo_segment(towns, a, b)
+
+# As a player's tap searches (the path desk's player slot, all at once): the path, and whether it
+# ends short of the goals, as near as he can get.
+tap_walk_path = (towns: Town[], from: vec3, goals: vec3[], max_nodes: int = 20000) -> (vec3[], bool):
+    if goals.len() == 0: return ([], false)
+    s=walk_search_approach(from, goals, max_nodes=max_nodes, partial=true)
+    loop not walk_search_step(towns, s, 1e30): pass
+    (s.path, s.was_partial)
+
 # ---------------- the scenes' path desk ----------------
 # People in the scenes (far residents, daily life, households, carriers) ask for their walking
 # paths here. One search is in progress at a time and works for at most the frame's budget;
@@ -317,8 +344,11 @@ player_walk_cancel = ():
 
 # Priority player-approach slot on the shared path desk: never blocked behind background NPC
 # searches, shares the frame budget, returns none while searching, [] when unreachable, else path.
-player_walk_path = (towns: Town[], key: str, from: vec3, goals: vec3[], cell: f64 = 0.75, reach: f64 = 1.6, max_nodes: int = 8000) -> vec3[]?:
-    global _walk_budget, _player_walk_key, _player_walk_asked, _player_walk_busy, _player_walk_job
+# (the player's last path ended short of where he was going: walked as near as he could get)
+player_walk_short = false
+
+player_walk_path = (towns: Town[], key: str, from: vec3, goals: vec3[], cell: f64 = 0.75, reach: f64 = 1.6, max_nodes: int = 20000) -> vec3[]?:
+    global _walk_budget, _player_walk_key, _player_walk_asked, _player_walk_busy, _player_walk_job, player_walk_short
     if goals.len() == 0:
         player_walk_cancel()
         return []
@@ -326,7 +356,7 @@ player_walk_path = (towns: Town[], key: str, from: vec3, goals: vec3[], cell: f6
         _player_walk_busy = false
     if not _player_walk_busy:
         _player_walk_key = key
-        _player_walk_job = walk_search_approach(from, goals, cell=cell, goal_reach=reach, max_nodes=max_nodes)
+        _player_walk_job = walk_search_approach(from, goals, cell=cell, goal_reach=reach, max_nodes=max_nodes, partial=true)
         _player_walk_busy = true
     _player_walk_asked = _walk_frame
     if _walk_frame_budget == 0.0: return none
@@ -336,6 +366,7 @@ player_walk_path = (towns: Town[], key: str, from: vec3, goals: vec3[], cell: f6
     if _walk_budget > 0.0: _walk_budget = max(0.0, _walk_budget - (time() - started) * 1000.0)
     if not done: return none
     path = _player_walk_job.path
+    player_walk_short = _player_walk_job.was_partial
     player_walk_cancel()
     path
 
