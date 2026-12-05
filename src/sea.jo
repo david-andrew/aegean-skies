@@ -1893,8 +1893,11 @@ struct SeaSector:
     hi_x: f32
     hi_z: f32
     y_min: f32
+    r_min: f32
+    r_max: f32
 
 const SEA_SECTORS = 8
+const SEA_NEAR_SECTORS = 16
 sea_close_sectors: SeaSector[] = []
 sea_shore_sectors: SeaSector[] = []
 sea_mid_sectors: SeaSector[] = []
@@ -1926,7 +1929,7 @@ _build_sea_sector = (radii: f64[], r_start: int, r_end: int, seg: int, s0: int, 
             d = b + u32(cols)
             idx.extend([a, b, c, b, d, c])
     y_min = -world_drop(vec2(max_r, 0)) - 12.0
-    SeaSector(mesh(vs, idx), lo_x, lo_z, hi_x, hi_z, y_min)
+    SeaSector(mesh(vs, idx), lo_x, lo_z, hi_x, hi_z, y_min, f32(radii[r_start]), max_r)
 
 _sea_sector_visible = (sec: SeaSector, res: vec2, planes: vec4[]) -> bool:
     x0 = res.x + sec.lo_x; x1 = res.x + sec.hi_x
@@ -1938,6 +1941,16 @@ _sea_sector_visible = (sec: SeaSector, res: vec2, planes: vec4[]) -> bool:
         pz = if pl.z >= 0.0: z1 else: z0
         if pl.x * px + pl.y * py + pl.z * pz + pl.w < 0.0: return false
     true
+
+_sea_sector_hits_box = (sec: SeaSector, res: vec2, box: vec4) -> bool:
+    x0 = box.x - 2.0; z0 = box.y - 2.0; x1 = box.z + 2.0; z1 = box.w + 2.0
+    if res.x + sec.hi_x < x0 or res.x + sec.lo_x > x1 or res.y + sec.hi_z < z0 or res.y + sec.lo_z > z1: return false
+    cx = clamp(res.x, x0, x1) - res.x
+    cz = clamp(res.y, z0, z1) - res.y
+    if cx * cx + cz * cz > sec.r_max * sec.r_max: return false
+    fx = max(abs(x0 - res.x), abs(x1 - res.x))
+    fz = max(abs(z0 - res.y), abs(z1 - res.y))
+    fx * fx + fz * fz >= sec.r_min * sec.r_min
 
 # rings around the camera: fine near it, coarse far out
 build_sea_mesh = () -> Mesh:
@@ -1976,11 +1989,14 @@ build_sea_mesh = () -> Mesh:
     sea_close_sectors = []
     sea_shore_sectors = []
     sea_mid_sectors = []
+    near_step = seg / SEA_NEAR_SECTORS
+    loop sec in 0..SEA_NEAR_SECTORS:
+        s0 = sec * near_step; s1 = (sec + 1) * near_step
+        sea_close_sectors.push(_build_sea_sector(radii, 0, close_end, seg, s0, s1))
+        sea_shore_sectors.push(_build_sea_sector(radii, close_end, shore_end, seg, s0, s1))
     step = seg / SEA_SECTORS
     loop sec in 0..SEA_SECTORS:
         s0 = sec * step; s1 = (sec + 1) * step
-        sea_close_sectors.push(_build_sea_sector(radii, 0, close_end, seg, s0, s1))
-        sea_shore_sectors.push(_build_sea_sector(radii, close_end, shore_end, seg, s0, s1))
         sea_mid_sectors.push(_build_sea_sector(radii, shore_end, radii.len() - 1, seg, s0, s1))
     sea_close_mesh = mesh(vs,close_idx)
     sea_shore_mesh = mesh(vs,shore_idx)
@@ -2395,19 +2411,18 @@ draw_sea = (m: Mesh, depth: Texture, L: Light, t: f64, w: Wind, cam_vel: vec3 = 
     depth_write(true)
     cull(.back)
     plain = sea_sh; close = coast_sea_sh; shore = coast_sea_sh
+    ship_plain = plain; ship_close = close; ship_shore = shore
+    has_ships = false
     dry_still = p.rain <= 0.01 and length(p.flow.xy) < 0.01
     # (a storm's sea has its own programs; else Surf's only on meshes that actually have surf work:
-    # mid-range sea_mesh only needs sea_surf_sh when ships are nearby, and near rings only need
-    # surf shaders when a shallow shore or ship is within 660 m; dry/still open sea splits at 192 m)
+    # sectors outside p.surf_box keep the slim non-ship shader even when ships are nearby;
+    # near rings only need surf shaders when a shallow shore is within 660 m; dry/still open sea splits at 192 m)
     if p.sea_storm.x > 0.0:
         sea_storm_shaders()
         p.storm_noise = sea_storm_noise
         plain = sea_storm_sh; close = coast_sea_storm_sh; shore = coast_sea_storm_sh
     else if tweaks.surf:
-        if p.surf.w > 0.5:
-            sea_surf_shaders()
-            plain = sea_surf_sh; close = coast_sea_ship_sh; shore = coast_sea_ship_sh
-        else if surf_needed(scene_camera(), false):
+        if surf_needed(scene_camera(), false):
             sea_surf_shaders()
             close = coast_sea_surf_sh; shore = coast_sea_surf_sh
             if dry_still:
@@ -2416,21 +2431,28 @@ draw_sea = (m: Mesh, depth: Texture, L: Light, t: f64, w: Wind, cam_vel: vec3 = 
         else if dry_still:
             shore = sea_shore_sh
             close = if f64(scene_camera().y) - swell_height_bound() > 187.0: sea_shore_sh else: sea_close_sh
+        if p.surf.w > 0.5:
+            sea_surf_shaders()
+            has_ships = true
+            ship_plain = sea_surf_sh; ship_close = coast_sea_ship_sh; ship_shore = coast_sea_ship_sh
     else if dry_still:
         shore = sea_shore_sh
         close = if f64(scene_camera().y) - swell_height_bound() > 187.0: sea_shore_sh else: sea_close_sh
     if p.warp_b.x <= 0.0 and sea_mid_sectors.len() == SEA_SECTORS:
         planes = __frustum(p.view_proj)
         loop sec in sea_mid_sectors:
-            if _sea_sector_visible(sec, p.residual, planes): draw(plain, sec.mesh, p)
+            if _sea_sector_visible(sec, p.residual, planes):
+                draw(if has_ships and _sea_sector_hits_box(sec, p.residual, p.surf_box): ship_plain else: plain, sec.mesh, p)
         loop sec in sea_shore_sectors:
-            if _sea_sector_visible(sec, p.residual, planes): draw(shore, sec.mesh, p)
+            if _sea_sector_visible(sec, p.residual, planes):
+                draw(if has_ships and _sea_sector_hits_box(sec, p.residual, p.surf_box): ship_shore else: shore, sec.mesh, p)
         loop sec in sea_close_sectors:
-            if _sea_sector_visible(sec, p.residual, planes): draw(close, sec.mesh, p)
+            if _sea_sector_visible(sec, p.residual, planes):
+                draw(if has_ships and _sea_sector_hits_box(sec, p.residual, p.surf_box): ship_close else: close, sec.mesh, p)
     else:
-        draw(plain, m, p)
-        draw(shore, sea_shore_mesh, p)
-        draw(close, sea_close_mesh, p)
+        draw(if has_ships: ship_plain else: plain, m, p)
+        draw(if has_ships: ship_shore else: shore, sea_shore_mesh, p)
+        draw(if has_ships: ship_close else: close, sea_close_mesh, p)
     cull(.none)
     depth_write(false)
     zone_end()
