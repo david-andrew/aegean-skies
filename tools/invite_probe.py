@@ -24,13 +24,9 @@ PROBE = ROOT / "tools/invite_probe.jo"
 
 
 def tape() -> tuple[str, int]:
-    # (the delivery's tape ends with the pilot on Agios Nikolaos's quay; the days pass, and he stays
-    # about the quay, turning to look along it now and then)
-    extra, f = [], 17600
-    for _ in range(6):
-        extra.append(f"{f}:q+ {f + 20}:q-")
-        f += 600
-    return input_tape() + " " + " ".join(extra), f
+    # (the delivery's tape ends with the pilot on Agios Nikolaos's quay; the days pass, and he
+    # strolls about the town, tapping places to walk to: tools/invite_probe.jo)
+    return input_tape(), 25000
 
 
 def fields(line: str) -> dict[str, str]:
