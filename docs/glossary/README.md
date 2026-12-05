@@ -3430,6 +3430,25 @@ The living world is the simulation of people, goods, money, news and war that ru
 you watch (`docs/SIM_SPEC.md`, `src/living_*.jo`).
 
 
+### Invitation
+
+- **Aliases:** a letter for the pilot, the cousin's letter, the name-day, the club's call.
+- **Definition:** what a useful deed of the pilot's leads to, later and further off. Medicine brought
+  to someone: days later a letter from them, held at whatever harbour office the pilot steps ashore
+  at, about a cousin who keeps a harbour up the coast. A fishing boat brought home: the skipper looks
+  out for the pilot in his town and asks him to his sister's name-day. A place at an air meet:
+  another town's flying club asks him over, in the paper and by letter. Each names the way (a
+  bearing and a town on it) and is made good by its host, who comes over to the pilot when he walks
+  into the town and puts him up for the night.
+- **Code:** `src/invitations.jo` (the world's side: written from the pilot's deeds, saved in
+  `World.invites`), `src/scene_seek.jo` (the one with something for him coming over),
+  `aegean.jo invite_frame` (handing over, the notebook line, the welcome and the spare room).
+- **Rules:** no marker and no closing deadline: a letter waits until collected; a host knows the
+  pilot however late he comes. One of each kind waits at a time, and a sender writes once. A
+  destination is 18-70 km off (about 30 km preferred), so a wandering pilot on one tank gets there
+  and back. `tests/invitations_test.jo`; `tools/invite_probe.jo` fires one from the Porto
+  medicine delivery.
+
 ### Path desk
 
 - **Aliases:** shared path search, walking-path budget.
@@ -5570,6 +5589,48 @@ advances the person's route on its fixed clock.
   `tests/chart_editions_test.jo`.
 - **Capture:** `AEGEAN_CHART=1 AEGEAN_MAPS=all AEGEAN_CHART_FOCUS=kalamos-channel-1911
   AEGEAN_CHART_VIEW="-1220 1120 1100"`.
+
+### Night landfall at Porto Vecchio
+
+- **Aliases:** the islet light, the lighthouse, the keeper, the pierhead lamp, the fairway buoy,
+  light characters, sea marks.
+- **Definition:** Porto Vecchio's lights, each with its period character, so a pilot reading the
+  1924 sheet can tell the harbour at night and find the way in.
+  - **The islet lighthouse**, "Fl. 5s": one white flash of about a second every five seconds, seen to
+    about 24 km. A white tower with a gallery and a black lantern stands on the land nearest the
+    approach with the sea round most of it (`sea_headland`): at Porto, the small islet some 1.3 km
+    east of the pierhead. The keeper's cottage is beside it.
+  - **The pierhead lamp**, "F.R.": a fixed red lantern on an iron post beside the storm-signal
+    mast at the seaward end of the quay, seen to about 6 km.
+  - **The fairway buoy**, "Fl. 2s": a red-and-white safe-water pillar buoy 320 m out on the line
+    in, its lamp flashing every two seconds, bobbing on the swell.
+- **The keeper:** he lives in the cottage. At dusk (the sun under 7°) he walks to the tower,
+  climbs it (18 s), and lights the lamp from the lantern, where he is seen; it comes up over
+  about half a minute. He keeps it all night out of sight, and at dawn puts it out from the
+  lantern and walks home. Far off and unseen, the light simply is as the hour has it. The
+  pierhead lamp and the buoy are lit with the harbour's lamps.
+- **Charted:** the pilots' mooring sheet of 1924 prints each with its character ("Fl. 5s", "F.R.",
+  "Fl. 2s"). The Admiralty chart of 1911 has the pierhead lamp only: the lighthouse and the buoy
+  came after it.
+- **Code:** `src/sea_marks.jo` (`SeaLight`, `sea_light_level`, `porto_sea_lights`, `Keeper`,
+  `keeper_step`); `draw_sea_marks` in `aegean.jo`; the lights' glow through the town lights
+  (`tl_sea`, `src/town_lights.jo`); `publish_sea_light_features` in `src/map_scene.jo`;
+  `tests/sea_marks_test.jo`.
+- **Capture:** `AEGEAN_FLYING=150 AEGEAN_FLYING_IN=5200 AEGEAN_HOUR=21.5` (on the approach at
+  night, flying in); `AEGEAN_SEA_TRACE=1` prints where the lights stand.
+
+### The chart close up
+
+- **Aliases:** chart detail, the view's painting, water-lining, the inked coast.
+- **Definition:** looked at closer than a sheet's own painting holds (its pixels over a screen
+  pixel and a half each), the chart paints the view itself at about the screen's resolution, a
+  few rows a frame (the coarser painting shows until it is ready), in the same style.
+  - Everywhere, the coast is a smooth inked line: its distance in pixels comes from the height
+    and its slope, so it falls between the samples.
+  - Offshore, three fine lines of the engraver's water-lining follow the shore.
+  - Ashore, the sand along it is stippled.
+  - The depth tints and the hill shading are as before.
+- **Code:** `chart_detail`, `_chart_detail_step` and `_chart_paint_row` in `src/chart.jo`.
 
 ### Panels own the wheel
 

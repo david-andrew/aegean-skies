@@ -21,6 +21,7 @@ use 'quality.jo'
 use 'cloud_shadow_map.jo'
 use 'tweaks.jo'
 use 'sky_air.jo'
+use 'sea_lee.jo'
 
 const DEPTH_MAP = 1024
 # The open sea seen from height goes toward navy (the deep water's colour, so the shallows band,
@@ -104,6 +105,8 @@ struct SeaParams:
     surf_ships: vec4[8]              # (surf.jo surf_ship_uniforms: the nearest ships' white water)
     surf_box: vec4 = vec4(0,0,0,0)   # (and the box round all of it, render-local xz min and max)
     harbour: vec4 = vec4(0,0,-2,-1)  # the harbour's shelter (sea_calm): render-local x, z, calm inside this radius, open sea from this one
+    lee: Texture = Texture()         # the lee (sea_lee.jo): red, each cell's calm under a weather shore
+    lee_area: vec4 = vec4(0,0,0,0)   # (its middle, render-local x, z; its extent; w the wind's share, 0: none)
     haze_tangent: vec3 = vec3(0,0,0) # the sky's air at the horizon (sky_air.jo air_tangent): the far sea's haze nears it (sea_params sets it)
     horizon_dir: vec4 = vec4(0,1,0,0) # (and the sky's sun terms there: sky_air.jo horizon_glow)
     horizon_sun: vec3 = vec3(0,0,0)
@@ -209,6 +212,15 @@ sea_band_travel_fast = (x: f32, inv: f32, calm: f32) -> f32:
 sea_calm = (local: vec2, u: SeaParams) -> f32:
     1.0-smoothstep(u.harbour.z, u.harbour.w, length(local-u.harbour.xy))
 
+# (in the vertex shader) the harbour's calm and the lee's together: under a weather shore in a fresh
+# wind the water lies as still as near a basin (sea_lee.jo; the floats read the same, sea_calm_at)
+sea_calm_lee = (local: vec2, u: SeaParams) -> f32:
+    calm = sea_calm(local, u)
+    if u.lee_area.w <= 0.0: return calm
+    uv = (local-u.lee_area.xy)/u.lee_area.z+vec2(0.5, 0.5)
+    if uv.x <= 0.0 or uv.y <= 0.0 or uv.x >= 1.0 or uv.y >= 1.0: return calm
+    max(calm, sample(u.lee, uv).x*u.lee_area.w)
+
 # (in shaders) sea_band_keep for one band without a division: x the depth over the sea's stretch
 # (so the bands have their ordinary lengths), inv 1/(0.14 L) for that length, loss what the
 # harbour takes of the band (1 - its SEA_HARBOUR_GAINS). The same number as sea_band_keep's
@@ -263,7 +275,7 @@ sea_vs_of = (v: SeaVertex, u: SeaParams, storm_water: bool, surf_water: bool = f
     s = vec3(0,0,0)
     surf_y: f32 = 0.0
     surf_hint: f32 = 0.0
-    calm = sea_calm(p,u)
+    calm = sea_calm_lee(p,u)
     if near > 0.0:
         wp = p + u.origin.xz
         depth = sea_depth_coarse(wp,u)
@@ -639,6 +651,69 @@ _crest_strokes = (p: vec2, s: vec3, t: f32, wd: vec2, ws: f32, amp: f32, dist: f
     cap = cap_hi * step(0.6+wet*0.22, r)
     clamp(lf * on + cap * 0.6, 0.0, 1.0)
 
+# A slick: in a fresh wind, water in a harbour's basin or the lee (calm) lies glassy among the rough,
+# the gusts' dark patches and the glitter's spread gone from it, so the sheltered water reads from
+# the air. Nothing in an ordinary breeze: such a day's water is as it was.
+sea_slick = (calm: f32, ws: f32) -> f32: calm*smoothstep(6.5, 8.5, ws)
+
+# White horses: in a fresh breeze the crests break white across the open sea, more the harder it
+# blows (Monahan and O'Muircheartaigh 1980: the share of the sea white, 3.84e-6 U^3.41, about 1% at
+# 10 m/s and 2.4% at 13). Each is fixed to the water and comes and goes over some seconds, quick to
+# break and slow to thin, drifting downwind; it lies long across the wind. None in a harbour's basin
+# or in the lee (calm: sea_lee.jo), so from the air the sheltered water shows dark and smooth among
+# them. Far off, where one is under a couple of pixels, they become the share of white they cover,
+# so they never sparkle. None in light airs: an ordinary day's sea is as it was.
+const WHITECAP_CELL: f32 = 18.0
+# (one layer of them: cells on a lattice turned `turn` radians and shifted, so two layers together
+# show no rows; `cover` the share of the sea this layer whitens)
+_white_horse_layer = (p: vec2, wd: vec2, t: f32, cover: f32, pix: f32, turn: vec2, shift: vec2, far: f32) -> f32:
+    m = p-wd*(t*1.5)
+    q = vec2(m.x*turn.x-m.y*turn.y, m.x*turn.y+m.y*turn.x)+shift
+    cf = q/WHITECAP_CELL
+    c = floor(cf); f = cf-c
+    h = hash21(c+vec2(3.1, 7.7)+shift)
+    h2 = hash21(c+vec2(11.3, 1.9)+shift)
+    h3 = hash21(c+vec2(5.5, 13.1)+shift)
+    r = mix(2.0, 4.6, h2)
+    # (a cell has one often enough for the cover: its cap and trail at about half their size over a life)
+    chance = clamp(cover*WHITECAP_CELL*WHITECAP_CELL/(3.14159*r*r*0.5*0.6), 0.0, 1.0)
+    if h3 < 1.0-chance: return 0.0
+    life = fract(t/7.0+h*13.0)
+    grow = smoothstep(0.0, 0.12, life)*(1.0-smoothstep(0.3, 1.0, life))
+    d = (f-vec2(0.3, 0.3)-vec2(h2, fract(h*7.0))*0.4)*WHITECAP_CELL
+    # (across the wind, and along it: downwind is +; the lattice's turn undone)
+    dw = vec2(d.x*turn.x+d.y*turn.y, -d.x*turn.y+d.y*turn.x)
+    e = vec2(dot(dw, vec2(-wd.y, wd.x)), dot(dw, wd))
+    rr = r*grow
+    # the cap: long across the wind, its edge broken
+    lump = 0.65+0.7*vnoise(e*0.5+vec2(h*40.0, h2*40.0))
+    cap = 1.0-smoothstep(rr*lump-pix, rr*lump+pix, length(vec2(e.x, e.y*2.4)))
+    # its trail: the foam it leaves upwind of the crest as the wave runs on, thin, fading first
+    behind = max(-e.y, 0.0)
+    trail = (1.0-smoothstep(rr*0.3*lump-pix, rr*0.3*lump+pix, abs(e.x+sin(behind*0.3+h*9.0)*0.8)))*(1.0-smoothstep(0.0, rr*3.0, behind))*step(e.y, 0.0)*(1.0-smoothstep(0.2, 0.7, life))
+    max(cap, trail*0.5)*(0.6+0.4*vnoise(q*0.8))
+
+sea_white_horses = (p: vec2, wd: vec2, ws: f32, t: f32, calm: f32, pix: f32, dist: f32) -> f32:
+    # (the lee takes them more steeply than it takes the sea's height: under a high weather shore
+    # the wind itself is broken, and nothing breaks)
+    cover = min(3.84e-6*pow(max(ws, 0.0), 3.41), 0.05)*max(1.0-calm*1.5, 0.0)*smoothstep(6.5, 8.5, ws)
+    # (near, the crests' own strokes and caps carry it, _crest_strokes: these are the sea's white
+    # flecks as seen from further off and from the air)
+    cover *= smoothstep(120.0, 260.0, dist)
+    if cover < 0.0004: return 0.0
+    far = smoothstep(0.7, 1.4, 3.4/max(pix, 0.0001))
+    if far <= 0.0: return cover
+    a = _white_horse_layer(p, wd, t, cover*0.5, pix, vec2(0.8, 0.6), vec2(0, 0), far)
+    b = _white_horse_layer(p, wd, t, cover*0.5, pix, vec2(0.28, -0.96), vec2(7.3, 11.9), far)
+    mix(cover, max(a, b), far)
+
+# (their white over the water's colour; `storm`: a full storm's own foam takes their place)
+sea_white_horses_mix = (c: vec3, p: vec2, u: SeaParams, dist: f32, calm: f32, skyc: vec3, storm: f32 = 0.0) -> vec3:
+    if u.wind.z < 6.5 or storm >= 0.99: return c
+    wc = sea_white_horses(p, u.wind.xy, u.wind.z, u.time, calm, u.glint_pixel*max(dist, 1.0), dist)*(1.0-storm)
+    if wc <= 0.0: return c
+    mix(c, mix(skyc, vec3(1, 1, 1), 0.7)*(u.sun*0.9+u.sky_top*0.35), min(wc*1.1, 1.0))
+
 # The storm sea's foam noise: four independent smooth value noises, one a channel, each tiling
 # every STORM_NOISE_CELLS cells, drawn once the first time a storm is up. The foam reads it with
 # a few texture reads where it would otherwise hash four corners for each of five noises.
@@ -811,16 +886,19 @@ _glints = (p: vec2, n: vec3, v: vec3, l: vec3, dist: f32, t: f32, rough: f32, u:
         scale = if coarse: 0.5 else: 1.0
         pos = pos*scale+vec2(0.393,0.719)*(level+f32(k))
         facet = sample_lod(u.glint_facets,pos,mip)
+        if facet.x <= 0.00001: continue
         props = facet.yzw/max(facet.x,0.0001)
         # Stagger the handover per facet. Complementary weights on the same
         # rank distribution preserve expected energy without a belt of half-lit dots.
         replace = smoothstep(0.0,1.0,(blend-props.z*0.70)/0.30)
         share = if coarse: replace else: 1.0-replace
+        if share <= 0.0: continue
         # Filtered rates would shear one glint apart as elapsed time grows.
         spin = props.x*TAU+t*2.3
         lean = props.y*props.y*0.5*(0.22+0.45*rough)
         normal = normalize(n+vec3(cos(spin)*lean,0,sin(spin)*lean))
         hit = smoothstep(GLINT_ACCEPT,0.999,dot(reflect(-v,normal),l))
+        if hit <= 0.0: continue
         pulse = 0.52+0.48*sin(t*6.7+props.x*TAU+props.y*3.0)
         result += share*hit*facet.x*pulse
     result
@@ -908,6 +986,7 @@ sea_material = (i: SeaOut, u: SeaParams, refined: bool,inland:bool=false,fine_de
     ws = u.wind.z
     g = mix(gust(p, u.drift), 0.5, smoothstep(2500.0, 12000.0, dist))
     rough = clamp(0.1 + ws / 12.0 * (0.45 + 0.9 * g), 0.0, 1.5)
+    sk = sea_slick((if inland: 0.0 else: i.calm), ws); g = mix(g, 0.1, sk); rough = rough*(1.0-0.6*sk)
     # going fast: the sea's fine detail near the camera streams past faster than the sea itself
     # (several times the true speed close by, the true speed some hundreds of meters out), so
     # the speed is felt where the eye reads it; the swells, the crests and everything far keep
@@ -1041,6 +1120,7 @@ sea_material = (i: SeaOut, u: SeaParams, refined: bool,inland:bool=false,fine_de
         bank_reflection=vec3(0.10,0.16,0.08)*(u.sky_horizon+u.sun*0.25)
         c=mix(c,bank_reflection,fres*(1.0-smoothstep(1.0,7.0,depth))*0.45)
     # the sea's own marks, persistent, nearer and stronger the faster one goes over them
+    if not inland: c = sea_white_horses_mix(c, p, u, dist, calm, skyc, storm)
     rf = sea_detail_strength(dist,u.rush.w,if inland:0.0 else:sh)
     if fine_detail and rf > 0.01:
         smear = (u.rush.xz + u.flow.xy * near) * (0.6 / 60.0)
@@ -1314,6 +1394,7 @@ sea_open_shade = (i: SeaOut, u: SeaParams, local: vec2, p: vec2, dist: f32, dept
         sfade = (1.0 - smoothstep(180.0, 650.0, dist)) * (1.0 - sh * 0.8)
         st = _crest_strokes(p, s, u.time, wd, ws, u.sea_storm.w / 145.0, dist, 0.0) * sfade * clamp(0.45 + ws / 10.0, 0.0, 1.0) * smoothstep(0.1, 2.0, ws)
         c = mix(c, mix(skyc, vec3(1, 1, 1), 0.55) * (u.sun * 0.85 + u.sky_top * 0.25), st * 0.85)
+    c = sea_white_horses_mix(c, p, u, dist, i.calm, skyc)
     rf = sea_detail_strength(dist, u.rush.w, sh)
     if rf > 0.01:
         smear = u.rush.xz * (0.6 / 60.0)
@@ -1330,7 +1411,7 @@ sea_open_shade = (i: SeaOut, u: SeaParams, local: vec2, p: vec2, dist: f32, dept
     variance = smoothstep(300.0, 3000.0, dist) * clamp(u.wind.w * 80.0, 0.0, 1.0)
     sheen: f32 = 0.0
     sun_glint = false
-    if day > 0.0:
+    if day > 0.0 and shd < 0.999 and i.sun_lost < 0.999:
         hv = normalize(sun_l + vdir)
         nh = max(dot(n, hv), 0.0)
         if nh > 0.78:
@@ -1390,8 +1471,9 @@ sea_shore_material = (i: SeaOut, u: SeaParams) -> vec4:
     dist = length(i.world - u.cam)
     ds = sea_depth_lookup(p, u)
     depth = ds.x; shelter = ds.y
-    g = mix(gust(p, u.drift), 0.5, smoothstep(2500.0, 12000.0, dist))
+    g = gust(p, u.drift)
     rough = clamp(0.1 + u.wind.z / 12.0 * (0.45 + 0.9 * g), 0.0, 1.5)
+    sk = sea_slick(i.calm, u.wind.z); g = mix(g, 0.1, sk); rough = rough*(1.0-0.6*sk)
     s = sea_swell_shore(local, u, dist, depth, i.calm)
     sea_open_shade(i, u, local, p, dist, depth, shelter, g, rough, s, vec2(0, 0))
 
@@ -1402,15 +1484,16 @@ sea_close_material = (i: SeaOut, u: SeaParams) -> vec4:
     dist = length(i.world - u.cam)
     ds = sea_depth_lookup(p, u)
     depth = ds.x; shelter = ds.y
-    g = mix(gust(p, u.drift), 0.5, smoothstep(2500.0, 12000.0, dist))
+    g = gust(p, u.drift)
     rough = clamp(0.1 + u.wind.z / 12.0 * (0.45 + 0.9 * g), 0.0, 1.5)
+    sk = sea_slick(i.calm, u.wind.z); g = mix(g, 0.1, sk); rough = rough*(1.0-0.6*sk)
     s = sea_swell_close(local, u, dist, depth, i.calm)
     rp = sea_ripples(local, u, dist, depth, i.calm) * rough
     sea_open_shade(i, u, local, p, dist, depth, shelter, g, rough, s, rp)
 
 # Shared open-sea shading body for dry/non-flowing near-sea with Surf enabled (no inland,
-# canal_mirror, storm, flow-crossfade, or rain-ring code compiled in; calls surf.jo unchanged).
-sea_open_surf_shade = (i: SeaOut, u: SeaParams, local: vec2, p: vec2, dist: f32, depth: f32, shelter: f32, g: f32, rough: f32, s: vec3, rp: vec2) -> vec4:
+# canal_mirror, storm, flow-crossfade, ship-foam, or rain-ring code compiled in; calls surf.jo unchanged).
+sea_open_surf_shade = (i: SeaOut, u: SeaParams, local: vec2, p: vec2, dist: f32, depth: f32, shelter: f32, g: f32, rough: f32, s: vec3, rp: vec2, extra_foam: f32 = 0.0) -> vec4:
     wd = u.wind.xy
     ws = u.wind.z
     n = render_normal(normalize(vec3(-(s.y + rp.x), 1.0, -(s.z + rp.y))), i.world, u.cam)
@@ -1438,6 +1521,7 @@ sea_open_surf_shade = (i: SeaOut, u: SeaParams, local: vec2, p: vec2, dist: f32,
         sfade = (1.0 - smoothstep(180.0, 650.0, dist)) * (1.0 - sh * 0.8)
         st = _crest_strokes(p, s, u.time, wd, ws, u.sea_storm.w / 145.0, dist, 0.0) * sfade * clamp(0.45 + ws / 10.0, 0.0, 1.0) * smoothstep(0.1, 2.0, ws)
         c = mix(c, mix(skyc, vec3(1, 1, 1), 0.55) * (u.sun * 0.85 + u.sky_top * 0.25), st * 0.85)
+    c = sea_white_horses_mix(c, p, u, dist, i.calm, skyc)
     rf = sea_detail_strength(dist, u.rush.w, sh)
     if rf > 0.01:
         smear = u.rush.xz * (0.6 / 60.0)
@@ -1454,7 +1538,7 @@ sea_open_surf_shade = (i: SeaOut, u: SeaParams, local: vec2, p: vec2, dist: f32,
     variance = smoothstep(300.0, 3000.0, dist) * clamp(u.wind.w * 80.0, 0.0, 1.0)
     sheen: f32 = 0.0
     sun_glint = false
-    if day > 0.0:
+    if day > 0.0 and shd < 0.999 and i.sun_lost < 0.999:
         hv = normalize(sun_l + vdir)
         nh = max(dot(n, hv), 0.0)
         if nh > 0.78:
@@ -1488,7 +1572,7 @@ sea_open_surf_shade = (i: SeaOut, u: SeaParams, local: vec2, p: vec2, dist: f32,
             c = c + vec3(0.78, 0.84, 0.95) * (msheen + mgl * 14.0) * u.moon.w * (1.0 - shd) * (1.0 - u.rain * 0.75)
     # Both shore terms are identically zero beyond the shallow coastal zone / 5 km range.
     # Gated on per-vertex i.surf_hint so open water and deep harbour basins skip surf completely.
-    foam: f32 = 0.0
+    foam: f32 = extra_foam
     lip_foam: f32 = 0.0
     surf_body_a: f32 = 0.0
     surf_w: f32 = 0.0
@@ -1513,7 +1597,7 @@ sea_open_surf_shade = (i: SeaOut, u: SeaParams, local: vec2, p: vec2, dist: f32,
                 if surf_wave.trough_shade > 0.005:
                     c = mix(c, c * vec3(0.54, 0.72, 0.80), surf_wave.trough_shade * surf_w * 0.72)
                 lip_foam = surf_wave.lip * surf_w
-                foam = max(lip_foam, max(surf_wave.lace, surf_wave.rock_foam) * surf_w)
+                foam = max(foam, max(lip_foam, max(surf_wave.lace, surf_wave.rock_foam) * surf_w))
                 # Rising 3D wave walls increase local water optical thickness over clear sandy shallows
                 surf_body_a = clamp((surf_wave.trough_shade * 0.44 + surf_wave.crest_glow * 0.36 + surf_wave.ridge_body * 0.28) * surf_w, 0.0, 0.58)
     if u.surf.x > 0.5:
@@ -1539,16 +1623,27 @@ sea_open_surf_shade = (i: SeaOut, u: SeaParams, local: vec2, p: vec2, dist: f32,
     c = mix(c, i.air, clamp(1.0 - seen, 0.0, 1.0))
     vec4(c, a)
 
+sea_ship_foam_at = (local: vec2, p: vec2, dist: f32, u: SeaParams) -> f32:
+    if u.surf.x <= 0.5 or u.surf.w <= 0.5 or dist >= 1500.0 or local.x <= u.surf_box.x or local.y <= u.surf_box.y or local.x >= u.surf_box.z or local.y >= u.surf_box.w:
+        return 0.0
+    ship_pix = max(dist * u.glint_pixel, 0.01)
+    if u.surf.z > 0.5: return surf_ship_foam(local, p, u.time, u.surf_ships[0], u.surf_ships[1], u.surf.y, dist, ship_pix, true)
+    sf: f32 = 0.0
+    loop k in 0..4:
+        if f32(k) < u.surf.w: sf = max(sf, surf_ship_foam(local, p, u.time, u.surf_ships[k * 2], u.surf_ships[k * 2 + 1], u.surf.y, dist, ship_pix, false))
+    sf
+
 sea_shore_surf_material = (i: SeaOut, u: SeaParams) -> vec4:
     local = i.world.xz
     p = local + u.origin.xz
     dist = length(i.world - u.cam)
     ds = sea_depth_lookup(p, u)
     depth = ds.x; shelter = ds.y
-    g = mix(gust(p, u.drift), 0.5, smoothstep(2500.0, 12000.0, dist))
+    g = gust(p, u.drift)
     rough = clamp(0.1 + u.wind.z / 12.0 * (0.45 + 0.9 * g), 0.0, 1.5)
+    sk = sea_slick(i.calm, u.wind.z); g = mix(g, 0.1, sk); rough = rough*(1.0-0.6*sk)
     s = sea_swell_shore(local, u, dist, depth, i.calm)
-    sea_open_surf_shade(i, u, local, p, dist, depth, shelter, g, rough, s, vec2(0, 0))
+    sea_open_surf_shade(i, u, local, p, dist, depth, shelter, g, rough, s, vec2(0, 0), 0.0)
 
 sea_close_surf_material = (i: SeaOut, u: SeaParams) -> vec4:
     local = i.world.xz
@@ -1556,11 +1651,37 @@ sea_close_surf_material = (i: SeaOut, u: SeaParams) -> vec4:
     dist = length(i.world - u.cam)
     ds = sea_depth_lookup(p, u)
     depth = ds.x; shelter = ds.y
-    g = mix(gust(p, u.drift), 0.5, smoothstep(2500.0, 12000.0, dist))
+    g = gust(p, u.drift)
     rough = clamp(0.1 + u.wind.z / 12.0 * (0.45 + 0.9 * g), 0.0, 1.5)
+    sk = sea_slick(i.calm, u.wind.z); g = mix(g, 0.1, sk); rough = rough*(1.0-0.6*sk)
     s = sea_swell_close(local, u, dist, depth, i.calm)
     rp = if dist < 186.0: sea_ripples(local, u, dist, depth, i.calm) * rough else: vec2(0, 0)
-    sea_open_surf_shade(i, u, local, p, dist, depth, shelter, g, rough, s, rp)
+    sea_open_surf_shade(i, u, local, p, dist, depth, shelter, g, rough, s, rp, 0.0)
+
+sea_shore_ship_material = (i: SeaOut, u: SeaParams) -> vec4:
+    local = i.world.xz
+    p = local + u.origin.xz
+    dist = length(i.world - u.cam)
+    ds = sea_depth_lookup(p, u)
+    depth = ds.x; shelter = ds.y
+    g = gust(p, u.drift)
+    rough = clamp(0.1 + u.wind.z / 12.0 * (0.45 + 0.9 * g), 0.0, 1.5)
+    sk = sea_slick(i.calm, u.wind.z); g = mix(g, 0.1, sk); rough = rough*(1.0-0.6*sk)
+    s = sea_swell_shore(local, u, dist, depth, i.calm)
+    sea_open_surf_shade(i, u, local, p, dist, depth, shelter, g, rough, s, vec2(0, 0), sea_ship_foam_at(local, p, dist, u))
+
+sea_close_ship_material = (i: SeaOut, u: SeaParams) -> vec4:
+    local = i.world.xz
+    p = local + u.origin.xz
+    dist = length(i.world - u.cam)
+    ds = sea_depth_lookup(p, u)
+    depth = ds.x; shelter = ds.y
+    g = gust(p, u.drift)
+    rough = clamp(0.1 + u.wind.z / 12.0 * (0.45 + 0.9 * g), 0.0, 1.5)
+    sk = sea_slick(i.calm, u.wind.z); g = mix(g, 0.1, sk); rough = rough*(1.0-0.6*sk)
+    s = sea_swell_close(local, u, dist, depth, i.calm)
+    rp = if dist < 186.0: sea_ripples(local, u, dist, depth, i.calm) * rough else: vec2(0, 0)
+    sea_open_surf_shade(i, u, local, p, dist, depth, shelter, g, rough, s, rp, sea_ship_foam_at(local, p, dist, u))
 
 # Mid-range open sea shader for sea_mesh (r >= 620 m, non-storm): compiles out
 # beach surf, near ripples, rain rings, flow crossfade, speed flecks, short swell bands, coast height
@@ -1575,6 +1696,7 @@ sea_mid_material = (i: SeaOut, u: SeaParams, surf: bool = false) -> vec4:
     ws = u.wind.z
     g = if dist >= 12000.0: 0.5 else: mix(gust(p, u.drift), 0.5, smoothstep(2500.0, 12000.0, dist))
     rough = clamp(0.1 + ws / 12.0 * (0.45 + 0.9 * g), 0.0, 1.5)
+    sk = sea_slick(i.calm, ws); g = mix(g, 0.1, sk); rough = rough*(1.0-0.6*sk)
     s = sea_swell_mid(local,u,dist,depth,i.calm)
     n = render_normal(normalize(vec3(-s.y, 1.0, -s.z)), i.world, u.cam)
     vdir = normalize(u.cam - render_world(i.world, u.cam))
@@ -1604,6 +1726,7 @@ sea_mid_material = (i: SeaOut, u: SeaParams, surf: bool = false) -> vec4:
         crest_amp = u.sea_storm.w/145.0*(1.0-wet_crests*smoothstep(400.0,1800.0,dist)*0.5)
         st = _crest_strokes(p, s, u.time, wd, ws, crest_amp, dist, wet_crests) * sfade * clamp(0.45 + ws / 10.0, 0.0, 1.0) * smoothstep(0.1,2.0,ws)
         c = mix(c, mix(skyc, vec3(1, 1, 1), 0.55) * (u.sun * 0.85 + u.sky_top * 0.25), st * 0.85)
+    c = sea_white_horses_mix(c, p, u, dist, i.calm, skyc)
     shd: f32 = 0.0
     if u.shade_n > 0.0:
         shd = _shadowed(local, u, 0.08 + dist * 0.0015)
@@ -1685,6 +1808,8 @@ coast_sea_fs = (i: SeaOut,u: SeaParams) -> vec4: sea_material(i,u,true)
 sea_surf_fs = (i: SeaOut,u: SeaParams) -> vec4: sea_mid_material(i,u,true)
 sea_shore_surf_fs = (i: SeaOut,u: SeaParams) -> vec4: sea_shore_surf_material(i,u)
 sea_close_surf_fs = (i: SeaOut,u: SeaParams) -> vec4: sea_close_surf_material(i,u)
+sea_shore_ship_fs = (i: SeaOut,u: SeaParams) -> vec4: sea_shore_ship_material(i,u)
+sea_close_ship_fs = (i: SeaOut,u: SeaParams) -> vec4: sea_close_ship_material(i,u)
 coast_sea_surf_fs = (i: SeaOut,u: SeaParams) -> vec4: sea_material(i,u,true,surf=true,ships=false)
 coast_sea_ship_fs = (i: SeaOut,u: SeaParams) -> vec4: sea_material(i,u,true,surf=true,ships=true)
 sea_surf_depth_fs=(i:SeaDepthOut,u:SeaParams)->vec4:
@@ -1699,6 +1824,14 @@ sea_close_surf_depth_fs=(i:SeaDepthOut,u:SeaParams)->vec4:
     if sea_depth_hidden(i.clip,u):discard()
     set_depth(world_depth_encode(1.0 / i.pos.w))
     sea_close_surf_fs(SeaOut(i.pos,i.world,i.current,i.water_depth,i.water_chart,i.bank_impact,i.water_flow,i.sun_lost,i.calm,air=i.air,surf_hint=i.surf_hint),u)
+sea_shore_ship_depth_fs=(i:SeaDepthOut,u:SeaParams)->vec4:
+    if sea_depth_hidden(i.clip,u):discard()
+    set_depth(world_depth_encode(1.0 / i.pos.w))
+    sea_shore_ship_fs(SeaOut(i.pos,i.world,i.current,i.water_depth,i.water_chart,i.bank_impact,i.water_flow,i.sun_lost,i.calm,air=i.air,surf_hint=i.surf_hint),u)
+sea_close_ship_depth_fs=(i:SeaDepthOut,u:SeaParams)->vec4:
+    if sea_depth_hidden(i.clip,u):discard()
+    set_depth(world_depth_encode(1.0 / i.pos.w))
+    sea_close_ship_fs(SeaOut(i.pos,i.world,i.current,i.water_depth,i.water_chart,i.bank_impact,i.water_flow,i.sun_lost,i.calm,air=i.air,surf_hint=i.surf_hint),u)
 coast_sea_surf_depth_fs=(i:SeaDepthOut,u:SeaParams)->vec4:
     if sea_depth_hidden(i.clip,u):discard()
     set_depth(world_depth_encode(1.0 / i.pos.w))
@@ -1710,11 +1843,13 @@ coast_sea_ship_depth_fs=(i:SeaDepthOut,u:SeaParams)->vec4:
 sea_surf_sh: Shader
 sea_shore_surf_sh: Shader
 sea_close_surf_sh: Shader
+sea_shore_ship_sh: Shader
+sea_close_ship_sh: Shader
 coast_sea_surf_sh: Shader
 coast_sea_ship_sh: Shader
 sea_surf_ready = false
 sea_surf_shaders = ():
-    global sea_surf_sh, sea_shore_surf_sh, sea_close_surf_sh, coast_sea_surf_sh, coast_sea_ship_sh, sea_surf_ready
+    global sea_surf_sh, sea_shore_surf_sh, sea_close_surf_sh, sea_shore_ship_sh, sea_close_ship_sh, coast_sea_surf_sh, coast_sea_ship_sh, sea_surf_ready
     if sea_surf_ready: return
     warm_surf = tweaks.surf
     warm_ship = tweaks.surf and render_quality.tier > 0
@@ -1726,11 +1861,15 @@ sea_surf_shaders = ():
         sea_shore_surf_sh = make_shader(if world_logarithmic:shader(sea_surf_depth_vs,sea_shore_surf_depth_fs) else:shader(sea_surf_vs,sea_shore_surf_fs),warm_surf)
         sea_close_surf_sh = make_shader(if world_logarithmic:shader(sea_surf_depth_vs,sea_close_surf_depth_fs) else:shader(sea_surf_vs,sea_close_surf_fs),warm_surf)
         coast_sea_ship_sh = make_shader(if world_logarithmic:shader(sea_surf_depth_vs,coast_sea_ship_depth_fs) else:shader(sea_surf_vs,coast_sea_ship_fs),warm_ship)
+        sea_shore_ship_sh = coast_sea_ship_sh
+        sea_close_ship_sh = coast_sea_ship_sh
         coast_sea_surf_sh = if warm_ship: coast_sea_ship_sh else: make_shader(if world_logarithmic:shader(sea_surf_depth_vs,coast_sea_surf_depth_fs) else:shader(sea_surf_vs,coast_sea_surf_fs),warm_surf)
     else:
         sea_surf_sh = make_shader(if world_logarithmic:shader(sea_depth_vs,sea_surf_depth_fs) else:shader(sea_vs,sea_surf_fs),warm_ship)
         sea_shore_surf_sh = make_shader(if world_logarithmic:shader(sea_surf_depth_vs,sea_shore_surf_depth_fs) else:shader(sea_surf_vs,sea_shore_surf_fs),warm_surf)
         sea_close_surf_sh = make_shader(if world_logarithmic:shader(sea_surf_depth_vs,sea_close_surf_depth_fs) else:shader(sea_surf_vs,sea_close_surf_fs),warm_surf)
+        sea_shore_ship_sh = make_shader(if world_logarithmic:shader(sea_surf_depth_vs,sea_shore_ship_depth_fs) else:shader(sea_surf_vs,sea_shore_ship_fs),warm_ship)
+        sea_close_ship_sh = make_shader(if world_logarithmic:shader(sea_surf_depth_vs,sea_close_ship_depth_fs) else:shader(sea_surf_vs,sea_close_ship_fs),warm_ship)
         coast_sea_surf_sh = make_shader(if world_logarithmic:shader(sea_surf_depth_vs,coast_sea_surf_depth_fs) else:shader(sea_surf_vs,coast_sea_surf_fs),warm_surf)
         coast_sea_ship_sh = make_shader(if world_logarithmic:shader(sea_surf_depth_vs,coast_sea_ship_depth_fs) else:shader(sea_surf_vs,coast_sea_ship_fs),warm_ship)
     sea_surf_ready = true
@@ -1893,8 +2032,11 @@ struct SeaSector:
     hi_x: f32
     hi_z: f32
     y_min: f32
+    r_min: f32
+    r_max: f32
 
 const SEA_SECTORS = 8
+const SEA_NEAR_SECTORS = 16
 sea_close_sectors: SeaSector[] = []
 sea_shore_sectors: SeaSector[] = []
 sea_mid_sectors: SeaSector[] = []
@@ -1926,7 +2068,7 @@ _build_sea_sector = (radii: f64[], r_start: int, r_end: int, seg: int, s0: int, 
             d = b + u32(cols)
             idx.extend([a, b, c, b, d, c])
     y_min = -world_drop(vec2(max_r, 0)) - 12.0
-    SeaSector(mesh(vs, idx), lo_x, lo_z, hi_x, hi_z, y_min)
+    SeaSector(mesh(vs, idx), lo_x, lo_z, hi_x, hi_z, y_min, f32(radii[r_start]), max_r)
 
 _sea_sector_visible = (sec: SeaSector, res: vec2, planes: vec4[]) -> bool:
     x0 = res.x + sec.lo_x; x1 = res.x + sec.hi_x
@@ -1938,6 +2080,40 @@ _sea_sector_visible = (sec: SeaSector, res: vec2, planes: vec4[]) -> bool:
         pz = if pl.z >= 0.0: z1 else: z0
         if pl.x * px + pl.y * py + pl.z * pz + pl.w < 0.0: return false
     true
+
+_sea_sector_hits_box = (sec: SeaSector, res: vec2, box: vec4) -> bool:
+    x0 = box.x - 2.0; z0 = box.y - 2.0; x1 = box.z + 2.0; z1 = box.w + 2.0
+    if res.x + sec.hi_x < x0 or res.x + sec.lo_x > x1 or res.y + sec.hi_z < z0 or res.y + sec.lo_z > z1: return false
+    cx = clamp(res.x, x0, x1) - res.x
+    cz = clamp(res.y, z0, z1) - res.y
+    if cx * cx + cz * cz > sec.r_max * sec.r_max: return false
+    fx = max(abs(x0 - res.x), abs(x1 - res.x))
+    fz = max(abs(z0 - res.y), abs(z1 - res.y))
+    fx * fx + fz * fz >= sec.r_min * sec.r_min
+
+# Test against each active ship's own tight foam box rather than their combined union box,
+# so distant ships on opposite sides of a harbour never force intervening sectors onto the ship shader.
+_sea_sector_hits_ships = (sec: SeaSector, res: vec2, ships: vec4[8], n: int) -> bool:
+    loop j in 0..n:
+        a = ships[j * 2]; b = ships[j * 2 + 1]
+        r = b.x * 2.7 + b.y * 4.0
+        if _sea_sector_hits_box(sec, res, vec4(a.x - r, a.y - r, a.x + r, a.y + r)): return true
+    false
+
+# Conservative shallow-water check per radial sector: if every sample across the sector's
+# footprint lies deeper than 14 m, surf_hint (< 6.2 m) and legacy shore foam (< 3 m) are both
+# guaranteed identically zero, so deep open-sea sectors can use the slim non-surf shader even
+# when a harbour beach sits behind the camera.
+_sea_sector_needs_surf = (sec: SeaSector, res: vec2, origin: vec3) -> bool:
+    wx0 = f64(origin.x) + f64(res.x) + f64(sec.lo_x)
+    wz0 = f64(origin.z) + f64(res.y) + f64(sec.lo_z)
+    dx = f64(sec.hi_x - sec.lo_x) / 3.0
+    dz = f64(sec.hi_z - sec.lo_z) / 3.0
+    loop ix in 0..4:
+        x = wx0 + f64(ix) * dx
+        loop iz in 0..4:
+            if surface_height(x, wz0 + f64(iz) * dz) > -14.0: return true
+    false
 
 # rings around the camera: fine near it, coarse far out
 build_sea_mesh = () -> Mesh:
@@ -1976,11 +2152,14 @@ build_sea_mesh = () -> Mesh:
     sea_close_sectors = []
     sea_shore_sectors = []
     sea_mid_sectors = []
+    near_step = seg / SEA_NEAR_SECTORS
+    loop sec in 0..SEA_NEAR_SECTORS:
+        s0 = sec * near_step; s1 = (sec + 1) * near_step
+        sea_close_sectors.push(_build_sea_sector(radii, 0, close_end, seg, s0, s1))
+        sea_shore_sectors.push(_build_sea_sector(radii, close_end, shore_end, seg, s0, s1))
     step = seg / SEA_SECTORS
     loop sec in 0..SEA_SECTORS:
         s0 = sec * step; s1 = (sec + 1) * step
-        sea_close_sectors.push(_build_sea_sector(radii, 0, close_end, seg, s0, s1))
-        sea_shore_sectors.push(_build_sea_sector(radii, close_end, shore_end, seg, s0, s1))
         sea_mid_sectors.push(_build_sea_sector(radii, shore_end, radii.len() - 1, seg, s0, s1))
     sea_close_mesh = mesh(vs,close_idx)
     sea_shore_mesh = mesh(vs,shore_idx)
@@ -2021,8 +2200,12 @@ load_depth_image = () -> Image:
                 if loaded is Image and loaded.width == DEPTH_MAP and loaded.height == DEPTH_MAP: return loaded
     build_depth_image()
 
+# (the depth map kept on the CPU too: the lee reads its land, sea_lee.jo)
+sea_depth_cpu: Image
 build_depth_texture = () -> Texture:
-    result = texture(load_depth_image(), true)
+    global sea_depth_cpu
+    sea_depth_cpu = load_depth_image()
+    result = texture(sea_depth_cpu, true)
     init_expanded_depth(result)
     result
 
@@ -2179,9 +2362,10 @@ set_sea_harbour = (h: SeaHarbour):
     set_surf_harbour(h.x, h.z, h.inner, h.outer)
 # (on the CPU) the harbour's shelter at a point, as the shader's sea_calm
 sea_calm_at = (x: f64, z: f64, basin: SeaHarbour = sea_harbour) -> f32:
-    if basin.outer <= 0.0: return 0.0
+    lee = sea_lee_at(x, z)
+    if basin.outer <= 0.0: return lee
     dx = x-basin.x; dz = z-basin.z
-    f32(1.0-smoothstep(basin.inner,basin.outer,sqrt(dx*dx+dz*dz)))
+    max(lee, f32(1.0-smoothstep(basin.inner,basin.outer,sqrt(dx*dx+dz*dz))))
 struct SeaState:
     storm: f64 = 0.0
     stretch: f64 = 1.0
@@ -2282,6 +2466,9 @@ sea_params = (depth: Texture, L: Light, t: f64, w: Wind, cam_vel: vec3, shadows:
     sea_set_state(p,sea_state_now)
     if sea_harbour.outer > 0.0:
         p.harbour = vec4(f32(sea_harbour.x-f64(p.origin.x)),f32(sea_harbour.z-f64(p.origin.z)),f32(sea_harbour.inner),f32(sea_harbour.outer))
+    if sea_lee.ready and sea_lee_wind > 0.0 and sea_lee_tex_serial >= 0:
+        p.lee = sea_lee_tex
+        p.lee_area = vec4(f32(f64(sea_lee.center.x)-f64(p.origin.x)),f32(f64(sea_lee.center.y)-f64(p.origin.z)),f32(LEE_EXTENT),sea_lee_wind)
     p.far_z = far_depth()
     # (the screen's focal length in pixels: the glints keep their size in pixels)
     vp = scene_view_proj()
@@ -2395,42 +2582,62 @@ draw_sea = (m: Mesh, depth: Texture, L: Light, t: f64, w: Wind, cam_vel: vec3 = 
     depth_write(true)
     cull(.back)
     plain = sea_sh; close = coast_sea_sh; shore = coast_sea_sh
+    deep_close = close; deep_shore = shore
+    ship_plain = plain; ship_close = close; ship_shore = shore
+    has_ships = false
+    split_surf_sectors = false
     dry_still = p.rain <= 0.01 and length(p.flow.xy) < 0.01
     # (a storm's sea has its own programs; else Surf's only on meshes that actually have surf work:
-    # mid-range sea_mesh only needs sea_surf_sh when ships are nearby, and near rings only need
-    # surf shaders when a shallow shore or ship is within 660 m; dry/still open sea splits at 192 m)
+    # sectors outside p.surf_box keep the slim non-ship shader even when ships are nearby;
+    # deep open-sea sectors keep the slim non-surf shader even when shore lies behind the camera)
     if p.sea_storm.x > 0.0:
         sea_storm_shaders()
         p.storm_noise = sea_storm_noise
         plain = sea_storm_sh; close = coast_sea_storm_sh; shore = coast_sea_storm_sh
     else if tweaks.surf:
-        if p.surf.w > 0.5:
-            sea_surf_shaders()
-            plain = sea_surf_sh; close = coast_sea_ship_sh; shore = coast_sea_ship_sh
-        else if surf_needed(scene_camera(), false):
+        if surf_needed(scene_camera(), false):
             sea_surf_shaders()
             close = coast_sea_surf_sh; shore = coast_sea_surf_sh
             if dry_still:
+                cam_high = f64(scene_camera().y) - swell_height_bound() > 187.0
                 shore = sea_shore_surf_sh
-                close = if f64(scene_camera().y) - swell_height_bound() > 187.0: sea_shore_surf_sh else: sea_close_surf_sh
+                close = if cam_high: sea_shore_surf_sh else: sea_close_surf_sh
+                deep_shore = sea_shore_sh
+                deep_close = if cam_high: sea_shore_sh else: sea_close_sh
+                split_surf_sectors = true
         else if dry_still:
             shore = sea_shore_sh
             close = if f64(scene_camera().y) - swell_height_bound() > 187.0: sea_shore_sh else: sea_close_sh
+        if p.surf.w > 0.5:
+            sea_surf_shaders()
+            has_ships = true
+            ship_plain = sea_surf_sh
+            if dry_still:
+                ship_shore = sea_shore_ship_sh
+                ship_close = if f64(scene_camera().y) - swell_height_bound() > 187.0: sea_shore_ship_sh else: sea_close_ship_sh
+            else:
+                ship_close = coast_sea_ship_sh; ship_shore = coast_sea_ship_sh
     else if dry_still:
         shore = sea_shore_sh
         close = if f64(scene_camera().y) - swell_height_bound() > 187.0: sea_shore_sh else: sea_close_sh
+    ship_n = int(p.surf.w)
     if p.warp_b.x <= 0.0 and sea_mid_sectors.len() == SEA_SECTORS:
         planes = __frustum(p.view_proj)
         loop sec in sea_mid_sectors:
-            if _sea_sector_visible(sec, p.residual, planes): draw(plain, sec.mesh, p)
+            if _sea_sector_visible(sec, p.residual, planes):
+                draw(if has_ships and _sea_sector_hits_ships(sec, p.residual, p.surf_ships, ship_n): ship_plain else: plain, sec.mesh, p)
         loop sec in sea_shore_sectors:
-            if _sea_sector_visible(sec, p.residual, planes): draw(shore, sec.mesh, p)
+            if _sea_sector_visible(sec, p.residual, planes):
+                sh = if has_ships and _sea_sector_hits_ships(sec, p.residual, p.surf_ships, ship_n): ship_shore else: if split_surf_sectors and not _sea_sector_needs_surf(sec, p.residual, p.origin): deep_shore else: shore
+                draw(sh, sec.mesh, p)
         loop sec in sea_close_sectors:
-            if _sea_sector_visible(sec, p.residual, planes): draw(close, sec.mesh, p)
+            if _sea_sector_visible(sec, p.residual, planes):
+                sh = if has_ships and _sea_sector_hits_ships(sec, p.residual, p.surf_ships, ship_n): ship_close else: if split_surf_sectors and not _sea_sector_needs_surf(sec, p.residual, p.origin): deep_close else: close
+                draw(sh, sec.mesh, p)
     else:
-        draw(plain, m, p)
-        draw(shore, sea_shore_mesh, p)
-        draw(close, sea_close_mesh, p)
+        draw(if has_ships: ship_plain else: plain, m, p)
+        draw(if has_ships: ship_shore else: shore, sea_shore_mesh, p)
+        draw(if has_ships: ship_close else: close, sea_close_mesh, p)
     cull(.none)
     depth_write(false)
     zone_end()
@@ -2486,6 +2693,7 @@ warm_up_sea_pipelines = ():
     depth_write(true); cull(.back)
     warm_up(sea_sh); warm_up(sea_shore_sh); warm_up(sea_close_sh); warm_up(coast_sea_sh)
     warm_up(sea_surf_sh); warm_up(sea_shore_surf_sh); warm_up(sea_close_surf_sh)
+    warm_up(sea_shore_ship_sh); warm_up(sea_close_ship_sh)
     warm_up(coast_sea_surf_sh); warm_up(coast_sea_ship_sh)
     warm_up(sea_storm_sh); warm_up(coast_sea_storm_sh)
     cull(.none); depth_write(false)
@@ -2550,13 +2758,40 @@ swell_at = (x: f64, z: f64, t: f64, basin: SeaHarbour = sea_harbour) -> vec3:
     if st.storm > 0.0: result = result*sea_shoal(depth,f32(st.storm),f32(st.height))
     result
 
+# Land, as the sea's depth map has it (sea_lee.jo looks upwind across it): the core map within its
+# 24 km; beyond it no land is known to it, so no lee there yet.
+sea_land_at = (x: f64, z: f64) -> bool:
+    if sea_depth_cpu.width <= 0: return false
+    u = (x+DEPTH_EXTENT*0.5)/DEPTH_EXTENT; v = (z+DEPTH_EXTENT*0.5)/DEPTH_EXTENT
+    if u <= 0.0 or v <= 0.0 or u >= 1.0 or v >= 1.0: return false
+    sea_depth_cpu.get(int(u*f64(sea_depth_cpu.width)), int(v*f64(sea_depth_cpu.height))).x < 0.004
+
+# Each frame, about the eye: the lee's grid made a few rows at a time, and shown to the drawn sea
+# once whole (before anything steps, as the harbour's shelter: the floats ride what is drawn).
+sea_lee_tex = Texture()
+sea_lee_tex_serial = -1
+# (`ahead`: the way the eye is going or looking, level; the grid is centred a little that way, where
+# the water that matters lies)
+sea_lee_frame = (eye: vec3, ahead: vec2 = vec2(0, 0)):
+    global sea_lee_tex, sea_lee_tex_serial
+    lead = if length(ahead) > 0.001: normalize(ahead)*f32(LEE_EXTENT*0.2) else: vec2(0, 0)
+    sea_lee_step(eye.xz+lead, wind_now, sea_land_at)
+    if sea_lee.ready and sea_lee_tex_serial != sea_lee_serial:
+        img = sea_lee_image(sea_lee)
+        if sea_lee_tex_serial < 0: sea_lee_tex = texture(img, true)
+        else: update_texture(sea_lee_tex, img)
+        sea_lee_tex_serial = sea_lee_serial
+
 # The sea's short chop at a point, 0..1 (flight.jo env.chop: what a planing float strikes, in hops
 # and slams): from a gentle breeze to a fresh one as the sea's face shows it (the Sea setting
 # too), and a sixth of it in a harbour's basin, where no sea has the fetch to grow; none on inland water.
 sea_chop_at = (x: f64, z: f64, basin: SeaHarbour = sea_harbour) -> f64:
     # (none on a river, a lake or a canal's water: no fetch, and their own surface)
     if geography_enabled and water_at(x,z).wet: return 0.0
-    smoothstep(2.0, 12.0, wind_now.speed*sea_rough)*(1.0-0.85*f64(sea_calm_at(x,z,basin)))
+    # (a harbour's basin keeps a sixth of it; the lee takes it in proportion, sea_lee.jo: a short
+    # fetch raises next to no chop)
+    harbour = if basin.outer <= 0.0: 0.0 else: 1.0-smoothstep(basin.inner,basin.outer,sqrt((x-basin.x)*(x-basin.x)+(z-basin.z)*(z-basin.z)))
+    smoothstep(2.0, 12.0, wind_now.speed*sea_rough)*(1.0-0.85*harbour)*(1.0-f64(sea_lee_at(x,z)))
 
 # The six wavelengths sum to 145.4; every sine and fade is bounded by one.
 # Pad the f32 amplitude/sum so this is conservative even at a crest.
