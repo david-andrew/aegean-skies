@@ -152,6 +152,9 @@ struct CombatPilot:
     held_sight = false
     sight_rate = vec3(0,0,0)
     sight_since = -1
+    corridor_alt = 0.0
+    corridor_tick = -100
+    corridor_heading = 0.0
 
 struct HitMark:
     local: vec3
@@ -198,6 +201,12 @@ struct Combatant:
     marks: HitMark[]
     prop = 0.0
     lod = 0
+    ground_x = 1e18
+    ground_z = 1e18
+    ground_h = 0.0
+    ahead_ground_h = 0.0
+    ahead_ground_tick = -100
+    low_ok_tick = -1
     naval_secured = false           # fast to the salvage launch or the station slip
     ditched = false                # put down on the water rather than bailed out of; the pilot is out
 
@@ -1063,17 +1072,18 @@ combat_controls = (b: Battle, index: int, e: FlightEnv) -> CombatPilot:
         p.target_tick=b.tick
     pos = s.position; fwd = quat_rotate(s.orientation,vec3(0,0,-1))
     speed = f64(length(s.velocity))
-    ground = max(0.0,e.ground(f64(pos.x),f64(pos.z)))
-    ahead = pos+s.velocity*3.0
-    look = pos+s.velocity*4.5
+    g_dx = f64(pos.x) - a.ground_x; g_dz = f64(pos.z) - a.ground_z
+    ground = if g_dx * g_dx + g_dz * g_dz < 196.0: a.ground_h else: max(0.0,e.ground(f64(pos.x),f64(pos.z)))
     # (the faster it sinks, the higher it starts pulling out: a softer flight model pulls out wider)
     sink = max(0.0,-f64(s.velocity.y))
-    low = f64(pos.y) < ground+110.0+sink*5.0 or ahead.y < max(0.0,e.ground(f64(ahead.x),f64(ahead.z)))+80 or look.y < max(0.0,e.ground(f64(look.x),f64(look.z)))+40
-    # (and the hills: the path sampled further out, for an island's slope rising ahead)
-    loop later in [1.5,3.0,4.5,6.0]:
-        if low: break
-        q = pos+s.velocity*f32(later)
-        low = f64(q.y) < max(0.0,e.ground(f64(q.x),f64(q.z)))+(if later < 3: 120.0 else: 80.0)
+    low = f64(pos.y) < ground+110.0+sink*5.0
+    # (and the hills: the path sampled ahead, for an island's slope rising into the flight path;
+    # distant aircraft cruising high and level in formation only re-probe the lookahead every 10 ticks)
+    if not low and not (a.lod == 2 and p.formation and f64(pos.y) > ground + 250.0 and sink < 3.0 and a.low_ok_tick >= 0 and b.tick - a.low_ok_tick < 10):
+        loop later in [1.5,3.0,4.5,6.0]:
+            q = pos+s.velocity*f32(later)
+            if f64(q.y) < max(0.0,e.ground(f64(q.x),f64(q.z)))+(if later < 3: 120.0 else: 80.0):
+                low = true; break
     # (hits now tell: a pilot withdraws only when badly hurt, a hit or two from going down)
     hurt = s.hull_damage > 0.3+0.3*p.nerve or part_health(s.damage,.tail)<0.15 or min(part_health(s.damage,.left_wing),part_health(s.damage,.right_wing))<0.2 or s.engine_damage > 0.8 or a.fire > 0.5 or a.gun.ammo == 0 or s.fuel < k.fuel_capacity*0.04
     fleeing = p.role == .flee or hurt or p.mode == .withdrawing
@@ -1103,7 +1113,18 @@ combat_controls = (b: Battle, index: int, e: FlightEnv) -> CombatPilot:
                 # (well out of position, a straggler opens right up to catch the formation)
                 gap=f64(length(slot-pos))
                 pace=clamp(f64(length(l.velocity))+f64(dot(slot-pos,direction))*0.12,p.formation_speed*0.75,p.formation_speed*1.15+max(f64(k.max_speed)-p.formation_speed*1.15,0.0)*smoothstep(300.0,900.0,gap))
-            p.controls=air_waypoint_controls(k,s,e,aim,altitude,pace)
+            if a.lod == 2:
+                cd = aim - pos; cd.y = 0
+                cdes = if length(cd) > 1: atan2(f64(cd.x), -f64(cd.z)) else: heading(s)
+                cstep = if fdm2_active(k): 0.6 else: 0.2
+                ch = heading(s) + clamp(angle_delta(cdes, heading(s)), -cstep, cstep)
+                if p.corridor_tick < 0 or b.tick - p.corridor_tick >= 16 or abs(angle_delta(ch, p.corridor_heading)) >= 0.08:
+                    p.corridor_alt = terrain_corridor_altitude(s, heading_vector(ch), e, 0.0)
+                    p.corridor_tick = b.tick
+                    p.corridor_heading = ch
+                p.controls = air_waypoint_controls(k, s, e, aim, max(altitude, p.corridor_alt), pace, false)
+            else:
+                p.controls=air_waypoint_controls(k,s,e,aim,altitude,pace)
             p.mode=.regroup
             return p
     want = a.rally-pos; want.y = f32(350.0-f64(pos.y))
@@ -2155,7 +2176,16 @@ step_battle = (b: mut Battle, e: FlightEnv, observer: vec3, home_air: FlightEnv[
         b.actors[i]=a
         if not a.external and not a.pilot.scripted and a.status == .flying and (a.pilot.brain_tick<0 or (b.tick+a.craft)%period==0):
             was=a.pilot.mode
+            # Refresh cached ground elevation when horizontal position moved past a 14 m terrain cell.
+            gd_x = f64(a.state.position.x) - a.ground_x; gd_z = f64(a.state.position.z) - a.ground_z
+            if gd_x * gd_x + gd_z * gd_z >= 196.0:
+                a.ground_x = f64(a.state.position.x); a.ground_z = f64(a.state.position.z)
+                a.ground_h = max(0.0, air.ground(a.ground_x, a.ground_z))
+                b.actors[i] = a
+            was_form = a.pilot.formation
             a.pilot=combat_controls(b,i,air); b.brain_steps+=1
+            if was_form and a.pilot.formation and a.lod == 2 and f64(a.state.position.y) > a.ground_h + 250.0 and (a.low_ok_tick < 0 or b.tick - a.low_ok_tick >= 10):
+                a.low_ok_tick = b.tick
             if a.pilot.mode!=was:
                 if b.tactics.len()<20:b.tactics=fill(0,20)
                 b.tactics[int(a.pilot.mode)]+=1
@@ -2174,9 +2204,20 @@ step_battle = (b: mut Battle, e: FlightEnv, observer: vec3, home_air: FlightEnv[
             a.pilot.trigger=false
         if not a.external:
             # Far clear air uses one flight integration; close/contact/wreck paths keep full step.
-            high = a.state.position.y > max(0.0,e.ground(f64(a.state.position.x),f64(a.state.position.z)))+140
+            gd_x = f64(a.state.position.x) - a.ground_x; gd_z = f64(a.state.position.z) - a.ground_z
+            if gd_x * gd_x + gd_z * gd_z >= 196.0:
+                a.ground_x = f64(a.state.position.x); a.ground_z = f64(a.state.position.z)
+                a.ground_h = max(0.0, e.ground(a.ground_x, a.ground_z))
+            high = f64(a.state.position.y) > a.ground_h + 140.0
             if a.lod > 0 and high and not a.state.crashed:
-                step_distant(a.spec,a.state,a.pilot.controls,air)
+                if a.lod == 2 and f64(a.state.position.y) > a.ground_h + 200.0 and f64(a.state.velocity.y) > -10.0:
+                    if a.ahead_ground_tick < 0 or b.tick - a.ahead_ground_tick >= 8:
+                        ah = a.state.position + a.state.velocity * 3.0
+                        a.ahead_ground_h = max(0.0, air.ground(f64(ah.x), f64(ah.z)))
+                        a.ahead_ground_tick = b.tick
+                    step_distant(a.spec, a.state, a.pilot.controls, air, max(a.ground_h, a.ahead_ground_h))
+                else:
+                    step_distant(a.spec,a.state,a.pilot.controls,air)
             else: step(a.spec,a.state,a.pilot.controls,air,COMBAT_DT)
             b.physics_steps+=1
         a.prop += COMBAT_DT*(8.0+70.0*a.state.throttle)
