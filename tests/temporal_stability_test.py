@@ -656,7 +656,7 @@ def main():
     for clip in (
         'still', 'pan_150', 'pan_800', 'flight_300', 'chase_dusk', 'horizon_woods',
         'night_approach', 'caustics_beach', 'beach_surf', 'approach_woods', 'pan_4000',
-        'porto_quay', 'ancora_bar', 'kalyrassa_dusk', 'terrace_night',
+        'porto_quay', 'ancora_bar', 'kalyrassa_dusk', 'terrace_night', 'screening_night',
     ):
         if clip in by_clip:
             results[clip] = evaluate_clip(clip, by_clip[clip], cap_dir, worst_dir)
