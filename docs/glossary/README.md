@@ -5582,10 +5582,13 @@ advances the person's route on its fixed clock.
     approach with the sea round most of it (`sea_headland`): at Porto, the small islet some 1.3 km
     east of the pierhead. The keeper's cottage is beside it.
   - **The pierhead lamp**, "F.R.": a fixed red lantern on an iron post beside the storm-signal
-    mast at the seaward end of the quay, seen to about 6 km.
+    mast at the seaward end of the quay, seen to about 7 km, bright enough to pick out from the
+    town's glow on final, a kilometre or so out.
   - **The fairway buoy**, "Fl. 2s": a red-and-white safe-water pillar buoy 320 m out on the line
     in, its lamp flashing every two seconds, bobbing on the swell.
-- **The keeper:** he lives in the cottage. At dusk (the sun under 7°) he walks to the tower,
+- **The keeper:** he lives in the cottage, and keeps the ground round the tower's base, the
+  cottage and the path between clear of scrub and loose rock (`kept_clearing`, `kept_path` in
+  `src/town_exclusions.jo`), so his round can be seen from the sea. At dusk (the sun under 7°) he walks to the tower,
   climbs it (18 s), and lights the lamp from the lantern, where he is seen; it comes up over
   about half a minute. He keeps it all night out of sight, and at dawn puts it out from the
   lantern and walks home. Far off and unseen, the light simply is as the hour has it. The
