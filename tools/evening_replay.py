@@ -31,10 +31,7 @@ ROOM_PRICE = 600
 
 # Known seams from audit-1202-sol (dee8d063).
 # Removing an exception turns that continuity seam into an ordinary failure.
-EXPECTED: dict[str, str] = {
-    "terrace sit (morning)": "audit-1202-sol finding 11",
-    "terrace sit (dusk)": "audit-1202-sol finding 11",
-}
+EXPECTED: dict[str, str] = {}
 
 PART1_LAST_FRAME = 17700
 PART2_LAST_FRAME = 8335
