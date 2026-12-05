@@ -8262,6 +8262,21 @@ if let v = env("AEGEAN_VIEW_GLIDE"):
 # AEGEAN_VIEW_GLIDE_HOLD=seconds (with AEGEAN_VIEW_GLIDE): hold still that long first, so the place
 # streams in before the move (and the frames saved from then on show what a player would see)
 view_glide_hold = to_float(env("AEGEAN_VIEW_GLIDE_HOLD") ?? "") ?? 0.0
+# AEGEAN_VIEW_LOOK="x y z" (captures, with AEGEAN_VIEW_AT): the free camera keeps looking at that
+# point as it moves (a glide or an orbit held on the boats)
+view_look: vec3? = none
+if let v = env("AEGEAN_VIEW_LOOK"):
+    w = split(v, " ")
+    if w.len() >= 3: view_look = vec3(f32(to_float(w[0]) ?? 0.0), f32(to_float(w[1]) ?? 0.0), f32(to_float(w[2]) ?? 0.0))
+# The free camera turned to look at a point (as AEGEAN_VIEW_AT turns it)
+free_aim = (target: vec3):
+    global free
+    aim = normalize(target - free.pos + vec3(0, 0, 0.0001))
+    free.pitch = asin(clamp(f64(aim.y), -1.0, 1.0))
+    flat = normalize(vec3(aim.x, 0, aim.z) + vec3(0.0001, 0, 0))
+    free.yaw = atan2(f64(flat.x), f64(flat.z))
+    if dot(normalize(vec3(forward(free).x, 0, forward(free).z) + vec3(0.0001, 0, 0)), flat) < 0.9: free.yaw = -free.yaw
+    if dot(normalize(vec3(forward(free).x, 0, forward(free).z) + vec3(0.0001, 0, 0)), flat) < 0.9: free.yaw = atan2(-f64(flat.x), -f64(flat.z))
 view_glide_clock = 0.0
 # AEGEAN_VIEW_TURN=rad/s (captures, with AEGEAN_VIEW): the free camera turns in place at that rate, for panning clips
 view_turn = to_float(env("AEGEAN_VIEW_TURN") ?? "") ?? 0.0
@@ -10417,6 +10432,8 @@ debug_apply = (was: DebugView, v: DebugView, r: DebugResult):
             at = if me.mode == .aboard: pc.state.position else: me.pos
             print("SEABED {seabed_place(f64(at.x), f64(at.z))}")
         .seabed_clear: seabed_clear()
+        .seabed_lift:
+            loop b in wc.world_changes_of(living_world, .working_boat): wc.world_change_lift(living_world, b.id)
         .none: if r.cat != "": cat_debug(r.cat)
         .pilot_radio_now:
             # Debug action: reaches the pilot's liked-station tuning regardless of Options.pilot_radio.
@@ -17454,6 +17471,7 @@ update_frame = (dt: f64, saves: bool = true):
                     view_orbit_turn += dt*TAU/max(view_orbit[4],1.0)
                     free.pos = vec3(f32(view_orbit[0]+sin(view_orbit_turn)*view_orbit[3]),f32(view_orbit[1]),f32(view_orbit[2]+cos(view_orbit_turn)*view_orbit[3]))
                     free.yaw = view_orbit_turn; free.pitch = 0.0
+                if let lk = view_look: free_aim(lk)
         .walking:
           # (climbing aboard or ashore: the climb has him until he is seated or on the quay)
           xfer_held = berth_xfer_step(dt)
@@ -19865,6 +19883,10 @@ seabed_env = env("AEGEAN_SEABED") ?? ""
 # there (0 ready on deck, about 40 on the bottom, 90 coming up: src/working_boat.jo diver_at)
 seabed_dive_at = to_float(env("AEGEAN_DIVE_AT") ?? "")
 seabed_dive_base = 0.0
+# AEGEAN_LIFT_AT=seconds (with AEGEAN_SEABED): her crew raise the find, from that far into the lift
+# (0 the diver making the line fast; about 30 hauling; 60 hanging; 75 swinging in)
+seabed_lift_at = to_float(env("AEGEAN_LIFT_AT") ?? "")
+seabed_lift_t0: {int: f64} = {}
 
 world_changes_frame = ():
     global world_changes_applied, seabed_shown, boats_shown
@@ -19881,6 +19903,8 @@ world_changes_frame = ():
         if let u = seabed_dive_at:
             global seabed_dive_base
             seabed_dive_base = u - t
+        if seabed_lift_at != none:
+            loop b in wc.world_changes_of(living_world, .working_boat): wc.world_change_lift(living_world, b.id)
     stamp = wc.world_changes_stamp(living_world)
     if stamp == world_changes_applied: return
     world_changes_applied = stamp
@@ -19914,14 +19938,28 @@ seabed_clear = ():
 
 # Drawn in the opaque pass, before the sea: the finds on the seabed, and the boats over them.
 draw_world_changes = (L: Light, t: f64, wind: vec2):
+    global seabed_lift_t0
     loop c in seabed_shown:
-        if c.what == "bronze_hand": draw_seabed_hand(vec3(f32(c.x), f32(-c.depth), f32(c.z)), c.yaw, L, t)
+        # (the hand lies there until her crew begin to raise it)
+        lifting = false
+        loop b in boats_shown:
+            if b.site == c.id and b.lift >= 0: lifting = true
+        if c.what == "bronze_hand": draw_seabed_site(vec3(f32(c.x), f32(-c.depth), f32(c.z)), c.yaw, c.on < 0 and not lifting, L, t)
     loop c in boats_shown:
-        find = vec3(f32(c.x), f32(-c.depth), f32(c.z))
+        find = vec3(f32(c.x), f32(-c.depth), f32(c.z)); find_yaw = 0.0; find_id = -1; aboard = false
         loop f in seabed_shown:
-            if f.id == c.site: find = vec3(f32(f.x), f32(-f.depth), f32(f.z))
-        d = draw_working_boat(c.x, c.z, c.yaw, find, c.depth, (if seabed_dive_at != none: seabed_dive_base - f64(c.id) * 37.0 else: 0.0) + f64(c.id) * 37.0, L, t, wind)
-        if seabed_trace and frame_number() % 60 == 0: print("DIVER f={frame_number()} {d.phase} depth {d.depth:.1}")
+            if f.id == c.site:
+                find = vec3(f32(f.x), f32(-f.depth), f32(f.z)); find_yaw = f.yaw; find_id = f.id; aboard = f.on == c.id
+        lift_s = -1.0
+        if c.lift >= 0 and not aboard:
+            if not (c.id in seabed_lift_t0): seabed_lift_t0[c.id] = t - (seabed_lift_at ?? 0.0)
+            lift_s = t - seabed_lift_t0[c.id]
+        drawn = draw_working_boat(c.x, c.z, c.yaw, find, find_yaw, c.depth, (if seabed_dive_at != none: seabed_dive_base - f64(c.id) * 37.0 else: 0.0) + f64(c.id) * 37.0, lift_s, aboard, L, t, wind)
+        if seabed_trace and frame_number() % 60 == 0: print("DIVER f={frame_number()} {drawn.diver.phase} depth {drawn.diver.depth:.1} lift {drawn.lift.phase} rise {drawn.lift.rise:.1} turn {drawn.lift.turn:.2}")
+        # (raised and laid on her deck: the find is hers now, in the ledger)
+        if drawn.lift.done and find_id >= 0 and not aboard:
+            wc.world_change_aboard(living_world, find_id, c.id)
+            if seabed_trace or seabed_env != "": print("SEABED f={frame_number()} the find is aboard boat {c.id}")
 
 invite_frame = (dt: f64):
     global _invite_seek_i, _invite_seek_host, _invite_seek_t, _invite_linger_until, living_world
