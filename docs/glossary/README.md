@@ -5557,7 +5557,7 @@ advances the person's route on its fixed clock.
   star with "Lt") and hazards (a dotted danger line round its sounding), errors and all, never the
   world's current positions. They are drawn on that sheet under any sheet laid over it.
   - The Admiralty chart of the Kalamos channel (1911) leaves off Porto's third dock, draws
-    Kalamos' first about 200 m out of place, and prints a "3 fathoms (1911)" shoal on Kalamos'
+    Kalamos' first a couple of hundred metres out of place, and prints a "3 fathoms (1911)" shoal on Kalamos'
     safe water.
   - The pilots' mooring sheet (1924) has the docks where they are and no shoal there. Its notes
     say it supersedes the 1911 sheet for the moorings and the Kalamos approach.
