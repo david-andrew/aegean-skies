@@ -67,6 +67,8 @@ _chart_lake_row = (extent: f64, depth: f64, cx: f64, cz: f64, n: int, j: int) ->
     z = cz + (f64(j) + 0.5) / f64(n) * depth - depth * 0.5
     [loop i in 0..n: lake_at(cx+(f64(i)+0.5)/f64(n)*extent-extent*0.5,z).wet]
 
+_chart_hash = (i: int, j: int) -> f64: f64(((i * 73856093) xor (j * 19349663)) % 1000 + 1000) % 1000 / 1000.0
+
 _chart_paint_row = (img: mut Image, rows: f64[][], lakes: bool[][], n: int, j: int):
     paper = vec3(0.93, 0.88, 0.76)
     loop i in 0..n:
@@ -93,14 +95,27 @@ _chart_paint_row = (img: mut Image, rows: f64[][], lakes: bool[][], n: int, j: i
             c = c * (1.0 - shade)
             # contour lines every 50 m
             if floor(h / 50.0) != floor((h + abs(hx) * 0.5 + abs(hz) * 0.5) / 50.0): c = c * 0.82
-        # the coastline in ink
-        hn = [rows[j][min(i + 1, n - 1)], rows[min(j + 1, n - 1)][i], rows[j][max(i - 1, 0)], rows[max(j - 1, 0)][i]]
-        coast = false
-        loop q in hn:
-            if (q > 0.0) != (h > 0.0): coast = true
+        # the coastline in ink, a smooth line at any scale: how far the shore is, in pixels, from
+        # the height and its slope (h / |slope| per pixel), so the line falls between the samples
+        # rather than round whole pixels; offshore, the engraver's water-lining, three fine lines
+        # following the shore; ashore, stippled sand along it
+        gx = hx * 0.5; gz = hz * 0.5
+        slope = max(sqrt(gx * gx + gz * gz), 0.0001)
+        dpx = h / slope
+        shore = vec3(0.25, 0.2, 0.16)
+        if lake:
+            pass
+        else if h <= 0.0:
+            loop k in [3.2, 6.0, 9.6]:
+                a = clamp(1.0 - abs(-dpx - k) / 0.75, 0.0, 1.0) * (0.34 - k * 0.018)
+                c = mix(c, shore, f32(a))
+        else if dpx < 3.5:
+            if _chart_hash(i, j) < 0.3 * (1.0 - dpx / 3.5): c = mix(c, shore, 0.55)
+        ink = clamp(1.15 - abs(dpx) * 0.9, 0.0, 1.0)
+        # (lakes keep their own inked shore, by their wet pixels)
         if not lake and h > 0.0:
-            if lakes[j][min(i + 1, n - 1)] or lakes[min(j + 1, n - 1)][i] or lakes[j][max(i - 1, 0)] or lakes[max(j - 1, 0)][i]: coast = true
-        if coast: c = vec3(0.25, 0.2, 0.16)
+            if lakes[j][min(i + 1, n - 1)] or lakes[min(j + 1, n - 1)][i] or lakes[j][max(i - 1, 0)] or lakes[max(j - 1, 0)][i]: ink = 1.0
+        c = mix(c, shore, f32(ink))
         c = c * (1.0 - grain)
         img.set(i, j, vec4(c.x, c.y, c.z, 1))
 
@@ -253,6 +268,8 @@ chart_queue_sheet = (s: ChartSheet):
 # never stalls draw().
 chart_sheet_step = (budget: f64):
     global sheet_job_order
+    # (the view looked at closely first: it is what is on the screen)
+    if _chart_detail_step(budget): return
     if sheet_job_order.len() == 0: return
     began = time()
     loop sheet_job_order.len() > 0:
@@ -270,6 +287,48 @@ chart_sheet_step = (budget: f64):
             sheet_jobs[ed] = job
             break
         if time() - began >= budget: break
+
+# ---------------- the view's own painting ----------------
+# A sheet looked at closer than its painting's grain (its pixels over a screen pixel and a half
+# each): the view itself painted at about the screen's resolution, a few rows a frame, in the same
+# style, the coast inked smooth; the coarser painting shows until it is ready. One view at a time.
+const DETAIL_PX_MIN = 256
+const DETAIL_PX_MAX = 512
+detail_key = ""                     # (the view the finished painting is of)
+detail_tex: Texture? = none
+detail_job_key = ""
+detail_job = ChartTextureBuild(1.0, 1.0)
+detail_wanted = ""                  # (the view the chart last asked for: built by chart_sheet_step)
+detail_view = ChartView(0.0, 0.0, 1.0, 1.0)
+detail_n = DETAIL_PX_MIN
+
+_detail_key = (v: ChartView, n: int) -> str: "{v.cx:.0},{v.cz:.0},{v.w:.0},{v.d:.0},{n}"
+
+# the view's painting, if it is ready (asks for it otherwise)
+chart_detail = (r: Rect) -> Texture?:
+    global detail_wanted, detail_view, detail_n, detail_tex, detail_key
+    v = chart_view()
+    n = clamp(int(r.w), DETAIL_PX_MIN, DETAIL_PX_MAX)
+    key = _detail_key(v, n)
+    if key == detail_key: return detail_tex
+    if chart_sync_sheets:
+        detail_tex = build_chart_texture(v.w, v.d, v.cx, v.cz, n); detail_key = key
+        return detail_tex
+    detail_wanted = key; detail_view = v; detail_n = n
+    none
+
+# a few rows of the view's painting, within `budget` seconds (true: it took all of it)
+_chart_detail_step = (budget: f64) -> bool:
+    global detail_job, detail_job_key, detail_tex, detail_key, detail_wanted
+    if detail_wanted == "" or detail_wanted == detail_key: return false
+    if detail_job_key != detail_wanted:
+        detail_job = ChartTextureBuild(detail_view.w, detail_view.d, detail_view.cx, detail_view.cz, detail_n)
+        detail_job_key = detail_wanted
+    if chart_texture_step(detail_job, budget):
+        detail_tex = texture(detail_job.img, true); detail_key = detail_job_key
+        detail_job = ChartTextureBuild(1.0, 1.0)
+        detail_wanted = ""
+    true
 
 # Shown inside chart_rect() while the chart's base sheets finish building incrementally (avoids a
 # 200-500 ms synchronous stall inside draw() when M is pressed right after launch).
@@ -317,13 +376,21 @@ _draw_sheets = (ch: Chart, r: Rect, sheets: ChartSheet[]):
     order.sort((s: ChartSheet): (if s.copy == chart_focus: 1 else: 0, -(s.east-s.west)*(s.south-s.north)))
     world = _ground_rect(r,-chart_extent()*0.5,-chart_depth()*0.5,chart_extent()*0.5,chart_depth()*0.5)
     local = _ground_rect(r,-CHART_EXTENT*0.5,-CHART_EXTENT*0.5,CHART_EXTENT*0.5,CHART_EXTENT*0.5)
+    # (looked at closer than a sheet's own painting holds: the view's painting instead, once made)
+    v = chart_view()
+    screen_m = v.w / max(r.w, 1.0)
+    detail: Texture? = none
+    loop s in order:
+        own = if s.east-s.west > SHEET_DETAIL or s.south-s.north > SHEET_DETAIL: (if geography_enabled: chart_extent() else: CHART_EXTENT) / f64(CHART_PX) else: (s.east-s.west) / f64(SHEET_PX)
+        if own > screen_m * 1.5: detail = chart_detail(r)
     loop s in order:
         sr = _ground_rect(r,s.west,s.north,s.east,s.south)
         shown = _overlap(sr,r)
         if shown.w < 1.0 or shown.h < 1.0: continue
         rect(shown.x+2.0,shown.y+3.0,shown.w,shown.h,rgba(0.3,0.22,0.14,0.18))
         clip(shown)
-        if let tex = sheet_texture(s): sprite(tex,vec2(f32(sr.x),f32(sr.y)),vec2(f32(sr.w),f32(sr.h)))
+        if let dt = detail: sprite(dt,vec2(f32(r.x),f32(r.y)),vec2(f32(r.w),f32(r.h)))
+        else if let tex = sheet_texture(s): sprite(tex,vec2(f32(sr.x),f32(sr.y)),vec2(f32(sr.w),f32(sr.h)))
         else if geography_enabled and (s.west < -CHART_EXTENT*0.5 or s.east > CHART_EXTENT*0.5 or s.north < -CHART_EXTENT*0.5 or s.south > CHART_EXTENT*0.5): sprite(ch.world_tex,vec2(f32(world.x),f32(world.y)),vec2(f32(world.w),f32(world.h)))
         else: sprite(ch.tex,vec2(f32(local.x),f32(local.y)),vec2(f32(local.w),f32(local.h)))
         # (what this sheet prints, under any sheet laid over it)
@@ -352,7 +419,8 @@ _draw_sheet_marks = (r: Rect, s: ChartSheet):
                     d = vec2(f32(cos(a) * 5.0), f32(sin(a) * 5.0))
                     line(p - d, p + d, 1.0, rgba(0.55, 0.12, 0.3, 0.9))
                 circle(p, 1.6, ink)
-                text("Lt", p + vec2(5, -12), 10, ink)
+                # (its character as printed, "Fl. 5s", "F.R."; a light with none recorded, "Lt")
+                text(if m.label != "": m.label else: "Lt", p + vec2(6, -13), 10, ink)
             .hazard:
                 loop k in 0..14:
                     a = f64(k) * PI * 2.0 / 14.0
