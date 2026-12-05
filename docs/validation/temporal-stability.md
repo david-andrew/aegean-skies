@@ -25,6 +25,7 @@ All fifteen scripts render fixed-step camera sequences at `384x216` through the 
 | `ancora_bar` | 12 | Slow pan inside the Hotel Ancora evening bar room (20:30) across the band playing on stage, patrons at tables, waiter, barkeep, hanging lamps and ceiling fans |
 | `kalyrassa_dusk` | 12 | On-foot walk across Kalyrassa's waterfront square/streets through dusk (17:43 → 18:11) as lamps and house windows light up, with ambient townsfolk and 3D depth reprojection |
 | `terrace_night` | 12 | Slow pan across the Hotel Ancora terrace at night (21:00) with glowing overhead string lights, band, staff, diners and dark harbour sea |
+| `screening_night` | 12 | The newsreel's picture on the Hotel Ancora terrace on a screening evening (src/newsreel_screen.jo): from a table, a slow pan over the bandstand and the sheet behind it, the projector among the tables. The picture is held on one frame (`Screening.still`); its own flicker and grain are deliberate and left out |
 
 ## Metrics
 
