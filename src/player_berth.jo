@@ -290,14 +290,12 @@ moor_or_step_ashore = (act: str, exit: vec3, towns: Town[], vessels: VesselFleet
     if act == "ashore" and landplane_parked():
         step_ashore(pc.state.position + quat_rotate(pc.state.orientation, exit))
     else if act == "ashore":
-        if pc.state.moored and vessel_mooring.vessel < 0: step_ashore(pc.state.position)
+        # (still being taken in alongside: out and across as soon as she is)
+        if line.stage == "warp": line.then = "ashore"
+        else if pc.state.moored and vessel_mooring.vessel < 0: step_ashore(pc.state.position)
     else:
         if let ship_mooring = find_vessel_mooring(vessels,pc.state,pc.spec.span):
-            vessel_mooring = ship_mooring
-            if let point = vessel_mooring_point(vessels,vessel_mooring,pc.spec.span):
-                moor(pc.state,vec3(point.x,f32(pc.spec.float_height),point.z),heading(pc.state))
-                pc.throttle = 0.0
-                rope.tied = true; rope.anchor = point; was_moored = true
+            _ = throw_line_to_ship(ship_mooring, vessels, say_toast)
         else if let d = free_dock_spot(towns, others()):
             _ = throw_line(d, towns, others, say_toast)
 
@@ -357,15 +355,39 @@ haul_offer = (o: mut Offer[], towns: Town[]):
 
 ashore_offer = (o: mut Offer[], towns: Town[], st: CraftState):
     # (lying to an anchor out at sea there is no shore to step to: no offer)
-    if st.moored and line.stage != "warp" and vessel_mooring.vessel < 0 and (offshore != none or shore_point(towns, st.position) != none):
+    if st.moored and vessel_mooring.vessel < 0 and (offshore != none or shore_point(towns, st.position) != none):
         if offshore != none: offer_add(o, "launch-ashore", "call the harbour launch to go ashore ({phoenix_text(launches.LAUNCH_FARE)})      Shift  open the throttle")
         else: offer_add(o, "ashore", "step ashore      Shift  open the throttle")
 
-mooring_offers = (o: mut Offer[], towns: Town[], vessels: VesselFleet, st: CraftState, lighter_offer: () -> str):
+# A line is offered only where one will reach: a free berth's bollard (or the hand waiting there), a
+# buoy, a ship's rail, within what a heaving line carries. Farther off, or at a full quay, nothing is
+# offered: the world shows it (a hand waving her off a full quay, src/quay_hand.jo).
+mooring_offers = (o: mut Offer[], towns: Town[], vessels: VesselFleet, st: CraftState, lighter_offer: () -> str, others: () -> vec3[]):
     line_offer(o)
-    if not st.moored and not line_out() and buoy_spot() != none: offer_add(o, "buoy", "throw a line to the buoy")
+    if not st.moored and not line_out():
+        if let m = buoy_spot():
+            if line_reaches(launches.buoy_top(m.at)): offer_add(o, "buoy", "throw a line to the buoy")
     offer_add(o, "lighter", lighter_offer())
-    if not st.moored and not line_out() and (dock_spot(towns) != none or find_vessel_mooring(vessels, st, pc.spec.span) != none): offer_add(o, "moor", "throw a line")
+    if not st.moored and not line_out() and (line_reach_dock(towns, others) or line_reach_ship(vessels, st)): offer_add(o, "moor", "throw a line")
+
+# within a heaving line's reach of the pilot's (or the bow's) hand
+line_reaches = (fast: vec3) -> bool: f64(length(fast.xz - _line_hand().xz)) <= LINE_REACH
+
+# a free dock in reach, whose bollard (or the hand at it) a line reaches
+line_reach_dock = (towns: Town[], others: () -> vec3[]) -> bool:
+    if dock_spot(towns) == none: return false
+    d = free_dock_spot(towns, others())
+    if d == none or dock_taken(d!, others()): return false
+    target = _line_target(d!)
+    fast = _line_fast(towns, d!, target)
+    if let c = line_catcher:
+        if f64(length(c.xz - fast.xz)) < 6.0: fast = c
+    line_reaches(fast)
+
+line_reach_ship = (vessels: VesselFleet, st: CraftState) -> bool:
+    if let m = find_vessel_mooring(vessels, st, pc.spec.span):
+        if let point = vessel_mooring_point(vessels, m, pc.spec.span): return line_reaches(ship_rail(vessels, m, point))
+    false
 
 # ---------------- the mooring line: thrown across, hauled in, made fast ----------------
 const LINE_REACH = 15.0             # m a heaving line carries, from the cockpit to the bollard or buoy
@@ -388,10 +410,13 @@ struct MooringLine:
     seconds = 0.5
     then = ""                       # what follows once she is fast ("fuel": the pump)
     told = false
+    caught = false                  # (thrown to a hand on the quay, who hauls)
+    ship: VesselMooring? = none     # (alongside a ship: her mooring place, which moves with her)
     best = 1e9                      # (the nearest she has been hauled to the berth, m)
     stall = 0.0                     # (seconds hauled without coming any nearer)
 
 line = MooringLine()
+line_catcher: vec3? = none          # (a hand at the bollard ready for the line: where their hands are; set by the scene each frame)
 
 line_out = () -> bool: line.stage != ""
 
@@ -406,7 +431,8 @@ _line_fast = (towns: Town[], berth: PlayerBerth, target: vec3) -> vec3:
     nearest_bollard(towns, target) ?? (shore_point(towns, target) ?? target)
 
 # the pilot's hand, in the cockpit
-_line_hand = () -> vec3: transform_point(craft_transform(pc), vec3(0, 0.4, 0) + rope_bow(pc.kind) * 0.15)
+# (the big boats' crew work the line from the bow hatch, where it is made fast)
+_line_hand = () -> vec3: transform_point(craft_transform(pc), if big_boat(pc.kind): rope_bow(pc.kind) + vec3(0, 0.6, 0) else: vec3(0, 0.4, 0) + rope_bow(pc.kind) * 0.15)
 
 # Throw a line toward a berth: across to the bollard (or the buoy) when it is in reach, else it falls
 # short. Nothing is made fast until she has been hauled alongside (haul_line_step).
@@ -424,10 +450,47 @@ throw_line = (berth: PlayerBerth, towns: Town[], others: () -> vec3[], say_toast
             return false
     target = _line_target(berth)
     fast = _line_fast(towns, berth, target)
+    # (a hand waiting at that bollard: thrown to them, and they make it fast)
+    caught = false
+    if let c = line_catcher:
+        if f64(length(c.xz - fast.xz)) < 6.0:
+            fast = c; caught = true
     hand = _line_hand()
     d = f64(length(fast.xz - hand.xz))
     print("LINE thrown {f64(length(fast.xz - hand.xz)):.1} m from {hand.x:.1},{hand.z:.1} to {fast.x:.1},{fast.y:.1},{fast.z:.1}; berth {target.x:.1},{target.z:.1}")
-    line = MooringLine(berth = berth, target = target, fast = fast, from = hand, then = then)
+    line = MooringLine(berth = berth, target = target, fast = fast, from = hand, then = then, caught = caught)
+    if d <= LINE_REACH:
+        line.stage = "throw"; line.land = fast
+    else:
+        line.stage = "short"
+        dir = normalize(vec3(fast.x - hand.x, 0, fast.z - hand.z))
+        at = hand + dir * f32(LINE_REACH * 0.8)
+        line.land = vec3(at.x, f32(water_level_here(at)), at.z)
+    line.seconds = 0.35 + min(d, LINE_REACH) / LINE_FLIGHT
+    line.end = hand
+    rope.tied = true; rope.anchor = hand
+    pc.throttle = 0.0
+    true
+
+# where a line from alongside is made fast on a ship: her rail abreast of the place alongside
+ship_rail = (vessels: VesselFleet, m: VesselMooring, point: vec3) -> vec3:
+    k = vessel_index(vessels, m.vessel)
+    if k < 0: return point
+    spec = vessel_spec(vessels.ships[k].kind)
+    right = vec3(f32(cos(vessels.ships[k].yaw)), 0, f32(-sin(vessels.ships[k].yaw)))
+    point - right * f32(m.side * (pc.spec.span * 0.55 + 3.0)) + vec3(0, f32(spec.deck), 0)
+
+# Throw a line up to a ship's rail; hauled in, she comes alongside the ship and lies there.
+throw_line_to_ship = (m: VesselMooring, vessels: VesselFleet, say_toast: (str) -> void) -> bool:
+    global line
+    if line.stage != "": return false
+    point = vessel_mooring_point(vessels, m, pc.spec.span)
+    if point == none: return false
+    fast = ship_rail(vessels, m, point!)
+    hand = _line_hand()
+    d = f64(length(fast.xz - hand.xz))
+    print("LINE thrown {d:.1} m to the ship {m.vessel}")
+    line = MooringLine(target = point!, fast = fast, from = hand, ship = m)
     if d <= LINE_REACH:
         line.stage = "throw"; line.land = fast
     else:
@@ -452,7 +515,7 @@ let_go_line = ():
 
 # A frame of the line, before the flight step. The haul is a pull on the hull: the float physics
 # carry her, slowed by the water, nosing round as she comes. made_fast: the berth taken at the end.
-haul_line_step = (dt: f64, towns: Town[], make_fast: (PlayerBerth) -> bool, say_toast: (str) -> void) -> str:
+haul_line_step = (dt: f64, towns: Town[], vessels: VesselFleet, make_fast: (PlayerBerth) -> bool, say_toast: (str) -> void) -> str:
     global line
     if line.stage == "": return ""
     line.t += dt
@@ -487,6 +550,29 @@ haul_line_step = (dt: f64, towns: Town[], make_fast: (PlayerBerth) -> bool, say_
             return if then == "ashore": "ashore" else: ""
         return ""
     else if line.stage == "haul":
+        if line.caught:
+            if let c = line_catcher: line.fast = c
+        ship_v = vec3(0, 0, 0)
+        # (on a buoy she lies off it by her length, whichever way she has swung on the line)
+        on_buoy = false
+        if let b = line.berth:
+            if b is OffshoreMooring:
+                on_buoy = true
+                # (the line at her bow brings her head round to the buoy as she comes up to it)
+                to = vec3(b.at.x - pc.state.position.x, 0, b.at.z - pc.state.position.z)
+                if f64(length(to)) > 1.0:
+                    h = heading(pc.state)
+                    turn = clamp(angle_delta(atan2(f64(to.x), -f64(to.z)), h), -0.15 * dt, 0.15 * dt)
+                    pc.state.orientation = normalize(quat_mul(quat_euler(0, -turn, 0), pc.state.orientation))
+                line.target = moored_centre(b.at, heading(pc.state), aircraft_profile(pc.kind).length)
+        if let m = line.ship:
+            k = vessel_index(vessels, m.vessel)
+            pt = vessel_mooring_point(vessels, m, pc.spec.span)
+            if k < 0 or pt == none:
+                let_go_line()
+                return ""
+            line.target = pt!; line.fast = ship_rail(vessels, m, pt!)
+            ship_v = vessels.ships[k].velocity
         line.end = line.fast
         if pc.throttle > 0.05 or pc.state.crashed or not pc.state.on_water:
             let_go_line()
@@ -494,7 +580,8 @@ haul_line_step = (dt: f64, towns: Town[], make_fast: (PlayerBerth) -> bool, say_
             st = pc.state
             rel = vec3(line.target.x - st.position.x, 0, line.target.z - st.position.z)
             d = f64(length(rel))
-            v = vec3(st.velocity.x, 0, st.velocity.z)
+            # (alongside a ship: hauled to her as she drifts, her way taken off the reckoning)
+            v = vec3(st.velocity.x - ship_v.x, 0, st.velocity.z - ship_v.z)
             if d < line.best - 0.01:
                 line.best = d; line.stall = 0.0
             else: line.stall += dt
@@ -505,7 +592,18 @@ haul_line_step = (dt: f64, towns: Town[], make_fast: (PlayerBerth) -> bool, say_
                 let_go_line()
                 rope.tied = true; rope.anchor = line.end
                 return ""
+            if on_buoy and d < HAUL_HELD and f64(length(v)) < 0.4:
+                to_b = line.fast - st.position
+                if abs(angle_delta(atan2(f64(to_b.x), -f64(to_b.z)), heading(st))) < 0.015: line.stall = 2.0
             if (d < HAUL_DONE and f64(length(v)) < 0.3) or (line.stall > 1.0 and d < HAUL_HELD):
+                if let m = line.ship:
+                    global vessel_mooring, was_moored
+                    vessel_mooring = m
+                    moor(pc.state, vec3(line.target.x, f32(pc.spec.float_height), line.target.z), heading(pc.state))
+                    pc.throttle = 0.0
+                    rope.tied = true; rope.anchor = line.fast; was_moored = true
+                    line = MooringLine()
+                    return "ship"
                 b = line.berth!
                 then = line.then
                 line = MooringLine()
@@ -516,7 +614,8 @@ haul_line_step = (dt: f64, towns: Town[], make_fast: (PlayerBerth) -> bool, say_
                 say_toast("Cannot moor there")
                 rope.tied = false
                 return ""
-            # (hauled at a walking pace, eased off to come alongside without a bump)
+            # (hauled at a walking pace, eased off to come alongside without a bump; relative to a ship
+            # she lies alongside, as `v` is)
             want = if d > 0.001: rel / f32(d) * f32(min(HAUL_SPEED, sqrt(2.0 * 0.35 * d))) else: vec3(0, 0, 0)
             pull = (want - v) * 6.0
             most = HAUL_PULL / max(pc.spec.mass, 1.0)
