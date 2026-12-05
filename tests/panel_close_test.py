@@ -6,8 +6,9 @@
 - the bill of fare and the newspaper (Escape, B);
 - a conversation (Escape), with the chart and the notebook refused over it and the pause menu
   covering it.
-Opening the pause menu, the chart or the notebook closes the other two, and one Escape closes the
-top panel only. Run serially: python3 tests/panel_close_test.py.
+The chart and the notebook switch between them; the pause menu goes over either and gives the same
+one back on resume (II, P, Start, Escape or B); Map and Log are refused while paused; one Escape
+closes the top panel only. Run serially: python3 tests/panel_close_test.py.
 """
 import os
 from pathlib import Path
@@ -83,7 +84,7 @@ def main():
 
         # a touch screen: the buttons along the top and the notebook's own Close
         steps = [tap(40, log), tap(60, close), tap(80, log), tap(100, log), tap(120, log), tap(140, ii),
-                 tap(160, ii), tap(180, mp), tap(200, ii), tap(220, mp), tap(240, mp), tap(260, log),
+                 tap(160, ii), tap(180, mp), tap(200, ii), tap(220, mp), tap(240, ii), tap(260, log),
                  tap(280, mp), tap(300, log), tap(320, log)]
         s = run(work, "touch", 340, " ".join(steps), SLOPPY_TOUCH="1")
         expect(s, 50, notebook="true")
@@ -91,16 +92,16 @@ def main():
         expect(s, 90, notebook="true"); expect(s, 110, notebook="false")    # Log again
         expect(s, 130, notebook="true")
         expect(s, 150, paused="true", notebook="false")         # II over the notebook: the pause menu alone
-        expect(s, 170, paused="false")
-        expect(s, 190, chart="true")
+        expect(s, 170, paused="false", notebook="true")         # II again: the same notebook back
+        expect(s, 190, chart="true", notebook="false")          # Map over the notebook
         expect(s, 210, paused="true", chart="false")            # II over the chart
-        expect(s, 230, paused="false", chart="true")            # Map over the pause menu
-        expect(s, 250, chart="false")                           # Map again
-        expect(s, 270, notebook="true")
+        expect(s, 230, paused="true", chart="false")            # Map refused while paused
+        expect(s, 250, paused="false", chart="true")            # II: the chart back
+        expect(s, 270, notebook="true", chart="false")          # Log over the chart
         expect(s, 290, notebook="false", chart="true")          # Map over the notebook
         expect(s, 310, notebook="true", chart="false")          # Log over the chart
         expect(s, 330, notebook="false")
-        print("touch: Log, Close, II and Map open and close their panels, one at a time")
+        print("touch: Log, Close, II and Map open and close their panels, one at a time; the pause gives the paper back")
 
         # the keyboard and mouse: J, M, P and Escape; the notebook's line takes letters; a click on Close
         steps = [key(40, "j"), key(60, "escape"), key(80, "j"), key(100, "m"), key(104, "p"), key(120, "escape"),
@@ -114,9 +115,10 @@ def main():
         expect(s, 150, chart="true"); expect(s, 170, chart="false")
         expect(s, 190, paused="true"); expect(s, 210, paused="false")
         expect(s, 250, paused="true", chart="false")            # P over the chart: the pause menu alone
-        expect(s, 270, paused="false", chart="false")           # one Escape: the top one only
-        expect(s, 310, paused="false", chart="true")            # M over the pause menu
-        expect(s, 330, chart="false", paused="false")
+        expect(s, 270, paused="false", chart="true")            # one Escape: the pause closes, the chart is back
+        expect(s, 290, paused="true", chart="false")
+        expect(s, 310, paused="true", chart="false")            # M refused while paused
+        expect(s, 330, chart="true", paused="false")            # Escape: back to the chart
         expect(s, 345, notebook="true"); expect(s, 370, notebook="false")    # the mouse on Close
         print("keyboard and mouse: J, M, P, Escape and a click on Close, one panel at a time")
 
@@ -127,8 +129,8 @@ def main():
         expect(s, 50, paused="true"); expect(s, 70, paused="false")
         expect(s, 90, notebook="true"); expect(s, 110, notebook="false")
         expect(s, 130, chart="true"); expect(s, 150, chart="false")
-        expect(s, 190, paused="true", chart="false"); expect(s, 210, paused="false", chart="false")
-        print("controller: Start and B, the top panel only")
+        expect(s, 190, paused="true", chart="false"); expect(s, 210, paused="false", chart="true")
+        print("controller: Start and B, the top panel only; the chart back after the pause")
 
         # the pause menu on its Paint page closes as the pause menu does
         s = run(work, "paint", 140, " ".join([pad(80, "b"), key(100, "p"), key(120, "p")]), AEGEAN_CAPTURE_PANEL="paint")
