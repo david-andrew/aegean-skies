@@ -1,0 +1,193 @@
+# The landing matrix: alightings flown by the real flight model (flight.jo step, the player's
+# aircraft at the game's speed scale and flight model) into the sea the game draws (sea.jo swell_at,
+# sea_chop_at, as pilot.jo flight_env), and the harm each part takes. Nothing sets damage directly.
+# One line per case:
+#   ROW kind|sea|sink|path|pitch|roll|crab|phase|damage per part (7)|lost|wrecked|jolt g
+# LM_KINDS (comma-separated Craft indices, default every type; a landplane alights on a level
+# grass field instead of the sea), LM_SEAS (calm,chop,meltemi,gale),
+# LM_SINKS, LM_PITCHES, LM_ROLLS, LM_CRABS (comma-separated numbers), LM_PHASES (sea moments per case).
+# env -u DISPLAY -u WAYLAND_DISPLAY SLOPPY_NO_AUDIO=1 SLOPPY_THREADS=1 sloppy --release tools/landing_matrix.jo
+import '../src/flight.jo' as fl
+import '../src/planes.jo' as planes
+use '../src/look.jo'
+use '../src/sea.jo'
+
+struct Case:
+    kind: planes.Craft
+    sea = 0                         # 0 calm, 1 chop, 2 meltemi, 3 gale
+    sink = 2.0                      # m/s at the touch
+    speed = 1.15                    # times the stall speed (true)
+    pitch = 2.0                     # degrees, nose up
+    roll = 0.0                      # degrees
+    crab = 0.0                      # degrees, the nose off the way she moves
+    phase = 0                       # which moment of the sea
+    height = 0.3                    # m from the lowest float/hull point to the water at the start
+    throttle = 0.0
+    shore = 0                       # 0 open water; 1 a quay wall, 2 a rocky shore, 40 m ahead
+    taxi = 0.0                      # m/s drawn: on the water already, running at this toward the shore
+
+# The clearly bad ones, which must still do real harm, and two ordinary bumps that must not.
+# (LM_BAD=1 flies these for each type instead of the matrix)
+struct Named:
+    name: str
+    case: Case
+    bad: bool                       # true: must do serious harm; false: must do none
+BAD = (kind: planes.Craft) -> Named[]: [
+    Named("nose-in", Case(kind, sink = 8.0, speed = 1.2, pitch = -12.0), true),
+    Named("dive-in", Case(kind, sink = 15.0, speed = 1.3, pitch = -15.0), true),
+    Named("wingtip-dig", Case(kind, sink = 3.0, roll = 40.0, crab = 5.0), true),
+    Named("stall-10m", Case(kind, sink = 0.0, speed = 0.6, pitch = 14.0, height = 10.0), true),
+    Named("cartwheel", Case(kind, sink = 8.0, speed = 1.3, roll = 30.0, crab = 30.0), true),
+    Named("quay-10", Case(kind, shore = 1, taxi = 10.0, throttle = 0.25), true),
+    Named("rocks-20", Case(kind, shore = 2, taxi = 20.0, throttle = 0.4), true),
+    Named("quay-2", Case(kind, shore = 1, taxi = 2.0), false),
+    Named("beach-3", Case(kind, shore = 2, taxi = 3.0), false)]
+
+# a quay wall across her way 40 m ahead (z = -40), its top 1.5 m up: flight.jo's swept solids
+_quay = (a: vec3, b: vec3) -> vec4: if f64(b.z) < -40.0 and f64(b.y) < 1.5 and f64(b.z) > -60.0: vec4(0, 0, 1, f32(-40.0 - f64(b.z))) else: vec4(0, 0, 0, 0)
+# a rocky shore rising 1 in 3 from 4 m deep, breaking the water 52 m ahead
+_rocks = (x: f64, z: f64) -> f64: -4.0 + max(0.0, -40.0 - z) / 3.0
+
+struct Result:
+    damage: f64[7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    lost = 0
+    wrecked = false
+    jolt = 0.0                      # the hardest vertical jolt, g
+
+SEA_WIND = [1.5, 8.0, 13.0, 16.0]
+SEA_NAMES = ["calm", "chop", "meltemi", "gale"]
+
+spec_of = (kind: planes.Craft) -> fl.CraftSpec:
+    m = planes.build_craft(kind, planes.LIVERIES[0])
+    k = fl.craft_spec(kind, m.contacts)
+    k.player = true
+    k
+
+# (a landplane's alighting: a level grass field half a metre over the sea, in the same wind)
+const FIELD = 0.5
+
+# the sea for wind_now, as pilot.jo flight_env makes it (open water, no harbour)
+sea_env = (t: f64, field: bool = false, shore: int = 0) -> fl.FlightEnv:
+    w = wind_now
+    if field: return fl.FlightEnv(wind = vec3(w.dir.x, 0, w.dir.y) * f32(w.speed * 0.7), ground = (x: f64, z: f64) -> f64: FIELD)
+    if shore == 1: return fl.FlightEnv(solid = _quay)
+    if shore == 2: return fl.FlightEnv(ground = _rocks)
+    storm = sea_storm_of(w)
+    fl.FlightEnv(wind = vec3(w.dir.x, 0, w.dir.y) * f32(w.speed * 0.7),
+        swell = (x: f64, z: f64) -> vec3: swell_at(x, z, t, SeaHarbour()), has_swell = true, swell_ceiling = swell_height_bound(),
+        swell_rate = (x: f64, z: f64) -> f64: if storm > 0.0: (swell_at(x, z, t+0.05, SeaHarbour()).x-swell_at(x, z, t-0.05, SeaHarbour()).x)*10.0*storm else: 0.0,
+        swell_slope_share = 0.35+0.5*storm,
+        chop = (x: f64, z: f64) -> f64: sea_chop_at(x, z, SeaHarbour()))
+
+set_sea = (sea: int):
+    global wind_now
+    # (into the wind: it blows toward +z, she alights heading -z)
+    wind_now = Wind(dir = vec2(0, 1), speed = SEA_WIND[sea])
+
+# The bank, degrees, at which a wing tip touches the water with her floats at their waterline (her
+# centre of gravity at float_height, rolled about it): how far she may lean on the water at all.
+tip_clearance = (k: fl.CraftSpec) -> f64:
+    loop step in 0..90:
+        a = f64(step) * 0.5
+        q = quat_euler(0, 0, a / 57.29578)
+        loop part in k.parts:
+            loop p in part.wing_contacts:
+                if k.float_height + f64(quat_rotate(q, p).y) <= 0.0: return a
+    45.0
+
+# How far she may lean at the touch in an ordinary landing: 15 degrees, or less on a type whose wing
+# tips sit low (three fifths of the way to the tip touching), and 2 on a landplane's wheels (a
+# biplane's lower wing tips sit a hand's breadth over the grass).
+ordinary_roll = (k: fl.CraftSpec) -> f64: if k.landplane: 2.0 else: min(15.0, max(3.0, 0.6 * tip_clearance(k)))
+
+# The sink of a glide path this many degrees down, as the player sees it, at `speed` times the stall.
+sink_of_path = (k: fl.CraftSpec, degrees: f64, speed: f64 = 1.15) -> f64: tan(degrees / 57.29578) * k.stall_speed * speed * fl.pure_k(k)
+
+# The touch's glide path as the player sees it: the sink against the drawn speed, degrees.
+path_of = (k: fl.CraftSpec, c: Case) -> f64: atan2(c.sink, k.stall_speed * c.speed * fl.pure_k(k)) * 57.29578
+
+fly = (k: fl.CraftSpec, c: Case, hz: int = 60, seconds: f64 = 8.0) -> Result:
+    set_sea(c.sea)
+    v = k.stall_speed * c.speed * fl.pure_k(k)
+    q = quat_mul(quat_euler(0, c.crab / 57.29578, 0), quat_mul(quat_euler(c.pitch / 57.29578, 0, 0), quat_euler(0, 0, c.roll / 57.29578)))
+    field = k.landplane
+    low = 0.0
+    loop p in k.contacts: low = min(low, f64(quat_rotate(q, p).y))
+    if field:
+        loop p in k.gear_contacts: low = min(low, f64(quat_rotate(q, p).y))
+    x = 0.0; z = 0.0
+    t0 = 1.7 * f64(c.phase)
+    start = if field: FIELD else: f64(swell_at(x, z, t0, SeaHarbour()).x)
+    s = fl.CraftState(position = vec3(f32(x), f32(start - low + c.height), f32(z)), fuel = k.fuel_capacity, water_age = 1.0)
+    s.velocity = vec3(0, f32(-c.sink), f32(-v))
+    s.orientation = q
+    if c.shore > 0:
+        s = fl.water_start(k, vec3(0, 0, 0))
+        s.velocity = vec3(0, 0, f32(-c.taxi))
+    s.throttle = c.throttle
+    out = Result()
+    t = t0; dt = 1.0 / f64(hz); last_vy = f64(s.velocity.y)
+    loop i in 0..int(f64(hz) * seconds):
+        e = sea_env(t, field, c.shore)
+        fl.step(k, s, fl.Controls(assist = 0.0, water_brake = 0.4, throttle = c.throttle), e, dt)
+        t += dt
+        out.jolt = max(out.jolt, abs(f64(s.velocity.y) - last_vy) / dt / 9.81)
+        last_vy = f64(s.velocity.y)
+    loop i in 0..k.parts.len():
+        out.damage[i] = if s.damage.parts[i].attached: 1.0 - s.damage.parts[i].health else: 1.0
+        if not s.damage.parts[i].attached: out.lost += 1
+    out.wrecked = s.crashed or s.capsized
+    out
+
+row = (k: fl.CraftSpec, c: Case, r: Result) -> str:
+    d = r.damage
+    "ROW {k.kind}|{SEA_NAMES[c.sea]}|{c.sink:.1}|{path_of(k, c):.2}|{c.pitch:.0}|{c.roll:.0}|{c.crab:.0}|{c.phase}|{d[0]:.4},{d[1]:.4},{d[2]:.4},{d[3]:.4},{d[4]:.4},{d[5]:.4},{d[6]:.4}|{r.lost}|{r.wrecked}|{r.jolt:.1}"
+
+numbers = (name: str, fallback: str) -> f64[]:
+    out: f64[]
+    loop part in split(env(name) ?? fallback, ","):
+        if let x = to_float(part): out.push(x)
+    out
+
+every_kind = () -> planes.Craft[]: [loop i in 0..planes.CRAFT_NAMES.len(): planes.Craft(i)]
+
+main = ():
+    fl.set_speed_scale(3.3); fl.set_lift_scale(3.3)
+    kinds = every_kind()
+    if let only = env("LM_KINDS"):
+        kinds = []
+        loop part in split(only, ","):
+            if let i = to_int(part): kinds.push(planes.Craft(i))
+    seas: int[]
+    loop part in split(env("LM_SEAS") ?? "calm,chop,meltemi", ","):
+        loop i in 0..SEA_NAMES.len():
+            if SEA_NAMES[i] == part: seas.push(i)
+    sinks = numbers("LM_SINKS", "0.5,1,2,3,4.5,6,8,10,12")
+    pitches = numbers("LM_PITCHES", "2,8,-3")
+    rolls = numbers("LM_ROLLS", "0,5,15,30")
+    crabs = numbers("LM_CRABS", "0,10,20")
+    phases = to_int(env("LM_PHASES") ?? "1") ?? 1
+    speed = to_float(env("LM_SPEED") ?? "1.15") ?? 1.15
+    started = time_ns()
+    n = 0
+    if env("LM_BAD") != none:
+        loop kind in kinds:
+            k = spec_of(kind)
+            if k.landplane: continue
+            loop b in BAD(kind):
+                print("BAD {b.name}|{b.bad}|" + row(k, b.case, fly(k, b.case)))
+                n += 1
+        print("DONE {n} cases in {f64(time_ns() - started) / 1e9:.1} s")
+        return
+    loop kind in kinds:
+        k = spec_of(kind)
+        loop sea in (if k.landplane: [0] else: seas):
+            loop sink in sinks:
+                loop pitch in pitches:
+                    loop roll in rolls:
+                        loop crab in crabs:
+                            loop phase in 0..(if sea == 0: 1 else: phases):
+                                c = Case(kind, sea = sea, sink = sink, pitch = pitch, roll = roll, crab = crab, phase = phase, speed = speed)
+                                print(row(k, c, fly(k, c)))
+                                n += 1
+    print("DONE {n} cases in {f64(time_ns() - started) / 1e9:.1} s")
