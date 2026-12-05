@@ -190,8 +190,16 @@ pixels tall on a yacht that is white and cream all over, so the crew stand where
   living-world trip, stays in town, and flies home the next morning (`newsreel_guest_step`). He, and
   Greco when the patrol was in it, sit down to watch from 20:30 (`screening_guest` in
   `src/living_life.jo`) and say their own piece at their moments, by name (`screening_reaction_by`).
+- **Ricci engaged:** the afternoon before and early on the shoot mornings he flies home to the Selene
+  from wherever he is, and takes on nothing else there until the unit is done (`newsreel_enzo_engaged`).
+- **The yacht in time:** she sails in in real time the day before; when a sleep or a long wait ashore
+  outruns her passage she is at the quay by late evening, moved only with the pilot nowhere near.
 - **Reachability:** `tools/wanderer.py --newcomer` hears it only in the game's words (a remark, a talk, the
   paper, the board card), goes out on the morning it heard of, looks for the yacht off the Selene and
   joins the shoot. The report counts who heard in time, reached the yacht, was in the picture and saw the
-  wrap. On CI: `gh workflow run wander-nightly.yml --ref <branch> -f newcomer=true -f days=14`.
+  wrap. It takes the shoot's day only from the call for a pilot, goes on the morning heard of or the next
+  (once in the picture, not again), circles the Selene and the yacht clear of the hills, and logs its steps
+  as `film_*` events. On CI: `gh workflow run wander-nightly.yml --ref <branch> -f newcomer=true -f days=14
+  -f max_frames=700000` (a newcomer spends about 50,000 frames a day); `-f newsreel_first=3` brings the
+  first shoot forward for a quick look.
 - **Tests:** `tests/newsreel_word_test.jo`.
