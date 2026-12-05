@@ -35,9 +35,7 @@ STUCK_WAIT_LIMIT = 900  # 15 s motionless without an explicit visible reason
 # - Known berth & hotel room seams from audit-1202-sol (dee8d063).
 # Removing an exception turns that seam into an ordinary failure (and an unexpected
 # pass fails so retired seams are always noticed).
-EXPECTED_SEAMS: dict[str, str] = {
-    "terrace chair": "audit-1202-sol finding 11",
-}
+EXPECTED_SEAMS: dict[str, str] = {}
 
 
 @dataclass(frozen=True)

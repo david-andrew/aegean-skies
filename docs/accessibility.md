@@ -186,6 +186,15 @@ enemy, friend and neutral triple with the checks above.
 - New ground colours: `tools/colour_vision_view.jo capture.png sample x y`, then `GROUNDS` in
   `src/colour_vision_scores.jo`.
 
+## Touch targets and the papers by night
+
+Not colour, but checked the same way: against a published threshold, by a test.
+
+| Check | Threshold | Reference | Test |
+| --- | --- | --- | --- |
+| A thing to tap on a touch screen, its height (and a close's width) | 44 CSS px or more (`TAP_POINTS`, `tap_size`) | WCAG 2.2 SC 2.5.5, "Target Size (Enhanced)", 44 by 44 CSS px; Apple's Human Interface Guidelines, 44 pt; Material Design, 48 dp | `tests/touch_targets_test.jo` (panels' buttons on the LG V60 held landscape, 860 by 326.48 CSS px); `tests/touch_states_test.jo` (the pad) |
+| The chart's and the notebook's ink by lamplight (after dark the paper is washed darker and warmer, `src/paper_lamp.jo`) | names 4.5:1, marks 3:1 | WCAG 2.2 SC 1.4.3 and 1.4.11, as above | `tests/paper_lamp_test.jo` |
+
 ## Sources
 
 - M. Okabe and K. Ito, "Color Universal Design (CUD): How to make figures and presentations that
@@ -208,6 +217,10 @@ enemy, friend and neutral triple with the checks above.
   Research and Application 31(4), 2006.
 - M. A. Petroff, "Accessible Color Sequences for Data Visualization", 2021. https://arxiv.org/abs/2107.02270
 - W3C, Web Content Accessibility Guidelines 2.2: Understanding SC 1.4.1 (Use of Color), 1.4.3
-  (Contrast (Minimum)) and 1.4.11 (Non-text Contrast). https://www.w3.org/WAI/WCAG22/Understanding/
+  (Contrast (Minimum)), 1.4.11 (Non-text Contrast) and 2.5.5 (Target Size (Enhanced)). https://www.w3.org/WAI/WCAG22/Understanding/
+- Apple, Human Interface Guidelines, "Accessibility": controls at least 44 by 44 pt.
+  https://developer.apple.com/design/human-interface-guidelines/accessibility
+- Google, Material Design 3, "Accessibility basics": touch targets at least 48 by 48 dp.
+  https://m3.material.io/foundations/designing/structure
 - Game Accessibility Guidelines, "Ensure no essential information is conveyed by a fixed colour
   alone". http://gameaccessibilityguidelines.com/ensure-no-essential-information-is-conveyed-by-a-colour-alone/

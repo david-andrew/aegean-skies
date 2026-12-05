@@ -143,3 +143,17 @@ the director says. Tests: `tests/newsreel_test.jo`.
 - **Captures:** `AEGEAN_NEWSREEL_FILM_OUT=<file>` (a shoot's film written at its wrap),
   `AEGEAN_SCREENING_FILM=<file>` (shown now) and `AEGEAN_CAPTURE_SCREENING=1` (the camera on the
   terrace).
+
+**The film company's card and the shoot morning (r4).**
+- **The card:** on the harbour board it reads like the others: the fee, and when ("in 2 days, 9:00",
+  "tomorrow 9:00", "today from 9:00"). It says so on the last morning. Taking it notes the job in the
+  pilot's log.
+- **Too early:** a pilot who arrives over the yacht before she is at her mark, or before Ricci is up, is
+  waved off to circle ("Not yet!").
+- **Smoke pots:** they go out only once she lies at her mark.
+- **Ricci's paint:** his own paint comes back once he is home at his mooring.
+- **Greco:** he judges the fight only while near enough to read a signal (2.2 km); his look and his doubt
+  count from then.
+- **Replay:** `tools/newsreel_replay.sh <dir> [rock]` (CI: `.github/workflows/newsreel-replay.yml`) plays
+  a fresh game on ordinary inputs to the wrap. With `rock`, the wings are rocked at Greco until he
+  understands.
