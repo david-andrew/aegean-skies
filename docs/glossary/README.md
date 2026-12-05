@@ -5514,6 +5514,63 @@ close to someone. Walls, stairs and quay edges constrain the paths through the w
 queries. The detour is drawn from transient state in `src/walk_avoidance.jo`. The living world
 advances the person's route on its fixed clock.
 
+### Paper and the pause
+
+- **Aliases:** the chart and the notebook, live paper, the return rule, Pause over paper.
+- **Definition:** the chart (M, the Map button) and the notebook (J, the Log button) are live
+  paper: the world, the clock and the aircraft go on under them, and the chart keeps its clock in
+  its corner. One rule returns from them (`paper_step`, `src/player_intents.jo`):
+  - Escape (a controller's B, a phone's Back) closes the open paper, back to the world.
+  - Pause (P, F1, the II button, a controller's Start) stops the world over whatever paper is
+    open. Resume (or Escape) gives the same paper back, at the same sheet or notebook page.
+  - While paused, Map and Log do nothing (the touch pad hides them): the pause is left by Resume.
+  - Map and Log switch between the two papers, or close their own. With the notebook open, its
+    letters are the line being written, so the buttons work it, and so does J with nothing
+    written.
+- **Code:** `src/player_intents.jo` (`paper_step`, `PaperDesk`); `paper_under` and the desk's use in
+  `aegean.jo`; `tests/panel_intent_test.jo`, `tests/panel_close_test.py`.
+
+### The notebook's pages
+
+- **Aliases:** the notebook, the log, J, turning the pages, the work in hand.
+- **Definition:** the notes fill spreads from the first: notices pinned from boards, the log's
+  lines and the player's own, two pages a spread. The current work (errands in hand, sales,
+  lifts, standing) has its own spread after them.
+  - It falls open at the work in hand when there are errands, else at the latest notes.
+  - Pages turn with "< Earlier" and "Later >", Page Up and Page Down, or a controller's LB and
+    RB. The arrows are left alone, as they may be flying her.
+  - "Errands" or "Latest" goes back to where it falls open. A line written in shows its spread.
+  - The page turned to is kept while it is open and through a pause.
+- **Keeping:** the notebook is the save slot's. A save writes it with the slot and from then on
+  under the slot's own key. Loading a slot gives the notebook as saved, with any lines written by
+  hand since put back after it. The world's own log lines from after the save go back with the
+  world. Deleting a slot deletes its notebook (`notebook_resume`).
+- **Code:** `src/notebook.jo` (`notebook_spreads`, `notebook_falls_open`, `notebook_spread`,
+  `notebook_resume`); `tests/notebook_pages_test.jo`, `tests/notebook_save_test.py`
+  (`tools/notebook_save_probe.jo`).
+- **Capture:** `AEGEAN_CAPTURE_PANEL=notebook AEGEAN_NOTEBOOK_FILL=120 AEGEAN_NOTEBOOK_PAGE=0`.
+
+### What a chart sheet prints
+
+- **Aliases:** chart marks, the 1911 chart's errors, the old shoal, honest charts.
+- **Definition:** each owned sheet draws its own survey's moorings (a small anchor), lights (a
+  star with "Lt") and hazards (a dotted danger line round its sounding), errors and all, never the
+  world's current positions. They are drawn on that sheet under any sheet laid over it.
+  - The Admiralty chart of the Kalamos channel (1911) leaves off Porto's third dock, draws
+    Kalamos' first a couple of hundred metres out of place, and prints a "3 fathoms (1911)" shoal on Kalamos'
+    safe water.
+  - The pilots' mooring sheet (1924) has the docks where they are and no shoal there. Its notes
+    say it supersedes the 1911 sheet for the moorings and the Kalamos approach.
+  - A pilot by the old sheet looks for a dock that isn't there, and gives good water a wide
+    berth. Lights are published from the lighthouses (`publish_light_features`); the core
+    archipelago has none.
+  - Coastline, towns and roads are drawn as before.
+- **Code:** `ChartMark`, `_draw_sheet_marks` in `src/chart.jo`; `sheet_marks` in
+  `src/paper_overlays.jo`; `publish_light_features` in `src/map_scene.jo`;
+  `tests/chart_editions_test.jo`.
+- **Capture:** `AEGEAN_CHART=1 AEGEAN_MAPS=all AEGEAN_CHART_FOCUS=kalamos-channel-1911
+  AEGEAN_CHART_VIEW="-1220 1120 1100"`.
+
 ### Panels own the wheel
 
 - **Aliases:** the wheel leak, the menu zooming the camera.
