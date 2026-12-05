@@ -5577,7 +5577,7 @@ advances the person's route on its fixed clock.
   light characters, sea marks.
 - **Definition:** Porto Vecchio's lights, each with its period character, so a pilot reading the
   1924 sheet can tell the harbour at night and find the way in.
-  - **The islet lighthouse**, "Fl. 5s": one white flash of 0.7 s every five seconds, seen to
+  - **The islet lighthouse**, "Fl. 5s": one white flash of about a second every five seconds, seen to
     about 24 km. A white tower with a gallery and a black lantern stands on the land nearest the
     approach with the sea round most of it (`sea_headland`): at Porto, the small islet some 1.3 km
     east of the pierhead. The keeper's cottage is beside it.
