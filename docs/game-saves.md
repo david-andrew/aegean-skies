@@ -149,6 +149,15 @@ query names it.
   position and any paid orders they recorded. An unfinished rest or tinkering time skip must
   finish before a manual save.
 - The full physical VesselFleet and Battle, through the existing same-tick war checkpoint.
+- The world's change ledger, `World.changes` (`src/world_changes.jo`): what has happened to the
+  world itself, in order (a find on the seabed, a boat working over it; later damaged buildings and
+  new land). It is applied on top of the pristine world after every load and whenever it changes;
+  no bake, `terrain_key` or settlement layout includes it. A save from before it has no such field
+  and reads as an empty ledger: the same world, going on identically (`tests/world_changes_test.jo`).
+  Captures and debug: `AEGEAN_SEABED=<town>|"x z"` puts the bronze hand in the clearest bay near
+  there at 12 m with a sponge divers' caique anchored over it (`AEGEAN_DIVE_AT` sets where the
+  diver is in his round, `AEGEAN_SEABED_TRACE` prints what is applied and where the diver is); the
+  pause menu's Place page does the same at the nearest bay, and ends them.
 
 Capture folds a **copy** of traffic, daily life, portage, far transport and player ownership; it
 never releases a live scene lease to save. Club aircraft are checkpointed under their separate
