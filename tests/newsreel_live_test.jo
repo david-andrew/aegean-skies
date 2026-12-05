@@ -1,0 +1,212 @@
+use '../src/scenarios.jo'
+use '../src/newsreel.jo'
+use '../src/newsreel_live.jo'
+use '../src/settlements.jo'
+use '../src/world.jo'
+use '../src/world_towns.jo'
+use '../src/geography.jo'
+use '../src/objects.jo'
+use '../src/planes.jo'
+use '../src/flight.jo'
+use '../src/combat.jo'
+use '../src/vessels.jo'
+use '../src/vessel_types.jo'
+use '../src/tweaks.jo'
+use '../src/town_chat.jo'
+use '../src/traffic.jo'
+use '../src/combat_bridge.jo'
+from '../src/sortie.jo' import patrol_takeoff_heading
+from '../src/air_pilot.jo' import air_waypoint_controls
+import '../src/living_world.jo' as life
+import '../src/living_types.jo' as data
+import '../src/living_checks.jo' as checks
+import '../src/reputation.jo' as rep
+from '../src/reputation_talk.jo' import rep_paper_pieces
+from '../src/reputation_types.jo' import RepKind
+
+live_fixture = () -> (Town[],CraftModel[]):
+    global geography_enabled
+    assert(load_land(embed('../assets/terrain.bin')))
+    assert(load_geography(embed('../assets/world.bin')))
+    geography_enabled=true
+    towns=[loop st in SETTLEMENTS:build_town(st)]
+    init_world_towns(towns)
+    set_speed_scale(3.3);set_lift_scale(3.3);data.scale_airframes(3.3)
+    (towns,build_craft_models())
+
+# A fresh game's world, its far economy made.
+live_world = (towns: Town[]) -> data.World:
+    loop not settlement_registry_ready: _=prepare_settlement_registry()
+    opening=StraitOpening(stage=.cargo,world=life.build_world(u64(0),harbors_from_towns(towns)))
+    loop not step_strait_opening(opening,towns,1e30): pass
+    opening.world
+
+test "the film unit's visits are rare, after the opening days, and come round again":
+    towns,_=live_fixture()
+    w=life.build_world(u64(0),harbors_from_towns(towns))
+    newsreel_set_first(-1)
+    first=newsreel_first_day(w)
+    assert(first>=7 and first<=11,"first visit on day {first}")
+    shoots=0;word=0
+    loop day in 0..60:
+        v=newsreel_visit_of(w,day)
+        if v>=0: word+=1
+        if v>=0 and (day==newsreel_visit_day(w,v) or day==newsreel_visit_day(w,v)+1): shoots+=1
+        if day<first-NEWSREEL_HEARSAY_DAYS: assert(v<0,"word before the opening days are out: day {day}")
+    # (two mornings a visit, a visit every twelve days: four or five visits in sixty days)
+    assert(shoots>=8 and shoots<=10 and word>=28 and word<=36,"{shoots} shoot mornings, {word} days with word about")
+
+struct LiveRun:
+    w: data.World
+    b: Battle
+    f: VesselFleet
+    n: Newsreel
+    lr: LiveReel
+    hero: CraftState
+    spec: CraftSpec
+    hero_plan: FlightPlan
+    aboard = false
+    legs: vec3[]
+    leg = 0
+    log: str[]
+    frames = 0
+    last_total = 0
+    last_consumed = 0
+    last_created = 0
+    last_fuel: int[]
+
+# A minute of the world with the visit going on (no one flying: coarse steps).
+live_minutes = (r: mut LiveRun, models: CraftModel[], minutes: int, chunk: int = 10):
+    left = minutes
+    loop left > 0:
+        m = min(chunk,left); left -= m
+        life.advance_minutes(r.w,m)
+        step_vessels(r.f,vec2(0,0),60.0*f64(m))
+        newsreel_live_step(r.lr,r.n,r.w,r.b,r.f,models,r.hero,r.w.people[r.w.player].craft,r.aboard,FlightEnv(ground=surface_height),60.0*f64(m))
+
+# A frame (1/60 s) of everything in the air: the hero's meandering flight, the battle's bodies,
+# the yacht, the shoot.
+live_frame = (r: mut LiveRun, models: CraftModel[]):
+    dt=1.0/60.0
+    e=FlightEnv(ground=surface_height)
+    newsreel_live_step(r.lr,r.n,r.w,r.b,r.f,models,r.hero,r.w.people[r.w.player].craft,r.aboard,e,dt)
+    if r.n.active: newsreel_fly(r.n,r.b,e,r.hero)
+    c=Controls()
+    if r.aboard:
+        if r.hero.position.y < 60 and r.leg == 0: c=autopilot(r.spec,r.hero,r.hero_plan,e)
+        else if r.lr.phase != .rolling or r.n.stage == .wrapped:
+            # (the meander: about the islands, the smoke found on the way)
+            aim=r.legs[min(r.leg,r.legs.len()-1)]
+            if r.leg < r.legs.len()-1 and length((aim-r.hero.position).xz) < 500: r.leg+=1
+            c=air_waypoint_controls(r.spec,r.hero,e,aim,f64(aim.y),NEWSREEL_SPEED)
+        else: c=newsreel_stand_in(r.n,r.b,r.spec,r.hero,e,"rock")
+    if r.hero.moored and r.hero_plan.phase == .takeoff: unmoor(r.hero)
+    previous=r.hero.position
+    step(r.spec,r.hero,c,e,dt)
+    hi=combat_index(r.b,r.w.people[r.w.player].craft)
+    if hi>=0: r.b.actors[hi].previous=previous; r.b.actors[hi].state=r.hero
+    step_battle(r.b,e,r.hero.position)
+    commit_scenario_aircraft(r.w,r.b,NEWSREEL_ENGAGEMENT)
+    step_vessels(r.f,vec2(0,0),dt)
+    if r.n.active:
+        if let y=newsreel_live_yacht(r.f):
+            said=r.n.lines.len()
+            newsreel_step(r.n,r.b,y,none,r.hero,dt)
+            if r.n.lines.len()>said: r.log.push("{data.local_clock_text(r.w.minute)} [{r.n.patrol}] {r.n.lines[r.n.lines.len()-1].words}")
+    r.frames+=1
+    if r.frames%600==0 and not r.lr.enzo_up:
+        ei=newsreel_index(r.b,NEWSREEL_ENZO)
+        if ei>=0:
+            a=r.b.actors[ei]
+            print("ENZO {r.frames/60}s {a.state.position} v {length(a.state.velocity):.1} phase {r.lr.enzo_plan.phase} water {a.state.on_water} moored {a.state.moored} thr {a.pilot.controls.throttle:.2} status {a.status} scripted {a.pilot.scripted} ext {a.external} present {a.present}")
+    if r.frames%3600==0: life.advance_minutes(r.w,1)
+
+test "from a fresh game: the word goes about, the yacht sails, a meandering pilot finds the smoke and the shoot runs to everyone home":
+    towns,models=live_fixture()
+    w=live_world(towns)
+    # (the first visit's first shoot morning brought to day 2, for the test; the word goes out at once)
+    newsreel_set_first(2)
+    me=w.people[w.player].craft
+    home=w.harbors[0]
+    k=craft_spec(.gull,models[default_craft_model(.gull)].contacts)
+    hero=CraftState(position=vec3(w.aircraft[me].pose.pos.x,f32(k.float_height),w.aircraft[me].pose.pos.z),orientation=w.aircraft[me].pose.rot,fuel=k.fuel_capacity)
+    moor(hero,hero.position,heading(hero))
+    battle=Battle(enabled=true,seed=1)
+    _=register_combat_body(battle,w,me,k,hero,true)
+    battle.actors[0].human=true;battle.actors[0].external=true
+    r=LiveRun(w=w,b=battle,f=VesselFleet(),n=Newsreel(),lr=LiveReel(),hero=hero,spec=k,hero_plan=FlightPlan())
+    cash=r.w.accounts[r.w.people[r.w.player].account].cents
+    # ---- the word, day 0 ----
+    live_minutes(r,models,2)
+    filed=0
+    loop place in [NEWSREEL_SELENE,NEWSREEL_PORTO]:
+        if place in r.w.far.districts:
+            loop rr in r.w.far.districts[place].reports:
+                if rr.kind=="film_wanted": filed+=1
+    assert(filed==2,"the word went out at {filed} harbours")
+    # ---- a day and a half: it travels, the yacht comes in ----
+    live_minutes(r,models,(2*1440+8*60+50)-data.local_minute(r.w.minute)-1440*data.day_index(r.w.minute))
+    harbours: int[]
+    loop place in r.w.far.districts.keys():
+        loop rr in r.w.far.districts[place].reports:
+            if rr.kind=="film_wanted" and not (place in harbours): harbours.push(place)
+    heard: int[]
+    talk=0
+    loop p in 1..r.w.people.len():
+        loop rr in r.w.people[p].far_reports:
+            if rr.kind=="film_wanted":
+                at=data.person_place(r.w,p)
+                if at>=0 and not (at in heard): heard.push(at)
+        at=data.person_place(r.w,p)
+        if at>=0:
+            loop o in chat_openings(r.w,p,at,false,0.0):
+                if o.tag=="film_wanted": talk+=1
+    print("WORD at {harbours.len()} harbour counters {harbours}; carried by people at {heard}; {talk} would mention it")
+    assert(harbours.len()>=3,"the word reached only {harbours}")
+    assert(talk>=2,"hardly anyone talks of it: {talk}")
+    assert(r.lr.phase==.ashore,"the yacht is not in at the Selene: {r.lr.phase}")
+    # ---- the shoot morning: out to the anchorage, Ricci up ----
+    loop r.lr.phase!=.waiting or newsreel_index(r.b,NEWSREEL_ENZO)<0:
+        c=r.w.aircraft[r.w.people[NEWSREEL_ENZO].craft]
+        assert(data.local_minute(r.w.minute)<11*60,"the shoot never got going: {r.lr.phase}; Ricci's aircraft {c.state} trip {c.trip} place {c.place} owner {c.move_owner} hull {c.hull} engine {c.engine} fuel {c.fuel_ml}; Ricci at {r.w.people[NEWSREEL_ENZO].place} injured till {r.w.people[NEWSREEL_ENZO].injured_until}")
+        live_minutes(r,models,1,1)
+    ei=newsreel_index(r.b,NEWSREEL_ENZO)
+    assert(r.w.aircraft[r.b.actors[ei].craft].move_owner==.scene and r.b.actors[ei].state.on_water,"Ricci not on the water at his mooring")
+    # (the hero takes off from Porto Vecchio and goes the long way round: west past Kalamos, out
+    # toward Kryfo, back east, and on to the smoke)
+    r.aboard=true
+    r.legs=[vec3(-600,260,-2400),vec3(-5200,300,-1800),vec3(-2600,260,-3800),NEWSREEL_YACHT_AT+vec3(-600,180,600)]
+    first_way=atan2(f64(r.legs[0].x-hero.position.x),-f64(r.legs[0].z-hero.position.z))
+    off=patrol_takeoff_heading(hero.position,vec3(0,0,0),first_way,surface_height)
+    r.hero_plan=FlightPlan(target=hero.position+heading_vector(off)*9000.0,altitude=250.0,takeoff_heading=off,phase=.takeoff)
+    loop r.lr.phase!=.rolling:
+        assert(r.frames<60*60*8,"never joined: {r.lr.phase} leg {r.leg} at {r.hero.position} enzo up {r.lr.enzo_up}")
+        live_frame(r,models)
+        assert(not r.hero.crashed,"the hero crashed at {r.hero.position}")
+    print("JOINED after {f64(r.frames)/60.0:.0}s in the air, legs flown {r.leg}, at {data.local_clock_text(r.w.minute)}")
+    assert(r.leg>=3,"the hero did not meander")
+    loop r.lr.phase==.rolling or r.lr.phase==.coming_in:
+        assert(r.frames<60*60*30,"the morning never ended: {r.lr.phase} {r.n.stage}")
+        live_frame(r,models)
+    loop l in r.log: print("  {l}")
+    o=r.n.out
+    print("LIVE passes {o.passes} good {o.good} patrol {o.patrol} wrapped {o.wrapped} phase {r.lr.phase}")
+    assert(o.wrapped and o.good>=3,"{o}")
+    assert(r.w.accounts[r.w.people[r.w.player].account].cents==cash+NEWSREEL_FEE_CENTS)
+    # (everyone home at their own moorings, handed back to the living world)
+    ec=r.w.people[NEWSREEL_ENZO].craft
+    assert(r.w.aircraft[ec].move_owner!=.scene and r.w.aircraft[ec].state==.moored and r.w.aircraft[ec].place==NEWSREEL_SELENE,"Ricci: {r.w.aircraft[ec].state} {r.w.aircraft[ec].move_owner}")
+    if o.patrol>0:
+        gc=r.w.people[NEWSREEL_SALVATORE].craft
+        assert(r.w.aircraft[gc].move_owner!=.scene and r.w.aircraft[gc].state==.moored and r.w.aircraft[gc].place==NEWSREEL_PORTO,"Greco: {r.w.aircraft[gc].state}")
+    y=newsreel_live_yacht(r.f)!
+    assert(length(y.position.xz-NEWSREEL_BERTH)<60 and r.lr.phase==.ashore,"the yacht at {y.position} {y.status}")
+    # (the talk: a deed of the morning, heard at the Selene, in its paper)
+    d=-1
+    loop x in r.w.rep.deeds:
+        if x.kind==RepKind.filmed: d=x.id
+    assert(d>=0)
+    assert(rep_paper_pieces(r.w,NEWSREEL_SELENE).len()>0)
+    errors=checks.invariant_errors(r.w)
+    assert(errors.len()==0,"{errors}")
+    newsreel_set_first(-1)

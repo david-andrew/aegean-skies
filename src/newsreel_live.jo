@@ -1,0 +1,335 @@
+# The newsreel in ordinary play (the repeatable situation is src/scenarios.jo build_newsreel; the
+# shoot itself, its judging and its patrol, src/newsreel.jo).
+#
+# A film unit from the capital comes to the islands now and then: first some days after the
+# opening week (seeded), then every NEWSREEL_EVERY days, so a pilot who misses it has another chance.
+# Four days before, word goes out from the Hotel Selene and Porto Vecchio as a dated harbour
+# bulletin ("film_wanted"): the papers print it, people carry it to other harbours and mention it.
+# The yacht steams in from the east the day before and lies at the Selene's quay. On each of the two
+# shoot mornings she goes out to her anchorage with the smoke pots, and Enzo Ricci takes off from
+# his mooring in borrowed paint and flies the circuit for the camera, waiting for a second pilot.
+# Nobody signs anything: a pilot who turns up over the yacht is in the picture. Salvatore Greco,
+# seeing the smoke from Porto Vecchio, goes up to look if his aircraft is in. After the wrap
+# everyone flies home to their own moorings on the ordinary autopilot, the fee is paid, and the
+# talk (src/reputation.jo .filmed) and, if the patrol went in, a dated dispatch carry it about.
+#
+# Everything moves by someone doing it: the yacht sails in and out on her own lanes, the aircraft
+# take off from and land at their own moorings, handed back to the living world once moored.
+use 'newsreel.jo'
+use 'combat.jo'
+use 'flight.jo'
+use 'vessel_types.jo'
+use 'vessels.jo'
+use 'world_point.jo'
+use 'world.jo'
+from 'air_pilot.jo' import air_runway, air_waypoint_controls
+from 'sortie.jo' import patrol_takeoff_heading
+from 'pilot_liveries.jo' import unit_paint, paint_to_record
+from 'planes.jo' import default_craft_model, LIVERIES, CraftModel, Craft
+import 'living_types.jo' as data
+import 'living_money.jo' as money
+import 'living_far_news.jo' as farnews
+import 'living_conditions.jo' as conditions
+import 'reputation.jo' as rep
+from 'reputation_types.jo' import RepKind
+
+const NEWSREEL_EVERY = 12           # days between the unit's visits
+const NEWSREEL_HEARSAY_DAYS = 4     # word goes out this many days before the first shoot morning
+const NEWSREEL_OUT_MINUTE = 9*60    # the yacht goes out (local)
+const NEWSREEL_UP_MINUTE = 9*60+25  # Ricci takes off
+const NEWSREEL_IN_MINUTE = 15*60+30 # no second pilot by now: in for the day
+const NEWSREEL_FEE_CENTS = 4000     # paid by the unit (money from outside the islands)
+const NEWSREEL_SELENE = 4
+const NEWSREEL_PORTO = 0
+NEWSREEL_BERTH = vec2(3055,-3105)   # the yacht at the Selene's quay
+NEWSREEL_SEA: vec2[] = [vec2(15000,-2600), vec2(9800,-1400), vec2(4300,-2200), vec2(3300,-2750)]   # in from the east, round the south of Agios Nikolaos
+NEWSREEL_TO_ANCHOR: vec2[] = [vec2(3055,-3105), vec2(2760,-3000), vec2(2400,-3700), vec2(2370,-4590)]
+
+enum LivePhase: away, arriving, ashore, going_out, waiting, rolling, coming_in, leaving
+
+struct LiveReel:
+    phase: LivePhase = .away
+    visit = -1                       # the visit the yacht and the word are for
+    filed = -1                       # the visit whose word has gone out
+    day_done = -1                    # the last shoot morning already over (shot or given up)
+    enzo_plan: FlightPlan = FlightPlan()
+    enzo_up = false                  # through his take-off, on the circuit
+    enzo_home = false                # going home on the autopilot
+    greco_plan: FlightPlan = FlightPlan()
+    greco_due = -1.0                 # (reel clock) when Greco goes up, once the hero has joined
+    greco_up = false
+    greco_home = false
+    away_since = -1.0
+    paid = false
+    recorded = false
+
+# The first visit's first shoot morning (the day index), seeded and after the opening week (a debug
+# override, AEGEAN_NEWSREEL_FIRST, puts it on a given day).
+_newsreel_first = -1
+newsreel_set_first = (day: int):
+    global _newsreel_first
+    _newsreel_first = day
+newsreel_first_day = (w: data.World) -> int: if _newsreel_first >= 0: _newsreel_first else: 7+int(w.seed%u64(5))
+
+# The visit a day belongs to (its first shoot morning's day and the visit's index), or -1: from
+# the day the word goes out to the day after the second shoot morning.
+newsreel_visit_of = (w: data.World, day: int) -> int:
+    first = newsreel_first_day(w)
+    k = (day+NEWSREEL_HEARSAY_DAYS-first)
+    if k < 0: return -1
+    visit = k/NEWSREEL_EVERY
+    into = k%NEWSREEL_EVERY
+    if into <= NEWSREEL_HEARSAY_DAYS+2: visit else: -1
+newsreel_visit_day = (w: data.World, visit: int) -> int: newsreel_first_day(w)+visit*NEWSREEL_EVERY
+
+# Whether today is a shoot morning (the first or second day of a visit).
+newsreel_shoot_today = (w: data.World) -> bool:
+    day = data.day_index(w.minute)
+    v = newsreel_visit_of(w,day)
+    v >= 0 and (day == newsreel_visit_day(w,v) or day == newsreel_visit_day(w,v)+1)
+
+# A core aircraft that can be taken for the morning: tied up at one of the harbours with its pilot
+# there, serviceable, its pilot well and not off on a trip. (Ricci knows the morning and goes up
+# from wherever he lies; Greco goes from wherever the smoke is seen.)
+_reel_free = (w: data.World, craft: int) -> bool:
+    if craft < 0 or craft >= w.aircraft.len(): return false
+    c = w.aircraft[craft]
+    person = c.owner
+    ready = c.state == .moored and c.trip < 0 and c.move_owner != .scene and c.place >= 0 and c.place < w.harbors.len() and c.hull >= 600 and c.engine >= 600 and c.fuel_ml >= 8000
+    ready and w.people[person].injured_until <= w.minute and w.people[person].place == c.place
+# Their own moorings to go home to: Ricci's at the Selene's quay, Greco's buoy at Porto Vecchio.
+_reel_home_dock = (person: int) -> int: if person == NEWSREEL_ENZO: 0 else: -1
+
+# Takes an aircraft into the battle at its own mooring, flown by the scene (scripted) from now on.
+_reel_take = (w: mut data.World, b: mut Battle, craft: int, side: int, models: CraftModel[]) -> int:
+    c = w.aircraft[craft]
+    kind = Craft(int(c.kind))
+    model = if c.model_index >= 0 and c.model_index < models.len(): c.model_index else: default_craft_model(kind)
+    k = craft_spec(kind,models[model].contacts)
+    k.fuel_capacity = f64(data.AIRFRAMES[int(kind)].tank_ml)/1000.0
+    k.fuel_burn = f64(data.AIRFRAMES[int(kind)].burn_ml_sec)/1000.0
+    h = heading(CraftState(orientation=c.pose.rot))
+    s = water_start(k,vec3(c.pose.pos.x,0,c.pose.pos.z),h); moor(s,s.position,h)
+    s.fuel = f64(c.fuel_ml)/1000.0
+    seed_airframe_condition(s,k,c.hull,c.engine)
+    c.pose = data.Pose(pos=s.position,rot=s.orientation)
+    c.previous_pos = s.position; c.move_owner = .scene; c.place = -1; c.dock = -1; c.revision += 1
+    w.aircraft[craft] = c
+    w.people[c.owner].place = -1; w.people[c.owner].pose = c.pose
+    a = Combatant(craft,c.owner,side,k,s,model=model,previous=s.position,
+        pilot=CombatPilot(skill=0.8,nerve=0.8,aggression=0.6,caution=0.45,scripted=true))
+    a.engagement = NEWSREEL_ENGAGEMENT; a.service_country = 0
+    a.spec.combat_flight = true
+    a.gun.locked = true
+    a.rally = NEWSREEL_RUN+vec3(0,200,0)
+    a.previous_point = world_point(s.position)
+    i = combat_index(b,craft)
+    if i >= 0: b.actors[i] = a
+    else:
+        b.actors.push(a); i = b.actors.len()-1
+    i
+
+# A take-off from where she lies, on the clear way off the water, to `height`.
+_reel_takeoff = (w: data.World, place: int, at: vec3, height: f64) -> FlightPlan:
+    h = w.harbors[place]
+    # (the clear way off the water from where she lies: the dawn patrol's own choice of run)
+    heading_out = patrol_takeoff_heading(at,conditions.wind_at(w,at),atan2(f64(h.out.x),-f64(h.out.z)),surface_height)
+    FlightPlan(target=at+heading_vector(heading_out)*f32(9000.0),altitude=height,takeoff_heading=heading_out,phase=.takeoff)
+
+# Home to her own mooring: the touchdown in the harbour's water, the taxi in to the dock.
+_reel_home_plan = (w: data.World, place: int, craft: int) -> FlightPlan:
+    h = w.harbors[place]
+    berth = _reel_home_dock(w.aircraft[craft].owner)
+    dock = if berth >= 0 and berth < h.docks.len(): h.docks[berth] else: h.buoy
+    p = FlightPlan(target=h.center+h.out*420.0,taxi_target=dock,altitude=240.0,speed=f64(data.AIRFRAMES[int(w.aircraft[craft].kind)].cruise_mps),
+        landing_heading=atan2(-f64(h.out.x),f64(h.out.z)),phase=.cruise,initialized=false)
+    l = air_runway(h.center,h.out,conditions.wind_at(w,h.center),surface_height,p.altitude)
+    if l.valid: p.target = l.touchdown; p.landing_heading = l.heading
+    p
+
+# Back to the living world once moored at home: the record at its dock, its pilot ashore there.
+_reel_release = (w: mut data.World, b: mut Battle, i: int, place: int):
+    a = b.actors[i]
+    c = w.aircraft[a.craft]
+    c.pose = data.Pose(pos=a.state.position,rot=a.state.orientation)
+    c.state = .moored; c.place = place; c.dock = _reel_home_dock(a.person); c.move_owner = .abstract_world; c.revision += 1
+    w.aircraft[a.craft] = c
+    # (what she burned since the last commit, booked as burned)
+    _ = money.burn_fuel(w,a.craft,c.fuel_ml-max(0,int(a.state.fuel*1000)))
+    w.people[a.person].place = place
+    w.people[a.person].pose.pos = w.harbors[place].center
+    b.actors[i].present = false; b.actors[i].engagement = -1; b.actors[i].external = true
+
+# One scripted actor on its plan (take-off, cruise, landing, taxi, moored).
+_reel_on_plan = (b: mut Battle, i: int, plan: mut FlightPlan, e: FlightEnv):
+    a = b.actors[i]
+    if a.state.moored and plan.phase == .takeoff: unmoor(a.state)
+    a.pilot.controls = autopilot(a.spec,a.state,plan,e); a.pilot.trigger = false
+    b.actors[i] = a
+
+newsreel_live_yacht = (f: VesselFleet) -> Vessel?:
+    k = vessel_index(f,NEWSREEL_YACHT)
+    if k < 0: return none
+    f.ships[k]
+
+_reel_lane = (f: mut VesselFleet, from: vec2, way: vec2[], origin: int, destination: int) -> int:
+    points = [from]+way
+    id = f.next_lane; f.next_lane += 1
+    f.lanes.push(SeaLane(id,origin,destination,from,points[points.len()-1],4.0,20.0,status=.ready,points=points))
+    id
+
+_reel_sail = (f: mut VesselFleet, way: vec2[], origin: int, destination: int, pace: f64):
+    k = vessel_index(f,NEWSREEL_YACHT)
+    if k < 0 or f.ships[k].status == .underway: return
+    lane = _reel_lane(f,f.ships[k].position.xz,way,origin,destination)
+    if set_vessel_route(f,NEWSREEL_YACHT,lane): f.ships[k].desired_speed = pace
+
+# The word going out (a dated harbour bulletin, filed at the Selene and at Porto Vecchio).
+newsreel_live_word = (w: mut data.World, visit: int):
+    shoot = newsreel_visit_day(w,visit)
+    days = if shoot-data.day_index(w.minute) <= 1: "tomorrow" else: "this week"
+    loop place in [NEWSREEL_SELENE,NEWSREEL_PORTO]:
+        if place in w.far.districts:
+            _ = farnews.far_local_news(w,place,"film_wanted","A moving-picture company at the Hotel Selene wants a second pilot for a morning's flying {days}, off the Selene. Enzo Ricci flies for them. No gunnery: smoke and nerve. Turn up over the yacht.",actor=NEWSREEL_ENZO,severity=160)
+
+# The morning done: the fee, the talk, and (the patrol having gone in) the dispatch.
+newsreel_live_record = (w: mut data.World, n: Newsreel):
+    o = n.out
+    if o.wrapped:
+        w.accounts[w.people[w.player].account].cents += NEWSREEL_FEE_CENTS
+        w.ledger.external_in_cents += NEWSREEL_FEE_CENTS
+    town = rep.rep_town_of_place(w,NEWSREEL_SELENE)
+    id = rep.rep_record(w,RepKind.filmed,town,town,NEWSREEL_ENZO,-1,1,[NEWSREEL_ENZO,NEWSREEL_DIRECTOR],0)
+    i = rep.rep_deed_index(w,id)
+    if i >= 0:
+        w.rep.deeds[i].rank = o.patrol
+        w.rep.deeds[i].fast = o.stolen
+        if o.patrol == 2: w.rep.deeds[i].weight = 560; w.rep.deeds[i].lean = rep.RepLean(daring=160,warmth=30)
+        # (the Selene saw it all: it talks of nothing else, as a town does of a race won there)
+        if town in w.rep.towns:
+            tw = w.rep.towns[town]
+            tw.heard = max(tw.heard,min(950,w.rep.deeds[i].weight/4+200))
+            w.rep.towns[town] = tw
+    if o.patrol == 2 and NEWSREEL_SELENE in w.far.districts:
+        text = if o.enzo_down: "Salvatore Greco, on patrol, took a mock fight staged off the Selene for a moving-picture company for the real thing and shot down Enzo Ricci, flying the picture's villain in borrowed paint with empty guns." else: "Salvatore Greco, on patrol, took a mock fight staged off the Selene for a moving-picture company for the real thing and went for Enzo Ricci, flying the picture's villain in borrowed paint with empty guns. Nobody was hurt."
+        _ = farnews.far_local_news(w,NEWSREEL_SELENE,"film_scare",text,actor=NEWSREEL_SALVATORE,other=NEWSREEL_ENZO,severity=380)
+
+# One frame of the unit's visit in ordinary play. `hero`: the player's aircraft (and whether the
+# player is aboard it); `n`: the shoot's state, shared with the drawing and the director.
+newsreel_live_step = (lr: mut LiveReel, n: mut Newsreel, w: mut data.World, b: mut Battle, f: mut VesselFleet, models: CraftModel[],
+        hero: CraftState, hero_craft: int, aboard: bool, e: FlightEnv, dt: f64):
+    if not w.far.populated or not b.enabled: return
+    day = data.day_index(w.minute); clock = data.local_minute(w.minute)
+    visit = newsreel_visit_of(w,day)
+    # ---- the word ----
+    if visit >= 0 and lr.filed < visit and clock >= 8*60:
+        lr.filed = visit; newsreel_live_word(w,visit)
+    first = if visit >= 0: newsreel_visit_day(w,visit) else: -1
+    shoot = visit >= 0 and (day == first or day == first+1)
+    # ---- the yacht: in the day before, out and in on the shoot mornings, away after ----
+    yk = vessel_index(f,NEWSREEL_YACHT)
+    if visit >= 0 and day >= first-1 and day <= first+1 and yk < 0 and lr.phase == .away and (day > first-1 or clock >= 10*60):
+        start = NEWSREEL_SEA[0]
+        if length(vec3(start.x,0,start.y)-hero.position) > 9000:
+            lane = _reel_lane(f,start,NEWSREEL_SEA[1..NEWSREEL_SEA.len()]+[NEWSREEL_BERTH],-1,NEWSREEL_SELENE)
+            if spawn_vessel(f,Vessel(id=NEWSREEL_YACHT,kind=.motor_yacht,owner=NEWSREEL_DIRECTOR,side=100,lane=lane,position=vec3(start.x,0,start.y),yaw=atan2(f64(NEWSREEL_SEA[1].x-start.x),f64(NEWSREEL_SEA[1].y-start.y)),status=.underway,desired_speed=0.8)):
+                lr.phase = .arriving; lr.visit = visit
+    yacht = newsreel_live_yacht(f)
+    if lr.phase == .arriving:
+        if let y = yacht:
+            if y.status == .docked or y.status == .anchored: lr.phase = .ashore
+    if lr.phase == .ashore and shoot and lr.day_done < day and clock >= NEWSREEL_OUT_MINUTE and clock < NEWSREEL_IN_MINUTE-60:
+        _reel_sail(f,NEWSREEL_TO_ANCHOR[1..NEWSREEL_TO_ANCHOR.len()],NEWSREEL_SELENE,-1,0.7)
+        lr.phase = .going_out
+    if lr.phase == .going_out:
+        if let y = yacht:
+            if y.status == .anchored or y.status == .docked:
+                lr.phase = .waiting
+                n = Newsreel(active=true,stage=.off,live=true,enzo_free=false)
+                lr.enzo_up = false; lr.enzo_home = false; lr.greco_up = false; lr.greco_home = false; lr.greco_due = -1.0; lr.paid = false; lr.recorded = false; lr.away_since = -1.0
+    # ---- Ricci up and flying the circuit while they wait ----
+    if (lr.phase == .waiting or lr.phase == .rolling) and newsreel_index(b,NEWSREEL_ENZO) < 0 and not lr.enzo_home and clock >= NEWSREEL_UP_MINUTE:
+        craft = w.people[NEWSREEL_ENZO].craft
+        if _reel_free(w,craft):
+            from = w.aircraft[craft].place
+            i = _reel_take(w,b,craft,2,models)
+            w.aircraft[craft].livery_index = 2
+            w.aircraft[craft].paint = paint_to_record(unit_paint(3013,int(w.aircraft[craft].kind),2,13,[LIVERIES[2].accent],vec4(0.95,0.94,0.9,1)))
+            b.actors[i].gun.ammo = 0
+            lr.enzo_plan = _reel_takeoff(w,from,b.actors[i].state.position,NEWSREEL_TURN_HEIGHT)
+    ei = newsreel_index(b,NEWSREEL_ENZO)
+    n.enzo_free = lr.enzo_up and not lr.enzo_home
+    if ei >= 0 and b.actors[ei].status == .flying:
+        if not lr.enzo_up and not lr.enzo_home:
+            _reel_on_plan(b,ei,lr.enzo_plan,e)
+            if lr.enzo_plan.phase != .takeoff and b.actors[ei].state.position.y > 120: lr.enzo_up = true
+        else if lr.enzo_home:
+            _reel_on_plan(b,ei,lr.enzo_plan,e)
+            if b.actors[ei].state.moored and lr.enzo_plan.phase == .done: _reel_release(w,b,ei,NEWSREEL_SELENE)
+    # ---- the second pilot turns up ----
+    if lr.phase == .waiting and lr.enzo_up and aboard and not hero.on_water and not hero.moored:
+        if let y = yacht:
+            # (over the yacht, low enough for the camera: the director waves him in)
+            if length(hero.position.xz-y.position.xz) < 1300 and hero.position.y < 500:
+                lr.phase = .rolling; n.stage = .opening
+                hi = combat_index(b,hero_craft)
+                if hi >= 0: b.actors[hi].side = 1; b.actors[hi].engagement = NEWSREEL_ENGAGEMENT
+                lr.greco_due = n.clock+25.0
+    # ---- Greco sees the smoke from Porto Vecchio ----
+    if lr.phase == .rolling and lr.greco_due >= 0.0 and n.clock >= lr.greco_due and newsreel_index(b,NEWSREEL_SALVATORE) < 0 and not lr.greco_home:
+        lr.greco_due = -1.0
+        craft = w.people[NEWSREEL_SALVATORE].craft
+        if _reel_free(w,craft):
+            from = w.aircraft[craft].place
+            i = _reel_take(w,b,craft,1,models)
+            lr.greco_plan = _reel_takeoff(w,from,b.actors[i].state.position,200.0)
+    si = newsreel_index(b,NEWSREEL_SALVATORE)
+    if si >= 0 and b.actors[si].status == .flying:
+        a = b.actors[si]
+        if not lr.greco_up and not lr.greco_home:
+            _reel_on_plan(b,si,lr.greco_plan,e)
+            if lr.greco_plan.phase != .takeoff and b.actors[si].state.position.y > 100:
+                lr.greco_up = true; n.beat = NEWSREEL_BEAT.len(); n.patrol = .beat
+        else if (n.patrol == .leaving or (not a.pilot.scripted and a.pilot.mode == .homeward)) and not lr.greco_home:
+            lr.greco_home = true; b.actors[si].pilot.scripted = true; b.actors[si].gun.locked = true
+            lr.greco_plan = _reel_home_plan(w,NEWSREEL_PORTO,a.craft)
+        if lr.greco_home:
+            _reel_on_plan(b,si,lr.greco_plan,e)
+            if b.actors[si].state.moored and lr.greco_plan.phase == .done: _reel_release(w,b,si,NEWSREEL_PORTO)
+    # ---- the hero gone off: the director gives up for the day ----
+    if lr.phase == .rolling and n.stage == .rolling:
+        if let y = yacht:
+            far_off = length(hero.position.xz-y.position.xz) > 6000 or not aboard
+            if far_off:
+                if lr.away_since < 0: lr.away_since = n.clock
+                if n.clock-lr.away_since > 60:
+                    newsreel_say(n,"Our hero's gone home. Tomorrow, then, if he'll come.","CUT")
+                    n.stage = .wrapped
+            else: lr.away_since = -1.0
+    # ---- the wrap (or nobody came): home, all of them ----
+    over = (lr.phase == .rolling and n.stage == .wrapped and n.clock-n.line.since > 4.0) or (lr.phase == .waiting and clock >= NEWSREEL_IN_MINUTE)
+    if over:
+        lr.phase = .coming_in; lr.day_done = day
+        hi = combat_index(b,hero_craft)
+        if hi >= 0 and b.actors[hi].engagement == NEWSREEL_ENGAGEMENT: b.actors[hi].side = 0; b.actors[hi].engagement = -1
+        if ei >= 0 and b.actors[ei].status == .flying:
+            b.actors[ei].pilot.scripted = true; lr.enzo_home = true; lr.enzo_up = true; n.enzo = .homeward
+            lr.enzo_plan = _reel_home_plan(w,NEWSREEL_SELENE,b.actors[ei].craft)
+        if si >= 0 and b.actors[si].status == .flying and not lr.greco_home:
+            b.actors[si].pilot.scripted = true; b.actors[si].gun.locked = true; lr.greco_home = true; n.patrol = .leaving
+            lr.greco_plan = _reel_home_plan(w,NEWSREEL_PORTO,b.actors[si].craft)
+        if n.out.passes > 0 and not lr.recorded:
+            lr.recorded = true; newsreel_live_record(w,n)
+        _reel_sail(f,[NEWSREEL_TO_ANCHOR[2],NEWSREEL_TO_ANCHOR[1],NEWSREEL_BERTH],-1,NEWSREEL_SELENE,0.7)
+    if lr.phase == .coming_in:
+        if let y = yacht:
+            if (y.status == .docked or y.status == .anchored) and length(y.position.xz-NEWSREEL_BERTH) < 60:
+                lr.phase = .ashore; n.active = false
+    # ---- away to the capital after the second morning ----
+    if (lr.phase == .ashore or lr.phase == .arriving) and visit < 0 and yacht != none:
+        _reel_sail(f,[NEWSREEL_SEA[3],NEWSREEL_SEA[2],NEWSREEL_SEA[1],NEWSREEL_SEA[0]],NEWSREEL_SELENE,-1,0.8)
+        lr.phase = .leaving
+    if lr.phase == .leaving:
+        if let y = yacht:
+            if (y.status == .docked or y.status == .anchored) and length(y.position.xz-hero.position.xz) > 9000:
+                _ = retire_vessel(f,NEWSREEL_YACHT); lr.phase = .away
