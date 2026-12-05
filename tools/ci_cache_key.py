@@ -2,7 +2,7 @@
 """Compute a sound SHA-256 cache key from the transitive Sloppy imports and embeds of entry files.
 
 Usage:
-  python3 tools/ci_cache_key.py [--sloppy-version v0.45.1] [--extra TEXT] [--verbose] FILE...
+  python3 tools/ci_cache_key.py [--sloppy-version v0.45.2] [--extra TEXT] [--verbose] FILE...
 """
 from __future__ import annotations
 
