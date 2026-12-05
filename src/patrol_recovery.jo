@@ -246,21 +246,41 @@ work_launch = (w: mut lt.World,b: mut Battle,p: mut Sortie,f: mut VesselFleet,bo
 
 # Choose a domestic quay with the actual missing supplies. The packet goes to
 # the shelf first and purchases what is still there when she arrives.
+# What a harbour offers a station's packet (0: not worth the passage): its own country's harbours for
+# fuel, parts and crew; when none of those has fuel, a neutral harbour that does (never the enemy's).
+# A refinery's shallow quay is no bar: the packet anchors off and the drums come out to her. Fuel is
+# in a country where it is made, not spread to every harbour (no household burns it), so the navy
+# goes for it where it is.
+packet_port_score = (side: int,controller: int,born: int,want_fuel: bool,want_parts: bool,want_crew: bool,fuel_ml: int,parts: int,crew_room: bool,neutral: bool) -> int:
+    national=controller==side and born==side
+    if not national and not (neutral and want_fuel): return 0
+    if not national and (controller==1 or controller==2): return 0
+    score=0
+    if want_fuel and fuel_ml>=8000: score+=2
+    if national and want_parts and parts>=2000: score+=2
+    if national and want_crew and crew_room: score+=1
+    score
+
 packet_port = (w: lt.World,boat: StationLaunch,h: BattleHome,want_fuel: bool,want_parts: bool,want_crew: bool) -> (int,vec2)?:
-    candidates: (int,int,f64)[]
-    loop id,yard in w.far.harbors:
-        d=w.far.districts[id]
-        if d.controller!=h.side or d.born_country!=h.side or yard.docks.len()==0: continue
-        score=0
-        if want_fuel and stock.far_market_qty(w,id,4)>=8000: score+=2
-        if want_parts and stock.far_market_qty(w,id,5)>=2000: score+=2
-        if want_crew and d.workers[h.side]>0 and d.pilot_slots<64: score+=1
-        if score>0: candidates.push((id,-score,f64(length(yard.docks[0].xz-boat.berth.xz))))
-    candidates.sort((row: (int,int,f64)): (row.1,row.2,row.0))
-    loop k in 0..min(20,candidates.len()):
-        id=candidates[(k+boat.tries)%candidates.len()].0
-        if let berth=vessel_berth(id,.motor_caique):
-            if not berth.1: return (id,berth.0)
+    loop neutral in [false,true]:
+        if neutral and not want_fuel: break
+        candidates: (int,int,f64)[]
+        fuel_seen=false
+        loop id,yard in w.far.harbors:
+            d=w.far.districts[id]
+            if yard.docks.len()==0: continue
+            score=packet_port_score(h.side,d.controller,d.born_country,want_fuel,want_parts,want_crew,stock.far_market_qty(w,id,4),stock.far_market_qty(w,id,5),d.workers[h.side]>0 and d.pilot_slots<64,neutral)
+            if score>=2 and want_fuel and stock.far_market_qty(w,id,4)>=8000: fuel_seen=true
+            if score>0: candidates.push((id,-score,f64(length(yard.docks[0].xz-boat.berth.xz))))
+        candidates.sort((row: (int,int,f64)): (row.1,row.2,row.0))
+        # (a quay first; an anchorage off a shallow quay when that is where the fuel is)
+        loop anchorage in [false,true]:
+            loop k in 0..min(20,candidates.len()):
+                id=candidates[(k+boat.tries)%candidates.len()].0
+                if let berth=vessel_berth(id,.motor_caique):
+                    if berth.1==anchorage: return (id,berth.0)
+        # (a neutral harbour only when none of its own country's could sell fuel)
+        if fuel_seen or not want_fuel: break
     none
 
 crew_walk = (w: mut lt.World,id: int,to: vec3,dt: f64) -> bool:
@@ -274,6 +294,14 @@ station_has_casualty = (p: Sortie,h: BattleHome) -> bool:
     loop id in (if h.afloat: p.flight_roster else: p.foe_roster):
         if id in p.yard.jobs: return true
     false
+
+# The station sends for fuel below PACKET_FUEL_LOW, so that a passage to a far refinery town can still
+# be bunkered from what is left, and brings the station back up to PACKET_FUEL_LOAD (its opening
+# stock). A launch burns 0.6 l a kilometre (patrol_workshop.jo); a passage is bunkered with a third
+# again for the way round headlands.
+const PACKET_FUEL_LOW = 300000
+const PACKET_FUEL_LOAD = 600000
+packet_passage_ml = (from: vec2,to: vec2) -> int: int(f64(length(to-from))*0.6*1.35)+2000
 
 stores_packet = (w: mut lt.World,p: mut Sortie,b: Battle,f: mut VesselFleet,boat: mut StationLaunch,h: BattleHome,dt: f64,minute: bool,skipped: bool):
     side=h.side; k=vessel_index(f,boat.vessel)
@@ -306,19 +334,24 @@ stores_packet = (w: mut lt.World,p: mut Sortie,b: Battle,f: mut VesselFleet,boat
             called=station_has_casualty(p,h)
         if not called: return
         boat.retry=w.minute+60
-        wants_fuel=workshop_qty(w,side,4)<50000
+        # (sent while there is still enough at the station to bunker her for a long passage)
+        wants_fuel=workshop_qty(w,side,4)<PACKET_FUEL_LOW
         wants_parts=workshop_qty(w,side,5)<3000
         wants_crew=boat.reserve.len()<2
         if not wants_crew and not wants_fuel and not wants_parts: return
         port=packet_port(w,boat,h,wants_fuel,wants_parts,wants_crew) ?? return
+        # (bunkered for the passage out before she leaves; refuelled there for the way back)
+        need=packet_passage_ml(f.ships[k].position.xz,port.1)
+        fill_launch(w,side,boat.vessel,-1,need)
+        if w.war.launch_fuel.get(boat.vessel,lt.FarStock()).qty[4]<need: return
         if launch_course(f,boat,vec3(port.1.x,0,port.1.y),port.0,.stores_out):
             boat.destination=port.0; boat.bought=false
         return
     if boat.duty==.loading:
         if not boat.bought:
             # Bunker the packet at the counter before loading the station's freight.
-            fill_launch(w,side,boat.vessel,boat.destination,16000)
-            _=load_packet(w,side,boat.destination,4,max(0,180000-workshop_qty(w,side,4)))
+            fill_launch(w,side,boat.vessel,boat.destination,max(16000,packet_passage_ml(f.ships[k].position.xz,boat.berth.xz)))
+            _=load_packet(w,side,boat.destination,4,max(0,PACKET_FUEL_LOAD-workshop_qty(w,side,4)))
             _=load_packet(w,side,boat.destination,5,max(0,15000-workshop_qty(w,side,5)))
             loop _ in 0..max(0,3-boat.reserve.len()):
                 id=sign_relief_pilot(w,side,boat.destination)
