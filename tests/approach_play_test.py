@@ -25,7 +25,8 @@ CASES = [
     ("porto-table", 70, 1500, "REACHED"),
     ("kalyrassa-vendor", 110, 1400, "REACHED"),
     ("port-board", 360, 1190, "SIGNED"),
-    ("unreachable-refusal", 70, 450, "REFUSED"),
+    # (he walks as near as he can get, to the enclosure's wall, before he says he can't get through)
+    ("unreachable-refusal", 70, 1500, "REFUSED"),
 ]
 
 
