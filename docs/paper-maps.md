@@ -41,7 +41,9 @@ lighthouses/hazards/airfields/moorings. Bounds are west/north/east/south in worl
 z south. Printed scale/detail describes the information on the paper; it grants no additional
 features by zooming. The old general chart only labels major ports and has no aviation layer.
 
-Renderer rules: apply the edition's smooth `map_position` transform to coastline/polyline
+Close up, the chart paints the view at the screen's resolution in the same style (a smooth
+inked coast, water-lining, stippled sand); each sheet's moorings, lights (with their printed
+characters) and hazards are drawn from its own features. Renderer rules: apply the edition's smooth `map_position` transform to coastline/polyline
 geometry, and `map_feature` to keyed features. Keys include `mooring:<place>:<dock>` and
 `road:<canonical road index>`. Omitted features stay omitted. Misnames, displacements, erroneous
 soundings and phantom hazards are printed data, not a UI warning revealing the error. Do not

@@ -5571,6 +5571,48 @@ advances the person's route on its fixed clock.
 - **Capture:** `AEGEAN_CHART=1 AEGEAN_MAPS=all AEGEAN_CHART_FOCUS=kalamos-channel-1911
   AEGEAN_CHART_VIEW="-1220 1120 1100"`.
 
+### Night landfall at Porto Vecchio
+
+- **Aliases:** Porto Point light, the lighthouse, the keeper, the pierhead lamp, the fairway buoy,
+  light characters, sea marks.
+- **Definition:** Porto Vecchio's lights, each with its period character, so a pilot reading the
+  1924 sheet can tell the harbour at night and find the way in.
+  - **Porto Point lighthouse**, "Fl. 5s": one white flash of 0.7 s every five seconds, seen to
+    about 24 km. A white tower with a gallery and a black lantern stands on the headland nearest
+    the approach (`sea_headland`: land with the sea round most of it), with the keeper's
+    cottage landward.
+  - **The pierhead lamp**, "F.R.": a fixed red lantern on an iron post beside the storm-signal
+    mast at the seaward end of the quay, seen to about 6 km.
+  - **The fairway buoy**, "Fl. 2s": a red-and-white safe-water pillar buoy 320 m out on the line
+    in, its lamp flashing every two seconds, bobbing on the swell.
+- **The keeper:** he lives in the cottage. At dusk (the sun under 7°) he walks to the tower,
+  climbs it (18 s), and lights the lamp from the lantern, where he is seen; it comes up over
+  about half a minute. He keeps it all night out of sight, and at dawn puts it out from the
+  lantern and walks home. Far off and unseen, the light simply is as the hour has it. The
+  pierhead lamp and the buoy are lit with the harbour's lamps.
+- **Charted:** the pilots' mooring sheet of 1924 prints each with its character ("Fl. 5s", "F.R.",
+  "Fl. 2s"). The Admiralty chart of 1911 has the pierhead lamp only: the lighthouse and the buoy
+  came after it.
+- **Code:** `src/sea_marks.jo` (`SeaLight`, `sea_light_level`, `porto_sea_lights`, `Keeper`,
+  `keeper_step`); `draw_sea_marks` in `aegean.jo`; the lights' glow through the town lights
+  (`tl_sea`, `src/town_lights.jo`); `publish_sea_light_features` in `src/map_scene.jo`;
+  `tests/sea_marks_test.jo`.
+- **Capture:** `AEGEAN_FLYING=150 AEGEAN_FLYING_IN=5200 AEGEAN_HOUR=21.5` (on the approach at
+  night, flying in); `AEGEAN_SEA_TRACE=1` prints where the lights stand.
+
+### The chart close up
+
+- **Aliases:** chart detail, the view's painting, water-lining, the inked coast.
+- **Definition:** looked at closer than a sheet's own painting holds (its pixels over a screen
+  pixel and a half each), the chart paints the view itself at about the screen's resolution, a
+  few rows a frame (the coarser painting shows until it is ready), in the same style.
+  - Everywhere, the coast is a smooth inked line: its distance in pixels comes from the height
+    and its slope, so it falls between the samples.
+  - Offshore, three fine lines of the engraver's water-lining follow the shore.
+  - Ashore, the sand along it is stippled.
+  - The depth tints and the hill shading are as before.
+- **Code:** `chart_detail`, `_chart_detail_step` and `_chart_paint_row` in `src/chart.jo`.
+
 ### Panels own the wheel
 
 - **Aliases:** the wheel leak, the menu zooming the camera.
