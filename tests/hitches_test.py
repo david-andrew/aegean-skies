@@ -107,8 +107,9 @@ def main():
         print(f"ok  active scenario keeps minute spread active ({len(held_scen)} held frames)")
 
         # 3. Pressing F while a world minute is held queues the action instead of flushing synchronously.
+        # (the queued F starts the walk to the step point and the climb in: seated some 4-5 s later)
         rows_act, _, _, _ = run_probe(
-            binary, work, "action_queues", 460,
+            binary, work, "action_queues", 760,
             "244:f+ 246:f-",
             AEGEAN_TITLE="0", AEGEAN_WEATHER="fair",
             AEGEAN_MINUTE_SPREAD="1", AEGEAN_MINUTE_BUDGET_MS="0.0",
