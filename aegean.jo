@@ -263,6 +263,9 @@ use 'src/waiting_load.jo'
 use 'src/talk_bubbles.jo'
 use 'src/talk_hold.jo'
 use 'src/scene_hold.jo'
+use 'src/scene_seek.jo'
+use 'src/invitations.jo'
+use 'src/invite_types.jo'
 use 'src/speech_stream.jo'
 use 'src/spoken_view.jo'
 from 'src/living_talk_context.jo' import voice_of_context
@@ -965,6 +968,8 @@ storm_check_at = -1.0
 chat_at = (speaker: int, place: int, seated: bool, warnings_only: bool = false) -> str:
     global town_speech, storm_check_at
     if world_held(): return ""
+    # (one coming over with something for him says that, not small talk on the way)
+    if scene_seeking(speaker): return ""
     storm_check_at = t + 1.0
     if town_speech.turn.tag.starts_with("storm:"): return ""
     c = ChatContact(speaker,place,seated=seated,busy=chat_busy(),warnings_only=warnings_only,rain=weather_here.rain > 0.3,
@@ -4999,6 +5004,9 @@ paper_of = (place: int) -> Paper:
         extra.push(PaperPiece("The air", n.title, "{n.body} {if n.pay_text != "": n.pay_text else: if n.pay > 0: "Prize " + phoenix_text(n.pay) + "." else: ""} {n.due}".replace("  ", " "), 50))
     # (what the town tells of the pilot that a paper prints: src/reputation_talk.jo)
     loop r in rep_paper_pieces(w, place): extra.push(PaperPiece(if r.head.contains("race") or r.head.contains("wins"): "The air" else: "The islands", r.head, r.body, r.weight))
+    # (a flying club asking the pilot over, by name of his harbour: src/invitations.jo)
+    club = invite_paper_notice(w, rep_town_of_place(w, place))
+    if club.0 != "": extra.push(PaperPiece("The air", club.0, club.1, 60))
     # (the film company's picture, shown at the Ancora: src/newsreel_screen.jo)
     today = lt.day_index(w.minute)
     if screening_deed(w, today) >= 0: extra.push(PaperPiece("Notices", "The Picture at the Ancora", "Tonight from nine on the Hotel Ancora's terrace: the moving-picture company's reel of the mock air fight off the Selene, with the band.", 80))
@@ -5014,6 +5022,7 @@ paper_open = ():
     if o.cents > 0:
         leisure_spent += o.cents; leisure_had.push("the paper")
     paper_today = paper_of(coffee_place.place)
+    invite_paper_read()
     paper_view = PaperView()
     leisure_ui = 9
     mouse_lock(false)
@@ -17936,6 +17945,7 @@ update_frame = (dt: f64, saves: bool = true):
     if pet_capture != "": pet_capture_update()
     welcome_frame(dt)
     handover_frame()
+    invite_frame(dt)
     quay_hand_frame(dt)
     haul_view_step(dt)
     delivery_trace_step()
@@ -19420,6 +19430,135 @@ folk_of = (person: int) -> int:
     loop k in 0..folks.len():
         if folks[k].person == person and folks[k].shown: return k
     -1
+
+# ---------------- invitations (src/invitations.jo): handed over, and made good ----------------
+# Someone with something for the pilot comes over to him on foot: the harbour office's clerk with a
+# letter (wherever he steps ashore), a skipper with his invitation, a host who has heard he is
+# coming. They say it in a line; the notebook keeps what it says. A host puts him up for the night.
+_invite_seek_i = -1                 # (the invitation the one coming over has for him)
+_invite_seek_host = false           # (coming as its host, to welcome him; else to hand it over)
+_invite_seek_t = 0.0
+_invite_linger_until = -1.0         # (said: they stay facing him while it is read, then go back to their day)
+const INVITE_LINGER = 6.0
+const INVITE_SEEK_REACH = 180.0     # m: someone this near with something for the pilot comes over
+#                                     (the length of a harbour front: the office sees him come ashore)
+
+# Free to come over: not playing, carrying, cycling, held in talk or on an errand; one sitting at
+# work gets up for it (a clerk at his desk, a host on his bench).
+invite_free = (k: int) -> bool:
+    f = folks[k]
+    if f.performing or f.carrying or f.cycling: return false
+    if company.stage == .sitting and company.who == k: return false
+    if living_world.people[f.person].far_home < 0 and not life_free(living_world, f.person): return false
+    talk_errand(living_world, f.person) == .none
+
+invite_seek_release = ():
+    global _invite_seek_i, _invite_linger_until
+    scene_seek_stop(); _invite_seek_i = -1; _invite_linger_until = -1.0
+
+# A host's welcome made good: the spare room tonight, as an asked-over guest's.
+invite_put_up = (host: int):
+    global family_invite, way_mark
+    p = living_world.people[host]
+    if let hwp = host_home_way_place(host, is_spare = true):
+        hp = if p.far_home >= 0: p.far_home else: p.home
+        family_invite = FamilyInvite(host, hp, hwp.pos, thermal_life.thermal_until(living_world.minute, 11))
+        way_mark = way_mark_begin(hwp, t)
+
+# AEGEAN_CAPTURE_INVITE=letter|nameday|club: two seconds in, the invitation a deed for its usual
+# sender would bring (Maria's medicine, a Porto fisher's boat, a race), there at once (captures, debug)
+invite_capture = env("AEGEAN_CAPTURE_INVITE") ?? ""
+invite_capture_at = to_int(env("AEGEAN_CAPTURE_INVITE_AT") ?? "120") ?? 120
+
+invite_frame = (dt: f64):
+    global _invite_seek_i, _invite_seek_host, _invite_seek_t, _invite_linger_until, living_world
+    if invite_capture != "" and frame_number() == invite_capture_at:
+        kind = if invite_capture == "nameday": InviteKind.nameday else: if invite_capture == "club": InviteKind.club else: InviteKind.cousin
+        sender = if kind == .cousin: 16 else: if kind == .nameday: 5 else: -1
+        if kind == .club: sender = living_world.player
+        k = invite_debug(living_world, kind, sender)
+        print("INVITE capture {invite_capture}: {k}")
+    w = living_world
+    if scene_seek.person >= 0:
+        k = folk_of(scene_seek.person)
+        _invite_seek_t += dt
+        # (said and done: a few seconds more at his side, turned to him, unless he walks off)
+        if _invite_linger_until >= 0.0:
+            if k < 0 or t > _invite_linger_until or f64(length(folks[k].pos.xz - me.pos.xz)) > 4.0:
+                invite_seek_release(); return
+            # (stood still, he turns to them, as in a conversation)
+            if leisure.sitting == "" and not stay.active and me.stride < 0.08:
+                to = folks[k].pos - me.pos
+                if f64(length(to.xz)) > 0.3: me.yaw = approach_angle(me.yaw, atan2(f64(to.x), f64(to.z)), 7.0, dt)
+            return
+        if k < 0 or me.mode != .walking or _invite_seek_i < 0 or _invite_seek_i >= w.invites.len() or f64(length(folks[k].pos - me.pos)) > INVITE_SEEK_REACH + 30.0 or _invite_seek_t > 150.0:
+            invite_seek_release()
+            return
+        scene_seek_toward(me.pos)
+        # (arrived as he sees them, too: their figure at his side, not still coming up the street)
+        if not scene_seek.arrived or f64(length(folks[k].pos.xz - me.pos.xz)) > SEEK_NEAR + 0.8 or ui != .none or xfer_active(xfer): return
+        i = _invite_seek_i
+        inv = w.invites[i]
+        clock = clock_text(w, w.minute)
+        if _invite_seek_host:
+            if invite_hosted(w, rep_town_of(w, w.player)) == i:
+                folks[k].line = invite_welcome_line(w, inv); folks[k].line_t = t
+                if inv.stage != .told: log_note(notebook, invite_note(w, inv), clock)
+                log_note(notebook, "{w.people[inv.host].name} met me at {life_place_name_of(inv.place)} and asked me to stay.", clock)
+                invite_welcomed(living_world, i)
+                invite_put_up(inv.host)
+        else if inv.stage == .ready:
+            folks[k].line = invite_hand_line(w, inv); folks[k].line_t = t
+            log_note(notebook, invite_note(w, inv), clock)
+            invite_told(living_world, i)
+        _invite_linger_until = t + INVITE_LINGER
+        return
+    if me.mode != .walking or ui != .none or xfer_active(xfer) or swim.active or frame_number() % 30 != 11: return
+    town = rep_town_of(w, w.player)
+    if town < 0: return
+    who = -1; host = false
+    i = invite_hosted(w, town)
+    if i >= 0: who = w.invites[i].host; host = true
+    else:
+        found = invite_waiting(w, town)
+        i = found.0; who = found.1
+    if i < 0 or who < 0: return
+    k = folk_of(who)
+    if k < 0 or f64(length(folks[k].pos - me.pos)) > INVITE_SEEK_REACH or not invite_free(k):
+        if not host: invite_pass_word(i, who)
+        return
+    _invite_seek_i = i; _invite_seek_host = host; _invite_seek_t = 0.0
+    scene_seek_start(who, me.pos, folks[k].pos)
+    # (they call out as they come, so he waits for them)
+    if t - folks[k].line_t > 20.0:
+        folks[k].line = if host: "There you are!" else: "Pilot! A moment!"
+        folks[k].line_t = t
+
+# Word passed by someone near: who has something for the pilot, and where (now and then, by whoever
+# is about; not by the one who has it).
+_invite_word_t = -1e9
+const INVITE_WORD_EVERY = 150.0     # s between remarks
+invite_pass_word = (i: int, messenger: int):
+    global _invite_word_t
+    if t - _invite_word_t < INVITE_WORD_EVERY: return
+    best = -1; best_d = 14.0
+    loop k in 0..folks.len():
+        if folks[k].person == messenger or not invite_free(k): continue
+        d = f64(length(folks[k].pos - me.pos))
+        if d < best_d: best = k; best_d = d
+    if best < 0: return
+    _invite_word_t = t
+    folks[best].line = invite_word_line(living_world, living_world.invites[i], messenger); folks[best].line_t = t
+
+# The club's notice read in the paper: he has it (the clerk still holds its letter for him).
+invite_paper_read = ():
+    w = living_world
+    loop i in 0..w.invites.len():
+        if w.invites[i].kind == .club and w.invites[i].stage == .ready:
+            log_note(notebook, invite_note(w, w.invites[i]), clock_text(w, w.minute))
+            invite_told(living_world, i)
+
+life_place_name_of = (town: int) -> str: rep_town_name(living_world, town)
 
 # ---------------- the chase camera while the line is out ----------------
 # Hauled in toward a quay, the view turns slowly to look past her at the bollard (or the hand), from
