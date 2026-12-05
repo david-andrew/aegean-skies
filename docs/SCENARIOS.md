@@ -107,7 +107,23 @@ Nikolaos.
 
 Captures: `AEGEAN_CAPTURE_NEWSREEL=chase|rock|lag|wander` flies the hero for the player
 (`newsreel_stand_in`, the same stand-in the tests use) and prints a `NEWSREEL` line for each word
-the director says. Tests: `tests/newsreel_test.jo`.
+the director says. `AEGEAN_CAPTURE_NEWSREEL_DECK="from to"` (seconds of the shoot) looks down over
+the camera crew; with `AEGEAN_CAPTURE_NEWSREEL_AERIAL="aft side up"` (metres, in the yacht's frame,
+or with a fourth `1` in the camera's, so the smoke pots are ahead) it is a pilot's view of her from
+the air instead. Tests: `tests/newsreel_test.jo`.
+
+**Seen from the air** (`src/newsreel_view.jo`). A pilot passing at 100–150 m sees a person a few
+pixels tall on a yacht that is white and cream all over, so the crew stand where they read:
+- **On the deckhouse roof** for the height and the clear view round, the one broad flat of her seen
+  from every side (the foredeck hides behind the deckhouse from astern).
+- **The director** in white at the roof's forward corner, against the buff roof and the sea, his
+  megaphone (a big tin one) up while he shouts and while the camera turns.
+- **The camera** black on a pale sailcloth spread under the tripod; the cameraman in shirtsleeves and a
+  dark waistcoat, the white arm on the crank going round.
+- **The striped awning** over the after deck, out of their way.
+- **The smoke pots:** white drums with a red band on their rafts, each with a red flag on a staff, the
+  smoke going up in thicker, bigger puffs.
+- The crew and the camera are drawn a fifth over life size.
 
 **The newsreel in ordinary play** (`src/newsreel_live.jo`).
 - **When:** the film unit comes to the islands on a seeded day between 7 and 11, and every 12 days after.
