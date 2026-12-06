@@ -31,7 +31,7 @@ BREADCRUMBS = [
     ("fitters", "Fitters / mechanic / repairs", ["mechanic_talk", "paper_ad", "yard_repair_offer", "workshop_offer", "tender_repair_offer", "tinker_menu"]),
     ("radio_help", "Radio help / distress", ["rt_help_available", "distress_offer", "rt_opened", "help_called"]),
     ("aircraft_market", "Aircraft market", ["board", "paper", "talk"]),
-    ("newsreel", "Newsreel film-company hook", ["paper", "talk", "board", "active"]),
+    ("newsreel", "Newsreel film-company hook", ["paper", "talk", "chat", "board", "over_yacht", "joined", "wrapped"]),
 ]
 
 FIRST_HOUR_EVENTS = [
@@ -307,7 +307,37 @@ def summarize(results: list[SeedResult]) -> dict:
             "max_min": round(max(mins), 2) if mins else None,
         }
 
+    # The film company: heard of (a remark, a talk, the paper, the board), out over the yacht while
+    # they shoot, in the picture, the wrap; against when its first morning was in that world.
+    film_rows: list[dict] = []
+    for r in ok:
+        f = r.found.get("newsreel", {})
+        heard = [(ev["day"], ev["frame"], ch) for ch, ev in f.items() if ch in ("paper", "talk", "chat", "board")]
+        heard.sort()
+        first = r.found.get("newsreel_world", {}).get("first_day", {}).get("detail", "")
+        film_rows.append({
+            "seed": r.seed,
+            "days": int(r.stats.get("days", "0")),
+            "first_day": int(first) if first.lstrip("-").isdigit() else None,
+            "heard_day": heard[0][0] if heard else None,
+            "heard_via": heard[0][2] if heard else None,
+            "channels": sorted(ch for ch in f if ch in ("paper", "talk", "chat", "board")),
+            "over_yacht": f.get("over_yacht", {}).get("day"),
+            "joined": f.get("joined", {}).get("day"),
+            "wrapped": f.get("wrapped", {}).get("detail"),
+        })
+    reachable = [row for row in film_rows if row["first_day"] is not None and row["days"] >= row["first_day"] + 1]
+    film = {
+        "per_seed": film_rows,
+        "seeds_past_shoot": len(reachable),
+        "heard": sum(1 for row in reachable if row["heard_day"] is not None and row["heard_day"] <= row["first_day"] + 1),
+        "over_yacht": sum(1 for row in reachable if row["over_yacht"] is not None),
+        "joined": sum(1 for row in reachable if row["joined"] is not None),
+        "wrapped": sum(1 for row in reachable if row["wrapped"]),
+    }
+
     return {
+        "film": film,
         "seeds_total": n,
         "seeds_ok": len(ok),
         "seeds_failed": n - len(ok),
@@ -403,6 +433,27 @@ def format_markdown(summary: dict, margins: dict | None) -> str:
             lines.append(
                 f"| {row['seed']} | {fmt_m(row, 'first_heard')} | {jh} | {jt} | "
                 f"{fmt_m(row, 'first_takeoff')} | {fmt_m(row, 'first_paid_takeoff')} | {fmt_m(row, 'first_delivery')} |"
+            )
+        lines.append("")
+
+    film = summary.get("film")
+    if film and film.get("per_seed"):
+        k = film["seeds_past_shoot"]
+        lines.append("## The Film Company (Newsreel) in Ordinary Play")
+        lines.append("")
+        lines.append(
+            f"Of {k} seeds that lived past the film company's first shoot morning: heard of it in time {film['heard']}/{k}, "
+            f"over the yacht while they shot {film['over_yacht']}/{k}, in the picture {film['joined']}/{k}, to the wrap {film['wrapped']}/{k}."
+        )
+        lines.append("")
+        lines.append("| Seed | Days | First shoot day | Heard (day / via) | Channels | Over the yacht | In the picture | Wrap |")
+        lines.append("| ---: | ---: | ---: | --- | --- | ---: | ---: | --- |")
+        for row in film["per_seed"]:
+            heard = f"d{row['heard_day']} / {row['heard_via']}" if row["heard_day"] is not None else "—"
+            dd = lambda v: f"d{v}" if v is not None else "—"
+            lines.append(
+                f"| {row['seed']} | {row['days']} | {dd(row['first_day'])} | {heard} | {', '.join(row['channels']) or '—'} | "
+                f"{dd(row['over_yacht'])} | {dd(row['joined'])} | {row['wrapped'] or '—'} |"
             )
         lines.append("")
 

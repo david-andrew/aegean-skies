@@ -107,7 +107,23 @@ Nikolaos.
 
 Captures: `AEGEAN_CAPTURE_NEWSREEL=chase|rock|lag|wander` flies the hero for the player
 (`newsreel_stand_in`, the same stand-in the tests use) and prints a `NEWSREEL` line for each word
-the director says. Tests: `tests/newsreel_test.jo`.
+the director says. `AEGEAN_CAPTURE_NEWSREEL_DECK="from to"` (seconds of the shoot) looks down over
+the camera crew; with `AEGEAN_CAPTURE_NEWSREEL_AERIAL="aft side up"` (metres, in the yacht's frame,
+or with a fourth `1` in the camera's, so the smoke pots are ahead) it is a pilot's view of her from
+the air instead. Tests: `tests/newsreel_test.jo`.
+
+**Seen from the air** (`src/newsreel_view.jo`). A pilot passing at 100–150 m sees a person a few
+pixels tall on a yacht that is white and cream all over, so the crew stand where they read:
+- **On the deckhouse roof** for the height and the clear view round, the one broad flat of her seen
+  from every side (the foredeck hides behind the deckhouse from astern).
+- **The director** in white at the roof's forward corner, against the buff roof and the sea, his
+  megaphone (a big tin one) up while he shouts and while the camera turns.
+- **The camera** black on a pale sailcloth spread under the tripod; the cameraman in shirtsleeves and a
+  dark waistcoat, the white arm on the crank going round.
+- **The striped awning** over the after deck, out of their way.
+- **The smoke pots:** white drums with a red band on their rafts, each with a red flag on a staff, the
+  smoke going up in thicker, bigger puffs.
+- The crew and the camera are drawn a fifth over life size.
 
 **The newsreel in ordinary play** (`src/newsreel_live.jo`).
 - **When:** the film unit comes to the islands on a seeded day between 7 and 11, and every 12 days after.
@@ -157,3 +173,33 @@ the director says. Tests: `tests/newsreel_test.jo`.
 - **Replay:** `tools/newsreel_replay.sh <dir> [rock]` (CI: `.github/workflows/newsreel-replay.yml`) plays
   a fresh game on ordinary inputs to the wrap. With `rock`, the wings are rocked at Greco until he
   understands.
+
+**Finding it, the papers after, and the guests (r5).**
+- **The word:** the bulletin names both mornings by weekday and where the Selene lies ("the hotel island
+  between Porto Vecchio and Agios Nikolaos"); its subject is the Selene and the first morning's 09:00
+  (`FarReport.subject_place`/`subject_minute`), so it holds good wherever and whenever it is read.
+- **Told in passing:** anyone who has had the word mentions it as a lead (`LeadKind.film` in
+  `src/leads.jo`): "They're making a picture off the Selene Thursday morning." Townsfolk's openings
+  (`src/town_chat.jo`) say the morning too.
+- **The papers after:** every shoot the pilot was in files a dispatch at the Selene by what it is
+  remembered for (`newsreel_story_kind`): `film_scare` (the patrol in for real; "shot down" when Ricci
+  went into the sea), `film_stolen` (Ricci looped instead of going down), `film_patrol` (Greco waved in)
+  or `film_made`. Other harbours' papers print it under its own headline; the Selene's own paper tells it
+  in its words (`rep_paper_pieces`); people open with it for a few days.
+- **The guests:** on a screening evening Ricci flies over from the Selene in the afternoon by an ordinary
+  living-world trip, stays in town, and flies home the next morning (`newsreel_guest_step`). He, and
+  Greco when the patrol was in it, sit down to watch from 20:30 (`screening_guest` in
+  `src/living_life.jo`) and say their own piece at their moments, by name (`screening_reaction_by`).
+- **Ricci engaged:** on the shoot mornings, at home on the Selene, he tops up his tank for the morning and
+  takes on nothing else until the unit is done (`newsreel_enzo_engaged`); he goes up from there.
+- **The yacht in time:** she sails in in real time the day before; when a sleep or a long wait ashore
+  outruns her passage she is at the quay by late evening, moved only with the pilot nowhere near.
+- **Reachability:** `tools/wanderer.py --newcomer` hears it only in the game's words (a remark, a talk, the
+  paper, the board card), goes out on the morning it heard of, looks for the yacht off the Selene and
+  joins the shoot. The report counts who heard in time, reached the yacht, was in the picture and saw the
+  wrap. It takes the shoot's day only from the call for a pilot, goes on the morning heard of or the next
+  (once in the picture, not again), circles the Selene and the yacht clear of the hills, and logs its steps
+  as `film_*` events. On CI: `gh workflow run wander-nightly.yml --ref <branch> -f newcomer=true -f days=14
+  -f max_frames=700000` (a newcomer spends about 50,000 frames a day); `-f newsreel_first=3` brings the
+  first shoot forward for a quick look.
+- **Tests:** `tests/newsreel_word_test.jo`.
