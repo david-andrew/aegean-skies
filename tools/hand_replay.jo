@@ -22,7 +22,7 @@ import '../src/world_changes.jo' as wc
 import '../src/world_change_types.jo' as wct
 from '../src/living_types.jo' import local_minute, local_clock_text
 
-enum Stop: approach, landing, taxi, terms, to_rival, rival, wait, going_in, done
+enum Stop: approach, landing, slowing, taxi, terms, to_rival, rival, wait, going_in, done
 stop = Stop.approach
 last_stick = vec2(0,0)
 frame_limit = to_int(env("SLOPPY_FRAMES") ?? "40000") ?? 40000
@@ -30,6 +30,30 @@ last_pilot = vec3(0,0,0)
 last_mode = ""
 stop_since = 0
 skipped = false
+touchdown = vec3(0, 0, 0)
+course_ahead = vec3(0, 0, 0)
+turn_sign = 1.0                     # (which of A and D turns her toward the target on the water: found by trying)
+turn_err_was = 10.0
+turn_check_at = 0
+airborne_since = -1
+
+# Taxiing on the water toward `target` at about `speed` m/s, steered with A and D (as the Porto tape
+# turns her), the throttle on Shift and Z.
+taxi_to = (n: int, target: vec3, speed: f64):
+    global turn_sign, turn_err_was, turn_check_at
+    st = game.pc.state
+    # (on the water the stick is the rudder and elevator: centred, so only the keys steer)
+    move_stick(n, 0.0, 0.0)
+    delta = target - st.position
+    course = atan2(f64(delta.x), -f64(delta.z))
+    err = angle_delta(course, heading(st))
+    # (every second: if the error grew while turning, the keys turn the other way)
+    if n >= turn_check_at:
+        if abs(err) > 0.25 and abs(err) > turn_err_was + 0.05: turn_sign = -turn_sign; say("turning the other way on the water")
+        turn_err_was = abs(err); turn_check_at = n + 60
+    if abs(err) > 0.12: press(n + 1, if err * turn_sign > 0.0: Key.d else: Key.a, 8)
+    v = f64(length(st.velocity))
+    throttle(n, if v < speed - 1.0: 0.25 else: if v > speed + 1.5: 0.0 else: 0.12)
 
 say = (text: str): print("HAND_REPLAY f={frame_number()} {local_clock_text(game.living_world.minute)} {text}")
 fail = (text: str):
@@ -104,25 +128,51 @@ tick = ():
     toward = normalize(vec3(bpos.x - state.position.x, 0, bpos.z - state.position.z) + vec3(0.0001, 0, 0))
     match stop:
         .approach:
+            global touchdown, course_ahead
+            # (a touchdown point picked once: 500 m short of the boats on the line from where he is)
+            if touchdown == vec3(0, 0, 0): touchdown = bpos - toward * 1450.0; say("touchdown aimed at {touchdown}, boats at {bpos}")
             if n % 10 == 0:
-                aim = bpos - toward * 380.0
-                d = f64(length((aim - state.position).xz))
-                steer(n, bpos, if d > 900.0: 120.0 else: max(12.0, d * 0.09), 1500.0, 0.12)
-                throttle(n, if d > 900.0: 0.6 else: 0.35)
-                if d < 260.0 or f64(state.position.y) < 18.0: advance(.landing)
+                d = f64(length((touchdown - state.position).xz))
+                steer(n, touchdown, max(10.0, min(120.0, d * 0.06)), 1500.0, 0.08)
+                throttle(n, if d > 900.0: 0.3 else: 0.12)
+                if d < 250.0 or f64(state.position.y) < 12.0:
+                    say("landing: {d:.0} m from the touchdown point at {state.position.y:.0} m, {length(state.velocity):.0} m/s")
+                    course_ahead = state.position + normalize(vec3(state.velocity.x, 0, state.velocity.z) + vec3(0.001, 0, 0)) * 3000.0
+                    advance(.landing)
         .landing:
             if n % 6 == 0:
-                # (power off and the nose held up a little: she settles onto the glassy water)
-                throttle(n, 0.0)
-                steer(n, bpos, 2.0, 400.0, 0.03)
-                if state.on_water: move_stick(n, 0.0, 0.0); say("down on the water {length(state.velocity):.1} m/s, {length((bpos - state.position).xz):.0} m from the brothers"); advance(.taxi)
+                # (power off, held level a few metres up while she slows; near her stall, let down
+                # gently onto the glassy water: straight on, never turned toward the boats and the
+                # island behind them)
+                throttle(n, -1.0)
+                v = f64(length(state.velocity))
+                low = f64(state.position.y) < 9.0
+                steer(n, course_ahead, if low: -2.0 else: 4.0, if low: 600.0 else: 300.0, if low: 0.02 else: 0.05)
+                if n % 120 == 0: say("settling: {v:.0} m/s at {state.position.y:.1} m (stall {game.pc.spec.stall_speed:.0})")
+                if state.on_water: say("down on the water {length(state.velocity):.1} m/s, {length((bpos - state.position).xz):.0} m from the brothers"); advance(.slowing)
             if n - stop_since > 3000: fail("never came down on the water")
+        .slowing:
+            # (power off and the water brake held, as the Porto tape lands her, till she is down to a taxi)
+            global airborne_since
+            if n == stop_since + 1: key_event(n + 1, Key.space, true)
+            if n % 10 == 0:
+                # (the aim held a little under the horizon, so she sits down and stays down)
+                throttle(n, 0.0); steer(n, course_ahead, -20.0, 400.0, 0.05)
+                if n % 120 == 0: say("braking: {length(state.velocity):.0} m/s, afloat {state.on_water}")
+                if f64(length(state.velocity)) < 10.0 and state.on_water:
+                    key_event(n + 1, Key.space, false)
+                    say("slowed to {length(state.velocity):.1} m/s, {length((bpos - state.position).xz):.0} m from the brothers"); advance(.taxi)
+            if not state.on_water:
+                if airborne_since < 0: airborne_since = n
+                if n - airborne_since > 600: fail("bounced off the water and stayed up")
+            else: airborne_since = -1
+            if n - stop_since > 6000: fail("never slowed on the water")
         .taxi:
             if n % 10 == 0:
                 d = f64(length((bpos - state.position).xz))
-                steer(n, bpos, 0.0, 300.0, 0.0)
-                throttle(n, if d > 70.0: 0.22 else: if d > 34.0: 0.1 else: 0.0)
-                if d < hand.HAND_TERMS_REACH - 6.0 and f64(length(state.velocity)) < 5.0: advance(.terms)
+                taxi_to(n, bpos, if d > 150.0: 6.0 else: if d > 40.0: 2.5 else: 0.0)
+                if n % 300 == 0: say("taxiing: {d:.0} m from the brothers at {length(state.velocity):.1} m/s, heading {heading(state):.2}, beached {state.beached}")
+                if d < hand.HAND_TERMS_REACH - 6.0 and f64(length(state.velocity)) < 5.0: say("by the brothers, {d:.0} m off"); advance(.terms)
             if n - stop_since > 6000: fail("never reached the brothers on the water")
         .terms:
             # (their terms come once the hand is up: he answers with the first, the clerk)
@@ -133,8 +183,7 @@ tick = ():
             if rival.stage == 0 and n % 10 == 0:
                 rp = vec3(f32(rival.x), 0, f32(rival.z))
                 d = f64(length((rp - state.position).xz))
-                steer(n, rp, 0.0, 300.0, 0.0)
-                throttle(n, if d > 60.0: 0.2 else: if d > 32.0: 0.08 else: 0.0)
+                taxi_to(n, rp, if d > 40.0: 3.5 else: 0.0)
                 if d < hand.HAND_TERMS_REACH - 8.0 and f64(length(state.velocity)) < 5.0: advance(.rival)
             if n - stop_since > 8000: fail("never reached the other crew")
         .rival:
