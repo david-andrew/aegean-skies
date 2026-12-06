@@ -1,0 +1,240 @@
+# The hand from the deep, played through on ordinary inputs (run by tools/hand_replay.sh). The
+# scenario's start (AEGEAN_SCENARIO=hand): the Gull at 120 m west of Mikra, the Vrettos boat's lift
+# under way. This replay pilot flies her on the same stick and keys as SLOPPY_INPUT: down into the
+# lee and onto the water short of the boats, taxis up to the brothers and answers their terms (he'll
+# bring the clerk: key 1), taxis over to the other crew and asks to see their piece (key 1), then
+# lets the hours go by as a stay would until the afternoon wind. Both crews go in; the clerk was
+# never told, so the hand goes to the family's cupboard and the two pieces' match is the other
+# crew's word. It never writes to the game.
+#
+# Every frame: the pilot moves continuously (no jump past what his speed allows). It prints
+# HAND_REPLAY lines and ends with HAND_REPLAY PASS, or FAIL naming where it stuck.
+build:
+    name = "Aegean hand replay"
+    js = "../src/web_compat.js"
+
+import '../aegean.jo' as game
+use '../src/flight.jo'
+use '../src/pilot.jo'
+use '../src/controller.jo'
+import '../src/hand_scenario.jo' as hand
+import '../src/world_changes.jo' as wc
+import '../src/world_change_types.jo' as wct
+use '../src/sea_path.jo'
+use '../src/world.jo'
+from '../src/living_types.jo' import local_minute, local_clock_text
+
+enum Stop: approach, landing, slowing, taxi, terms, to_rival, rival, wait, going_in, done
+stop = Stop.approach
+last_stick = vec2(0,0)
+frame_limit = to_int(env("SLOPPY_FRAMES") ?? "40000") ?? 40000
+last_pilot = vec3(0,0,0)
+last_mode = ""
+stop_since = 0
+skipped = false
+skipped_in = false
+touchdown = vec3(0, 0, 0)
+course_ahead = vec3(0, 0, 0)
+turn_sign = 1.0                     # (which of A and D turns her toward the target on the water: found by trying)
+turn_err_was = 10.0
+turn_check_at = 0
+airborne_since = -1
+
+# Taxiing on the water toward `target` at about `speed` m/s, steered with A and D (as the Porto tape
+# turns her), the throttle on Shift and Z.
+taxi_to = (n: int, target: vec3, speed: f64):
+    global turn_sign, turn_err_was, turn_check_at
+    st = game.pc.state
+    # (on the water the stick is the rudder and elevator: centred, so only the keys steer)
+    move_stick(n, 0.0, 0.0)
+    delta = target - st.position
+    course = atan2(f64(delta.x), -f64(delta.z))
+    err = angle_delta(course, heading(st))
+    # (every second: if the error grew while turning, the keys turn the other way)
+    if n >= turn_check_at:
+        if abs(err) > 0.25 and abs(err) > turn_err_was + 0.05: turn_sign = -turn_sign; say("turning the other way on the water")
+        turn_err_was = abs(err); turn_check_at = n + 60
+    if abs(err) > 0.12: press(n + 1, if err * turn_sign > 0.0: Key.d else: Key.a, 8)
+    v = f64(length(st.velocity))
+    throttle(n, if v < speed - 1.0: 0.25 else: if v > speed + 1.5: 0.0 else: 0.12)
+
+say = (text: str): print("HAND_REPLAY f={frame_number()} {local_clock_text(game.living_world.minute)} {text}")
+fail = (text: str):
+    say("FAIL {text}")
+    exit(1)
+
+key_event = (frame: int, key: Key, down: bool): __script.push((frame,int(key),down,vec2(f32(frame),0)))
+press = (frame: int, key: Key, duration: int=2):
+    key_event(frame,key,true); key_event(frame+duration,key,false)
+
+stick_axis = (v: f64) -> f64:
+    if abs(v)<0.006: return 0.0
+    sign(v)*(0.12+0.88*pow(min(abs(v),1.0),1/1.6))
+move_stick = (n: int, x: f64, y: f64):
+    global last_stick
+    stick=vec2(f32(round(x*100)/100),f32(round(y*100)/100))
+    if stick==last_stick: return
+    last_stick=stick
+    __script.push((n+1,-400,false,stick))
+throttle = (n: int, target: f64):
+    change=clamp(target,-1.0,1.0)-game.pc.throttle
+    if abs(change)>=0.032:
+        press(n+1,if change>0: Key.shift else: Key.z,min(13,max(1,int(round(abs(change)*100)))))
+steer = (n: int, target: vec3, altitude: f64, look: f64=2300.0, grade: f64=0.1):
+    f=game.pc
+    delta=target-f.state.position
+    course=atan2(f64(delta.x),-f64(delta.z))
+    climb=atan2(clamp(altitude-f64(f.state.position.y),-look*grade,look*grade),look)
+    view=if f.screen_ready: normalize(f.screen_view) else: aim_dir(f)
+    up=if f.screen_ready: normalize(f.screen_up) else: vec3(0,1,0)
+    right=normalize(cross(view,up)); up=normalize(cross(right,view))
+    yaw=clamp(angle_delta(course,f.aim_heading),-0.30,0.30)
+    pitch=clamp(climb-f.aim_climb,-0.08,0.08)
+    h=f.aim_heading; a=f.aim_climb
+    tangent=vec3(f32(cos(h)),0,f32(sin(h)))*f32(yaw)+vec3(f32(-sin(h)*sin(a)),f32(cos(a)),f32(cos(h)*sin(a)))*f32(pitch)
+    move_stick(n,stick_axis(f64(dot(tangent,right))/0.36),stick_axis(f64(dot(tangent,up))/0.36))
+
+advance = (target: Stop):
+    global stop, stop_since
+    stop = target; stop_since = frame_number()
+    say("stop {stop}")
+
+continuity = (n: int):
+    global last_pilot, last_mode
+    here = if game.me.mode == .aboard: game.pc.state.position else: game.me.pos
+    mode = "{game.me.mode}"
+    if n > 2 and mode == last_mode and not game.skip.active:
+        step = f64(length(here-last_pilot))
+        allowed = (if game.me.mode == .aboard: f64(length(game.pc.state.velocity)) else: 6.0)/60.0*2.5+0.6
+        if step > allowed: fail("the pilot jumped {step:.2} m in a frame (mode {game.me.mode}, allowed {allowed:.2})")
+    last_pilot = here; last_mode = mode
+
+_change = (id: int) -> wct.WorldChange: wc.world_change(game.living_world, id) ?? wct.WorldChange()
+
+tick = ():
+    global skipped
+    n = frame_number()
+    w = game.living_world
+    if n >= frame_limit-2 and stop != .done: fail("stuck at {stop}")
+    continuity(n)
+    state = game.pc.state
+    if game.me.mode == .aboard and (state.crashed or state.capsized): fail("the Gull crashed at {state.position} ({stop})")
+    if n < 30: return
+    ids = hand.hand_ids(w)
+    if ids.boat < 0:
+        if n > 200: fail("no Vrettos boat in the ledger")
+        return
+    boat = _change(ids.boat); rival = _change(ids.rival); find = _change(ids.find); piece = _change(ids.piece)
+    bpos = vec3(f32(boat.x), 0, f32(boat.z))
+    if n % 600 == 0: say("watch: {stop} at {state.position} {length(state.velocity):.1} m/s water {state.on_water}; boat stage {boat.stage} word '{boat.word}' find on {find.on} kept '{find.kept}' rival stage {rival.stage} pair {piece.pair}")
+    # (the touchdown point: short of the boats, into the open water of the lee, upwind of them)
+    toward = normalize(vec3(bpos.x - state.position.x, 0, bpos.z - state.position.z) + vec3(0.0001, 0, 0))
+    match stop:
+        .approach:
+            global touchdown, course_ahead
+            # (a touchdown point picked once: 500 m short of the boats on the line from where he is)
+            if touchdown == vec3(0, 0, 0): touchdown = bpos - toward * 1450.0; say("touchdown aimed at {touchdown}, boats at {bpos}")
+            if n % 10 == 0:
+                d = f64(length((touchdown - state.position).xz))
+                steer(n, touchdown, max(10.0, min(120.0, d * 0.06)), 1500.0, 0.08)
+                throttle(n, if d > 900.0: 0.3 else: 0.12)
+                if d < 250.0 or f64(state.position.y) < 12.0:
+                    say("landing: {d:.0} m from the touchdown point at {state.position.y:.0} m, {length(state.velocity):.0} m/s")
+                    course_ahead = state.position + normalize(vec3(state.velocity.x, 0, state.velocity.z) + vec3(0.001, 0, 0)) * 3000.0
+                    advance(.landing)
+        .landing:
+            if n % 6 == 0:
+                # (power off, held level a few metres up while she slows; near her stall, let down
+                # gently onto the glassy water: straight on, never turned toward the boats and the
+                # island behind them)
+                throttle(n, -1.0)
+                v = f64(length(state.velocity))
+                low = f64(state.position.y) < 9.0
+                steer(n, course_ahead, if low: -2.0 else: 4.0, if low: 600.0 else: 300.0, if low: 0.02 else: 0.05)
+                if n % 120 == 0: say("settling: {v:.0} m/s at {state.position.y:.1} m (stall {game.pc.spec.stall_speed:.0})")
+                if state.on_water: say("down on the water {length(state.velocity):.1} m/s, {length((bpos - state.position).xz):.0} m from the brothers"); advance(.slowing)
+            if n - stop_since > 3000: fail("never came down on the water")
+        .slowing:
+            # (power off and the water brake held, as the Porto tape lands her, till she is down to a taxi)
+            global airborne_since
+            if n == stop_since + 1: key_event(n + 1, Key.space, true)
+            if n % 10 == 0:
+                # (the aim held a little under the horizon, so she sits down and stays down)
+                throttle(n, 0.0); steer(n, course_ahead, -20.0, 400.0, 0.05)
+                if n % 120 == 0: say("braking: {length(state.velocity):.0} m/s, afloat {state.on_water}")
+                if f64(length(state.velocity)) < 10.0 and state.on_water:
+                    key_event(n + 1, Key.space, false)
+                    say("slowed to {length(state.velocity):.1} m/s, {length((bpos - state.position).xz):.0} m from the brothers"); advance(.taxi)
+            if not state.on_water:
+                if airborne_since < 0: airborne_since = n
+                if n - airborne_since > 600: fail("bounced off the water and stayed up")
+            else: airborne_since = -1
+            if n - stop_since > 6000: fail("never slowed on the water")
+        .taxi:
+            if n % 10 == 0:
+                d = f64(length((bpos - state.position).xz))
+                taxi_to(n, bpos, if d > 150.0: 6.0 else: if d > 40.0: 2.5 else: 0.0)
+                if n % 300 == 0: say("taxiing: {d:.0} m from the brothers at {length(state.velocity):.1} m/s, heading {heading(state):.2}, beached {state.beached}")
+                if d < hand.HAND_TERMS_REACH - 6.0 and f64(length(state.velocity)) < 5.0: say("by the brothers, {d:.0} m off"); advance(.terms)
+            if n - stop_since > 6000: fail("never reached the brothers on the water")
+        .terms:
+            # (their terms come once the hand is up: he answers with the first, the clerk)
+            if boat.word != "": say("told the brothers: '{boat.word}'"); advance(.to_rival)
+            else if n % 120 == 0: press(n + 1, Key.n1)
+            if n - stop_since > 6000: fail("the brothers never put their terms")
+        .to_rival:
+            if rival.stage == 0 and n % 10 == 0:
+                rp = vec3(f32(rival.x), 0, f32(rival.z))
+                d = f64(length((rp - state.position).xz))
+                taxi_to(n, rp, if d > 40.0: 3.5 else: 0.0)
+                if d < hand.HAND_TERMS_REACH - 8.0 and f64(length(state.velocity)) < 5.0: advance(.rival)
+            if n - stop_since > 8000: fail("never reached the other crew")
+        .rival:
+            if piece.pair >= 0: say("shown the forearm: it belongs with the hand"); advance(.wait)
+            else if n % 120 == 0: press(n + 1, Key.n1)
+            if n - stop_since > 3000: fail("the other crew never showed their piece")
+        .wait:
+            # (the hours go by, as a stay would pass them, to the afternoon wind)
+            if not skipped and not game.skip.active:
+                skipped = true
+                left = (hand.HAND_GO_IN - local_minute(w.minute) + 1440) % 1440 + 2
+                game.leisure_skip(left, "Waiting off west Mikra")
+                say("waiting {left} minutes for the afternoon wind")
+            if skipped and not game.skip.active and boat.stage >= 2: advance(.going_in)
+        .going_in:
+            # (he is near: both crews sail off for home; once they have gone in, where the hand is kept)
+            global skipped_in
+            if boat.stage == 3 and n % 30 == 0:
+                # (both boats on the water all the way in: never across Mikra's land)
+                loop c in [boat, _change(ids.rival)]:
+                    if c.stage != 3: continue
+                    way = game.hand_way(c)
+                    at = sea_path_at(way, (game.hand_minute() - f64(c.began)) * hand.HAND_BOAT_PER_MINUTE).0
+                    ends = f64(length(at - way[0])) < 60.0 or f64(length(at - way[way.len() - 1])) < 60.0
+                    if not ends and height(f64(at.x), f64(at.y)) > 0.0: fail("boat {c.id} on land at {at}")
+                if n % 300 == 0: say("both crews under way for Mikra: the brothers {sea_path_length(game.hand_way(boat)):.0} m by sea")
+            # (watched setting off a while, then the rest of the way in passes as a stay would)
+            if boat.stage == 3 and n - stop_since > 900 and not skipped_in and not game.skip.active:
+                skipped_in = true
+                left = int(sea_path_length(game.hand_way(boat)) / hand.HAND_BOAT_PER_MINUTE) + 2
+                game.leisure_skip(left, "Watching the boats go in")
+                say("watching them in: {left} minutes")
+            if boat.stage == 2:
+                say("gone in: the hand kept '{find.kept}', the forearm's pair {piece.pair}, kept '{piece.kept}'")
+                if find.kept != "cupboard": fail("the clerk was never told, but the hand was kept '{find.kept}'")
+                if piece.pair != ids.find: fail("the forearm's match was lost")
+                told = false
+                loop k in game.notebook.notes:
+                    if k.text.contains("Vrettos brothers raised a bronze hand"): told = true
+                if not told: fail("the notebook has no word of the hand")
+                say("PASS")
+                advance(.done); exit(0)
+            if n - stop_since > 9000: fail("the crews never went in")
+        .done: pass
+
+update = (dt: f64):
+    game.update(dt)
+    tick()
+
+draw = ():
+    game.draw()

@@ -130,6 +130,7 @@ class SeedResult:
     returncode: int
     wall_s: float
     stats: dict[str, str] = field(default_factory=dict)
+    hand: dict[str, str] = field(default_factory=dict)
     found: dict[str, dict[str, dict]] = field(default_factory=dict)  # kind -> channel -> event
     days: list[dict[str, str]] = field(default_factory=list)
     events: list[dict[str, str]] = field(default_factory=list)
@@ -192,6 +193,8 @@ def run_seed(
             sr.events.append(parse_kv(line))
         elif line.startswith("WANDER_STATS "):
             sr.stats = parse_kv(line)
+        elif line.startswith("WANDER_HAND "):
+            sr.hand = parse_kv(line)
     return sr
 
 
@@ -498,12 +501,22 @@ def main() -> int:
                         "stats": r.stats,
                         "found": r.found,
                         "events": r.events,
+                        "hand": r.hand,
                         "days_count": len(r.days),
                     }
                     for r in results
                 ],
             }
             (args.out / "summary.json").write_text(json.dumps(payload, indent=2) + "\n")
+            # (the hand from the deep, come across in ordinary play)
+            hands = [r.hand for r in results if r.hand]
+            if hands:
+                def count(key: str) -> int:
+                    return sum(1 for h in hands if h.get(key) == "true")
+                near = sum(1 for h in hands if float(h.get("nearest_m", "1e9")) < 500.0)
+                md += (f"\n\n## The hand from the deep\n\nOf {len(hands)} seeds: {near} came within 500 m of the Vrettos boat, "
+                       f"{count('heard_word')} heard of her ashore, {count('down_near')} came down on the water near her, "
+                       f"{count('terms')} heard the brothers' terms.")
             (args.out / "summary.md").write_text(md + "\n")
 
         if args.smoke:
