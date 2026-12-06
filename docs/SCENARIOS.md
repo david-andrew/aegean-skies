@@ -203,3 +203,16 @@ pixels tall on a yacht that is white and cream all over, so the crew stand where
   -f max_frames=700000` (a newcomer spends about 50,000 frames a day); `-f newsreel_first=3` brings the
   first shoot forward for a quick look.
 - **Tests:** `tests/newsreel_word_test.jo`.
+
+**No dead ends when Ricci cannot fly (r6).**
+- **Fuelled by the company:** the evening before each shoot morning (or, failing that, its small hours)
+  the company has Ricci's tank filled to 25 L wherever he is moored, the harbour's fuel bought for him
+  with money from outside the islands, done only while the pilot himself is more than 120 m off
+  (`newsreel_enzo_fuelled`). No hold on him.
+- **Grounded:** a shoot morning whose villain is not up by ten is given up and the yacht comes in. A
+  pilot who turns up while she is out is told "Our villain's grounded. Tomorrow, same time."
+- **Put off:** both mornings lost, the company files `film_postponed` at the Selene and Porto Vecchio;
+  the visit's mornings move NEWSREEL_POSTPONE (5) days on (`newsreel_postponed_to` in
+  src/newsreel_calendar.jo) and the yacht waits at the quay. The papers ("The Picture Put Off"), talk,
+  leads and the board card ("Put off: our villain was grounded.") follow the new day; again if lost again.
+- **Tests:** `tests/newsreel_word_test.jo` (the put-off calendar, card and paper).
