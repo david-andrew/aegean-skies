@@ -190,7 +190,7 @@ pixels tall on a yacht that is white and cream all over, so the crew stand where
   living-world trip, stays in town, and flies home the next morning (`newsreel_guest_step`). He, and
   Greco when the patrol was in it, sit down to watch from 20:30 (`screening_guest` in
   `src/living_life.jo`) and say their own piece at their moments, by name (`screening_reaction_by`).
-- **Ricci engaged:** on the shoot mornings, wherever he lies, he tops up his tank for the morning and
+- **Ricci engaged:** on the shoot mornings, at home on the Selene, he tops up his tank for the morning and
   takes on nothing else until the unit is done (`newsreel_enzo_engaged`); he goes up from there.
 - **The yacht in time:** she sails in in real time the day before; when a sleep or a long wait ashore
   outruns her passage she is at the quay by late evening, moved only with the pilot nowhere near.
