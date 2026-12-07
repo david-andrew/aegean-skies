@@ -20,6 +20,7 @@ use '../src/newspaper.jo'
 import '../src/hand_scenario.jo' as hand
 import '../src/world_changes.jo' as wc
 import '../src/world_change_types.jo' as wct
+use '../src/sea_path.jo'
 use '../src/vessel_types.jo'
 use '../src/combat.jo'
 use '../src/newsreel.jo'
@@ -191,20 +192,66 @@ hand_nearest = 1e9
 hand_heard_word = false
 hand_on_water_near = false
 hand_terms = false
+# (and, as a curious player would, going to see her: on hearing of her ashore, or on sighting her
+# from the air; landing in the open water off her, taxiing in, hearing the brothers out)
+const HAND_TARGET = 9999
+hand_go = false
+hand_done = false
+hand_seaward = vec3(0, 0, 1)
+hand_saw = false
+
+# The brothers' boat while she is out on station (none in harbour, or no hand in the world).
+_hand_boat = () -> wct.WorldChange?:
+    w = game.living_world
+    if not hand.hand_live(w): return none
+    b = wc.world_change(w, hand.hand_ids(w).boat) ?? wct.WorldChange()
+    if b.id < 0 or b.stage != 0: return none
+    b
+
+# The way out from her to open water, as a pilot reads it off the sea's colour: of sixteen bearings,
+# the one with the longest run of deep water (to 4 km), the south first on a tie.
+_hand_open_way = (b: wct.WorldChange) -> vec3:
+    p = vec2(f32(b.x), f32(b.z))
+    best = vec3(0, 0, 1); best_run = -1
+    loop i in 0..16:
+        a = f64((i + 8) % 16) * TAU / 16.0
+        d = vec2(f32(sin(a)), f32(-cos(a)))
+        run = 0
+        loop k in 1..9:
+            if not sea_clear(p + d * f32(80.0 + f64(k - 1) * 500.0), p + d * f32(80.0 + f64(k) * 500.0)): break
+            run = k
+        if run > best_run: best_run = run; best = vec3(d.x, 0, d.y)
+    best
+
+# Off to see her: the target a point 600 m out from her on the open-water side.
+_hand_set_target = (n: int) -> bool:
+    global flight_target, flight_target_id, flight_cruise_until, hand_seaward
+    if let b = _hand_boat():
+        hand_seaward = _hand_open_way(b)
+        flight_target_id = HAND_TARGET
+        flight_target = vec3(f32(b.x), 0, f32(b.z)) + hand_seaward * 600.0
+        known_seaward[HAND_TARGET] = hand_seaward
+        flight_cruise_until = n + 30000
+        return true
+    false
+
 hand_watch = ():
-    global hand_nearest, hand_heard_word, hand_on_water_near, hand_terms
+    global hand_nearest, hand_heard_word, hand_on_water_near, hand_terms, hand_go
     w = game.living_world
     if not hand.hand_live(w): return
     ids = hand.hand_ids(w)
     boat = wc.world_change(w, ids.boat) ?? wct.WorldChange()
-    if boat.stage != 0: return
     at = if game.me.mode == .aboard: game.pc.state.position else: game.me.pos
-    d = f64(length(at.xz - vec2(f32(boat.x), f32(boat.z))))
+    d = if boat.stage == 0: f64(length(at.xz - vec2(f32(boat.x), f32(boat.z)))) else: 1e9
     hand_nearest = min(hand_nearest, d)
     if game.me.mode == .aboard and game.pc.state.on_water and d < 400.0: hand_on_water_near = true
     if boat.word != "": hand_terms = true
     loop f in game.folks:
-        if f.shown and game.t - f.line_t < 1.0 and f.line.contains("Vrettos") and f64(length(f.pos - at)) < 15.0: hand_heard_word = true
+        if f.shown and game.t - f.line_t < 1.0 and f.line.contains("Vrettos") and f64(length(f.pos - at)) < 15.0:
+            if not hand_heard_word: print("WANDER_HAND_HEARD seed={seed_val} day={day_index(w.minute)} place={w.people[w.player].place}")
+            hand_heard_word = true
+            # (knowing where Mikra lies, he means to go and look)
+            if 3 in known_harbors: hand_go = true
 stat_boards = 0
 stat_papers = 0
 stat_hotel_books = 0
@@ -1037,6 +1084,11 @@ pick_flight_plan = (n: int):
             flight_bearing = rng_f64() * TAU
         return
 
+    # 0b. Heard of the Vrettos boat (or saw her): out to see her, by day
+    if hand_go and not hand_done and local_minute(w.minute) >= 420 and local_minute(w.minute) < 900 and _hand_set_target(n):
+        print("WANDER_HAND_GO seed={seed_val} day={day_index(w.minute)} from={cur_place}")
+        return
+
     # 1. If we have an active claimed job AND we know its destination's position (from chart/visit/sight), fly there!
     jid = active_player_job()
     if jid >= 0:
@@ -1274,6 +1326,15 @@ tick_aboard = (n: int):
             goal = .approach; goal_since = n
             return
 
+        # A working boat with a derrick rigged, sighted from the air (within 2.5 km): go and see
+        global hand_go, hand_saw
+        if not hand_done and flight_target_id != HAND_TARGET and n % 60 == 0 and lmin < 900:
+            if let hb = _hand_boat():
+                if f64(length(vec2(f32(hb.x), f32(hb.z)) - st.position.xz)) < 2500.0:
+                    if not hand_saw: print("WANDER_HAND_SAW seed={seed_val} day={day} alt={st.position.y:.0f}")
+                    hand_saw = true; hand_go = true
+                    if _hand_set_target(n): return
+
         # If carrying a claimed job and we have visually spotted its destination from altitude, steer straight there!
         jid_air = active_player_job()
         if jid_air >= 0:
@@ -1359,6 +1420,37 @@ tick_aboard = (n: int):
         if n - goal_since > 5200:
             goal = .taxi_moor; goal_since = n
             moor_tries = 0; moor_base = flight_target
+        return
+
+    # State 6b: down off the Vrettos boat: taxi in to hail distance, hear the brothers out (the first
+    # answer each time they ask), then out to open water and away
+    global hand_done
+    if flight_target_id == HAND_TARGET and st.on_water and goal == .taxi_moor:
+        hb = _hand_boat()
+        heard_out = hb != none and hb!.word != ""
+        if hb == none or heard_out or n - goal_since > 9000:
+            print("WANDER_HAND_LEFT seed={seed_val} day={day} terms={heard_out}")
+            hand_done = true; flight_target_id = -1; flight_cruise_until = n
+            takeoff_dir = vec2(hand_seaward.x, hand_seaward.z)
+            release_all(n + 1); set_key(n + 1, .space, false)
+            goal = .takeoff; goal_since = n; run_hull = -1.0
+            return
+        b = hb!
+        bp = vec3(f32(b.x), 0, f32(b.z))
+        dd = bp - st.position
+        dist_b = f64(length(dd.xz))
+        if n % 15 == 0:
+            spd = f64(length(st.velocity.xz))
+            if dist_b < 38.0:
+                throttle_to(n, -1.0)
+                if spd > 0.5: press(n + 1, .space, 14)
+                if n >= input_cooldown and spd < 2.0: press(n + 1, .n1); input_cooldown = n + 120
+            else:
+                h_err = angle_delta(atan2(f64(dd.x), -f64(dd.z)), heading(st))
+                if abs(h_err) > 0.05: press(n + 1, if h_err > 0.0: Key.d else: Key.a, min(14, max(2, int(round(abs(h_err) * 17.0)))))
+                want_spd = if dist_b > 250.0: 12.0 else: if dist_b > 90.0: 5.0 else: 2.5
+                if spd > want_spd + 1.0: press(n + 1, .space, 14)
+                throttle_to(n, if spd > want_spd: 0.0 else: if dist_b > 250.0: 0.3 else: 0.12)
         return
 
     # State 6: Taxi gently on water toward harbour dock & moor (pulsed rudder + Space water brake; moor requires v <= 2.0)
