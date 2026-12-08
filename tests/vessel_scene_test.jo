@@ -46,7 +46,8 @@ test "workboats follow existing routine trips and physical harm suspends their a
     pos = f.ships[0].position
     step_vessels(f,vec2(8,0),10)
     assert(f.ships[0].position == pos)
-    w.tick += 120; boats.advance_workboats(w); sync_workboat_vessels(f,binding,w,1.0/60.0)
+    # Advance past the pier embark dwell onto the underway leg.
+    w.tick += w.trips[trip].segment_ticks[0] + 120; boats.advance_workboats(w); sync_workboat_vessels(f,binding,w,1.0/60.0)
     assert(f.ships[0].position.xz == w.people[7].pose.pos.xz and f.ships[0].position != pos)
     damage_vessel(f,f.ships[0].id,1.0,999,true)
     sync_workboat_vessels(f,binding,w,1.0/60.0)
@@ -127,6 +128,11 @@ test "workboats advance smoothly every tick and share one pose across sim, draw,
     t = 0.0
     sync_workboat_vessels(f,binding,w,dt)
     assert(f.ships.len() == 1)
+    # Advance past pier embark dwell so the boat is under way.
+    w.tick += w.trips[trip].segment_ticks[0]
+    w.minute = w.tick / lt.TICKS_PER_MINUTE
+    boats.advance_workboats(w)
+    sync_workboat_vessels(f,binding,w,dt)
     prev = f.ships[0].position
     max_step = 0.0
     max_desync = 0.0
@@ -198,16 +204,24 @@ test "a boat coming against an aircraft afloat shoves it along the water; only a
 test "every core harbour's working-boat mark and fishing route keep clear of seaplane moorings and lanes":
     harbors = geo.build_harbors()
     loop h in harbors:
+        shore, land = geo.boat_landing(h)
+        assert(f64(shore.y) >= 0.35, "harbour {h.place} boat landing shore not dry")
+        assert(height(land.x,land.z) <= -1.0, "harbour {h.place} boat landing water too shallow")
+        loop d in h.docks:
+            assert(f64(length((land-d).xz)) >= 25.0, "harbour {h.place} boat landing too close to dock")
+        assert(geo.water_segment(land,geo.boat_mark(h)), "harbour {h.place} boat landing blocked from boat_mark")
         route = geo.fishing_route(h)
-        assert(route.len() == 6)
+        assert(route.len() == 10)
         assert(geo.water_path_valid(route), "harbour {h.place} fishing route crosses land")
-        loop p in route:
+        # Offshore waypoints (mark, fairway, ground, return) keep full clearance from seaplane moorings and lanes.
+        loop i in 2..8:
+            p = route[i]
             assert(geo.seaplane_lane_clear(h,p,70.0,false), "harbour {h.place} waypoint {p} fouls seaplane lane")
             loop d in h.docks:
                 assert(f64(length((p-d).xz)) >= 75.0, "harbour {h.place} waypoint too close to dock")
             assert(f64(length((p-h.buoy).xz)) >= 75.0, "harbour {h.place} waypoint too close to buoy")
         # Stationary fishing ground keeps clear of the offshore air_runway circle too.
-        assert(geo.seaplane_lane_clear(h,route[2],90.0,true), "harbour {h.place} fishing ground inside air_runway")
+        assert(geo.seaplane_lane_clear(h,route[4],90.0,true), "harbour {h.place} fishing ground inside air_runway")
 
 test "workboats and scene vessels under way give way to an aircraft on a take-off run":
     # 1. Scene vessel crossing ahead of an accelerating seaplane brakes to zero before entering the lane.
@@ -231,6 +245,10 @@ test "workboats and scene vessels under way give way to an aircraft on a take-of
     trip = boats.begin_fishing(w,7)
     assert(trip >= 0)
     wf = VesselFleet(); wb = VesselBindings()
+    sync_workboat_vessels(wf,wb,w,1.0/60.0)
+    # Advance past the embark dwell so the boat is under way toward boat_mark.
+    w.tick += w.trips[trip].segment_ticks[0]
+    boats.advance_workboats(w)
     sync_workboat_vessels(wf,wb,w,1.0/60.0)
     loop k in 0..30:
         w.tick += 1
@@ -260,3 +278,203 @@ test "workboats and scene vessels under way give way to an aircraft on a take-of
         prev_r = wf.ships[0].position
     assert(max_r_step < 0.25, "workboat jumped {max_r_step:.3} m when resuming")
     assert(f64(length(wf.ships[0].position - held_pos)) > 0.5, "workboat did not resume after lane cleared")
+
+use '../src/objects.jo'
+use '../src/townsfolk.jo'
+use '../src/boat_boarding.jo'
+
+test "fisher walks to pier boat landing, steps aboard, rides seated, and steps ashore without jump":
+    w = seed.build_world()
+    w.minute = 340 - lt.EPOCH_LOCAL_MINUTE; w.tick = w.minute * lt.TICKS_PER_MINUTE
+    h0 = w.harbors[0]
+    c0 = vec2(h0.center.x, h0.center.z); o0 = vec2(h0.out.x, h0.out.z)
+    towns: Town[] = [Town("Porto Vecchio", h0.center, o0, h0.docks, [], [Quay(c0 - o0 * 8.0, c0 + o0 * 70.0, 8.0)], [], Mesh(), [], Mesh())]
+    folks: Folk[] = []
+    # Put fisher 7 on Porto's quay 18 m inshore from boat_landing.
+    shore, land = geo.boat_landing(w.harbors[0])
+    start_pos = shore - w.harbors[0].out * 18.0
+    w.people[7].pose.pos = start_pos
+    sync_folk(folks, w, towns)
+    trip = boats.begin_fishing(w, 7)
+    assert(trip >= 0)
+    # Fisher must NOT teleport into the water when begin_fishing fires.
+    assert(f64(length((w.people[7].pose.pos - start_pos).xz)) < 0.05)
+    f = VesselFleet(); binding = VesselBindings()
+    dt = 1.0 / 60.0
+    sync_folk(folks, w, towns)
+    sync_workboat_vessels(f, binding, w, dt)
+    update_boat_riders(folks, w, f, towns, dt)
+    assert(f.ships.len() == 1 and f64(length((f.ships[0].position - land).xz)) < 0.1)
+    idx = -1
+    loop k in 0..folks.len():
+        if folks[k].person == 7: idx = k
+    assert(idx >= 0)
+    # Walk along pier -> step aboard -> seated aboard before cast-off.
+    prev_p = folks[idx].pos
+    saw_walk = false; saw_step = false; saw_seat = false
+    max_jump = 0.0
+    t_board = w.trips[trip].segment_ticks[0]
+    loop step in 0..(t_board + 180):
+        w.tick += 1
+        sync_workboat_vessels(f, binding, w, dt)
+        update_boat_riders(folks, w, f, towns, dt)
+        cur = folks[idx].pos
+        max_jump = max(max_jump, f64(length(cur - prev_p)))
+        prev_p = cur
+        if folks[idx].boat_step == 1 and folks[idx].stride > 0.1: saw_walk = true
+        if folks[idx].boat_step == 2: saw_step = true
+        if folks[idx].boat_step == 3 and folks[idx].boat_riding: saw_seat = true
+    assert(saw_walk and saw_step and saw_seat, "missing boarding stages walk={saw_walk} step={saw_step} seat={saw_seat}")
+    assert(max_jump < 0.6, "fisher jumped {max_jump:.2} m during embark")
+    # Jump to return disembark dwell alongside pier and verify step ashore -> commit_arrival has zero jump.
+    w.trips[trip].segment = w.trips[trip].route.len() - 2
+    w.trips[trip].segment_elapsed_ticks = 0
+    w.trips[trip].last_tick = w.tick
+    w.trips[trip].eta_tick = w.tick + w.trips[trip].segment_ticks[w.trips[trip].segment]
+    sync_workboat_vessels(f, binding, w, dt)
+    update_boat_riders(folks, w, f, towns, dt)
+    prev_p = folks[idx].pos
+    saw_off = false; max_off_jump = 0.0
+    t_land = w.trips[trip].segment_ticks[w.trips[trip].segment]
+    loop step in 0..t_land:
+        w.tick += 1
+        sync_workboat_vessels(f, binding, w, dt)
+        update_boat_riders(folks, w, f, towns, dt)
+        cur = folks[idx].pos
+        max_off_jump = max(max_off_jump, f64(length(cur - prev_p)))
+        prev_p = cur
+        if folks[idx].boat_step == 4: saw_off = true
+    assert(saw_off and not folks[idx].boat_riding, "fisher did not step ashore")
+    assert(max_off_jump < 0.6, "fisher jumped {max_off_jump:.2} m during disembark")
+    boats.advance_workboats(w)
+    assert(w.people[7].place == 0 and w.people[7].trip < 0)
+    assert(f64(length((w.people[7].pose.pos - shore).xz)) < 0.1)
+    sync_folk(folks, w, towns, sight_aware = true)
+    # Still at shore with zero jump after handing back to town.
+    idx2 = -1
+    loop k in 0..folks.len():
+        if folks[k].person == 7: idx2 = k
+    assert(idx2 >= 0 and f64(length((folks[idx2].pos - shore).xz)) < 0.6)
+
+import '../src/living_services.jo' as svc
+
+test "paid public ferry comes alongside Porto pier, embarks passengers, yields, lands at destination pier, and returns empty":
+    w = seed.build_world()
+    # Two passengers at Porto requesting passage to Kalamos (harbour 1).
+    shore0, land0 = geo.boat_landing(w.harbors[0], ferry = true)
+    shore1, land1 = geo.boat_landing(w.harbors[1], ferry = true)
+    w.people[5].pose.pos = shore0 - w.harbors[0].out * 14.0
+    w.people[6].pose.pos = shore0 - w.harbors[0].out * 19.0
+    t0 = svc.request_ferry(w, 5, 1)
+    t1 = svc.request_ferry(w, 6, 1)
+    assert(t0 >= 0 and t1 >= 0)
+    h0 = w.harbors[0]; h1 = w.harbors[1]
+    c0 = vec2(h0.center.x, h0.center.z); o0 = vec2(h0.out.x, h0.out.z)
+    c1 = vec2(h1.center.x, h1.center.z); o1 = vec2(h1.out.x, h1.out.z)
+    towns: Town[] = [
+        Town("Porto Vecchio", h0.center, o0, h0.docks, [], [Quay(c0 - o0 * 8.0, c0 + o0 * 70.0, 8.0)], [], Mesh(), [], Mesh()),
+        Town("Kalamos", h1.center, o1, h1.docks, [], [Quay(c1 - o1 * 8.0, c1 + o1 * 45.0, 5.0)], [], Mesh(), [], Mesh())
+    ]
+    folks: Folk[] = []
+    sync_folk(folks, w, towns)
+    # Advance to dispatch minute.
+    w.minute = w.public_boats[0].dispatch_minute
+    w.tick = w.minute * lt.TICKS_PER_MINUTE
+    svc.advance_public_boats(w)
+    assert(w.public_boats[0].state == 1 and w.public_boats[1].state == 1)
+    assert(w.public_boats[0].trip == t0 and w.public_boats[1].trip == t0)
+    assert(w.people[5].trip == t0 and w.people[6].trip == t0)
+    assert(geo.water_path_valid(w.trips[t0].route), "ferry route crosses land")
+    f = VesselFleet(); binding = VesselBindings()
+    dt = 1.0 / 60.0
+    sync_folk(folks, w, towns)
+    sync_workboat_vessels(f, binding, w, dt)
+    assert(f.ships.len() == 1 and f.ships[0].kind == .motor_caique and f.ships[0].source_trip == t0)
+    # Run through approach (seg 0) + embark dwell (seg 1) + start of cast-off (seg 2).
+    t_embark = w.trips[t0].segment_ticks[0] + w.trips[t0].segment_ticks[1]
+    saw_alongside = false; saw_p5_seat = false; saw_p6_seat = false
+    loop k in 0..(t_embark + 120):
+        w.tick += 1
+        sync_workboat_vessels(f, binding, w, dt)
+        update_boat_riders(folks, w, f, towns, dt)
+        if f64(length((f.ships[0].position - land0).xz)) < 0.25: saw_alongside = true
+        loop fk in folks:
+            if fk.person == 5 and fk.boat_step == 3 and fk.boat_riding: saw_p5_seat = true
+            if fk.person == 6 and fk.boat_step == 3 and fk.boat_riding: saw_p6_seat = true
+    assert(saw_alongside, "ferry never came alongside Porto pier")
+    assert(saw_p5_seat and saw_p6_seat, "passengers did not board ferry: p5={saw_p5_seat} p6={saw_p6_seat}")
+    # Verify both passengers take distinct seats on the deck.
+    p5_pos = vec3(0,0,0); p6_pos = vec3(0,0,0)
+    loop fk in folks:
+        if fk.person == 5: p5_pos = fk.pos
+        if fk.person == 6: p6_pos = fk.pos
+    assert(f64(length(p5_pos - p6_pos)) > 0.5, "ferry passengers stacked in same seat")
+    # Advance through delivery at Kalamos and empty return to Porto.
+    delivered_both = false
+    loop m in 0..5000:
+        w.minute += 1; w.tick = w.minute * lt.TICKS_PER_MINUTE
+        svc.advance_public_boats(w)
+        if w.public_boats[0].delivered and w.public_boats[1].delivered and not delivered_both:
+            delivered_both = true
+            assert(w.people[5].place == 1 and w.people[6].place == 1)
+            assert(f64(length((w.people[5].pose.pos - shore1).xz)) < 0.1)
+            assert(f64(length((w.people[6].pose.pos - shore1).xz)) < 0.1)
+        if w.public_boats[0].state == 2 and w.public_boats[1].state == 2: break
+    assert(delivered_both and w.public_boats[0].state == 2 and w.public_boats[1].state == 2)
+    assert(w.trips[t0].state == .arrived)
+
+import '../src/living_travel.jo' as travel
+
+test "NPC pilot walks to dock, holds moored aircraft while climbing aboard, sits in cockpit, and alights on landing":
+    w = seed.build_world()
+    kinds = [Craft.gull,Craft.heron,Craft.corsair,Craft.falco,Craft.gull,Craft.gull,Craft.heron,Craft.gull,Craft.heron,Craft.gull,Craft.falco,Craft.corsair]
+    models = [loop kind in kinds: build_craft(kind,LIVERIES[0])]
+    traffic = air.make_living_traffic(w, models)
+    # Find an NPC pilot moored at a core harbour who is ready to depart.
+    pilot = -1; cid = -1; origin = -1; dest = -1
+    loop tr in traffic:
+        c = w.aircraft[tr.craft]
+        if c.place >= 0 and c.dock >= 0 and c.trip < 0 and c.owner != w.player:
+            d = (c.place + 1) % 6
+            if travel.travel_feasible(w, c.owner, d):
+                pilot = c.owner; cid = c.id; origin = c.place; dest = d; break
+    assert(pilot >= 0 and cid >= 0)
+    h = w.harbors[origin]
+    towns: Town[] = [loop i in 0..6: Town("H{i}", w.harbors[i].center, vec2(w.harbors[i].out.x, w.harbors[i].out.z), w.harbors[i].docks, [], [Quay(vec2(w.harbors[i].center.x, w.harbors[i].center.z) - vec2(w.harbors[i].out.x, w.harbors[i].out.z)*8.0, vec2(w.harbors[i].center.x, w.harbors[i].center.z) + vec2(w.harbors[i].out.x, w.harbors[i].out.z)*70.0, 8.0)], [], Mesh(), [], Mesh())]
+    # Place pilot 8 m inshore along the pier from their dock.
+    dk = w.aircraft[cid].dock
+    tang = vec3(-h.out.z, 0, h.out.x)
+    dock_q = h.docks[dk] + tang * (if dk == 0: 8.0 else: -8.0)
+    w.people[pilot].pose.pos = vec3(dock_q.x, 1.2, dock_q.z) - h.out * 8.0
+    folks: Folk[] = []
+    sync_folk(folks, w, towns)
+    trip = travel.start_trip(w, pilot, dest, lt.Reason(purpose=.visit, actor=pilot, origin=origin, destination=dest))
+    assert(trip >= 0)
+    sync_folk(folks, w, towns, cam = dock_q + vec3(0, 5, 25), dir = vec3(0, 0, -1), sight_aware = true)
+    idx = -1
+    loop k in 0..folks.len():
+        if folks[k].person == pilot: idx = k
+    assert(idx >= 0, "boarding NPC pilot dropped from folks")
+    # Update traffic projection and run boarding loop with camera nearby.
+    tk = -1
+    loop k in 0..traffic.len():
+        if traffic[k].craft == cid:
+            air.traffic_projection(traffic[k], w)
+            tk = k
+    assert(tk >= 0)
+    dt = 1.0 / 60.0
+    cam = dock_q + vec3(0, 6, 30)
+    saw_walk = false; saw_hold = false; saw_climb = false; saw_seat = false
+    prev_p = folks[idx].pos; max_jump = 0.0
+    loop step in 0..600:
+        update_air_boarders(folks, w, traffic, models, towns, dt, cam)
+        cur = folks[idx].pos
+        max_jump = max(max_jump, f64(length(cur - prev_p)))
+        prev_p = cur
+        if folks[idx].air_step == 1 and folks[idx].stride > 0.1: saw_walk = true
+        if traffic[tk].boarding_hold: saw_hold = true
+        if folks[idx].air_step == 2: saw_climb = true
+        if folks[idx].air_step == 3 and folks[idx].air_riding: saw_seat = true
+    assert(saw_walk and saw_hold and saw_climb and saw_seat, "air boarding incomplete walk={saw_walk} hold={saw_hold} climb={saw_climb} seat={saw_seat}")
+    assert(not traffic[tk].boarding_hold, "boarding_hold never released after pilot seated")
+    assert(max_jump < 0.7, "pilot jumped {max_jump:.2} m during air boarding")

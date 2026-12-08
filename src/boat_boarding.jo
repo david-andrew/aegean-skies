@@ -1,0 +1,355 @@
+use 'world_point.jo'
+# Quay-to-boat boarding, seated deck ride, and disembarkation for fishing boats and public ferries.
+use 'look.jo'
+use 'townsfolk.jo'
+use 'objects.jo'
+use 'folk.jo'
+use 'render_space.jo'
+use 'vessel_types.jo'
+use 'vessels.jo'
+use 'vessel_scene.jo'
+use 'vessel_view.jo'
+use 'radio_help.jo'
+use 'rescued_rider.jo'
+use 'planes.jo'
+use 'flight.jo'
+use 'sea.jo'
+use 'combat.jo'
+use 'traffic.jo'
+import 'living_types.jo' as lt
+import 'living_geometry.jo' as geo
+import 'living_boats.jo' as workboats
+import 'living_adrift.jo' as adrift
+
+const BOAT_STEP_SECONDS = 1.6
+const BOAT_RIDER_DRAW_DIST = 1600.0
+
+# Open-deck local seat (position, figure yaw in hull space; PI faces forward toward +Z bow).
+boat_rider_seat_local = (kind: VesselKind, slot: int = 0) -> (vec3, f64):
+    spec = vessel_spec(kind)
+    d = f32(spec.deck + 0.28)
+    match kind:
+        .sail_caique: (vec3(0.0, d, -4.85), PI)
+        .motor_caique:
+            match slot % 6:
+                0: (vec3(-0.95, d, -0.55), -PI * 0.65)
+                1: (vec3( 0.95, d, -0.55),  PI * 0.65)
+                2: (vec3(-0.95, d, -1.35), -PI * 0.65)
+                3: (vec3( 0.95, d, -1.35),  PI * 0.65)
+                4: (vec3(-0.90, d,  1.45), -PI * 0.65)
+                _: (vec3( 0.90, d,  1.45),  PI * 0.65)
+        _: (boat_deck_seat_local(kind), PI)
+
+# Returns (phase, boat_alongside):
+#   phase: 0 = embark at origin pier, 1 = underway / seated aboard, 2 = disembark at destination pier
+#   boat_alongside: true when the vessel is already resting at the pier ready to step aboard
+boat_trip_rider_phase = (w: lt.World, trip: lt.Trip, extra_ticks: f64 = 0.0) -> (int, bool):
+    last_seg = min(trip.route.len() - 1, trip.segment_ticks.len())
+    if last_seg <= 0: return (1, true)
+    s, _, _ = workboats.boat_trip_stage(w, trip, extra_ticks)
+    delivery = last_seg
+    if trip.mode == .ferry:
+        loop task in w.public_boats:
+            if task.trip == trip.id:
+                delivery = min(last_seg, task.delivery_segment)
+                break
+    # Embark dwell is either segment 0 (waiting alongside) or segment 1 (after mark->land approach).
+    if s == 0 and length((trip.route[1] - trip.route[0]).xz) < 0.5:
+        return (0, true)
+    if trip.mode == .ferry and delivery >= 3 and length((trip.route[2] - trip.route[1]).xz) < 0.5:
+        if s == 0: return (0, false)
+        if s == 1: return (0, true)
+    # Disembark dwell is the zero-length segment immediately before `delivery`.
+    if delivery >= 2 and s == delivery - 1 and length((trip.route[delivery] - trip.route[delivery - 1]).xz) < 0.5:
+        return (2, true)
+    if s >= delivery:
+        return (2, true)
+    (1, true)
+
+# Update walking, stepping aboard, riding seated, and stepping ashore for active boat/ferry Folk.
+update_boat_riders = (folks: mut Folk[], w: lt.World, vessels: VesselFleet, towns: Town[], dt: f64, extra_ticks: f64 = 0.0, snap: bool = false):
+    # Count slots per vessel so multiple passengers on the same boat take distinct seats.
+    vessel_slots: {int: int} = {}
+    loop mut f in folks:
+        trip_id = person_boat_trip(w, f.person)
+        if trip_id < 0:
+            if f.boat_trip >= 0 or f.boat_riding or f.boat_step != 0:
+                f.boat_trip = -1; f.boat_riding = false; f.boat_vessel = -1; f.boat_step = 0; f.boat_step_t = 0.0
+            continue
+        trip = w.trips[trip_id]
+        vid = WORKBOAT_ID_BASE + trip_id
+        slot = if let cur = vessel_slots.get(vid): cur else: 0
+        vessel_slots[vid] = slot + 1
+        f.boat_trip = trip_id; f.boat_vessel = vid
+        if adrift.adrift_index(w, trip_id) >= 0:
+            f.boat_riding = true; f.boat_step = 3; f.shown = false
+            continue
+        vk = vessel_index(vessels, vid)
+        seat_world = vec3(0, 0, 0)
+        seat_yaw = f.yaw
+        if vk >= 0:
+            v = vessels.ships[vk]
+            slocal, syaw = boat_rider_seat_local(v.kind, slot)
+            seat_world = v.position + transform_dir(rotation_y(v.yaw), slocal)
+            seat_yaw = v.yaw + syaw - PI
+        else:
+            hp = workboats.workboat_hull_pose(trip).pos
+            seat_world = vec3(hp.x, 1.15, hp.z)
+        phase, alongside = boat_trip_rider_phase(w, trip, extra_ticks)
+        is_ferry = trip.mode == .ferry
+        orig_shore = if trip.origin >= 0 and trip.origin < w.harbors.len(): geo.boat_landing(w.harbors[trip.origin], ferry = is_ferry).0 else: f.pos
+        dest_shore = if trip.destination >= 0 and trip.destination < w.harbors.len(): geo.boat_landing(w.harbors[trip.destination], ferry = is_ferry).0 else: f.pos
+        if towns.len() > 0:
+            orig_shore = vec3(orig_shore.x, f32(folk_ground_y(towns, f64(orig_shore.x), f64(orig_shore.z), f64(orig_shore.y))), orig_shore.z)
+            dest_shore = vec3(dest_shore.x, f32(folk_ground_y(towns, f64(dest_shore.x), f64(dest_shore.z), f64(dest_shore.y))), dest_shore.z)
+        if snap:
+            if phase == 0:
+                f.boat_step = 1; f.boat_riding = false; f.shown = true; f.posture = 0; f.stride = 0.0; f.speed = 0.0
+                f.pos = orig_shore; f.precise = world_point(orig_shore); f.published = orig_shore; f.precise_ready = true
+            else if phase == 1:
+                f.boat_step = 3; f.boat_riding = true; f.shown = true; f.posture = 1; f.stride = 0.0; f.speed = 0.0
+                f.pos = seat_world; f.precise = world_point(seat_world); f.published = seat_world; f.precise_ready = true; f.yaw = seat_yaw
+            else:
+                f.boat_step = 4; f.boat_step_t = 1.0; f.boat_riding = false; f.shown = true; f.posture = 0; f.stride = 0.0; f.speed = 0.0
+                f.pos = dest_shore; f.precise = world_point(dest_shore); f.published = dest_shore; f.precise_ready = true
+            continue
+        if phase == 0:
+            if f.boat_step == 0: f.boat_step = 1
+            if f.boat_step == 1:
+                f.boat_riding = false; f.shown = true; f.posture = 0
+                if not f.precise_ready or f.pos != f.published:
+                    f.precise = world_point(f.pos); f.precise_ready = true
+                dx = f64(orig_shore.x) - f.precise.x; dz = f64(orig_shore.z) - f.precise.z
+                hd = sqrt(dx * dx + dz * dz)
+                if hd > 0.45:
+                    spd = 1.5
+                    step_d = min(hd, min(0.25, spd * max(dt, 0.001)))
+                    np, nyaw = folk_walk_toward(towns, f.precise, orig_shore, step_d, dt)
+                    f.precise = np; f.pos = world_vec(np); f.published = f.pos
+                    f.yaw = nyaw; f.speed = spd; f.stride = 0.7; f.phase += spd * dt * 5.0; f.moving = 0.35
+                else if alongside:
+                    f.boat_step = 2; f.boat_step_t = 0.0; f.boat_from = f.pos
+                    f.boat_riding = true; f.stride = 0.0; f.speed = 0.0
+                else:
+                    # Wait at the pier edge facing the approaching boat.
+                    to_b = seat_world - f.pos
+                    if length(to_b.xz) > 0.1: f.yaw = atan2(f64(to_b.x), f64(to_b.z))
+                    f.stride = 0.0; f.speed = 0.0; f.moving = 0.0
+            if f.boat_step == 2:
+                f.boat_riding = true; f.shown = true; f.posture = 0; f.stride = 0.0; f.speed = 0.0
+                f.boat_step_t = min(1.0, f.boat_step_t + max(dt, 0.0) / BOAT_STEP_SECONDS)
+                p_now = rider_climb_point(f.boat_from, seat_world, f.boat_step_t)
+                f.pos = p_now; f.precise = world_point(p_now); f.published = p_now; f.precise_ready = true
+                to_b = seat_world - f.boat_from
+                if length(to_b.xz) > 0.05: f.yaw = atan2(f64(to_b.x), f64(to_b.z))
+                f.phase += max(dt, 0.0) * 3.0
+                if f.boat_step_t >= 1.0:
+                    f.boat_step = 3; f.posture = 1
+            if f.boat_step == 3:
+                f.boat_riding = true; f.shown = true; f.posture = 1; f.stride = 0.0; f.speed = 0.0
+                f.pos = seat_world; f.precise = world_point(seat_world); f.published = seat_world; f.precise_ready = true
+                f.yaw = seat_yaw
+        else if phase == 1:
+            if f.boat_step == 2 and f.boat_step_t < 1.0:
+                f.boat_riding = true; f.shown = true; f.posture = 0
+                f.boat_step_t = min(1.0, f.boat_step_t + max(dt, 0.0) / (BOAT_STEP_SECONDS * 0.7))
+                p_now = rider_climb_point(f.boat_from, seat_world, f.boat_step_t)
+                f.pos = p_now; f.precise = world_point(p_now); f.published = p_now; f.precise_ready = true
+                f.phase += max(dt, 0.0) * 3.0
+                if f.boat_step_t >= 1.0:
+                    f.boat_step = 3; f.posture = 1
+            else:
+                f.boat_step = 3; f.boat_riding = true; f.shown = true; f.posture = 1; f.stride = 0.0; f.speed = 0.0
+                f.pos = seat_world; f.precise = world_point(seat_world); f.published = seat_world; f.precise_ready = true
+                f.yaw = seat_yaw
+        else:
+            if f.boat_step != 4:
+                f.boat_step = 4; f.boat_step_t = 0.0; f.boat_from = seat_world
+            if f.boat_step_t < 1.0:
+                f.boat_riding = true; f.shown = true; f.posture = 0; f.stride = 0.0; f.speed = 0.0
+                f.boat_step_t = min(1.0, f.boat_step_t + max(dt, 0.0) / BOAT_STEP_SECONDS)
+                p_now = rider_climb_point(f.boat_from, dest_shore, f.boat_step_t)
+                f.pos = p_now; f.precise = world_point(p_now); f.published = p_now; f.precise_ready = true
+                to_sh = dest_shore - f.boat_from
+                if length(to_sh.xz) > 0.05: f.yaw = atan2(f64(to_sh.x), f64(to_sh.z))
+                f.phase += max(dt, 0.0) * 3.0
+            else:
+                f.boat_riding = false; f.shown = true; f.posture = 0; f.stride = 0.0; f.speed = 0.0
+                f.pos = dest_shore; f.precise = world_point(dest_shore); f.published = dest_shore; f.precise_ready = true
+
+# Draw boat riders while stepping aboard/off or seated locked to the rolling hull,
+# plus the boatman at the aft helm of active public ferries.
+ferry_boatman: Figure? = none
+
+draw_boat_riders = (folks: Folk[], vessels: VesselFleet, vessel_view: VesselView, L: Light, t: f64):
+    global ferry_boatman
+    cam = scene_camera()
+    origin = render_origin(cam)
+    planes = local_frustum_planes(origin)
+    loop v in vessels.ships:
+        if not v.external or v.source_trip < 0 or v.kind != .motor_caique or v.status == .sunk: continue
+        if f64(length(v.position - cam)) > BOAT_RIDER_DRAW_DIST: continue
+        if not sphere_in_frustum(v.position + vec3(0, 1.5, 0), 4.0, origin, planes): continue
+        if let hull = vessel_view.poses.get(v.id):
+            if ferry_boatman == none: ferry_boatman = build_figure(.fisher, 6193)
+            helm = vec3(0.0, f32(vessel_spec(v.kind).deck), -5.05)
+            draw_figure_at(ferry_boatman!, hull * translation(helm) * rotation_y(PI), 0.0, 0.0, L, t, render_local = true)
+    vessel_slots: {int: int} = {}
+    loop f in folks:
+        if not f.boat_riding or not f.shown: continue
+        slot = if let cur = vessel_slots.get(f.boat_vessel): cur else: 0
+        vessel_slots[f.boat_vessel] = slot + 1
+        if f64(length(f.pos - cam)) > BOAT_RIDER_DRAW_DIST: continue
+        if not sphere_in_frustum(f.pos + vec3(0, 1.0, 0), 3.0, origin, planes): continue
+        if f.boat_step == 2 or f.boat_step == 4:
+            draw_figure(f.fig, f.pos, f.yaw, f.phase, 0.3, L, t, arms = vec2(2.1, 2.1))
+        else:
+            if let hull = vessel_view.poses.get(f.boat_vessel):
+                vk = vessel_index(vessels, f.boat_vessel)
+                kind = if vk >= 0: vessels.ships[vk].kind else: VesselKind.sail_caique
+                slocal, syaw = boat_rider_seat_local(kind, slot)
+                draw_figure_at(f.fig, hull * translation(slocal) * rotation_y(syaw), 0.0, 0.0, L, t, posture = 1, render_local = true)
+            else:
+                draw_figure(f.fig, f.pos, f.yaw, 0.0, 0.0, L, t, posture = 1)
+
+# ---------------- NPC aircraft pilot/passenger boarding & cockpit presence ----------------
+
+const AIR_CLIMB_SECONDS = 1.8
+const AIR_ALIGHT_SECONDS = 1.6
+const AIR_BOARD_MAX_WAIT = 12.0
+
+_air_dock_quay = (w: lt.World, place: int, dock: int) -> vec3:
+    if place < 0 or place >= w.harbors.len(): return vec3(0, 1.2, 0)
+    h = w.harbors[place]
+    if dock >= 0 and dock < h.docks.len():
+        tangent = vec3(-h.out.z, 0, h.out.x)
+        foot = h.docks[dock] + tangent * (if dock == 0: 8.0 else: -8.0)
+        return vec3(foot.x, 1.2, foot.z)
+    h.center + vec3(0, 1.2, 0)
+
+_air_seat_local = (cm: CraftModel, is_pilot: bool) -> vec3:
+    if is_pilot: cm.cockpit - vec3(0, 1.55, 0)
+    else: (if cm.cockpits.len() >= 2: cm.cockpits[1] else: cm.cockpit + vec3(0, -0.05, 0.95)) - vec3(0, 1.55, 0)
+
+_air_traffic_idx = (traffic: Traffic[], cid: int) -> int:
+    loop k in 0..traffic.len():
+        if traffic[k].craft == cid: return k
+    -1
+
+# Keep departing/flying/landing NPC pilots (and their aircraft passengers) visible:
+# walk down the pier to the dock beside their moored seaplane, climb aboard reusing the
+# player/fare boarding climb pose, sit in the cockpit while flying, and alight onto the dock on arrival.
+update_air_boarders = (folks: mut Folk[], w: lt.World, traffic: mut Traffic[], models: CraftModel[], towns: Town[], dt: f64, cam: vec3, snap: bool = false):
+    loop k in 0..traffic.len():
+        traffic[k].boarding_hold = false
+    loop mut f in folks:
+        trip_id = person_air_trip(w, f.person)
+        # Smooth alighting after landing (commit_arrival already placed p.pose.pos at the dock).
+        if trip_id < 0:
+            if f.air_step == 4:
+                dest_p = w.people[f.person].pose.pos
+                if towns.len() > 0:
+                    dest_p = vec3(dest_p.x, f32(folk_ground_y(towns, f64(dest_p.x), f64(dest_p.z), f64(dest_p.y))), dest_p.z)
+                if snap:
+                    f.air_step = 0; f.air_riding = false; f.air_craft = -1; f.air_step_t = 0.0; f.air_wait = 0.0
+                    f.pos = dest_p; f.precise = world_point(dest_p); f.published = dest_p; f.precise_ready = true; f.shown = true
+                    continue
+                f.air_riding = true; f.shown = true; f.posture = 0; f.stride = 0.0; f.speed = 0.0
+                f.air_step_t = min(1.0, f.air_step_t + max(dt, 0.0) / AIR_ALIGHT_SECONDS)
+                p_now = rider_climb_point(f.air_from, dest_p, f.air_step_t)
+                f.pos = p_now; f.precise = world_point(p_now); f.published = p_now; f.precise_ready = true
+                to_d = dest_p - f.air_from
+                if length(to_d.xz) > 0.05: f.yaw = atan2(f64(to_d.x), f64(to_d.z))
+                if f.air_step_t >= 1.0:
+                    f.air_step = 0; f.air_riding = false; f.air_craft = -1; f.air_step_t = 0.0; f.air_wait = 0.0
+                    f.pos = dest_p; f.precise = world_point(dest_p); f.published = dest_p; f.precise_ready = true
+            else if f.air_trip >= 0 or f.air_riding or f.air_step != 0:
+                f.air_trip = -1; f.air_riding = false; f.air_craft = -1; f.air_step = 0; f.air_step_t = 0.0; f.air_wait = 0.0
+            continue
+        tr = w.trips[trip_id]
+        cid = tr.craft
+        f.air_trip = trip_id; f.air_craft = cid
+        is_pilot = tr.actor == f.person
+        tk = _air_traffic_idx(traffic, cid)
+        seat_world = w.aircraft[cid].pose.pos + vec3(0, 0.8, 0)
+        craft_yaw = f.yaw
+        on_water_near_dock = false
+        if tk >= 0:
+            tcraft = traffic[tk]
+            mid = safe_craft_model(models, tcraft.model, tcraft.kind)
+            slocal = _air_seat_local(models[mid], is_pilot)
+            seat_world = tcraft.state.position + quat_rotate(tcraft.state.orientation, slocal)
+            craft_yaw = heading(tcraft.state)
+            on_water_near_dock = tcraft.state.on_water and f64(length(tcraft.state.velocity.xz)) < 3.0 and tr.segment == 0
+        # Distant or snapped departures start seated in cockpit without delaying schedule.
+        near_cam = not snap and f64(length(seat_world - cam)) <= 650.0
+        if snap or (f.air_step == 0 and (not near_cam or not on_water_near_dock)):
+            f.air_step = 3; f.air_riding = true; f.shown = true; f.posture = 1; f.stride = 0.0; f.speed = 0.0
+            f.pos = seat_world; f.precise = world_point(seat_world); f.published = seat_world; f.precise_ready = true; f.yaw = craft_yaw
+            continue
+        if f.air_step == 0:
+            f.air_step = 1; f.air_wait = 0.0
+        if f.air_step == 1:
+            dock_q = _air_dock_quay(w, tr.origin, tr.origin_dock)
+            if towns.len() > 0:
+                dock_q = vec3(dock_q.x, f32(folk_ground_y(towns, f64(dock_q.x), f64(dock_q.z), f64(dock_q.y))), dock_q.z)
+            f.air_riding = false; f.shown = true; f.posture = 0
+            f.air_wait += max(dt, 0.0)
+            if not f.precise_ready or f.pos != f.published:
+                f.precise = world_point(f.pos); f.precise_ready = true
+            dx = f64(dock_q.x) - f.precise.x; dz = f64(dock_q.z) - f.precise.z
+            hd = sqrt(dx * dx + dz * dz)
+            if hd > 0.8 and f.air_wait < AIR_BOARD_MAX_WAIT and on_water_near_dock:
+                if tk >= 0: traffic[tk].boarding_hold = true
+                spd = if hd > 18.0: 2.0 else: 1.55
+                step_d = min(hd, min(0.25, spd * max(dt, 0.001)))
+                np, nyaw = folk_walk_toward(towns, f.precise, dock_q, step_d, dt)
+                f.precise = np; f.pos = world_vec(np); f.published = f.pos
+                f.yaw = nyaw; f.speed = spd; f.stride = 0.7; f.phase += spd * dt * 5.0; f.moving = 0.35
+            else:
+                f.air_step = 2; f.air_step_t = 0.0; f.air_from = f.pos
+                f.air_riding = true; f.stride = 0.0; f.speed = 0.0
+                if tk >= 0 and on_water_near_dock: traffic[tk].boarding_hold = true
+        if f.air_step == 2:
+            if tk >= 0 and on_water_near_dock: traffic[tk].boarding_hold = true
+            f.air_riding = true; f.shown = true; f.posture = 0; f.stride = 0.0; f.speed = 0.0
+            f.air_step_t = min(1.0, f.air_step_t + max(dt, 0.0) / AIR_CLIMB_SECONDS)
+            p_now = rider_climb_point(f.air_from, seat_world, f.air_step_t)
+            f.pos = p_now; f.precise = world_point(p_now); f.published = p_now; f.precise_ready = true
+            to_c = seat_world - f.air_from
+            if length(to_c.xz) > 0.05: f.yaw = atan2(f64(to_c.x), f64(to_c.z))
+            f.phase += max(dt, 0.0) * 3.0
+            if f.air_step_t >= 1.0:
+                f.air_step = 3; f.posture = 1
+        if f.air_step == 3:
+            f.air_riding = true; f.shown = true; f.posture = 1; f.stride = 0.0; f.speed = 0.0
+            f.pos = seat_world; f.precise = world_point(seat_world); f.published = seat_world; f.precise_ready = true
+            f.yaw = craft_yaw
+
+# Draw NPC pilots climbing aboard, seated inside their aircraft cockpit, or alighting onto the dock.
+draw_air_boarders = (folks: Folk[], w: lt.World, traffic: Traffic[], models: CraftModel[], L: Light, t: f64, battle: Battle = Battle()):
+    cam = scene_camera()
+    origin = render_origin(cam)
+    planes = local_frustum_planes(origin)
+    loop f in folks:
+        if not f.air_riding or not f.shown: continue
+        if f64(length(f.pos - cam)) > BOAT_RIDER_DRAW_DIST: continue
+        if not sphere_in_frustum(f.pos + vec3(0, 1.0, 0), 3.0, origin, planes): continue
+        if f.air_step == 2:
+            draw_figure(f.fig, f.pos, f.yaw, f.phase, 0.3, L, t, arms = vec2(2.6, 2.6))
+        else if f.air_step == 4:
+            draw_figure(f.fig, f.pos, f.yaw, 0.0, 0.0, L, t)
+        else if f.air_step == 3 and f.air_craft >= 0:
+            tk = _air_traffic_idx(traffic, f.air_craft)
+            if tk < 0 or not traffic[tk].visible: continue
+            cid = traffic[tk].craft
+            ci = if battle.enabled: combat_index(battle, cid) else: -1
+            if ci >= 0 and battle.actors[ci].present and battle.actors[ci].status != .escaped:
+                if not battle.actors[ci].external or battle.actors[ci].last_attacker >= 0: continue
+            mid = safe_craft_model(models, traffic[tk].model, traffic[tk].kind)
+            at = translation(traffic[tk].state.position) * quat_to_mat4(traffic[tk].state.orientation)
+            if traffic[tk].state.moored: at = afloat_transform(at, t)
+            is_pilot = f.air_trip >= 0 and f.air_trip in w.trips and w.trips[f.air_trip].actor == f.person
+            slocal = _air_seat_local(models[mid], is_pilot)
+            draw_figure_at(f.fig, at * translation(slocal), 0.0, 0.0, L, t, seated = true, offset = world_residual(craft_point(traffic[tk].state)))
+

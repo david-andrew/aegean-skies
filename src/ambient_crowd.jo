@@ -30,8 +30,9 @@ use 'folk.jo'
 use 'look_outline.jo'
 
 const AMBIENT_LOOKS = 16            # the looks a town's crowd wears (each built once, worn by a few; three draws each, standing)
-const AMBIENT_REACH = 150.0         # drawn within this of the camera
-const AMBIENT_TOWN_REACH = 450.0    # a town is peopled while the camera is this near its square
+const AMBIENT_REACH = 180.0         # full animated/still 3D figure mesh drawn within this of the camera
+const AMBIENT_SUBPX_DIST = 1600.0   # >=1600 m: 1.80 m figure at 55 deg vertical FOV & 720p is < 0.8 px tall (beyond 1500 m sight cone)
+const AMBIENT_TOWN_REACH = 1750.0   # begin laying out a town's crowd beyond 1500 m + town radius
 const AMBIENT_MIN_SIZE = 150        # ports and capitals
 const AMBIENT_STEP_BUDGET = 0.0015  # seconds of layout a frame while a town comes near
 
@@ -52,6 +53,12 @@ struct AmbientFigure:
     hold_yaw = 0.0                  # (stopped for him: turned to face him)
     holding = false
     met = false                     # one of the world's people now: drawn as them, not here
+    vis_state = 0                   # 0=hidden, 1=active, 2=leaving to door/out-of-view, 3=arriving from door/out-of-view
+    vis_init = false                # true once presence state has been latched
+    walk_pos: vec3 = vec3(0, 0, 0)  # current position during door/hour transition
+    walk_goal: vec3 = vec3(0, 0, 0) # door or out-of-view target during transition
+    walk_yaw = 0.0
+    walk_phase = 0.0
 
 struct AmbientPath:
     pts: vec3[]                     # ground points about a metre apart
@@ -90,11 +97,14 @@ struct AmbientTown:
     legacy = false                  # (an original town: its people laid out from its own houses and quays at once)
     canal_taken = 0                 # (how many of canal_people are among the figures)
     looks: CrowdLook[]
+    look_tints: vec4[]              # per-look clothing colour for distant single-call impostors
     figs: Figure[]                  # (the looks' figures, built one at a time as the town comes near)
     quays_pending = false           # (the harbour not yet built when laid out: its quays walked once it is)
     met_checked = -1                # (how many of them were looked through for the world's people already met: aegean.jo)
+    fresh_snap = false              # startup/teleport snap allowed on first presence latch
 
 ambient_stall_mesh: Mesh
+ambient_impostor_mesh: Mesh         # ultra-cheap 3-box silhouette for 180..1250 m (1 instanced draw call)
 ambient_spare: Figure[] = []        # (the last town's looks, their buffers reused for the next)
 ambient_look = -1                   # (the one the look is on: drawn alone for its outline)
 ambient_ready = false
@@ -123,10 +133,19 @@ _amb_stall = () -> Vertex3D[]:
     loop k in 0..5: add_box(vs, vec3(f32(-0.75 + f64(k) * 0.37), 0.93, f32(-0.1 + f64(k % 2) * 0.2)), vec3(0.28, 0.14, 0.24), [rgb(0.85, 0.55, 0.15), rgb(0.55, 0.65, 0.2), rgb(0.7, 0.2, 0.18), rgb(0.6, 0.45, 0.25), rgb(0.85, 0.75, 0.3)][k])
     vs
 
+# Ultra-cheap distant human silhouette (3 boxes = 36 tris) tinted per instance by clothing colour.
+_amb_impostor = () -> Vertex3D[]:
+    vs: Vertex3D[]
+    add_box(vs, vec3(0, 0.44, 0), vec3(0.36, 0.88, 0.24), rgb(0.55, 0.54, 0.52))
+    add_box(vs, vec3(0, 1.22, 0), vec3(0.44, 0.68, 0.26), rgb(0.96, 0.96, 0.96))
+    add_box(vs, vec3(0, 1.67, 0), vec3(0.24, 0.24, 0.24), rgb(0.86, 0.74, 0.64))
+    vs
+
 ambient_prepare = ():
-    global ambient_stall_mesh, ambient_ready
+    global ambient_stall_mesh, ambient_impostor_mesh, ambient_ready
     if ambient_ready: return
     ambient_stall_mesh = town_mesh(_amb_stall())
+    ambient_impostor_mesh = town_mesh(_amb_impostor())
     ambient_ready = true
 
 # ---------------- laying a town out ----------------
@@ -205,6 +224,7 @@ ambient_layout = (index: int) -> AmbientTown:
     seed = s.seed
     place = dress_place_of(s)
     town.looks = [loop k in 0..AMBIENT_LOOKS: crowd_look(seed, k, s.country, place)]
+    town.look_tints = [loop l in town.looks: crowd_outfit(l).top]
     if s.legacy >= 0 and s.legacy < ambient_towns.len():
         _amb_legacy_layout(town, s, ambient_towns[s.legacy])
         return town
@@ -489,38 +509,101 @@ ambient_tier_share = () -> f64: match render_quality.tier:
     1: 0.5
     _: 1.0
 
-# the big town near the camera, laid out once as it comes near; none when nowhere near one
+# True while a point is both inside the camera's view cone (generous margin) and close enough
+# to subtend >= ~1 px at 720p (1.80 m figure at 55 deg vertical FOV < 1 px beyond 1250 m).
+_amb_in_view = (p: vec3, cam: vec3, dir: vec3) -> bool:
+    d = p - cam
+    dist = f64(length(d))
+    if dist >= AMBIENT_SUBPX_DIST: return false
+    if dist < 5.0: return true
+    dl = f64(length(dir))
+    if dl < 0.001: return true
+    f64(dot(d / f32(dist), dir / f32(dl))) > 0.05
+
+_amb_base_pos = (town: AmbientTown, k: int, t: f64) -> vec3:
+    f = town.figures[k]
+    if f.kind == .stroll and f.path >= 0 and f.path < town.paths.len():
+        return ambient_along(town.paths[f.path], ambient_distance(f, t)).0
+    f.at
+
+_amb_ground = (town: AmbientTown, x: f64, z: f64, fallback_y: f64) -> f64:
+    if town.legacy and ambient_towns.len() > 0:
+        h = walk_height(ambient_towns, x, z)
+        if h > 0.15: return h
+        return fallback_y
+    place_ground(vec2(f32(x), f32(z)))
+
+# Nearest doorway or out-of-view exit point for an ambient person leaving/arriving on hour change.
+_amb_door_near = (town: AmbientTown, from: vec3, cam: vec3, dir: vec3, require_hidden: bool) -> vec3?:
+    best: vec3? = none; best_d = 90.0
+    if town.settlement >= 0 and town.settlement < world_settlements.len():
+        s = world_settlements[town.settlement]
+        if town.legacy and s.legacy >= 0 and s.legacy < ambient_towns.len():
+            loop hp in ambient_towns[s.legacy].houses:
+                d = f64(length(hp.xz - from.xz))
+                if d < 2.0 or d >= best_d: continue
+                cand = vec3(hp.x, f32(_amb_ground(town, f64(hp.x), f64(hp.z), f64(from.y))), hp.z)
+                if require_hidden and _amb_in_view(cand, cam, dir): continue
+                best_d = d; best = cand
+    if best != none: return best
+    # Fallback: step inland or behind the camera cone on walkable ground
+    fwd = vec3(dir.x, 0, dir.z)
+    fl = f64(length(fwd))
+    back = if fl > 0.01: -fwd / f32(fl) else: vec3(-town.out.x, 0, -town.out.y)
+    side = vec3(-back.z, 0, back.x)
+    loop dist in [22.0, 38.0, 55.0]:
+        loop dv in [back, side, -side]:
+            cand_xz = from.xz + dv.xz * f32(dist)
+            gy = _amb_ground(town, f64(cand_xz.x), f64(cand_xz.y), f64(from.y))
+            if gy < 0.25: continue
+            cand = vec3(cand_xz.x, f32(gy), cand_xz.y)
+            if not require_hidden or not _amb_in_view(cand, cam, dir): return cand
+    none
+
+_amb_any_in_view = (town: AmbientTown, cam: vec3, dir: vec3, t: f64, hour: f64) -> bool:
+    if town.settlement < 0: return false
+    loop k in 0..town.figures.len():
+        f = town.figures[k]
+        if not ambient_shown(f, hour): continue
+        pos = if f.vis_state == 2 or f.vis_state == 3: f.walk_pos else: _amb_base_pos(town, k, t)
+        if _amb_in_view(pos, cam, dir): return true
+    false
+
+# the big town near the camera, laid out once as it comes near; deferred unload while any figure is in view
 ambient_update_ms = 0.0             # (what the last update cost, for budgets)
-ambient_update = (cam: vec3):
+ambient_update = (cam: vec3, dir: vec3 = vec3(0, 0, 0), t: f64 = 0.0, hour: f64 = 12.0):
     global ambient_update_ms
     started = time()
-    _ambient_update(cam)
+    _ambient_update(cam, dir, t, hour)
     ambient_update_ms = (time() - started) * 1000.0
 
-_ambient_update = (cam: vec3):
+_ambient_update = (cam: vec3, dir: vec3 = vec3(0, 0, 0), t: f64 = 0.0, hour: f64 = 12.0):
     global ambient_town
     best = -1; bd = AMBIENT_TOWN_REACH
-    if cam.y > 250.0: return       # (from the air: keep what's laid, lay out nothing new)
     loop k in 0..world_settlements.len():
         s = world_settlements[k]
         canal = s.id == CANAL_CITY_ID
         # (the original towns with a street to them: their walkers are their strollers, src aegean.jo)
         legacy = s.legacy >= 0 and s.legacy < ambient_towns.len() and ambient_towns[s.legacy].houses.len() >= 14
         if (s.legacy >= 0 and not legacy) or (s.legacy < 0 and s.size < AMBIENT_MIN_SIZE and not canal): continue
-        d = f64(length(s.center.xz - cam.xz))
+        d = f64(length(s.center - cam))
         # (Neravessa's people are along its whole canal: peopled anywhere within the city)
-        if canal and d < s.radius: d = min(d, AMBIENT_TOWN_REACH - 1.0)
+        if canal and f64(length(s.center.xz - cam.xz)) < s.radius and f64(cam.y) < AMBIENT_SUBPX_DIST: d = min(d, AMBIENT_TOWN_REACH - 1.0)
         if d < bd:
             bd = d; best = k
     if best < 0:
         if ambient_town.settlement >= 0:
+            if _amb_any_in_view(ambient_town, cam, dir, t, hour): return
             walk_publish("ambient-crowd", [])
             _amb_retire(ambient_town)
             ambient_town = AmbientTown()
         return
     if ambient_town.settlement != best:
+        if ambient_town.settlement >= 0 and _amb_any_in_view(ambient_town, cam, dir, t, hour):
+            return
         _amb_retire(ambient_town)
         ambient_town = ambient_layout(best)
+        ambient_town.fresh_snap = frame_number() <= 5
         return
     if ambient_town.quays_pending and _amb_quay_routes(ambient_town, world_settlements[best]):
         # (the harbour built since: its quays' strolls laid out now, the town's solids published again
@@ -528,6 +611,97 @@ _ambient_update = (cam: vec3):
         ambient_town.quays_pending = false
         ambient_town.done = false
     if not ambient_town.done or (ambient_town.canal and ambient_town.canal_taken < canal_people.len()): ambient_layout_step(ambient_town, AMBIENT_STEP_BUDGET)
+
+# Per-frame presence transition for ambient people: never pop in or out inside the view cone
+# while above sub-pixel size. Hour changes walk smoothly to/from a door or out of view.
+ambient_step_presence = (cam: vec3, dir: vec3, t: f64, dt: f64, hour: f64, snap: bool = false):
+    global ambient_town
+    if ambient_town.settlement < 0: return
+    n = ambient_town.figures.len()
+    if n == 0: return
+    if snap:
+        loop k in 0..n:
+            f = ambient_town.figures[k]
+            f.vis_init = true
+            f.vis_state = if ambient_want_shown(f, hour): 1 else: 0
+            ambient_town.figures[k] = f
+        ambient_town.fresh_snap = false
+        return
+    step_dt = clamp(dt, 0.0, 0.1)
+    loop k in 0..n:
+        f = ambient_town.figures[k]
+        want = ambient_want_shown(f, hour)
+        home_pos = _amb_base_pos(ambient_town, k, t)
+        if not f.vis_init:
+            f.vis_init = true
+            if want and (ambient_town.fresh_snap or not _amb_in_view(home_pos, cam, dir)):
+                f.vis_state = 1
+            else:
+                f.vis_state = 0
+            ambient_town.figures[k] = f
+            continue
+        if f.met:
+            f.vis_state = 0
+            ambient_town.figures[k] = f
+            continue
+        if f.vis_state == 0:
+            if want:
+                if not _amb_in_view(home_pos, cam, dir):
+                    f.vis_state = 1
+                else if let door = _amb_door_near(ambient_town, home_pos, cam, dir, true):
+                    f.vis_state = 3
+                    f.walk_pos = door
+                    f.walk_goal = home_pos
+                    f.walk_phase = 0.0
+                    d0 = home_pos.xz - door.xz
+                    f.walk_yaw = if length(d0) > 0.01: atan2(f64(d0.x), f64(d0.y)) else: f.yaw
+        else if f.vis_state == 1:
+            if not want:
+                if not _amb_in_view(home_pos, cam, dir):
+                    f.vis_state = 0
+                else if let exit_p = _amb_door_near(ambient_town, home_pos, cam, dir, false):
+                    f.vis_state = 2
+                    f.walk_pos = home_pos
+                    f.walk_goal = exit_p
+                    f.walk_phase = 0.0
+                    d0 = exit_p.xz - home_pos.xz
+                    f.walk_yaw = if length(d0) > 0.01: atan2(f64(d0.x), f64(d0.y)) else: f.yaw
+        else if f.vis_state == 2:
+            if not _amb_in_view(f.walk_pos, cam, dir):
+                f.vis_state = 0
+            else:
+                delta = f.walk_goal.xz - f.walk_pos.xz
+                dist = f64(length(delta))
+                if dist < 0.9:
+                    f.vis_state = 0
+                else:
+                    mv = min(dist, 1.25 * step_dt)
+                    nx = f64(f.walk_pos.x) + f64(delta.x) / dist * mv
+                    nz = f64(f.walk_pos.z) + f64(delta.y) / dist * mv
+                    ny = _amb_ground(ambient_town, nx, nz, f64(f.walk_pos.y))
+                    f.walk_pos = vec3(f32(nx), f32(ny), f32(nz))
+                    f.walk_yaw = atan2(f64(delta.x), f64(delta.y))
+                    f.walk_phase += mv * AMBIENT_STEP_PHASE
+        else if f.vis_state == 3:
+            if not want and not _amb_in_view(f.walk_pos, cam, dir):
+                f.vis_state = 0
+            else:
+                f.walk_goal = home_pos
+                delta = f.walk_goal.xz - f.walk_pos.xz
+                dist = f64(length(delta))
+                if dist < 0.9:
+                    f.vis_state = 1
+                else:
+                    mv = min(dist, 1.25 * step_dt)
+                    nx = f64(f.walk_pos.x) + f64(delta.x) / dist * mv
+                    nz = f64(f.walk_pos.z) + f64(delta.y) / dist * mv
+                    ny = _amb_ground(ambient_town, nx, nz, f64(f.walk_pos.y))
+                    f.walk_pos = vec3(f32(nx), f32(ny), f32(nz))
+                    f.walk_yaw = atan2(f64(delta.x), f64(delta.y))
+                    f.walk_phase += mv * AMBIENT_STEP_PHASE
+        ambient_town.figures[k] = f
+    if ambient_town.fresh_snap and ambient_town.done:
+        ambient_town.fresh_snap = false
 
 ambient_walk_subjects = (people:mut WalkSubject[],observer:WorldPoint,t:f64,hour:f64):
     if ambient_town.settlement<0:return
@@ -548,16 +722,24 @@ ambient_distance = (f: AmbientFigure, t: f64) -> f64: if f.held >= 0.0: f.held e
 # (the walk's phase a metre, as the world's people walk: src/townsfolk.jo update_folk)
 const AMBIENT_STEP_PHASE = 5.0
 
-# Whether someone of the crowd shows now (by the hour and the tier; the vendors keep market hours).
-ambient_shown = (f: AmbientFigure, hour: f64) -> bool:
+# Whether someone of the crowd wants to be out at this hour (schedule + quality tier).
+ambient_want_shown = (f: AmbientFigure, hour: f64) -> bool:
     if f.met: return false
     if f.kind == .vendor: return hour >= 7.0 and hour < 20.0
     f.rank <= ambient_density(hour) * ambient_tier_share()
+
+# Whether someone of the crowd is currently visible (latched by ambient_step_presence when active).
+ambient_shown = (f: AmbientFigure, hour: f64) -> bool:
+    if f.met: return false
+    if f.vis_init: return f.vis_state != 0
+    ambient_want_shown(f, hour)
 
 # Someone of the crowd as they are this frame: where, facing which way, the walk, the posture and
 # the gesture (as the walk's step-round shows a stroller, src/walk_avoidance.jo).
 ambient_pose = (k: int, t: f64) -> CrowdPose:
     f = ambient_town.figures[k]
+    if f.vis_state == 2 or f.vis_state == 3:
+        return CrowdPose(f.look, f.walk_pos, f.walk_yaw, f.walk_phase, 0.7, 0, 0.0)
     p = CrowdPose(f.look, f.at, f.yaw)
     if f.kind == .stroll:
         d = ambient_distance(f, t)
@@ -636,12 +818,14 @@ ambient_near = (p: vec3, reach: f64, t: f64, hour: f64) -> int[]:
 
 _ambient_stall_buf: InstanceBuffer[Instance3D]? = none
 _ambient_stalls_scratch: Instance3D[] = []
+_ambient_impostor_buf: InstanceBuffer[Instance3D]? = none
+_ambient_impostors_scratch: Instance3D[] = []
 _ambient_poses_scratch: CrowdPose[] = []
 
 ambient_draw = (cam: vec3, L: Light, t: f64, hour: f64):
-    global ambient_drawn, ambient_draw_calls, _ambient_stall_buf, _ambient_stalls_scratch, _ambient_poses_scratch
+    global ambient_drawn, ambient_draw_calls, _ambient_stall_buf, _ambient_stalls_scratch, _ambient_impostor_buf, _ambient_impostors_scratch, _ambient_poses_scratch
     ambient_drawn = 0; ambient_draw_calls = 0
-    if ambient_town.settlement < 0 or cam.y > 160.0: return
+    if ambient_town.settlement < 0: return
     ambient_prepare()
     market = hour >= 7.0 and hour < 20.0
     origin = render_origin(cam)
@@ -650,17 +834,19 @@ ambient_draw = (cam: vec3, L: Light, t: f64, hour: f64):
     _ambient_stalls_scratch.clear()
     if market:
         loop st in ambient_town.stalls:
-            if f64(length(st.xz - cam.xz)) < AMBIENT_REACH and sphere_in_frustum(st.xyz + vec3(0, 1.2, 0), 3.0, origin, planes):
+            if f64(length(st.xyz - cam)) < AMBIENT_SUBPX_DIST and sphere_in_frustum(st.xyz + vec3(0, 1.2, 0), 3.0, origin, planes):
                 _ambient_stalls_scratch.push(Instance3D(translation(vec3(f32(f64(st.x) - ox), st.y, f32(f64(st.z) - oz))) * rotation_y(f64(st.w) + PI), vec4(1, 1, 1, 1)))
     ready = ambient_town.figs.len() == ambient_town.looks.len()
     _ambient_poses_scratch.clear()
+    _ambient_impostors_scratch.clear()
     global look_capturing
     loop k in 0..ambient_town.figures.len():
         if not ready: break
         f = ambient_town.figures[k]
         if not ambient_shown(f, hour): continue
         pose = ambient_pose(k, t)
-        if f64(length(pose.at.xz - cam.xz)) > AMBIENT_REACH: continue
+        d3 = f64(length(pose.at - cam))
+        if d3 >= AMBIENT_SUBPX_DIST: continue
         if k != ambient_look and not sphere_in_frustum(pose.at + vec3(0, 1.0, 0), 2.2, origin, planes): continue
         ambient_drawn += 1
         if k == ambient_look:
@@ -670,20 +856,40 @@ ambient_draw = (cam: vec3, L: Light, t: f64, hour: f64):
             look_capturing = false
             ambient_draw_calls += 6
             continue
-        _ambient_poses_scratch.push(pose)
+        if d3 <= AMBIENT_REACH:
+            _ambient_poses_scratch.push(pose)
+        else:
+            # Distant ambient person (180..1250 m): single 36-tri tinted silhouette in 1 instanced draw.
+            h_sc = if f.look >= 0 and f.look < ambient_town.figs.len(): f64(ambient_town.figs[f.look].height) else: 1.0
+            if pose.posture == 1: h_sc *= 0.72
+            tint = if f.look >= 0 and f.look < ambient_town.look_tints.len(): ambient_town.look_tints[f.look] else: vec4(0.75, 0.72, 0.66, 1.0)
+            _ambient_impostors_scratch.push(Instance3D(translation(vec3(f32(f64(pose.at.x) - ox), pose.at.y, f32(f64(pose.at.z) - oz))) * rotation_y(pose.yaw + PI) * scaling(h_sc), tint))
     ambient_draw_calls += draw_crowd(ambient_town.figs, _ambient_poses_scratch, L, t)
-    if _ambient_stalls_scratch.len() > 0:
+    if _ambient_impostors_scratch.len() > 0 or _ambient_stalls_scratch.len() > 0:
         p = obj_params(L, t)
         p.view_proj = render_view_proj(origin)
         tp = TownParams(p, vec3(0, 0, 0))
-        when TARGET != "wasm":
-            draw_instanced(world_town_near_inst_sh, ambient_stall_mesh, _ambient_stalls_scratch, tp)
-        when TARGET == "wasm":
-            if let sb = _ambient_stall_buf:
-                set_instances(sb, _ambient_stalls_scratch)
-                draw_instanced(world_town_near_inst_sh, ambient_stall_mesh, sb, tp)
-            else:
-                sb = instance_buffer(_ambient_stalls_scratch)
-                _ambient_stall_buf = sb
-                draw_instanced(world_town_near_inst_sh, ambient_stall_mesh, sb, tp)
-        ambient_draw_calls += 1
+        if _ambient_impostors_scratch.len() > 0:
+            when TARGET != "wasm":
+                draw_instanced(world_town_near_inst_sh, ambient_impostor_mesh, _ambient_impostors_scratch, tp)
+            when TARGET == "wasm":
+                if let ib = _ambient_impostor_buf:
+                    set_instances(ib, _ambient_impostors_scratch)
+                    draw_instanced(world_town_near_inst_sh, ambient_impostor_mesh, ib, tp)
+                else:
+                    ib = instance_buffer(_ambient_impostors_scratch)
+                    _ambient_impostor_buf = ib
+                    draw_instanced(world_town_near_inst_sh, ambient_impostor_mesh, ib, tp)
+            ambient_draw_calls += 1
+        if _ambient_stalls_scratch.len() > 0:
+            when TARGET != "wasm":
+                draw_instanced(world_town_near_inst_sh, ambient_stall_mesh, _ambient_stalls_scratch, tp)
+            when TARGET == "wasm":
+                if let sb = _ambient_stall_buf:
+                    set_instances(sb, _ambient_stalls_scratch)
+                    draw_instanced(world_town_near_inst_sh, ambient_stall_mesh, sb, tp)
+                else:
+                    sb = instance_buffer(_ambient_stalls_scratch)
+                    _ambient_stall_buf = sb
+                    draw_instanced(world_town_near_inst_sh, ambient_stall_mesh, sb, tp)
+            ambient_draw_calls += 1
