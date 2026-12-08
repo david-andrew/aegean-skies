@@ -6,6 +6,41 @@ use 'living_events.jo'
 use 'living_adrift.jo'
 use 'living_geometry.jo'
 
+# Evaluate the boat hull's current pose along `trip.route` (independent of a walking/embarking actor).
+workboat_hull_pose = (trip: Trip) -> Pose:
+    last_seg = min(trip.route.len()-1, trip.segment_ticks.len())
+    if last_seg <= 0: return Pose()
+    if trip.segment >= last_seg:
+        pose = Pose()
+        place_pose(pose, world_point(trip.route[last_seg]))
+        return pose
+    s = max(0, trip.segment)
+    dur = max(1, trip.segment_ticks[s])
+    p = world_lerp(world_point(trip.route[s]), world_point(trip.route[s+1]), clamp(f64(trip.segment_elapsed_ticks)/f64(dur), 0.0, 1.0))
+    pose = Pose()
+    place_pose(pose, p)
+    pose
+
+# Continuous segment stage (segment_index, elapsed_ticks, duration_ticks) at `w.tick + extra_ticks`,
+# without mutating `w`.
+boat_trip_stage = (w: World, trip: Trip, extra_ticks: f64 = 0.0) -> (int, f64, f64):
+    last_seg = min(trip.route.len()-1, trip.segment_ticks.len())
+    if last_seg <= 0: return (0, 0.0, 1.0)
+    if trip.segment >= last_seg: return (last_seg, 0.0, 1.0)
+    s = max(0, trip.segment)
+    elapsed = f64(trip.segment_elapsed_ticks)
+    if w.tick <= trip.hold_until_tick:
+        return (s, elapsed, f64(max(1, trip.segment_ticks[s])))
+    rem = max(0.0, f64(w.tick - trip.last_tick) + extra_ticks)
+    loop rem > 0.0 and s < last_seg:
+        dur = f64(max(1, trip.segment_ticks[s]))
+        step = min(rem, max(0.0, dur - elapsed))
+        elapsed += step; rem -= step
+        if elapsed >= dur:
+            s += 1; elapsed = 0.0
+    if s >= last_seg: return (last_seg, 0.0, 1.0)
+    (s, elapsed, f64(max(1, trip.segment_ticks[s])))
+
 begin_fishing = (w: mut World, person: int) -> int:
     home = w.people[person].home
     if adrift_of(w,person) >= 0: return -1
@@ -14,15 +49,21 @@ begin_fishing = (w: mut World, person: int) -> int:
     if clock < 330 or clock >= 600: return -1
     id = w.next_trip; w.next_trip += 1
     h = w.harbors[home]; route = fishing_route(h)
+    shore, _ = boat_landing(h)
     remaining = (600-clock)*TICKS_PER_MINUTE
-    t1 = min(max(1,int(ceil(f64(length(route[1]-route[0]))/3.0*60.0))),max(1,remaining/6))
-    t2 = min(max(1,int(ceil(f64(length(route[2]-route[1]))/3.0*60.0))),max(1,remaining/6))
-    stay = max(1,remaining-2*(t1+t2))
+    walk_d = f64(length((w.people[person].pose.pos - shore).xz))
+    t_board = clamp(int(ceil((walk_d / 1.35 + 4.0) * 60.0)), 600, min(5400, max(600, remaining / 8)))
+    t_board = min(t_board, max(120, remaining / 8))
+    t_land = min(480, max(60, remaining / 16))
+    t0 = min(max(1,int(ceil(f64(length(route[2]-route[1]))/3.0*60.0))),max(1,remaining/10))
+    t1 = min(max(1,int(ceil(f64(length(route[3]-route[2]))/3.0*60.0))),max(1,remaining/8))
+    t2 = min(max(1,int(ceil(f64(length(route[4]-route[3]))/3.0*60.0))),max(1,remaining/8))
+    stay = max(1,remaining-t_board-t_land-2*(t0+t1+t2))
+    total = t_board+t_land+2*(t0+t1+t2)+stay
     reason = Reason(purpose=.fishing,actor=person,origin=home,destination=home,good=0)
-    w.trips[id] = Trip(id=id,actor=person,mode=.boat,state=.active,origin=home,destination=home,reason=reason,route=route,segment_ticks=[t1,t2,stay,t2,t1],cruise_mm_per_sec=3200,departed_tick=w.tick,last_tick=w.tick,eta_tick=w.tick+remaining)
+    w.trips[id] = Trip(id=id,actor=person,mode=.boat,state=.active,origin=home,destination=home,reason=reason,route=route,segment_ticks=[t_board,t0,t1,t2,stay,t2,t1,t0,t_land],cruise_mm_per_sec=3200,departed_tick=w.tick,last_tick=w.tick,eta_tick=w.tick+total)
     w.active_trips.push(id)
     w.people[person].trip = id; w.people[person].place = -1; w.people[person].state = .working
-    w.people[person].pose.pos = route[0]
     w.places[home].residents.remove(person)
     emit_event(w,.departed,home,person,-1,reason)
     id
@@ -42,11 +83,28 @@ advance_workboat_trip = (w: mut World, id: int, to_tick: int):
         w.trips[id].eta_tick += remaining
         return
     w.trips[id].last_tick = to_tick
-    loop remaining > 0 and w.trips[id].segment < w.trips[id].route.len()-1:
+    last_seg = w.trips[id].route.len()-1
+    loop remaining > 0 and w.trips[id].segment < last_seg:
         s = w.trips[id].segment; duration = w.trips[id].segment_ticks[s]
         dt = min(remaining,duration-w.trips[id].segment_elapsed_ticks)
         w.trips[id].segment_elapsed_ticks += dt; remaining -= dt
-        place_pose(w.people[p].pose,world_lerp(world_point(w.trips[id].route[s]),world_point(w.trips[id].route[s+1]),f64(w.trips[id].segment_elapsed_ticks)/f64(duration)))
+        a = w.trips[id].route[s]; b = w.trips[id].route[s+1]
+        dwell = f64(length((b-a).xz)) < 0.5
+        if s == 0 and dwell:
+            shore = boat_landing(w.harbors[w.trips[id].origin]).0
+            cur = pose_point(w.people[p].pose)
+            dx = f64(shore.x) - cur.x; dz = f64(shore.z) - cur.z
+            hd = sqrt(dx*dx + dz*dz)
+            step_m = f64(dt) / 60.0 * 1.45
+            if hd <= step_m or hd < 0.05:
+                place_pose(w.people[p].pose, world_point(shore))
+            else:
+                place_pose(w.people[p].pose, WorldPoint(cur.x + dx/hd*step_m, f64(shore.y), cur.z + dz/hd*step_m))
+        else if s == last_seg - 1 and dwell:
+            shore = boat_landing(w.harbors[w.trips[id].destination]).0
+            place_pose(w.people[p].pose, world_point(shore))
+        else:
+            place_pose(w.people[p].pose,world_lerp(world_point(a),world_point(b),f64(w.trips[id].segment_elapsed_ticks)/f64(duration)))
         if w.trips[id].segment_elapsed_ticks >= duration:
             w.trips[id].segment += 1; w.trips[id].segment_elapsed_ticks = 0
 
@@ -78,6 +136,7 @@ query_boats = (w: World) -> BoatMarker[]:
             pose = w.people[p].pose
             aboard = p
             if w.trips[id].reason.purpose == .fishing:
+                pose = workboat_hull_pose(w.trips[id])
                 i = adrift_index(w,id)
                 if i >= 0:
                     a = w.adrift[i]
