@@ -102,21 +102,25 @@ _walk_plan = (towns:Town[],p:WorldPoint,other:WorldPoint,heading:vec2,wide:bool)
     none
 
 # Only people near the on-foot observer are gathered. Keep the closest if the street is crowded.
+# Anyone with an active presentation stays admitted until they smoothly return to their route.
 walk_offer = (subjects:mut WalkSubject[],s:WalkSubject,observer:WorldPoint):
     old=walk_presentations.get(s.id)
-    point=if let previous=old:previous.point else:s.point
+    if old != none:
+        subjects.push(s)
+        return
+    point=s.point
     distance=length(walk_xz(point,observer))
     if distance>WALK_LOCAL_REACH or abs(point.y-observer.y)>2.3:return
     if subjects.len()<WALK_LOCAL_LIMIT:
         subjects.push(s)
         return
-    worst=1;far=0.0
+    worst=-1;far=0.0
     loop k in 1..subjects.len():
         other=subjects[k]
-        at=if let previous=walk_presentations.get(other.id):previous.point else:other.point
-        d=length(walk_xz(at,observer))
+        if other.id in walk_presentations:continue
+        d=length(walk_xz(other.point,observer))
         if d>far:worst=k;far=d
-    if distance<far:subjects[worst]=s
+    if worst>=1 and distance<far:subjects[worst]=s
 
 _walk_threat = (id:int,point:WorldPoint,heading:vec2,people:WalkSubject[]) -> WalkSubject?:
     best:WalkSubject?=none
@@ -134,7 +138,8 @@ _walk_hits_person = (id:int,p:WorldPoint,q:WorldPoint,people:WalkSubject[]) -> b
         if other.id==id or abs(q.y-other.point.y)>0.85:continue
         old=walk_xz(p,other.point); next=walk_xz(q,other.point)
         d2=dot(next,next)
-        if d2<WALK_CONTACT*WALK_CONTACT and d2+0.000001<dot(old,old):return true
+        rad=if other.id!=WALK_PILOT:0.64 else:WALK_CONTACT
+        if d2<rad*rad and d2+0.000001<dot(old,old):return true
     false
 
 _walk_advance = (towns:Town[],s:WalkSubject,state:mut WalkPresentation,goal:WorldPoint,speed:f64,turn:f64,people:WalkSubject[],dt:f64):
@@ -151,6 +156,9 @@ _walk_advance = (towns:Town[],s:WalkSubject,state:mut WalkPresentation,goal:Worl
     if length(delta)>length(move)+0.025 or _walk_hits_person(s.id,state.point,actual,people):
         actual=state.point
         state.velocity=vec2(0,0)
+    max_dy=min(0.12,2.4*max(dt,0.001))
+    target_y=if state.obstacle==WALK_NO_PERSON and state.detour==none and length(walk_xz(s.point,actual))<0.25: s.point.y else: actual.y
+    actual.y=state.point.y+clamp(target_y-state.point.y,-max_dy,max_dy)
     distance_walked=f64(length(walk_xz(actual,state.point)))
     actual_speed=distance_walked/max(dt,0.001)
     state.phase+=distance_walked*5.0
@@ -234,7 +242,7 @@ _walk_actor = (towns:Town[],s:WalkSubject,state:mut WalkPresentation,people:Walk
         state.phase=approach_angle(state.phase,s.phase,8.0,dt)
     state.previous_route=s.point
 
-walk_update_presentations = (towns:Town[],subjects:WalkSubject[],pilot:WalkSubject?,dt:f64):
+walk_update_presentations = (towns:Town[],subjects:WalkSubject[],pilot:WalkSubject?,dt:f64,allow_new:bool=true):
     global walk_presentations,pilot_shoulder
     old=walk_presentations
     next:{int:WalkPresentation}
@@ -243,16 +251,38 @@ walk_update_presentations = (towns:Town[],subjects:WalkSubject[],pilot:WalkSubje
     loop s in subjects:
         at=s.point
         if let state=old.get(s.id):
-            if length(walk_xz(s.point,state.previous_route))<3.0:at=state.point
+            if length(walk_xz(s.point,state.previous_route))<40.0:at=state.point
         neighbours.push(WalkSubject(s.id,at,s.yaw,s.speed))
     loop s in subjects:
         if s.id==WALK_PILOT:continue
         state=old.get(s.id,WalkPresentation(s.point,s.point,s.yaw,phase=s.phase,active=true,velocity=_walk_forward(s.yaw)*f32(s.speed)))
-        if length(walk_xz(s.point,state.previous_route))>=3.0:continue
+        if length(walk_xz(s.point,state.previous_route))>=40.0:continue
         if not (s.id in old):
-            if s.speed<0.14 or _walk_threat(s.id,s.point,_walk_forward(s.yaw),neighbours)==none:continue
-        _walk_actor(towns,s,state,neighbours,dt,plans)
-        if state.obstacle!=WALK_NO_PERSON or state.detour!=none or length(walk_xz(s.point,state.point))>0.035 or abs(state.shoulder)>0.03:
+            if not allow_new or s.speed<0.14 or _walk_threat(s.id,s.point,_walk_forward(s.yaw),neighbours)==none:continue
+        far_out = not allow_new or (pilot != none and length(walk_xz(state.point,pilot!.point)) > WALK_LOCAL_REACH + 1.0)
+        if far_out:
+            state.obstacle=WALK_NO_PERSON; state.detour=none; state.past_via=false; state.retreat=none; state.waited=0.0
+            before=state.point
+            _walk_advance(towns,s,state,s.point,max(1.35,s.speed+0.45),0.0,neighbours,dt)
+            rem=walk_xz(s.point,state.point)
+            if length(walk_xz(state.point,before)) < f32(dt*0.05) and length(rem) > 0.035:
+                step=min(f64(length(rem)),min(0.12,1.5*max(dt,0.001)))
+                base_ang=atan2(f64(rem.x),f64(rem.y))
+                max_dy=min(0.12,2.4*max(dt,0.001))
+                ny=state.point.y+clamp(s.point.y-state.point.y,-max_dy,max_dy)
+                chosen=WorldPoint(state.point.x+sin(base_ang)*step,ny,state.point.z+cos(base_ang)*step)
+                loop da in [0.0,0.785,-0.785,1.571,-1.571]:
+                    cand=WorldPoint(state.point.x+sin(base_ang+da)*step,ny,state.point.z+cos(base_ang+da)*step)
+                    if not _walk_hits_person(s.id,state.point,cand,neighbours):
+                        chosen=cand
+                        break
+                state.point=chosen
+                state.pace=max(state.pace,0.5)
+                state.phase+=step*5.0
+            state.previous_route=s.point
+        else:
+            _walk_actor(towns,s,state,neighbours,dt,plans)
+        if state.obstacle!=WALK_NO_PERSON or state.detour!=none or length(walk_xz(s.point,state.point))>0.035 or abs(s.point.y-state.point.y)>0.035 or abs(state.shoulder)>0.03:
             next[s.id]=state
     walk_presentations=next
     turn=0.0
