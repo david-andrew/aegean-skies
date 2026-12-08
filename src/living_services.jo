@@ -1,3 +1,4 @@
+use 'world_point.jo'
 use 'living_guard.jo'
 use 'living_transaction.jo'
 # Paid ferry/tow service uses one public boat per home harbor; it sails home empty after delivery.
@@ -33,16 +34,29 @@ _guarded_request_service = (w: mut World, person: int, destination: int, craft: 
     loop task in w.public_boats:
         if task.person == person and task.state < 2: return -1
     forward: vec3[]
+    sea_base: vec3[]
     pickup = if aftermath >= 0: w.aftermath[aftermath].pos else: if craft >= 0: w.aircraft[craft].pose.pos else: w.harbors[origin].buoy
-    if origin == destination: forward = [w.harbors[origin].buoy,pickup,w.harbors[destination].buoy]
+    if origin == destination:
+        forward = [w.harbors[origin].buoy,pickup,w.harbors[destination].buoy]
+        sea_base = forward
     else:
         key = route_address(w,origin,destination)
         if not (key in w.sea_routes): return -1
-        forward = w.sea_routes[key]
+        sea_base = w.sea_routes[key]
         if craft >= 0:
+            forward = sea_base
             forward.insert(1,pickup)
             forward[forward.len()-1] = w.harbors[destination].buoy
-    fare = if craft >= 0: 2000 else: min(2000,max(400,route_minutes(path_length(forward),8)*4))
+        else:
+            _, orig_land = boat_landing(w.harbors[origin], ferry = true)
+            _, dest_land = boat_landing(w.harbors[destination], ferry = true)
+            # Come from boat_mark alongside origin pier to embark, then off to boat_mark, across to dest_mark,
+            # alongside destination pier to disembark, and return empty from dest_mark to orig_mark.
+            forward = [sea_base[0], orig_land, orig_land]
+            loop pt in sea_base: forward.push(pt)
+            forward.push(dest_land)
+            forward.push(dest_land)
+    fare = if craft >= 0: 2000 else: min(2000,max(400,route_minutes(path_length(sea_base),8)*4))
     if w.accounts[w.people[person].account].cents < fare: return -1
     id = w.next_trip
     account = new_account(w,"harbor-boat-{id}")
@@ -52,7 +66,10 @@ _guarded_request_service = (w: mut World, person: int, destination: int, craft: 
     w.next_trip += 1
     route = forward
     if origin != destination:
-        loop i in 0..forward.len()-1: route.push(forward[forward.len()-2-i])
+        if craft >= 0:
+            loop i in 0..forward.len()-1: route.push(forward[forward.len()-2-i])
+        else:
+            loop i in 0..sea_base.len(): route.push(sea_base[sea_base.len()-1-i])
     reason = Reason(purpose=if craft >= 0: Purpose.repair else: Purpose.return_home,actor=person,origin=origin,destination=destination,amount_cents=fare)
     w.trips[id] = Trip(id=id,actor=person,craft=craft,mode=if craft >= 0: TripMode.tow else: TripMode.ferry,state=.preparing,origin=origin,destination=destination,reason=reason,route=route,cruise_mm_per_sec=if craft >= 0: 6000 else: 8000,departed_tick=w.tick,last_tick=w.tick,eta_tick=w.tick)
     w.public_boats.push(PublicBoatTask(trip=id,person=person,craft=craft,aftermath=aftermath,origin=origin,destination=destination,dispatch_minute=w.minute+90,delivery_segment=forward.len()-1,account=account,fare=fare,pose=Pose(pos=route[0])))
@@ -60,6 +77,60 @@ _guarded_request_service = (w: mut World, person: int, destination: int, craft: 
 
 request_ferry = (w: mut World, person: int, destination: int) -> int: request_service(w,person,destination)
 request_tow = (w: mut World, person: int, craft: int, workshop: int) -> int: request_service(w,person,workshop,craft)
+
+# Advance a single active public boat trip to `to_tick` without running delivery/arrival commits.
+# Called by advance_public_boats each minute and by the vessel scene adapter before a give-way hold.
+advance_public_boat_trip = (w: mut World, id: int, to_tick: int):
+    if not (id in w.trips): return
+    if (w.trips[id].mode != .ferry and w.trips[id].mode != .tow) or w.trips[id].state != .active: return
+    remaining = to_tick - w.trips[id].last_tick
+    if remaining <= 0: return
+    if to_tick <= w.trips[id].hold_until_tick:
+        w.trips[id].last_tick = to_tick
+        w.trips[id].eta_tick += remaining
+        return
+    w.trips[id].last_tick = to_tick
+    last_seg = min(w.trips[id].route.len()-1, w.trips[id].segment_ticks.len())
+    is_ferry = w.trips[id].mode == .ferry
+    delivery_seg = last_seg
+    loop t in w.public_boats:
+        if t.trip == id and t.state == 1:
+            delivery_seg = min(last_seg, t.delivery_segment)
+            break
+    orig_shore = if is_ferry and w.trips[id].origin >= 0 and w.trips[id].origin < w.harbors.len(): boat_landing(w.harbors[w.trips[id].origin], ferry = true).0 else: vec3(0,0,0)
+    dest_shore = if is_ferry and w.trips[id].destination >= 0 and w.trips[id].destination < w.harbors.len(): boat_landing(w.harbors[w.trips[id].destination], ferry = true).0 else: vec3(0,0,0)
+    loop remaining > 0 and w.trips[id].segment < last_seg:
+        s = w.trips[id].segment; duration = max(1, w.trips[id].segment_ticks[s])
+        dt = min(remaining, duration - w.trips[id].segment_elapsed_ticks)
+        w.trips[id].segment_elapsed_ticks += dt; remaining -= dt
+        a = w.trips[id].route[s]; b = w.trips[id].route[s+1]
+        p_hull = world_lerp(world_point(a), world_point(b), f64(w.trips[id].segment_elapsed_ticks)/f64(duration))
+        hull_pose = Pose()
+        place_pose(hull_pose, p_hull)
+        dwell = f64(length((b-a).xz)) < 0.5
+        loop j in 0..w.public_boats.len():
+            if w.public_boats[j].trip != id or w.public_boats[j].state != 1: continue
+            w.public_boats[j].pose = hull_pose
+            if w.public_boats[j].delivered or s >= w.public_boats[j].delivery_segment: continue
+            if w.public_boats[j].craft < 0:
+                pj = w.public_boats[j].person
+                if s <= 1 and delivery_seg >= 3 and f64(length((w.trips[id].route[2]-w.trips[id].route[1]).xz)) < 0.5:
+                    cur = pose_point(w.people[pj].pose)
+                    dx = f64(orig_shore.x) - cur.x; dz = f64(orig_shore.z) - cur.z
+                    hd = sqrt(dx*dx + dz*dz)
+                    step_m = f64(dt) / 60.0 * 1.45
+                    if hd <= step_m or hd < 0.05:
+                        place_pose(w.people[pj].pose, world_point(orig_shore))
+                    else:
+                        place_pose(w.people[pj].pose, WorldPoint(cur.x + dx/hd*step_m, f64(orig_shore.y), cur.z + dz/hd*step_m))
+                else if s == delivery_seg - 1 and dwell:
+                    place_pose(w.people[pj].pose, world_point(dest_shore))
+                else:
+                    w.people[pj].pose = hull_pose
+            else:
+                w.aircraft[w.public_boats[j].craft].pose = hull_pose
+        if w.trips[id].segment_elapsed_ticks >= duration:
+            w.trips[id].segment += 1; w.trips[id].segment_elapsed_ticks = 0
 
 _guarded_advance_public_boats = (w: mut World):
     loop i in 0..w.public_boats.len():
@@ -79,53 +150,83 @@ _guarded_advance_public_boats = (w: mut World):
                 continue
             w.public_boats[i].state = 1; w.trips[id].state = .active
             w.trips[id].departed_tick = w.tick; w.trips[id].last_tick = w.tick
+            # Co-board any other ready ferry passengers waiting at the same origin for the same destination.
+            co_riders: int[] = []
+            if w.public_boats[i].craft < 0:
+                loop j in 0..w.public_boats.len():
+                    if j == i or w.public_boats[j].state != 0 or w.public_boats[j].craft >= 0: continue
+                    if w.public_boats[j].origin != origin or w.public_boats[j].destination != dest: continue
+                    if w.minute < w.public_boats[j].dispatch_minute: continue
+                    if co_riders.len() >= 5: break
+                    pj = w.public_boats[j].person
+                    if w.people[pj].place == origin and w.people[pj].trip < 0 and passenger_craft(w,pj) < 0:
+                        co_riders.push(j)
             total = 0
+            deliv = w.public_boats[i].delivery_segment
+            orig_shore = if w.public_boats[i].craft < 0: boat_landing(w.harbors[origin], ferry = true).0 else: vec3(0,0,0)
+            max_walk_d = if w.public_boats[i].craft < 0: f64(length((w.people[p].pose.pos - orig_shore).xz)) else: 0.0
+            loop j in co_riders:
+                pj = w.public_boats[j].person
+                max_walk_d = max(max_walk_d, f64(length((w.people[pj].pose.pos - orig_shore).xz)))
+            t_approach = 0
             loop s in 0..w.trips[id].route.len()-1:
-                duration = max(1,int(ceil(f64(length(w.trips[id].route[s+1]-w.trips[id].route[s]))*60000.0/f64(w.trips[id].cruise_mm_per_sec))))
+                seg_len = f64(length(w.trips[id].route[s+1]-w.trips[id].route[s]))
+                duration = 1
+                if w.public_boats[i].craft < 0 and seg_len < 0.5:
+                    if s <= 1:
+                        need = int(ceil((max_walk_d / 1.35 + 6.0) * 60.0))
+                        duration = clamp(need - t_approach, 720, 3600)
+                    else:
+                        duration = 480
+                else:
+                    pier_leg = w.public_boats[i].craft < 0 and (s == 0 or s == 2 or s == deliv - 2 or s == deliv)
+                    spd_mm = if pier_leg: 3500 else: w.trips[id].cruise_mm_per_sec
+                    duration = max(1,int(ceil(seg_len*60000.0/f64(spd_mm))))
+                    if s == 0: t_approach = duration
                 w.trips[id].segment_ticks.push(duration); total += duration
             w.trips[id].eta_tick = w.tick+total
             w.active_trips.push(id)
             if w.public_boats[i].craft < 0:
                 w.places[origin].residents.remove(p)
                 w.people[p].trip = id; w.people[p].place = -1; w.people[p].state = .traveling
+                loop j in co_riders:
+                    pj = w.public_boats[j].person
+                    old_t = w.public_boats[j].trip
+                    w.trips[old_t].state = .arrived; w.trips[old_t].terminal_minute = w.minute
+                    w.public_boats[j].trip = id
+                    w.public_boats[j].delivery_segment = deliv
+                    w.public_boats[j].state = 1
+                    w.public_boats[j].pose = w.public_boats[i].pose
+                    w.places[origin].residents.remove(pj)
+                    w.people[pj].trip = id; w.people[pj].place = -1; w.people[pj].state = .traveling
+                    emit_event(w,.departed,origin,pj,-1,w.trips[old_t].reason)
             else:
                 craft = w.public_boats[i].craft
                 w.aircraft[craft].trip = id; w.aircraft[craft].place = -1; w.aircraft[craft].dock = -1
             emit_event(w,.departed,origin,p,-1,w.trips[id].reason)
-        remaining = w.tick-w.trips[id].last_tick; w.trips[id].last_tick = w.tick
-        loop remaining > 0 and w.trips[id].segment < w.trips[id].route.len()-1:
-            s = w.trips[id].segment; duration = w.trips[id].segment_ticks[s]
-            dt = min(remaining,duration-w.trips[id].segment_elapsed_ticks)
-            w.trips[id].segment_elapsed_ticks += dt; remaining -= dt
-            pose = Pose(pos=lerp(w.trips[id].route[s],w.trips[id].route[s+1],f32(f64(w.trips[id].segment_elapsed_ticks)/f64(duration))))
-            w.public_boats[i].pose = pose
-            if not w.public_boats[i].delivered:
-                if w.public_boats[i].craft < 0: w.people[p].pose = pose
-                else: w.aircraft[w.public_boats[i].craft].pose = pose
-            if w.trips[id].segment_elapsed_ticks >= duration:
-                w.trips[id].segment += 1; w.trips[id].segment_elapsed_ticks = 0
-            if not w.public_boats[i].delivered and w.trips[id].segment >= w.public_boats[i].delivery_segment:
-                w.public_boats[i].delivered = true
-                craft = w.public_boats[i].craft
-                if craft < 0:
-                    w.people[p].place = dest; w.people[p].trip = -1; w.people[p].state = .idle
-                    living_costs(w,p)
-                    w.people[p].pose.pos = w.harbors[dest].center+vec3(0,1.2,0)
-                    w.people[p].action = Action(activity=.wait,purpose=.return_home,end_minute=w.minute)
-                    w.people[p].next_decision_minute = w.minute
-                    if not (p in w.places[dest].residents): w.places[dest].residents.push(p)
-                else:
-                    w.aircraft[craft].place = dest; w.aircraft[craft].trip = -1; w.aircraft[craft].dock = -1
-                    w.aircraft[craft].state = if w.aircraft[craft].hull >= 350 and w.aircraft[craft].engine >= 350: CraftState.moored else: CraftState.workshop
-                    a = w.public_boats[i].aftermath
-                    if a >= 0:
-                        w.aftermath[a].kind = .workshop_plane; w.aftermath[a].place = dest; w.aftermath[a].pos = w.harbors[dest].buoy
-                    loop obligation in w.open_obligations:
-                        if w.obligations[obligation].craft == craft and w.obligations[obligation].kind == .repair:
-                            w.obligations[obligation].place = dest; w.obligations[obligation].reason.destination = dest
-                    w.trips[id].craft = -1
-                emit_event(w,.arrived,dest,p,-1,w.trips[id].reason)
-        if w.tick >= w.trips[id].eta_tick:
+        advance_public_boat_trip(w, id, w.tick)
+        if not w.public_boats[i].delivered and w.trips[id].segment >= w.public_boats[i].delivery_segment:
+            w.public_boats[i].delivered = true
+            craft = w.public_boats[i].craft
+            if craft < 0:
+                w.people[p].place = dest; w.people[p].trip = -1; w.people[p].state = .idle
+                living_costs(w,p)
+                w.people[p].pose.pos = boat_landing(w.harbors[dest], ferry = true).0
+                w.people[p].action = Action(activity=.wait,purpose=.return_home,end_minute=w.minute)
+                w.people[p].next_decision_minute = w.minute
+                if not (p in w.places[dest].residents): w.places[dest].residents.push(p)
+            else:
+                w.aircraft[craft].place = dest; w.aircraft[craft].trip = -1; w.aircraft[craft].dock = -1
+                w.aircraft[craft].state = if w.aircraft[craft].hull >= 350 and w.aircraft[craft].engine >= 350: CraftState.moored else: CraftState.workshop
+                a = w.public_boats[i].aftermath
+                if a >= 0:
+                    w.aftermath[a].kind = .workshop_plane; w.aftermath[a].place = dest; w.aftermath[a].pos = w.harbors[dest].buoy
+                loop obligation in w.open_obligations:
+                    if w.obligations[obligation].craft == craft and w.obligations[obligation].kind == .repair:
+                        w.obligations[obligation].place = dest; w.obligations[obligation].reason.destination = dest
+                w.trips[id].craft = -1
+            emit_event(w,.arrived,dest,p,-1,w.trips[id].reason)
+        if w.tick >= w.trips[id].eta_tick and w.trips[id].segment >= w.trips[id].route.len()-1:
             w.trips[id].state = .arrived; w.trips[id].terminal_minute = w.minute
             w.public_boats[i].state = 2; w.public_boats[i].return_minute = w.minute
 
