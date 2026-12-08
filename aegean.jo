@@ -506,7 +506,7 @@ chart_background_step = ():
     global chart_built, chart_job
     if not show_chart and frame_number() < 30: return
     if not show_chart and not fixed_step_run:
-        if title.open and (title_leaving != none or (title_first_waiting() and shaders_pending() > 0)): return
+        if title.open and (title_leaving != none or title.loading >= 0 or pending_load_game != none or (title_first_waiting() and shaders_pending() > 0)): return
         if title_handover_frame >= 0 and frame_number() <= title_handover_frame + 6: return
     slice = if show_chart: 0.008 else: CHART_SLICE
     if chart_built == none:
@@ -9648,21 +9648,32 @@ game_save_auto=false            # (the request under way is the autosave's, not 
 game_ui_note=""                 # the pause menu's Game page: what the player's last request came to
 saved_toast_at= -100.0          # (when the last autosave finished: the quiet "Saved" card)
 
+pending_load_game: lt.SaveGame? = none
+pending_load_session: GameSession? = none
+pending_load_slot = -1
+pending_load_folks: Folk[] = []
+pending_load_folk_at = -1
+
+clear_pending_load = ():
+    global pending_load_game,pending_load_session,pending_load_slot,pending_load_folks,pending_load_folk_at
+    pending_load_game=none;pending_load_session=none;pending_load_slot= -1;pending_load_folks=[];pending_load_folk_at= -1
+
 # A new situation/story cannot silently attach itself to the previous save slot.
 # An already submitted browser transaction can finish, but its result belongs to its old epoch.
 detach_game_slot_context = ():
     global game_session_epoch,game_active_slot,game_slots_known,game_save_command,game_autosave
     game_session_epoch+=1;game_active_slot= -1;game_slots_known=false;game_save_command="";game_autosave=AutosaveClock()
+    clear_pending_load()
     global game_save_auto,game_ui_note
     game_save_auto=false;game_ui_note=""
 
 game_save_slots = () -> GameSlotView[]: game_slot_views
 game_save_status = () -> GameSaveStatus:
-    GameSaveStatus(game_saves.ready,game_saves.busy or game_save_command!="" or game_saves.loaded!=none,game_saves.operation,game_saves.slot,game_saves.sequence,game_saves.error,active_slot=game_active_slot)
+    GameSaveStatus(game_saves.ready,game_saves.busy or game_save_command!="" or game_saves.loaded!=none or pending_load_game!=none,game_saves.operation,game_saves.slot,game_saves.sequence,game_saves.error,active_slot=game_active_slot)
 
 queue_game_slot = (command: str,slot: int) -> bool:
     global game_save_command,game_save_requested
-    if not game_saves.ready or game_saves.busy or game_save_command!="" or game_saves.loaded!=none or not valid_slot(slot): return false
+    if not game_saves.ready or game_saves.busy or game_save_command!="" or game_saves.loaded!=none or pending_load_game!=none or not valid_slot(slot): return false
     game_save_command=command;game_save_requested=slot
     true
 request_game_save = (slot: int) -> bool: queue_game_slot("save",slot)
@@ -9797,7 +9808,7 @@ reset_scene_moments = ():
     company = Company(); taking = Taking(); left_table = []; job = PlaneJob(); gaze = Gaze()
     tender_xfer = TenderTransfer(); tender_way_on = false
 
-apply_saved_game = (game: lt.SaveGame,session: GameSession) -> bool:
+apply_saved_game = (game: lt.SaveGame,session: GameSession,prepared_folks: Folk[]? = none) -> bool:
     global living_world,presentation,pc,me,traffic,traffic_scene,air_events,all_air_traffic,vessels,battle,vessel_bindings,vessel_mooring,sos
     global walker_point,walker_published,folks,folk_sync_t,notebook,my_jobs,t,wind_bias,wind_now,follow,follow_frame,free,descent_camera
     global ui,ui_folk,ui_place,ui_line,ui_news,ui_turn,ui_job,ui_mission,battle_card,war_chart,view_target,target_scan,rope,was_moored,rt,rt_watch
@@ -9807,9 +9818,12 @@ apply_saved_game = (game: lt.SaveGame,session: GameSession) -> bool:
     global leisure,leisure_at,leisure_spent,leisure_had,leisure_ui,leisure_line,skip,served_look_until,served_pending
     global fish,fish_throws,fish_rings,fish_landed_at,fish_bucket_beside
     # Everything that can reject the load is checked before any running state is replaced.
-    if session_error(game,session)!="" or session.flyer.model<0 or session.flyer.model>=craft_models.len(): return false
+    if session_error(game,session,false)!="" or session.flyer.model<0 or session.flyer.model>=craft_models.len(): return false
     fleet=VesselFleet();fight=Battle()
     if not restore_war_scene(game.world,fleet,fight): return false
+    if session.boat_help.vessel>=0:
+        k=vessel_index(fleet,session.boat_help.vessel)
+        if k<0 or fleet.ships[k].lane!=session.boat_help.lane or sea_lane_index(fleet,session.boat_help.lane)<0: return false
     hush_audio(audio);hush_combat_audio(combat_audio);hush_battle_radio(battle_radio);hush_engines(hearing)
     life_audio.hush_life_audio(life_sound);ambience_hush(world_ambience.sound);radio.radio_silence(cockpit_radio)
     set_speed_scale(session.speed);lt.scale_airframes(session.speed);set_lift_scale(session.lift);set_bullet_scale(session.bullets)
@@ -9856,7 +9870,9 @@ apply_saved_game = (game: lt.SaveGame,session: GameSession) -> bool:
     global cam_last, served_look_t
     camera_blend_cancel(cam_blend); cam_last = CameraPose(); served_look_t = 0.0
     clear_walk_presentations()
-    folks=[];sync_folk(folks,living_world,towns);folk_sync_t=t
+    if let ready_folks = prepared_folks: folks = ready_folks
+    else: folks=[];sync_folk(folks,living_world,towns)
+    folk_sync_t=t
     my_jobs={}
     loop id in living_world.active_jobs:
         job=living_world.jobs[id]
@@ -9943,13 +9959,15 @@ step_game_save = ():
     if game_saves.phase!="pack": return
     if (world_held() or living_world.minute!=save_frame_minute) and save_waited<30: save_waited+=1; return
     save_waited=0
-    step_game_slots(game_saves,if fixed_step_run: WHOLE_SLICE else: if paused: 12.0 else: 3.0)
+    budget = if fixed_step_run: WHOLE_SLICE else: if paused: (if game_saves.operation=="load": 20.0 else: 12.0) else: 3.0
+    step_game_slots(game_saves,budget)
 
 process_game_saves = () -> bool:
     global save_frame_minute
     save_frame_minute=living_world.minute
     global game_save_seen,game_active_slot,game_slots_known,game_slot_views,game_save_command,game_save_requested,game_save_error_logged,game_operation_epoch
     global game_save_auto,game_ui_note,saved_toast_at
+    global pending_load_game,pending_load_session,pending_load_slot,pending_load_folks,pending_load_folk_at
     poll_game_slots(game_saves)
     if game_saves.ready and not game_saves.busy and (not game_slots_known or game_save_seen!=game_saves.sequence):
         game_slot_views=list_game_slots(game_saves,terrain_key())
@@ -9991,9 +10009,41 @@ process_game_saves = () -> bool:
     if let game=take_game_slot(game_saves):
         if game_operation_epoch!=game_session_epoch:return false
         runtime=read_game_session(game)
-        if runtime is GameSession and apply_saved_game(game,runtime):
-            game_active_slot=game_saves.slot;ack_autosave(game_autosave,true)
-            game_ui_note="Loaded slot {game_saves.slot+1}."
+        if runtime is GameSession:
+            if fixed_step_run:
+                if apply_saved_game(game,runtime):
+                    game_active_slot=game_saves.slot;ack_autosave(game_autosave,true)
+                    game_ui_note="Loaded slot {game_saves.slot+1}."
+                    set_paused(false)
+                    return true
+            else:
+                # Stage townsfolk figure building across frames before swapping into live play so
+                # the handover frame does not upload ~390 figure buffers alongside the first terrain pass.
+                staged = game
+                w = staged.world
+                fares.restore_fares(w)
+                staged.world = w
+                pending_load_game=staged;pending_load_session=runtime;pending_load_slot=game_saves.slot
+                pending_load_folks=[];pending_load_folk_at=0
+        else:
+            game_saves.error="The saved player could not be restored; the running game is unchanged."
+            game_ui_note=game_saves.error
+    if let pgame = pending_load_game:
+        if game_operation_epoch!=game_session_epoch: clear_pending_load(); return false
+        began = time()
+        folk_budget = if title.open or paused: 0.016 else: 0.006
+        loop pending_load_folk_at < pgame.world.people.len():
+            _ = sync_folk_person(pending_load_folks, pgame.world, towns, pending_load_folk_at)
+            pending_load_folk_at += 1
+            if (time() - began) >= folk_budget: break
+        if pending_load_folk_at < pgame.world.people.len(): return false
+        psess = pending_load_session!
+        pfolks = pending_load_folks
+        pslot = pending_load_slot
+        clear_pending_load()
+        if apply_saved_game(pgame, psess, prepared_folks = pfolks):
+            game_active_slot=pslot;ack_autosave(game_autosave,true)
+            game_ui_note="Loaded slot {pslot+1}."
             # (the loaded game carries on at once; the menu has done its work)
             set_paused(false)
             return true
@@ -10286,14 +10336,15 @@ title_update = (dt: f64):
         else:
             _ = warm_up_shaders(max_count = (if title_first_waiting(): 3 else: 1), max_ms = if fixed_step_run: -1.0 else: if title_leaving != none: 16.0 else: 24.0)
     title_jobs_now = time() - jobs_began
+    if game_saves.phase == "pack":
+        step_game_slots(game_saves, if fixed_step_run: WHOLE_SLICE else: if title_leaving != none or title.loading >= 0: 28.0 else: 8.0)
     if process_game_saves():
         title_begin()
         return
     title_leave_step()
     if not title.open: return
-    # (while leaving into play the screen is solid dusk with only the loading propeller: do not
-    # waste frame budget advancing the invisible title reel behind it)
-    if title_leaving != none and not title_preparing_strait(): return
+    # (while leaving into play or loading a slot, do not waste frame budget advancing the title reel behind it)
+    if (title_leaving != none and not title_preparing_strait()) or (not fixed_step_run and title.loading >= 0 and (game_saves.busy or pending_load_game != none)): return
     if not game_save_status().busy: title.loading = -1
     title_advance_shot(dt, home, craft_models, living_world, world_hidden, effect_pipelines_ready)
     title_racer_wakes(craft_models, spray_ps, t)
