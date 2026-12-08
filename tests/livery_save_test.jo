@@ -1,0 +1,151 @@
+# Custom pilot livery meshes live at process-local craft_models indices >= base_craft_model_count()
+# and are rebuilt from World.aircraft[c].paint on load. Verify that:
+#  1. Saving never serializes volatile model indices into WarSceneCheckpoint, GameSession, or World.
+#  2. Legacy saves that already contain volatile indices (>= base_craft_model_count(), negative, or
+#     out-of-range) load cleanly against a fresh craft_models array without crashing or losing paint.
+use '../src/game_session.jo'
+use '../src/air_arm.jo'
+use '../src/air_events.jo'
+use '../src/air_race.jo'
+use '../src/airfields.jo'
+use '../src/living_seed.jo'
+use '../src/living_save_codec.jo'
+use '../src/living_save.jo'
+use '../src/living_types.jo'
+use '../src/living_scene.jo'
+use '../src/traffic.jo'
+use '../src/pilot.jo'
+use '../src/flight.jo'
+use '../src/planes.jo'
+use '../src/world_point.jo'
+use '../src/combat.jo'
+use '../src/combat_bridge.jo'
+use '../src/vessel_types.jo'
+use '../src/war_checkpoint.jo'
+use '../src/scenarios.jo'
+use '../src/sortie.jo'
+use '../src/aircraft_paint.jo'
+use '../src/pilot_liveries.jo'
+
+_fixture = () -> (World, GameSession, SceneAdapter):
+    w = build_world(u64(42))
+    c = w.people[w.player].craft
+    w.aircraft[c].model_index = 0
+    flyer = make_flyer(.gull, 0, [], w.aircraft[c].pose.pos, 0)
+    flyer.state.fuel = f64(w.aircraft[c].fuel_ml) / 1000
+    flyer.state.position = w.aircraft[c].pose.pos
+    adapter = SceneAdapter()
+    bind_living_player(flyer, w, adapter)
+    session = GameSession(flyer = flyer, player_position = w.people[w.player].pose.pos,
+        player_point = world_point(w.people[w.player].pose.pos), world_time = 12.25, accumulator = 0.004)
+    (w, session, adapter)
+
+test "saving strips volatile livery model indices while keeping paint identity and live models intact":
+    f = _fixture(); w = f.0; session = f.1; adapter = f.2
+    base_n = base_craft_model_count()
+    stale = base_n + 10
+    cid = 1
+    owner = w.aircraft[cid].owner
+    kind = Craft(int(w.aircraft[cid].kind))
+    custom = paint_to_record(pilot_paint(999, int(kind), 0, "Test Pilot", LiveryStyle.personal))
+    w.aircraft[cid].paint = custom
+    spec = craft_spec(kind, [])
+    st = make_flyer(kind, default_craft_model(kind), [], vec3(0, 120, 0), 0.0).state
+    battle = Battle(enabled = true, engagement = SORTIE_ENGAGEMENT)
+    battle.actors.push(Combatant(cid, owner, IERAX_SIDE, spec, st, external = false, human = false,
+        present = true, model = stale, engagement = SORTIE_ENGAGEMENT))
+    # Also seed an air-club pilot and an air-arm pilot with volatile model indices.
+    session.air.pilots.push(AirClubPilot(cid, owner, 0, stale, st, FlightPlan(), last_tick = w.tick))
+    session.air.arm.push(ArmPilot(2, w.aircraft[2].owner, 0, 0, stale, st, last_tick = w.tick))
+
+    game = capture_game(w, PresentationState(), session, [], adapter, VesselFleet(), battle, 123, SaveSummary())
+    assert(game is SaveGame, if game is LivingSaveError: game.message else: "")
+    # Live battle actor in memory keeps its painted mesh index.
+    assert(battle.actors[0].model == stale)
+    # Saved checkpoint must contain ONLY persistent catalogue indices (< base_n) and keep paint.
+    if game is SaveGame:
+        assert(game.world.aircraft[cid].paint == custom)
+        raw_war = from_text[WarSceneCheckpoint](game.world.war.scene_checkpoint)
+        assert(raw_war is WarSceneCheckpoint)
+        if raw_war is WarSceneCheckpoint:
+            assert(raw_war.battle.actors[0].model >= 0 and raw_war.battle.actors[0].model < base_n)
+        raw_sess = from_text[GameSession](game.session)
+        assert(raw_sess is GameSession)
+        if raw_sess is GameSession:
+            assert(raw_sess.air.pilots[0].model >= 0 and raw_sess.air.pilots[0].model < base_n)
+            assert(raw_sess.air.arm[0].model >= 0 and raw_sess.air.arm[0].model < base_n)
+
+test "legacy saves with out-of-bounds volatile model indices load cleanly without losing custom paint":
+    f = _fixture(); w = f.0; session = f.1; adapter = f.2
+    models = build_craft_models()
+    base_n = base_craft_model_count()
+    assert(models.len() == base_n)
+    stale = base_n + 10
+    cid = 1
+    owner = w.aircraft[cid].owner
+    kind = Craft(int(w.aircraft[cid].kind))
+    custom = paint_to_record(pilot_paint(999, int(kind), 0, "Legacy Pilot", LiveryStyle.personal))
+    w.aircraft[cid].paint = custom
+    w.aircraft[cid].previous_owner = owner
+    spec = craft_spec(kind, models[default_craft_model(kind)].contacts)
+    st = make_flyer(kind, default_craft_model(kind), [], vec3(0, 120, 0), 0.0).state
+    battle = Battle(enabled = true, engagement = SORTIE_ENGAGEMENT)
+    battle.actors.push(Combatant(cid, owner, IERAX_SIDE, spec, st, external = false, human = false,
+        present = true, model = default_craft_model(kind), engagement = SORTIE_ENGAGEMENT))
+    session.air.pilots.push(AirClubPilot(cid, owner, 0, default_craft_model(kind), st, FlightPlan(), last_tick = w.tick))
+    session.air.arm.push(ArmPilot(2, w.aircraft[2].owner, 0, 0, default_craft_model(.fiat_cr20), st, last_tick = w.tick))
+
+    game_res = capture_game(w, PresentationState(), session, [], adapter, VesselFleet(), battle, 123, SaveSummary())
+    assert(game_res is SaveGame)
+    if game_res is SaveGame:
+        legacy = game_res
+        # Corrupt the saved text to match a pre-fix save that serialized volatile index 57+ everywhere.
+        wc_res = from_text[WarSceneCheckpoint](legacy.world.war.scene_checkpoint)
+        assert(wc_res is WarSceneCheckpoint)
+        if wc_res is WarSceneCheckpoint:
+            wc = wc_res
+            wc.battle.actors[0].model = stale
+            legacy.world.war.scene_checkpoint = to_text(wc)
+        legacy.world.aircraft[cid].model_index = stale
+        ls_res = from_text[GameSession](legacy.session)
+        assert(ls_res is GameSession)
+        if ls_res is GameSession:
+            ls = ls_res
+            ls.air.pilots[0].model = stale
+            ls.air.arm[0].model = stale + 1
+            legacy.session = to_text(ls)
+
+        packed = pack_binary_living_save(legacy)
+        unpacked = unpack_binary_living_save(packed.0, packed.1)
+        assert(unpacked != none)
+        restored = unpacked!
+        runtime_res = read_game_session(restored)
+        assert(runtime_res is GameSession, if runtime_res is LivingSaveError: runtime_res.message else: "")
+        if runtime_res is GameSession:
+            runtime = runtime_res
+            assert(runtime.air.pilots[0].model >= 0 and runtime.air.pilots[0].model < models.len())
+            assert(runtime.air.arm[0].model >= 0 and runtime.air.arm[0].model < models.len())
+
+            rfleet = VesselFleet(); rbattle = Battle()
+            assert(restore_war_scene(restored.world, rfleet, rbattle))
+            assert(rbattle.actors[0].model >= 0 and rbattle.actors[0].model < models.len())
+
+            # Every downstream traffic/spec/combat builder works against fresh models (len == base_n).
+            rw = restored.world
+            tr = make_living_traffic(rw, models)
+            assert(tr.len() > 0)
+            loop item in tr: assert(item.model >= 0 and item.model < models.len())
+            ev = air_event_traffic(runtime.air, rw, models)
+            assert(ev.len() == 2)
+            loop item in ev: assert(item.model >= 0 and item.model < models.len())
+            sc = scenario_air_traffic(rw, rbattle, SORTIE_ENGAGEMENT)
+            assert(sc.len() == 1 and sc[0].model >= 0 and sc[0].model < models.len())
+            # Guarded register_combat_body with a corrupted model_index also stays in bounds.
+            rw.aircraft[cid].model_index = stale
+            cb = Battle()
+            bi = register_combat_body(cb, rw, cid, spec, st)
+            assert(bi >= 0 and cb.actors[bi].model >= 0 and cb.actors[bi].model < models.len())
+            # Custom paint identity survived intact.
+            assert(rw.aircraft[cid].paint == custom)
+            assert(safe_craft_model(models, -5, kind) == default_craft_model(kind))
+            assert(safe_craft_model(models, stale, kind) == default_craft_model(kind))

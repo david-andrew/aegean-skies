@@ -1,0 +1,167 @@
+# Two-process save/load probe for custom pilot liveries in air traffic & combat:
+# Process 1 ("save") saves slot 0 while an active combatant in all_air_traffic carries a
+# custom livery mesh at craft_models index >= 57, and also writes a legacy pre-fix save
+# into slot 1 whose WarSceneCheckpoint contains model=57 directly.
+# Process 2 ("load", LIVERY_SLOT=0 or 1) boots fresh (craft_models.len() <= 54), loads the
+# slot, runs update() and draw() (including draw_world craft shadows at aegean.jo:19150), and
+# verifies zero crash and full custom-livery rebuild without loss.
+build:
+    name = "Aegean livery save probe"
+    js = "../src/web_compat.js"
+
+import '../aegean.jo' as game
+import '../src/living_save.jo' as saves
+use '../src/game_slots.jo'
+use '../src/game_session.jo'
+use '../src/war_checkpoint.jo'
+use '../src/combat.jo'
+use '../src/sortie.jo'
+use '../src/planes.jo'
+use '../src/aircraft_paint.jo'
+use '../src/pilot_liveries.jo'
+use '../src/settlements.jo'
+
+finish_settlement_registry()
+base_update: (f64) -> void = game.update
+base_draw: () -> void = game.draw
+
+mode = env("LIVERY_CASE") ?? "save"
+slot = to_int(env("LIVERY_SLOT") ?? "0") ?? 0
+stage = 0
+loaded_frames = 0
+target_craft = -1
+expected_paint = ""
+drawn_after_load = 0
+drawn_rebuilt = false
+
+draw = ():
+    global drawn_after_load, drawn_rebuilt
+    if mode == "save": return
+    if stage == 2 and drawn_after_load < 3:
+        base_draw()
+        drawn_after_load += 1
+    else if stage == 3 and not drawn_rebuilt:
+        base_draw()
+        drawn_rebuilt = true
+
+_write_legacy_slot = (src_slot: int, dst_slot: int, cid: int, stale_model: int):
+    res = saves.load_game(game.terrain_key(), slot_prefix(src_slot))
+    if res is saves.LivingSaveError: panic("legacy load failed: " + res.message)
+    g = res as saves.SaveGame
+    w = g.world
+    # Inject volatile model=57 into WarSceneCheckpoint.battle.actors (exact pre-fix crash)
+    # and into w.aircraft[cid].model_index to verify both old-save paths load cleanly.
+    saved_war = from_text[WarSceneCheckpoint](w.war.scene_checkpoint)
+    if saved_war is TextError: panic("bad war checkpoint: " + saved_war.message)
+    wc = saved_war as WarSceneCheckpoint
+    found = false
+    loop k in 0..wc.battle.actors.len():
+        if wc.battle.actors[k].craft == cid:
+            wc.battle.actors[k].model = stale_model
+            found = true
+    assert(found, "expected actor for craft {cid} in saved WarSceneCheckpoint")
+    w.war.scene_checkpoint = to_text(wc)
+    # Also inject stale model into GameSession.air pilots/arm if any exist
+    sess_res = from_text[GameSession](g.session)
+    if sess_res is TextError: panic("bad session: " + sess_res.message)
+    sess = sess_res as GameSession
+    loop k in 0..sess.air.pilots.len():
+        sess.air.pilots[k].model = stale_model
+    loop k in 0..sess.air.arm.len():
+        sess.air.arm[k].model = stale_model
+    gen = saves.save_game(w, g.presentation, g.terrain_key, slot_prefix(dst_slot), to_text(sess), g.summary)
+    if gen is saves.LivingSaveError: panic("legacy save failed: " + gen.message)
+
+update = (dt: f64):
+    global stage, loaded_frames, target_craft, expected_paint
+    base_update(dt)
+    assert(frame_number() < 2400, "Timed out in {mode} slot={slot} stage={stage} save_phase={game.game_saves.phase}")
+    assert(game.game_saves.error == "", "save error: " + game.game_saves.error)
+    if mode == "save":
+        if game.game_slot_views.len() != 3 or game.game_saves.busy or game.game_save_command != "" or not game.living_world.far.populated: return
+        if stage == 0:
+            assert(game.traffic.len() > 0, "expected living traffic")
+            cid = game.traffic[0].craft
+            target_craft = cid
+            # Ensure this aircraft has a distinct custom paint string that will be mapped to index >= 57.
+            kind = int(game.living_world.aircraft[cid].kind)
+            base = game.pilot_livery_base(cid)
+            custom = paint_to_record(pilot_paint(999, kind, base, "Test Pilot", LiveryStyle.personal))
+            game.living_world.aircraft[cid].paint = custom
+            expected_paint = custom
+            # Pad craft_models past 57 (as happens in a long session with many painted far aircraft),
+            # then let the game's own pilot_livery_step + pilot_livery_remap build and assign cid's
+            # custom livery at index >= 57!
+            loop game.craft_models.len() < 57:
+                game.craft_models.push(game.craft_models[0])
+            game.assign_pilot_liveries()
+            # Put this craft in battle.actors under SORTIE_ENGAGEMENT so scenario_air_traffic
+            # includes it in all_air_traffic within shadow distance of the player on reload.
+            near_pos = game.me.pos + vec3(0, 60, -80)
+            st = game.traffic[0].state
+            st.position = near_pos
+            st.on_water = false
+            st.moored = false
+            ci = combat_index(game.battle, cid)
+            actor = Combatant(cid, game.traffic[0].person, IERAX_SIDE, game.traffic[0].spec, st,
+                external = false, human = false, present = true, model = default_craft_model(game.traffic[0].kind),
+                engagement = SORTIE_ENGAGEMENT, previous = near_pos, rally = near_pos)
+            if ci >= 0: game.battle.actors[ci] = actor
+            else: game.battle.actors.push(actor)
+            game.battle.enabled = true
+            game.patrol.stage = .out
+            game.patrol.day = 0
+            game.patrol.flight = [cid]
+            stage = 1
+        else if stage == 1:
+            # Wait for pilot_livery_step + pilot_livery_remap to build and stamp model >= 57!
+            ci = combat_index(game.battle, target_craft)
+            if ci < 0 or game.battle.actors[ci].model < 57: return
+            print("LIVERY_STAMPED craft={target_craft} actor_model={game.battle.actors[ci].model} models={game.craft_models.len()}")
+            game.set_paused(true)
+            assert(game.request_game_save(0))
+            stage = 2
+        else if stage == 2:
+            if not game.game_slot_views[0].exists or game.game_active_slot != 0: return
+            # Write slot 1 as an authentic pre-fix legacy save containing volatile model=57.
+            _write_legacy_slot(0, 1, target_craft, 57)
+            print("LIVERY_SAVED craft={target_craft} models={game.craft_models.len()} paint_len={expected_paint.len()}")
+            print("LIVERY_PASS save")
+            exit(0)
+    else:
+        if stage == 0:
+            if game.game_slot_views.len() != 3 or game.game_saves.busy or game.game_save_command != "": return
+            assert(game.craft_models.len() < 57, "fresh process must have craft_models.len() < 57, got {game.craft_models.len()}")
+            assert(game.game_slot_views[slot].exists, "expected saved slot {slot}")
+            assert(game.request_game_load(slot))
+            stage = 1
+        else if stage == 1:
+            if game.game_saves.loaded != none or game.game_active_slot != slot: return
+            # Verify loaded state immediately on frame 0 after load (before any livery rebuild).
+            assert(game.patrol.flight.len() == 1, "expected restored patrol flight")
+            target_craft = game.patrol.flight[0]
+            assert(game.living_world.aircraft[target_craft].paint != "", "custom paint identity lost on load")
+            stage = 2
+        else if stage == 2:
+            # Verify every air-traffic and combat model index is in bounds every frame!
+            loop tr in game.all_air_traffic:
+                assert(tr.model >= 0 and tr.model < game.craft_models.len(), "all_air_traffic model {tr.model} out of bounds (len {game.craft_models.len()})")
+            loop a in game.battle.actors:
+                if a.present:
+                    assert(a.model >= 0 and a.model < game.craft_models.len(), "battle actor model {a.model} out of bounds (len {game.craft_models.len()})")
+            loaded_frames += 1
+            if drawn_after_load >= 3 and game.pilot_livery_queue.len() == 0:
+                # Verify custom livery was rebuilt and applied without loss, then draw one more frame!
+                ci = combat_index(game.battle, target_craft)
+                assert(ci >= 0, "restored combatant missing")
+                base_n = default_craft_model(Craft(CRAFT_NAMES.len() - 1)) + 1
+                m = game.battle.actors[ci].model
+                assert(m >= base_n and m < game.craft_models.len(), "expected rebuilt custom livery model >= {base_n}, got {m} (len {game.craft_models.len()})")
+                stage = 3
+        else if stage == 3:
+            if not drawn_rebuilt: return
+            ci = combat_index(game.battle, target_craft)
+            m = game.battle.actors[ci].model
+            print("LIVERY_LOADED slot={slot} craft={target_craft} model={m} models={game.craft_models.len()} drawn={drawn_after_load + 1} frames={loaded_frames}")
+            print("LIVERY_PASS load_{slot}")
+            exit(0)
