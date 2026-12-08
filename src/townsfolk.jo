@@ -47,6 +47,13 @@ struct Folk:
     boat_step = 0                   # 0 none, 1 walk to pier, 2 step aboard, 3 seated aboard, 4 step ashore
     boat_step_t = 0.0
     boat_from: vec3 = vec3(0,0,0)
+    air_riding = false              # climbing aboard, seated in cockpit, or alighting from an NPC aircraft
+    air_craft = -1                  # aircraft id carrying them
+    air_trip = -1                   # active aircraft Trip id
+    air_step = 0                    # 0 none, 1 walk to dock, 2 climb aboard, 3 seated in cockpit, 4 alight onto dock
+    air_step_t = 0.0
+    air_wait = 0.0
+    air_from: vec3 = vec3(0,0,0)
     was_carrier = false
     activity: LifeActivity = .wait
     cycling = false
@@ -265,13 +272,25 @@ person_boat_trip = (w: World, k: int) -> int:
     if tr.mode == .boat or tr.mode == .ferry: return t_id
     -1
 
+# Active NPC aircraft trip flown or ridden by person `k`, or -1.
+person_air_trip = (w: World, k: int) -> int:
+    if k < 0 or k >= w.people.len() or k == w.player: return -1
+    t_id = w.people[k].trip
+    if t_id < 0 or not (t_id in w.trips): return -1
+    tr = w.trips[t_id]
+    if tr.state == .arrived or tr.state == .failed: return -1
+    if tr.mode == .aircraft and tr.craft >= 0 and tr.craft < w.aircraft.len():
+        if tr.actor == k or k in w.aircraft[tr.craft].passengers: return t_id
+    -1
+
 # The same projection can be prepared for an incoming world a few figures per frame.
 sync_folk_person = (folks: mut Folk[], w: World, towns: Town[], k: int, cam: vec3 = vec3(0,0,0), dir: vec3 = vec3(0,0,-1), sight_aware: bool = false) -> bool:
     p = w.people[k]
     if p.occupation == .player or lt.person_vehicle_bound(w,p.id): return false
     boat_t = person_boat_trip(w, k)
+    air_t = person_air_trip(w, k)
     far_here = p.far_home>=0 and p.id in w.far.near_people
-    here = boat_t >= 0 or far_here or (p.far_visit >= 0 and p.return_passage_needed) or (p.place >= 0 and p.place < towns.len() and p.state != .traveling and p.state != .departed)
+    here = boat_t >= 0 or air_t >= 0 or far_here or (p.far_visit >= 0 and p.return_passage_needed) or (p.place >= 0 and p.place < towns.len() and p.state != .traveling and p.state != .departed)
     actual_place = lt.person_place(w,p.id)
     if let fare = w.fares.get(k):
         index = add_folk_now(folks,w,k)
@@ -284,11 +303,24 @@ sync_folk_person = (folks: mut Folk[], w: World, towns: Town[], k: int, cam: vec
             found = true
             if boat_t >= 0:
                 f.boat_trip = boat_t
+            else if air_t >= 0:
+                f.air_trip = air_t; f.air_craft = w.trips[air_t].craft
             else if f.boat_trip >= 0:
                 f.boat_trip = -1; f.boat_riding = false; f.boat_vessel = -1; f.boat_step = 0; f.boat_step_t = 0.0
                 if actual_place >= 0: f.place = actual_place
                 f.target = p.pose.pos
                 f.shown = true
+            else if f.air_trip >= 0:
+                was_seated = f.air_step == 3
+                f.air_trip = -1
+                if actual_place >= 0: f.place = actual_place
+                f.target = p.pose.pos
+                if was_seated and sight_aware and _folk_in_view(p.pose.pos, cam, dir, 600.0):
+                    f.air_step = 4; f.air_step_t = 0.0; f.air_from = f.pos; f.air_riding = true; f.shown = true
+                else:
+                    f.air_riding = false; f.air_craft = -1; f.air_step = 0; f.air_step_t = 0.0; f.air_wait = 0.0
+                    f.pos = p.pose.pos; f.precise = world_point(p.pose.pos); f.published = p.pose.pos; f.precise_ready = true
+                    f.shown = true
             else if f.place != actual_place:
                 f.place = actual_place
                 start = if sight_aware and _folk_in_sight(p.pose.pos, cam, dir): _entry_out_of_sight(towns, actual_place, p.pose.pos, cam, dir) else: p.pose.pos
@@ -297,12 +329,14 @@ sync_folk_person = (folks: mut Folk[], w: World, towns: Town[], k: int, cam: vec
                 f.precise = world_point(start); f.precise_ready = true; f.published = start
             if not sight_aware: f.shown = true
     if not found:
-        if boat_t >= 0:
-            start = p.pose.pos
+        if boat_t >= 0 or air_t >= 0:
+            cid = if air_t >= 0: w.trips[air_t].craft else: -1
+            start = if air_t >= 0 and cid >= 0: w.aircraft[cid].pose.pos else: p.pose.pos
+            orig_p = if air_t >= 0: w.trips[air_t].origin else: w.trips[boat_t].origin
             cents = if p.account >= 0 and p.account < w.accounts.len(): w.accounts[p.account].cents else: 0
             fig = if let given = handed_figures.get(p.id): given else: person_figure(p, cents, _take_folk_figure())
             handed_figures.remove(p.id)
-            folks.push(Folk(p.id, fig, w.trips[boat_t].origin, start, start, wait = f64(p.id % 5), boat_trip = boat_t))
+            folks.push(Folk(p.id, fig, orig_p, start, start, wait = f64(p.id % 5), boat_trip = boat_t, air_riding = air_t >= 0, air_craft = cid, air_trip = air_t, air_step = if air_t >= 0: 3 else: 0))
             folks[folks.len() - 1].day = fig
             if band_role(p.id) >= 0:
                 woman = person_woman(p.name)
@@ -446,7 +480,7 @@ update_folk = (folks: mut Folk[], w: mut World, towns: Town[], near: vec3, dt: f
             project_fare(f,fare,w.aircraft[fare.craft].place)
             actor_render_offsets.remove(p.id)
             continue
-        if person_boat_trip(w, p.id) >= 0:
+        if person_boat_trip(w, p.id) >= 0 or person_air_trip(w, p.id) >= 0 or f.air_step == 4:
             actor_render_offsets.remove(p.id)
             continue
         if lt.person_vehicle_bound(w,p.id):
@@ -664,7 +698,7 @@ draw_folk = (folks: Folk[], L: Light, t: f64, kit: InstrumentKit? = none):
     global look_capturing
     loop k in 0..folks.len():
         f = folks[k]
-        if f.fare_riding or f.boat_riding or not f.shown or length(f.pos - cam) > 500.0: continue
+        if f.fare_riding or f.boat_riding or f.air_riding or not f.shown or length(f.pos - cam) > 500.0: continue
         if k != look_folk and not sphere_in_frustum(f.pos + vec3(0, 1.0, 0), 2.5, origin, planes): continue
         # (the one the look is on: their figure taken for its outline as it is drawn)
         look_capturing = k == look_folk
