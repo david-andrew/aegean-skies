@@ -426,6 +426,55 @@ if (env("AEGEAN_WORLD") ?? "1") == "1":
     init_river_shaders()
     if env("AEGEAN_WORLD_CHECK") != none: print("geography fingerprint {geography_fingerprint()}")
 init_canal_geometry()
+# On web without KHR_parallel_shader_compile (e.g. Adreno 650 Chrome), Sloppy leaves
+# queued shaders in state 1 and links them 1-by-1 serially. Pre-starting them heaviest-first
+# once initial vertex buffers have uploaded lets ANGLE's GPU worker threads compile them in
+# parallel while title audio/economy prep runs, then drains them in submission order
+# (oldest/heaviest first) so most LINK_STATUS queries return without blocking.
+web_shader_queue: int[] = []
+web_shader_cursor = 0
+prestart_web_shaders = ():
+    when TARGET == "wasm":
+        global web_shader_queue
+        __warm_hook_run()
+        if __gl_parallel(): return
+        queued: (int, int)[] = []
+        loop i in 1..__glp_state.len():
+            if __glp_state[i] == 1:
+                queued.push((i, __glp[i].fs.len() + __glp[i].vs.len()))
+        if queued.len() == 0: return
+        sort(queued, (a: (int, int)) -> f64: -f64(a.1))
+        loop q in queued:
+            id = q.0
+            __glp[id].stages = __gl_program_start(__glp[id].prog, __glp[id].vs, __glp[id].fs)
+            __glp_state[id] = 2
+            web_shader_queue.push(id)
+
+drain_web_shaders = (max_count: int, max_ms: f64) -> int:
+    when TARGET == "wasm":
+        global web_shader_cursor
+        prestart_web_shaders()
+        if __gl_parallel(): return warm_up_shaders(max_count = max_count, max_ms = max_ms)
+        if shaders_pending() == 0 or max_count == 0: return shaders_pending()
+        t0 = time()
+        done = 0
+        loop web_shader_cursor < web_shader_queue.len() and shaders_pending() > 0 and (max_count < 0 or done < max_count):
+            id = web_shader_queue[web_shader_cursor]
+            if id <= 0 or id >= __glp_state.len() or __glp_state[id] == 0 or __glp_state[id] == 3:
+                web_shader_cursor += 1
+                continue
+            if done > 0 and max_ms >= 0.0 and (time() - t0) * 1000.0 >= max_ms: break
+            web_shader_cursor += 1
+            __glp_link(id)
+            done += 1
+        if shaders_pending() > 0 and (max_count < 0 or done < max_count) and (max_ms < 0.0 or (time() - t0) * 1000.0 < max_ms):
+            rem = if max_count < 0: -1 else: max_count - done
+            rem_ms = if max_ms < 0.0: -1.0 else: max(0.0, max_ms - (time() - t0) * 1000.0)
+            return warm_up_shaders(max_count = rem, max_ms = rem_ms)
+        return shaders_pending()
+    else:
+        return warm_up_shaders(max_count = max_count, max_ms = max_ms)
+
 depth_tex = build_depth_texture()
 sea_mesh = build_sea_mesh()
 # The legacy instances are allocated only when that path is selected.
@@ -456,6 +505,9 @@ CHART_SLICE = 0.003             # seconds of each frame
 chart_background_step = ():
     global chart_built, chart_job
     if not show_chart and frame_number() < 30: return
+    if not show_chart and not fixed_step_run:
+        if title.open and (title_leaving != none or (title_first_waiting() and shaders_pending() > 0)): return
+        if title_handover_frame >= 0 and frame_number() <= title_handover_frame + 6: return
     slice = if show_chart: 0.008 else: CHART_SLICE
     if chart_built == none:
         if let c = chart_step(chart_job, slice):
@@ -7938,7 +7990,10 @@ audio_capture_frames = int(f64(to_int(env("AEGEAN_AUDIO_SECONDS") ?? "") ?? 30) 
 audio_deferred = audio_enabled and title_will_open()
 audio_built = not audio_deferred
 audio_job = AudioBuild(environment = false)
-audio_job_step = 0               # (0 the sounds' pieces, 1 the far engines' hearing, 2 the guns')
+audio_job_step = 0               # (0 the sounds' pieces, 1 the far engines' hearing, 2 the guns', 3 the storm's)
+audio_job_sub = 0
+hearing_job = Hearing()
+combat_audio_job = CombatAudio()
 audio = if audio_enabled and not audio_deferred: start_audio(false) else: Audio()
 # AEGEAN_SKY_DAYS=d fixes the sky's day count (the Moon's age) for captures.
 sky_days_override: f64? = to_float(env("AEGEAN_SKY_DAYS") ?? "")
@@ -10087,16 +10142,24 @@ title_open_world = ():
 vessels_prewarmed = false        # (the ships' view made while the title is dusk: vessel_view_prewarm)
 # the next piece of the sounds made behind the title (all = true: every piece left, at once)
 step_audio_build = (all: bool):
-    global audio, hearing, combat_audio, audio_built, audio_job_step, audio_job, storm_audio
+    global audio, hearing, combat_audio, audio_built, audio_job_step, audio_job_sub, audio_job, hearing_job, combat_audio_job, storm_audio
     loop not audio_built:
         if audio_job_step == 0:
             if audio_build_step(audio_job):
-                audio = audio_job.a; audio_job = AudioBuild(); audio_job_step = 1
+                audio = audio_job.a; audio_job = AudioBuild(); audio_job_step = 1; audio_job_sub = 0
         else if audio_job_step == 1:
-            hearing = make_hearing(); audio_job_step = 2
+            if hearing_build_step(hearing_job, audio_job_sub):
+                hearing = hearing_job; hearing_job = Hearing(); audio_job_step = 2; audio_job_sub = 0
+            else: audio_job_sub += 1
+        else if audio_job_step == 2:
+            if combat_audio_build_step(combat_audio_job, audio_job_sub):
+                combat_audio = combat_audio_job; combat_audio_job = CombatAudio(); audio_job_step = 3; audio_job_sub = 0
+            else: audio_job_sub += 1
         else:
-            combat_audio = start_combat_audio(); storm_sound_start(storm_audio); audio_built = true
-            print("TITLE sounds made behind the title")
+            if storm_sound_build_step(storm_audio, audio_job_sub):
+                audio_built = true; audio_job_sub = 0
+                print("TITLE sounds made behind the title")
+            else: audio_job_sub += 1
         if not all: break
 
 # the first shot still held dark for its view to be drawn whole: the loading card stays up (the
@@ -10127,7 +10190,7 @@ title_prep_fraction = () -> f64:
 # Before the title shows: the islands' places a few a frame, then (after a frame that says so) the
 # towns' people and trade, in one step; the progress is on the loading card meanwhile.
 title_prepare = ():
-    global title_prep, title_prep_done_frame, title_shaders_total
+    global title_prep, title_prep_done_frame, title_shaders_total, vessels_prewarmed, vessel_view
     lay_out_screen()
     _ = process_game_saves()
     if loading_frames != none: return
@@ -10135,13 +10198,22 @@ title_prepare = ():
     # acted on once the title menu opens rather than silently dropped.
     if key_pressed(.enter) or key_pressed(.space): title.queued_enter = true
     if title_shaders_total < 0: title_shaders_total = shaders_pending()
-    if shaders_pending() > 0: _ = warm_up_shaders(max_count = 3, max_ms = if fixed_step_run: -1.0 else: 24.0)
+    web_overlap = false
+    when TARGET == "wasm":
+        if not fixed_step_run and not __gl_parallel(): web_overlap = true
+    if not web_overlap and shaders_pending() > 0:
+        _ = warm_up_shaders(max_count = 3, max_ms = if fixed_step_run: -1.0 else: 24.0)
     if title_prep == 0:
         if not settlement_registry.prepare_settlement_registry(): title_prep = 1
         return
     if title_open_world_step(if fixed_step_run: 1.0e30 else: time() + 0.008):
         title_prep = 2
         title_prep_done_frame = frame_number()
+        if web_overlap:
+            # Prewarm vessel buffers before submitting all shaders so bufferData never blocks
+            # behind 90+ queued linkProgram commands in Chrome's WebGL command buffer.
+            if not vessels_prewarmed: vessels_prewarmed = vessel_view_prewarm(vessel_view, vessels)
+            prestart_web_shaders()
 
 # the loading card, as the page shows it, while the world is prepared: the turning propeller and
 # its filling ring (drawn natively; in a page the page's own card stays up and is told the progress)
@@ -10179,12 +10251,22 @@ title_update = (dt: f64):
     # while leaving the 3D reel is occluded by dusk so the far economy can take a fuller slice)
     if not title_preparing_strait(): step_far_opening(if fixed_step_run: WHOLE_SLICE else: if title_leaving != none: 0.032 else: if dusk: 0.012 else: build_slice(0.008), not dusk)
     if dusk or title_preparing_strait(): step_audio_build(false)
-    if dusk and not vessels_prewarmed: vessels_prewarmed = vessel_view_prewarm(vessel_view, vessels)
-    if dusk: bar_room_warm_step(hotel, hotel.origin, force = true, max_ms = 3.0)
+    web_compiling = false
+    when TARGET == "wasm":
+        if not fixed_step_run and not __gl_parallel() and title_first_waiting() and shaders_pending() > 0: web_compiling = true
+    if dusk and not vessels_prewarmed and not web_compiling: vessels_prewarmed = vessel_view_prewarm(vessel_view, vessels)
+    if dusk and not web_compiling: bar_room_warm_step(hotel, hotel.origin, force = true, max_ms = 3.0)
     # (all reachable shaders linked behind the loading card before the first shot shows, spread across
     # frames so the loading propeller stays smooth and KHR_parallel_shader_compile finishes without blocking)
     if (dusk or title_preparing_strait()) and shaders_pending() > 0:
-        _ = warm_up_shaders(max_count = (if title_first_waiting(): 3 else: 1), max_ms = if fixed_step_run: -1.0 else: if title_leaving != none: 16.0 else: 24.0)
+        when TARGET == "wasm":
+            if not fixed_step_run and not __gl_parallel():
+                if not (title_first_waiting() and (not audio_built or far_opening_pending())):
+                    _ = drain_web_shaders(max_count = (if title_first_waiting(): 6 else: 1), max_ms = 16.0)
+            else:
+                _ = warm_up_shaders(max_count = (if title_first_waiting(): 3 else: 1), max_ms = if fixed_step_run: -1.0 else: if title_leaving != none: 16.0 else: 24.0)
+        else:
+            _ = warm_up_shaders(max_count = (if title_first_waiting(): 3 else: 1), max_ms = if fixed_step_run: -1.0 else: if title_leaving != none: 16.0 else: 24.0)
     title_jobs_now = time() - jobs_began
     if process_game_saves():
         title_begin()
@@ -10310,8 +10392,12 @@ draw_title_screen = ():
 
 # A choice waiting to start play: made once nothing play needs is left to prepare (or after
 # TITLE_LEAVING_MOST); the tests' AEGEAN_TITLE_PICK made the same way once the title is ready.
+title_new_folks: Folk[] = []
+title_new_folk_at = -1
+title_new_folk_ready = false
 title_leave_step = ():
-    global title_leaving, title_pick_env, title_leaving_since
+    global title_leaving, title_pick_env, title_leaving_since, title_start
+    global title_new_folks, title_new_folk_at, title_new_folk_ready
     if let want = title_pick_env:
         status = game_save_status()
         if status.ready and game_slots_known and not status.busy and title.age > 1.0:
@@ -10324,12 +10410,31 @@ title_leave_step = ():
         # (the shaders, the sounds and, for a new game, the far economy: each a slice a dusk frame)
         ready = shaders_pending() == 0 and audio_built and (pick.act != "new" or not far_opening_pending())
         if not ready and (title_preparing_strait() or elapsed() - title_leaving_since < TITLE_LEAVING_MOST): return
+        # Slice startup townsfolk mesh building behind the dusk overlay (as step_strait_load does)
+        # so the Enter-to-play handover frame does not upload ~390 figure buffers alongside play's
+        # first terrain pass. Fixed-step/replay runs stay synchronous for bit-identical frames.
+        if ready and pick.act == "new" and not fixed_step_run and not title_new_folk_ready:
+            if let start = title_start:
+                began = time()
+                if title_new_folk_at < 0:
+                    w = start.world
+                    daily_scene.configure_life_scene(w, towns)
+                    kept = start; kept.world = w; title_start = kept
+                    title_new_folks = []; title_new_folk_at = 0
+                w = title_start!.world
+                loop title_new_folk_at < w.people.len():
+                    _ = sync_folk_person(title_new_folks, w, towns, title_new_folk_at)
+                    title_new_folk_at += 1
+                    if time() - began >= 0.006: break
+                if title_new_folk_at >= w.people.len(): title_new_folk_ready = true
+                if not title_new_folk_ready and elapsed() - title_leaving_since < TITLE_LEAVING_MOST: return
         title_leaving = none
         print("TITLE leaving after {(elapsed() - title_leaving_since) * 1000.0:.0} ms at frame {frame_number()}, shaders pending {shaders_pending()}, sounds made {audio_built}, far economy pending {far_opening_pending()}")
         title_choose(pick)
 
 # what a choice on the title does
 title_choose = (pick: TitleChoice):
+    global title_new_folks, title_new_folk_at, title_new_folk_ready
     match pick.act:
         "load": _ = request_game_load(pick.slot)
         "delete": _ = request_game_delete(pick.slot)
@@ -10341,8 +10446,10 @@ title_choose = (pick: TitleChoice):
             step_far_opening(1.0e30)
             if let start = title_start:
                 began = time()
-                _ = load_scenario("start", start)
+                prepared: Folk[]? = if title_new_folk_ready: title_new_folks else: none
+                _ = load_scenario("start", start, prepared_folks = prepared)
                 print("TITLE new game: startup world restored in {(time() - began) * 1000.0:.0} ms")
+            title_new_folks = []; title_new_folk_at = -1; title_new_folk_ready = false
             # (a new pilot: the harbour's mechanic waits on the dock to greet them)
             if options.guidance: welcome_begin(living_world, living_world.minute, welcome_spot())
             global game_active_slot
@@ -16779,7 +16886,9 @@ frame_stats_on = env("AEGEAN_FRAME_STATS") != none
 if frame_stats_on: record_stats()
 
 # Direct/staged starts without the title screen warm every queued shader before frame 1.
-if not title.open and shaders_pending() > 0: _ = warm_up_shaders()
+if not title.open and shaders_pending() > 0:
+    when TARGET == "wasm": prestart_web_shaders()
+    _ = drain_web_shaders(-1, -1.0)
 
 # AEGEAN_SHADER_AUDIT=1 / AEGEAN_SHADER_TOUR=1: verify no shader program is first created
 # or compiled outside loading across every weather, time of day, eclipse, interior, and region.
@@ -19226,6 +19335,11 @@ draw = ():
         draw_title_prep()
         quality_next_frame()
         return
+    when TARGET == "wasm":
+        if not fixed_step_run and title.open and title_first_waiting() and shaders_pending() > 0:
+            __aegean_progress(2, title_prep_fraction())
+            quality_next_frame()
+            return
     render_eye_low=vec3(0,0,0)
     # The reel has its own light.
     light_hour=if title.open: title_now.hour else: sky_hour()

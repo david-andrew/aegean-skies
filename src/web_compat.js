@@ -381,6 +381,13 @@
   // LINK_STATUS runs; real compile errors still fail LINK_STATUS and log full info in progFinish.
   const progShaders = new WeakMap();
   const deferCompile = new WeakSet();
+  const linkBatch = new WeakMap();
+  const flushLinks = (gl) => {
+    const state = linkBatch.get(gl);
+    if (!state || state.count === 0) return;
+    state.count = 0;
+    if (typeof gl.flush === "function") { try { gl.flush(); } catch (e) {} }
+  };
   proto.shaderSource = function (shader, source) {
     return shaderSource.call(this, shader, specializeUniforms(source));
   };
@@ -396,7 +403,19 @@
   proto.linkProgram = function (program) {
     const list = progShaders.get(program);
     if (list) for (let i = 0; i < list.length; i++) deferCompile.add(list[i]);
-    return linkProgram.call(this, program);
+    const out = linkProgram.call(this, program);
+    // Even without KHR_parallel_shader_compile, ANGLE compiles queued linkProgram calls
+    // across GPU worker threads once flushed to the GPU process. Flush in small batches
+    // and at the microtask boundary so pre-started shaders compile in parallel while CPU
+    // startup work continues.
+    let state = linkBatch.get(this);
+    if (!state) { state = {count: 0, queued: false}; linkBatch.set(this, state); }
+    if (++state.count >= 12) flushLinks(this);
+    else if (!state.queued) {
+      state.queued = true;
+      Promise.resolve().then(() => { state.queued = false; flushLinks(this); });
+    }
+    return out;
   };
   proto.getShaderParameter = function (shader, pname) {
     if (pname === 0x8B81 && deferCompile.has(shader)) return true;
