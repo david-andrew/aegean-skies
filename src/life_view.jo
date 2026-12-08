@@ -81,11 +81,121 @@ child_figure = (p: HouseholdResident) -> Figure:
     f.height *= f32(0.60+f64(p.age-7)*0.035)
     f
 
+child_views: WorldPoint[] = []
+child_ready: bool[] = []
+child_moving: bool[] = []
+
+child_view_point = (k: int, p: HouseholdResident) -> WorldPoint:
+    if k >= 0 and k < child_views.len() and k < child_ready.len() and child_ready[k]: child_views[k]
+    else: world_point(p.pose)
+
+child_view_position = (k: int, p: HouseholdResident) -> vec3:
+    world_vec(child_view_point(k, p))
+
+child_is_moving = (k: int, p: HouseholdResident) -> bool:
+    if k >= 0 and k < child_moving.len() and k < child_ready.len() and child_ready[k]: child_moving[k]
+    else: length(p.pose - p.target) >= 0.4
+
+# Smooth presentation motion for household children between 1-minute living-world steps.
+# Never mutates `w.households`; preserves replay determinism.
+update_life_children = (w: World, towns: Town[], dt: f64, snap: bool = false, others: vec3[] = []):
+    global child_views, child_ready, child_moving
+    n = w.households.len()
+    loop child_views.len() < n:
+        child_views.push(WorldPoint())
+        child_ready.push(false)
+        child_moving.push(false)
+    if child_views.len() > n:
+        child_views = child_views[0..n]
+        child_ready = child_ready[0..n]
+        child_moving = child_moving[0..n]
+    # Pre-compute separated standing goals in presentation space so children glide cleanly
+    # to naturally spaced spots (>= 0.78 m) without fighting raw pose pursuit.
+    goals: WorldPoint[] = []
+    standing_ch: bool[] = []
+    loop k in 0..n:
+        p = w.households[k]
+        goals.push(world_point(p.pose))
+        arrived = length(p.pose - p.target) < 0.4
+        standing_ch.push(arrived and p.venue != .home and p.venue != .school)
+    _child_nudge = (cur: WorldPoint, away_x: f64, away_z: f64, min_d: f64, fallback_ang: f64) -> WorldPoint:
+        dx0 = cur.x - away_x; dz0 = cur.z - away_z
+        d0 = sqrt(dx0 * dx0 + dz0 * dz0)
+        if d0 >= min_d: return cur
+        base_ang = if d0 > 0.01: atan2(dx0, dz0) else: fallback_ang
+        need = min_d - d0
+        if towns.len() == 0:
+            return WorldPoint(cur.x + sin(base_ang) * need, cur.y, cur.z + cos(base_ang) * need)
+        best = cur; best_d = d0
+        loop da in [0.0, 0.52, -0.52, 1.05, -1.05, 1.571, -1.571, 2.09, -2.09, 2.62, -2.62, 3.14159]:
+            a = base_ang + da
+            step = if abs(da) < 0.6: need else: max(need, min_d * 0.75)
+            nx = cur.x + sin(a) * step; nz = cur.z + cos(a) * step
+            hy = walk_height(towns, nx, nz)
+            if hy < 0.25 or abs(hy - cur.y) > WALK_STEP_HEIGHT: continue
+            nd = sqrt((nx - away_x) ^ 2.0 + (nz - away_z) ^ 2.0)
+            if nd >= min_d - 0.01:
+                return WorldPoint(nx, hy, nz)
+            if nd > best_d:
+                best_d = nd; best = WorldPoint(nx, hy, nz)
+        best
+    loop iter in 0..8:
+        moved_any = false
+        loop i in 0..n:
+            if not standing_ch[i]: continue
+            loop j in (i + 1)..n:
+                if not standing_ch[j]: continue
+                if abs(goals[i].y - goals[j].y) > 1.5: continue
+                dx = goals[i].x - goals[j].x; dz = goals[i].z - goals[j].z
+                d = sqrt(dx * dx + dz * dz)
+                if d >= 0.85: continue
+                moved_any = true
+                mx = (goals[i].x + goals[j].x) * 0.5; mz = (goals[i].z + goals[j].z) * 0.5
+                ang = if d > 0.01: atan2(dx, dz) else: f64(i) * 2.39996
+                goals[i] = _child_nudge(goals[i], mx, mz, 0.44, ang)
+                goals[j] = _child_nudge(goals[j], mx, mz, 0.44, ang + PI)
+                if sqrt((goals[i].x - goals[j].x) ^ 2.0 + (goals[i].z - goals[j].z) ^ 2.0) < 0.84:
+                    goals[i] = _child_nudge(goals[i], goals[j].x, goals[j].z, 0.86, ang)
+                    goals[j] = _child_nudge(goals[j], goals[i].x, goals[i].z, 0.86, ang + PI)
+            loop op in others:
+                if abs(goals[i].y - f64(op.y)) > 1.5: continue
+                dx = goals[i].x - f64(op.x); dz = goals[i].z - f64(op.z)
+                if sqrt(dx * dx + dz * dz) >= 0.85: continue
+                moved_any = true
+                goals[i] = _child_nudge(goals[i], f64(op.x), f64(op.z), 0.86, f64(i + 3) * 2.39996)
+        if not moved_any: break
+    step_h = min(0.18, 1.45 * max(dt, 0.001))
+    step_y = min(0.12, 2.4 * max(dt, 0.001))
+    loop k in 0..n:
+        p = w.households[k]
+        arrived = length(p.pose - p.target) < 0.4
+        hidden = arrived and (p.venue == .home or p.venue == .school)
+        goal = goals[k]
+        if snap or not child_ready[k] or hidden:
+            child_views[k] = goal
+            child_ready[k] = true
+            child_moving[k] = not arrived
+            continue
+        cur = child_views[k]
+        dx = goal.x - cur.x; dz = goal.z - cur.z
+        hd = sqrt(dx * dx + dz * dz)
+        nx = cur.x; nz = cur.z
+        if hd > 0.001:
+            move = min(hd, step_h)
+            nx = cur.x + dx / hd * move
+            nz = cur.z + dz / hd * move
+        ny = cur.y + clamp(goal.y - cur.y, -step_y, step_y)
+        child_views[k] = WorldPoint(nx, ny, nz)
+        child_moving[k] = not arrived or hd > 0.15
+
 # The named adults are drawn by townsfolk; this draws only their attached saved activity props.
 _child_walk_subject = (k:int,p:HouseholdResident,arrived:bool,t:f64) -> WalkSubject:
-    delta=p.target-p.pose
-    yaw=if length(delta)>0.1:atan2(f64(delta.x),f64(delta.z)) else:f64(p.id%7)
-    WalkSubject(WALK_CHILD-3*k,world_point(p.pose),yaw,if arrived:0.0 else:1.25,phase=t*5.5+f64(k))
+    pt = child_view_point(k, p)
+    moving = child_is_moving(k, p)
+    delta = p.pose - world_vec(pt)
+    face = if moving and length(delta.xz) > 0.05: delta else: p.target - p.pose
+    yaw = if length(face.xz) > 0.1: atan2(f64(face.x), f64(face.z)) else: f64(p.id % 7)
+    WalkSubject(WALK_CHILD - 3 * k, pt, yaw, if moving: 1.25 else: 0.0, phase = t * 5.5 + f64(k))
 
 child_walk_subjects = (people:mut WalkSubject[],w:World,meshes:LifeMeshes,observer:WorldPoint,t:f64):
     if life_density<=0:return
@@ -124,9 +234,11 @@ draw_life = (w: World, meshes: LifeMeshes, L: Light, t: f64):
     if life_density <= 0: return
     loop k in 0..min(w.households.len(),meshes.children.len()):
         p = w.households[k]
-        if f64(k)/f64(max(1,w.households.len())) >= life_density or length(p.pose-cam)>300: continue
-        if not sphere_in_frustum(p.pose + vec3(0, 0.8, 0), 2.0, origin, planes): continue
+        vp = child_view_position(k, p)
+        if f64(k)/f64(max(1,w.households.len())) >= life_density or length(vp-cam)>300: continue
+        if not sphere_in_frustum(vp + vec3(0, 0.8, 0), 2.0, origin, planes): continue
         arrived = length(p.pose-p.target)<0.4
         if arrived and (p.venue == .home or p.venue == .school): continue
+        moving = child_is_moving(k, p)
         shown=walk_presentation(_child_walk_subject(k,p,arrived,t))
-        draw_figure(meshes.children[k],world_vec(shown.point),shown.yaw,shown.phase,if arrived and not shown.active:0.0 else:0.7*shown.pace,L,t,wave=if arrived and p.activity==.play:0.25+0.15*sin(t*1.7+f64(k)) else:0.0,offset=world_residual(shown.point),shoulder=shown.shoulder)
+        draw_figure(meshes.children[k],world_vec(shown.point),shown.yaw,shown.phase,if not moving and not shown.active:0.0 else:0.7*shown.pace,L,t,wave=if not moving and p.activity==.play:0.25+0.15*sin(t*1.7+f64(k)) else:0.0,offset=world_residual(shown.point),shoulder=shown.shoulder)
