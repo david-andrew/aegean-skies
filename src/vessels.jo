@@ -100,7 +100,67 @@ vessel_footprint_using = (v: Vessel,at: vec2,yaw: f64,depth: (vec2,f64) -> bool)
             if not depth(at+forward*f32(spec.length*along)+side*f32(spec.beam*cross),spec.draft): return false
     true
 
-vessel_tick = (f: mut VesselFleet,wind: vec2,obstacle:vec3=vec3(0,-10000,0),obstacle_velocity:vec3=vec3(0,0,0),tug:int = -1,afloat:vec3[]=[]):
+struct VesselAirHazard:
+    pos: vec3
+    vel: vec3
+    on_run: bool = false
+    is_player: bool = false
+
+_point_seg_dist = (p: vec2, a: vec2, b: vec2) -> f64:
+    d = b - a
+    dd = f64(dot(d, d))
+    u = if dd > 1e-6: clamp(f64(dot(p - a, d)) / dd, 0.0, 1.0) else: 0.0
+    f64(length(p - (a + d * f32(u))))
+
+# Deterministic give-way check for any vessel under way (scene, workboat, or far coaster):
+# hold clear of moored aircraft and do not enter an active take-off or landing corridor.
+vessel_should_yield = (
+    v_pos: vec2, v_dir: vec2, v_speed: f64, spec: VesselSpec,
+    berth: vec2, has_berth: bool, hazards: VesselAirHazard[], skip_player: bool = false
+) -> bool:
+    if hazards.len() == 0: return false
+    stop_dist = v_speed * v_speed / 0.7 + spec.length * 0.6 + 18.0
+    look_dist = max(stop_dist + 40.0, min(140.0, v_speed * 9.0 + spec.length * 0.6 + 25.0))
+    v_future = v_pos + v_dir * f32(look_dist)
+    loop h in hazards:
+        if skip_player and h.is_player: continue
+        if not h.on_run:
+            if abs(f64(h.pos.y)) > 8.0: continue
+            if has_berth and f64(length(h.pos.xz - berth)) < spec.length * 0.6 + 30.0: continue
+            sep = h.pos.xz - v_pos
+            ahead = f64(dot(sep, v_dir))
+            lat = abs(f64(sep.x * v_dir.y - sep.y * v_dir.x))
+            if ahead > -spec.length * 0.5 and ahead < stop_dist and lat < spec.beam * 0.5 + 22.0: return true
+            continue
+        if f64(h.pos.y) > 22.0 or f64(h.pos.y) < -2.0: continue
+        a_spd = f64(length(h.vel.xz))
+        if a_spd < 1.0:
+            sep = h.pos.xz - v_pos
+            ahead = f64(dot(sep, v_dir))
+            lat = abs(f64(sep.x * v_dir.y - sep.y * v_dir.x))
+            if ahead > -spec.length * 0.5 and ahead < stop_dist and lat < spec.beam * 0.5 + 26.0: return true
+            continue
+        a_dir = h.vel.xz / f32(a_spd)
+        run_len = clamp(a_spd * 14.0, 420.0, 900.0)
+        run_a = h.pos.xz - a_dir * 30.0
+        run_b = h.pos.xz + a_dir * f32(run_len)
+        half_w = 48.0 + spec.length * 0.5
+        rel_now = v_pos - h.pos.xz
+        ahead_now = f64(dot(rel_now, a_dir))
+        lat_now = abs(f64(rel_now.x * (-a_dir.y) + rel_now.y * a_dir.x))
+        rel_fut = v_future - h.pos.xz
+        lat_fut = abs(f64(rel_fut.x * (-a_dir.y) + rel_fut.y * a_dir.x))
+        d_now = _point_seg_dist(v_pos, run_a, run_b)
+        d_fut = _point_seg_dist(v_future, run_a, run_b)
+        d_mid = _point_seg_dist(mix(v_pos, v_future, 0.5), run_a, run_b)
+        if min(d_now, min(d_fut, d_mid)) > half_w + 15.0: continue
+        if lat_now <= half_w and ahead_now >= -30.0 and ahead_now <= run_len and lat_fut > lat_now + 6.0:
+            continue
+        if d_fut <= half_w or d_mid <= half_w or (d_now <= half_w and lat_fut <= lat_now + 6.0):
+            return true
+    false
+
+vessel_tick = (f: mut VesselFleet,wind: vec2,obstacle:vec3=vec3(0,-10000,0),obstacle_velocity:vec3=vec3(0,0,0),tug:int = -1,afloat:vec3[]=[],hazards:VesselAirHazard[]=[]):
     f.tick += 1; f.seconds = f64(f.tick)*VESSEL_DT
     loop k in 0..f.ships.len():
         v = f.ships[k]; spec = vessel_spec(v.kind)
@@ -168,6 +228,7 @@ vessel_tick = (f: mut VesselFleet,wind: vec2,obstacle:vec3=vec3(0,-10000,0),obst
             lateral=abs(f64(separation.x*dir.y-separation.y*dir.x))
             stop_distance=v.speed*v.speed/0.7+spec.length*0.6+12.0
             if ahead>-spec.length*0.5 and ahead<stop_distance and lateral<spec.beam*0.5+12.0:target=0.0
+        if vessel_should_yield(v.position.xz,dir,v.speed,spec,berth,true,hazards,v.id==tug): target=0.0
         v.speed += clamp(target-v.speed,-0.35*VESSEL_DT,0.18*VESSEL_DT)
         advance = min(distance-v.progress,v.speed*VESSEL_DT)
         pos = a+dir*f32(v.progress+advance)
@@ -192,12 +253,12 @@ vessel_tick = (f: mut VesselFleet,wind: vec2,obstacle:vec3=vec3(0,-10000,0),obst
             if v.progress >= distance-0.001: v.segment += 1; v.progress = 0.0
         f.ships[k] = v
 
-step_vessels = (f: mut VesselFleet,wind: vec2,dt: f64,obstacle:vec3=vec3(0,-10000,0),obstacle_velocity:vec3=vec3(0,0,0),tug:int = -1,afloat:vec3[]=[]):
+step_vessels = (f: mut VesselFleet,wind: vec2,dt: f64,obstacle:vec3=vec3(0,-10000,0),obstacle_velocity:vec3=vec3(0,0,0),tug:int = -1,afloat:vec3[]=[],hazards:VesselAirHazard[]=[]):
     # Never silently discard elapsed time. Caller batches distant simulation with
     # the same fixed ticks; render quality does not alter route progress.
     f.accumulator += max(0.0,dt)
     loop f.accumulator+1e-10 >= VESSEL_DT:
-        vessel_tick(f,wind,obstacle,obstacle_velocity,tug,afloat); f.accumulator -= VESSEL_DT
+        vessel_tick(f,wind,obstacle,obstacle_velocity,tug,afloat,hazards); f.accumulator -= VESSEL_DT
 
 
 # A new voyage begins on the hull's actual position, including after a capture.

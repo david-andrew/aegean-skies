@@ -74,6 +74,99 @@ water_path_valid = (points: vec3[]) -> bool:
         if not water_segment(points[s],points[s+1]): return false
     true
 
+_deep_water_spot = (p: vec3, depth: f64, radius: f64) -> bool:
+    if terrain.height(p.x,p.z) > -depth: return false
+    loop ox in [-radius, radius]:
+        if terrain.height(p.x+f32(ox),p.z) > -depth*0.85: return false
+    loop oz in [-radius, radius]:
+        if terrain.height(p.x,p.z+f32(oz)) > -depth*0.85: return false
+    true
+
+# True when `p` keeps clear of all seaplane moorings (docks and buoy) and of the
+# empirical take-off/landing corridor out from the harbour's quays. When
+# `check_runway` is true, also keeps clear of the offshore air_runway circle.
+seaplane_lane_clear = (h: HarborGeometry, p: vec3, margin: f64 = 75.0, check_runway: bool = false) -> bool:
+    loop d in h.docks:
+        if f64(length((p-d).xz)) < margin: return false
+    if f64(length((p-h.buoy).xz)) < margin: return false
+    out = h.out; out.y = 0
+    ol = f64(length(out))
+    if ol < 0.001: return true
+    out = out/f32(ol)
+    tangent = vec3(-out.z,0,out.x)
+    c_min = 0.0; c_max = 0.0
+    loop i in 0..h.docks.len():
+        dc = f64(dot(h.docks[i]-h.center,tangent))
+        if i == 0: c_min = dc; c_max = dc
+        else: c_min = min(c_min,dc); c_max = max(c_max,dc)
+    rel = p-h.center
+    along = f64(dot(rel,out))
+    cross = f64(dot(rel,tangent))
+    if along >= -20.0 and along <= 1200.0 and cross >= c_min-margin and cross <= c_max+margin: return false
+    if check_runway:
+        rwy = h.center+out*700.0
+        if f64(length((p-rwy).xz)) < 520.0: return false
+    true
+
+_harbor_axes = (h: HarborGeometry) -> (vec3, vec3, f64, f64):
+    out = h.out; out.y = 0
+    ol = f64(length(out))
+    u = if ol > 0.001: out/f32(ol) else: vec3(0,0,1)
+    t = vec3(-u.z,0,u.x)
+    c_min = 0.0; c_max = 0.0
+    loop i in 0..h.docks.len():
+        dc = f64(dot(h.docks[i]-h.center,t))
+        if i == 0: c_min = dc; c_max = dc
+        else: c_min = min(c_min,dc); c_max = max(c_max,dc)
+    (u,t,c_min,c_max)
+
+# Where a harbour's working boats lie and set out from: on the quayside fairway flank,
+# clear of every seaplane dock, the buoy, and the take-off/landing corridor.
+# Derived deterministically from harbour geometry and terrain depth alone.
+boat_mark = (h: HarborGeometry) -> vec3:
+    out, tangent, _, c_max = _harbor_axes(h)
+    candidates = [
+        (95.0,-105.0),(110.0,-125.0),(130.0,-140.0),(160.0,-165.0),
+        (95.0,c_max+100.0),(110.0,c_max+115.0),(140.0,c_max+135.0)
+    ]
+    loop cand in candidates:
+        c = h.center+out*f32(cand.0)+tangent*f32(cand.1)
+        if _deep_water_spot(c,2.4,14.0) and seaplane_lane_clear(h,c,75.0,false):
+            return c
+    h.buoy
+
+# Outer fairway waypoint on the same flank as boat_mark, keeping harbour traffic clear
+# of the seaplane buoy and the quay take-off lane.
+boat_fairway = (h: HarborGeometry) -> vec3:
+    out, tangent, _, _ = _harbor_axes(h)
+    mark = boat_mark(h)
+    side = if f64(dot(mark-h.center,tangent)) <= 0.0: -1.0 else: 1.0
+    candidates = [(210.0,210.0),(240.0,240.0),(280.0,280.0),(260.0,180.0)]
+    loop cand in candidates:
+        c = h.center+out*f32(cand.0)+tangent*f32(side*cand.1)
+        if _deep_water_spot(c,2.4,14.0) and seaplane_lane_clear(h,c,85.0,false) and water_segment(mark,c):
+            return c
+    h.safe_water
+
+# Headland fishing ground on the harbour's boat flank, clear of both the straight
+# take-off lane and the offshore air_runway circle around center + out * 700.
+fishing_ground = (h: HarborGeometry) -> vec3:
+    out, tangent, _, _ = _harbor_axes(h)
+    fw = boat_fairway(h)
+    side = if f64(dot(fw-h.center,tangent)) <= 0.0: -1.0 else: 1.0
+    candidates = [(340.0,420.0),(380.0,460.0),(300.0,400.0),(420.0,360.0),(500.0,380.0)]
+    loop cand in candidates:
+        c = h.center+out*f32(cand.0)+tangent*f32(side*cand.1)
+        if _deep_water_spot(c,2.8,16.0) and seaplane_lane_clear(h,c,90.0,true) and water_segment(fw,c):
+            return c
+    fw+out*150.0+tangent*f32(side*120.0)
+
+fishing_route = (h: HarborGeometry) -> vec3[]:
+    mark = boat_mark(h)
+    fw = boat_fairway(h)
+    ground = fishing_ground(h)
+    [mark,fw,ground,ground,fw,mark]
+
 path_length = (points: vec3[]) -> f64:
     total = 0.0
     loop s in 0..points.len()-1: total += f64(length(points[s+1]-points[s]))
@@ -83,11 +176,29 @@ path_length = (points: vec3[]) -> f64:
 # Baked at construction, never from a per-minute planner or the camera.
 water_route = (harbors: HarborGeometry[], origin: int, destination: int) -> vec3[]:
     a = harbors[origin]; b = harbors[destination]
+    am = boat_mark(a); af = boat_fairway(a)
+    bm = boat_mark(b); bf = boat_fairway(b)
     best: vec3[]
     distance = 1e30
-    direct = [a.buoy,a.safe_water,b.safe_water,b.buoy]
+    direct = [am,af,bf,bm]
     if water_path_valid(direct): return direct
     corners = [vec3(-10500,0,-10500),vec3(10500,0,-10500),vec3(10500,0,10500),vec3(-10500,0,10500)]
+    loop first in 0..4:
+        if not water_segment(af,corners[first]): continue
+        loop last in 0..4:
+            if not water_segment(corners[last],bf): continue
+            loop direction in [-1,1]:
+                points = [am,af,corners[first]]
+                corner = first
+                loop corner != last:
+                    corner = (corner+direction+4)%4
+                    points.push(corners[corner])
+                points.push(bf); points.push(bm)
+                length_m = path_length(points)
+                if length_m < distance and water_path_valid(points): best = points; distance = length_m
+    if best.len() >= 2: return best
+    direct_safe = [a.buoy,a.safe_water,b.safe_water,b.buoy]
+    if water_path_valid(direct_safe): return direct_safe
     loop first in 0..4:
         if not water_segment(a.safe_water,corners[first]): continue
         loop last in 0..4:

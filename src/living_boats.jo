@@ -4,6 +4,7 @@ use 'living_types.jo'
 use 'living_travel.jo'
 use 'living_events.jo'
 use 'living_adrift.jo'
+use 'living_geometry.jo'
 
 begin_fishing = (w: mut World, person: int) -> int:
     home = w.people[person].home
@@ -12,17 +13,42 @@ begin_fishing = (w: mut World, person: int) -> int:
     clock = local_minute(w.minute)
     if clock < 330 or clock >= 600: return -1
     id = w.next_trip; w.next_trip += 1
-    h = w.harbors[home]; ground = h.safe_water+h.out*50.0
+    h = w.harbors[home]; route = fishing_route(h)
     remaining = (600-clock)*TICKS_PER_MINUTE
-    transit = min(1200,max(1,remaining/3))
+    t1 = min(max(1,int(ceil(f64(length(route[1]-route[0]))/3.0*60.0))),max(1,remaining/6))
+    t2 = min(max(1,int(ceil(f64(length(route[2]-route[1]))/3.0*60.0))),max(1,remaining/6))
+    stay = max(1,remaining-2*(t1+t2))
     reason = Reason(purpose=.fishing,actor=person,origin=home,destination=home,good=0)
-    w.trips[id] = Trip(id=id,actor=person,mode=.boat,state=.active,origin=home,destination=home,reason=reason,route=[h.buoy,ground,ground,h.buoy],segment_ticks=[transit,max(1,remaining-transit*2),transit],cruise_mm_per_sec=6000,departed_tick=w.tick,last_tick=w.tick,eta_tick=w.tick+remaining)
+    w.trips[id] = Trip(id=id,actor=person,mode=.boat,state=.active,origin=home,destination=home,reason=reason,route=route,segment_ticks=[t1,t2,stay,t2,t1],cruise_mm_per_sec=3200,departed_tick=w.tick,last_tick=w.tick,eta_tick=w.tick+remaining)
     w.active_trips.push(id)
     w.people[person].trip = id; w.people[person].place = -1; w.people[person].state = .working
-    w.people[person].pose.pos = h.buoy
+    w.people[person].pose.pos = route[0]
     w.places[home].residents.remove(person)
     emit_event(w,.departed,home,person,-1,reason)
     id
+
+# Advance a single fishing trip to `to_tick` without running arrival checks.
+# Called by advance_workboats each minute and by the scene adapter just before a
+# give-way hold so the hull pauses at its exact current point with zero jump.
+advance_workboat_trip = (w: mut World, id: int, to_tick: int):
+    if not (id in w.trips): return
+    if w.trips[id].mode != .boat or w.trips[id].reason.purpose != .fishing or w.trips[id].state == .arrived: return
+    p = w.trips[id].actor
+    if w.people[p].move_owner == .scene or adrift_holds(w,id): return
+    remaining = to_tick-w.trips[id].last_tick
+    if remaining <= 0: return
+    if to_tick <= w.trips[id].hold_until_tick:
+        w.trips[id].last_tick = to_tick
+        w.trips[id].eta_tick += remaining
+        return
+    w.trips[id].last_tick = to_tick
+    loop remaining > 0 and w.trips[id].segment < w.trips[id].route.len()-1:
+        s = w.trips[id].segment; duration = w.trips[id].segment_ticks[s]
+        dt = min(remaining,duration-w.trips[id].segment_elapsed_ticks)
+        w.trips[id].segment_elapsed_ticks += dt; remaining -= dt
+        place_pose(w.people[p].pose,world_lerp(world_point(w.trips[id].route[s]),world_point(w.trips[id].route[s+1]),f64(w.trips[id].segment_elapsed_ticks)/f64(duration)))
+        if w.trips[id].segment_elapsed_ticks >= duration:
+            w.trips[id].segment += 1; w.trips[id].segment_elapsed_ticks = 0
 
 advance_workboats = (w: mut World):
     loop id in w.active_trips:
@@ -31,16 +57,8 @@ advance_workboats = (w: mut World):
         if w.people[p].move_owner == .scene: continue
         # (a boat in trouble lies where it is: src/living_adrift.jo)
         if adrift_holds(w,id): continue
-        remaining = w.tick-w.trips[id].last_tick
-        w.trips[id].last_tick = w.tick
-        loop remaining > 0 and w.trips[id].segment < w.trips[id].route.len()-1:
-            s = w.trips[id].segment; duration = w.trips[id].segment_ticks[s]
-            dt = min(remaining,duration-w.trips[id].segment_elapsed_ticks)
-            w.trips[id].segment_elapsed_ticks += dt; remaining -= dt
-            place_pose(w.people[p].pose,world_lerp(world_point(w.trips[id].route[s]),world_point(w.trips[id].route[s+1]),f64(w.trips[id].segment_elapsed_ticks)/f64(duration)))
-            if w.trips[id].segment_elapsed_ticks >= duration:
-                w.trips[id].segment += 1; w.trips[id].segment_elapsed_ticks = 0
-        if w.tick >= w.trips[id].eta_tick:
+        advance_workboat_trip(w,id,w.tick)
+        if w.tick >= w.trips[id].eta_tick and w.trips[id].segment >= w.trips[id].route.len()-1:
             if commit_arrival(w,id,w.trips[id].destination,-1,0): w.people[p].state = .idle
             else:
                 w.people[p].action.retry_minute = w.minute+30
