@@ -507,7 +507,7 @@ chart_background_step = ():
     if not show_chart and frame_number() < 30: return
     if not show_chart and not fixed_step_run:
         if title.open and (title_leaving != none or title.loading >= 0 or pending_load_game != none or (title_first_waiting() and shaders_pending() > 0)): return
-        if title_handover_frame >= 0 and frame_number() <= title_handover_frame + 6: return
+        if title_handover_frame >= 0 and frame_number() <= title_handover_frame + 18: return
     slice = if show_chart: 0.008 else: CHART_SLICE
     if chart_built == none:
         if let c = chart_step(chart_job, slice):
@@ -3775,6 +3775,7 @@ pilot_livery_capture_step = ():
 pilot_livery_step = ():
     global pilot_livery_queue, pilot_livery_models
     if pilot_livery_capture != none: pilot_livery_capture_step()
+    if not fixed_step_run and title_handover_frame >= 0 and frame_number() <= title_handover_frame + 12: return
     if pilot_livery_queue.len() == 0 or frame_number() % 4 != 0: return
     c = pilot_livery_queue[0]
     pilot_livery_queue.remove_at(0)
@@ -10025,18 +10026,21 @@ process_game_saves = () -> bool:
                 staged.world = w
                 pending_load_game=staged;pending_load_session=runtime;pending_load_slot=game_saves.slot
                 pending_load_folks=[];pending_load_folk_at=0
+                if title.open and not fixed_step_run: title_handover_warm_begin(title_session_warm_view(runtime), 0.012, staged.world.minute)
         else:
             game_saves.error="The saved player could not be restored; the running game is unchanged."
             game_ui_note=game_saves.error
     if let pgame = pending_load_game:
-        if game_operation_epoch!=game_session_epoch: clear_pending_load(); return false
+        if game_operation_epoch!=game_session_epoch: clear_pending_load(); title_handover_warm_clear(); return false
         began = time()
-        folk_budget = if title.open or paused: 0.016 else: 0.006
+        folk_budget = if title.open or paused: 0.012 else: 0.006
         loop pending_load_folk_at < pgame.world.people.len():
             _ = sync_folk_person(pending_load_folks, pgame.world, towns, pending_load_folk_at)
             pending_load_folk_at += 1
             if (time() - began) >= folk_budget: break
         if pending_load_folk_at < pgame.world.people.len(): return false
+        if title.open and not fixed_step_run:
+            if not title_handover_warm_step(build_slice(0.012)): return false
         psess = pending_load_session!
         pfolks = pending_load_folks
         pslot = pending_load_slot
@@ -10241,7 +10245,7 @@ title_preparing_strait = () -> bool:
 
 title_dip = () -> f64:
     if title_preparing_strait(): return 0.0
-    if title_leaving != none: return 1.0
+    if title_leaving != none or (not fixed_step_run and pending_load_game != none): return 1.0
     into = 1.0 - smoothstep(0.0, TITLE_DIP, title_shot_age)
     out = smoothstep(title_shot.length - TITLE_DIP, title_shot.length, title_shot_age)
     max(into, out)
@@ -10346,6 +10350,13 @@ title_update = (dt: f64):
     # (while leaving into play or loading a slot, do not waste frame budget advancing the title reel behind it)
     if (title_leaving != none and not title_preparing_strait()) or (not fixed_step_run and title.loading >= 0 and (game_saves.busy or pending_load_game != none)): return
     if not game_save_status().busy: title.loading = -1
+    if not fixed_step_run and not title_first_waiting() and not title_warming and not title_dest_idle_warmed:
+        if let v = title_new_game_warm_view():
+            global title_dest_idle_warmed, world_grove_next_anchor, world_grove_next_reach
+            world_warm([v], 0.005)
+            world_towns_expect([v.eye.xz])
+            world_grove_next_anchor = v.eye; world_grove_next_reach = render_quality.grove_distance
+            title_dest_idle_warmed = true
     title_advance_shot(dt, home, craft_models, living_world, world_hidden, effect_pipelines_ready)
     title_racer_wakes(craft_models, spray_ps, t)
     free.pos = title_reel_eye()
@@ -10393,7 +10404,11 @@ title_begin = (fade: bool = true):
         _ = warm_up_shaders()
         print("TITLE {pending} shaders linked for play in {(time() - began) * 1000.0:.0} ms")
     # (the reel's preparing let go: play's own view decides what is made)
-    world_warm_clear(); world_towns_expect([]); world_grove_anchor = none; world_grove_next_anchor = none
+    title_handover_warm_clear()
+    if not fixed_step_run:
+        global world_prefetch_skip_until
+        world_prefetch_skip_until = frame_number() + 4
+    world_towns_expect([]); world_grove_anchor = none; world_grove_next_anchor = none
     title_start = none
     title_kept = none
     title.loading = -1
@@ -10433,7 +10448,7 @@ draw_title_screen = ():
     if title_preparing_strait():
         strait_loading_cue()
         return
-    if title_leaving != none:
+    if title_leaving != none or (not fixed_step_run and pending_load_game != none):
         # (a choice made: the propeller turns on the dusk while play is made ready)
         if loading_t0 < 0.0: loading_t0 = elapsed()
         draw_loading_propeller(vec2(f32(f64(v.x) + f64(v.w) * 0.5), f32(f64(v.y) + f64(v.h) * 0.5)), elapsed() - loading_t0, 0.0)
@@ -10464,6 +10479,71 @@ draw_title_screen = ():
 title_new_folks: Folk[] = []
 title_new_folk_at = -1
 title_new_folk_ready = false
+title_dest_idle_warmed = false
+title_handover_warm_active = false
+title_handover_warm_view = WorldWarmView(vec3(0, 0, 0), vec3(0, 0, 100), 66.0)
+title_handover_warm_since = 0.0
+title_handover_warm_minute = -1
+title_handover_surface_warmed = false
+const TITLE_HANDOVER_WARM_MOST = 2.5
+
+title_follow_warm_view = (pos: vec3, yaw: f64, pitch: f64) -> WorldWarmView:
+    c = follow_camera(distance = 5.5, pitch = pitch, height = 1.6); c.yaw = yaw
+    fr = FollowFrame()
+    update_local_follow(c, fr, world_point(pos), 0.0, input = false)
+    local = position(c)
+    eye = vec3(fr.origin.x + local.x, local.y, fr.origin.z + local.z)
+    dir = aim(c) - local
+    look = eye + (if length(dir) > 0.001: normalize(dir) else: vec3(0, 0, 1)) * 100.0
+    WorldWarmView(eye, look, 66.0)
+
+title_new_game_warm_view = () -> WorldWarmView?:
+    if let start = title_start: return title_follow_warm_view(start.position, start.camera_yaw, start.camera_pitch)
+    none
+
+title_session_warm_view = (session: GameSession) -> WorldWarmView:
+    mode = Mode(session.player_mode)
+    if mode == .aboard:
+        st = session.flyer.state
+        fwd = forward(st)
+        if session.flyer.cockpit_view and session.flyer.model >= 0 and session.flyer.model < craft_models.len():
+            eye = st.position + quat_rotate(st.orientation, craft_models[session.flyer.model].cockpit)
+            return WorldWarmView(eye, eye + fwd * 100.0, 70.0)
+        eye = if session.flyer.cam_ready: session.flyer.cam_pos else: st.position - fwd * 12.0 + vec3(0, 3.0, 0)
+        return WorldWarmView(eye, st.position + fwd * 100.0, max(62.0, session.flyer.fov + 8.0))
+    if mode == .free:
+        return WorldWarmView(session.free.pos, session.free.pos + forward(session.free) * 100.0, 70.0)
+    title_follow_warm_view(session.player_position, session.follow.yaw, session.follow.pitch)
+
+title_handover_warm_begin = (view: WorldWarmView, slice: f64 = 0.012, minute: int = -1):
+    global title_handover_warm_active, title_handover_warm_view, title_handover_warm_since, title_handover_warm_minute, title_handover_surface_warmed, world_grove_next_anchor, world_grove_next_reach
+    title_handover_warm_active = true
+    title_handover_warm_view = view
+    title_handover_warm_since = elapsed()
+    title_handover_warm_minute = minute
+    title_handover_surface_warmed = false
+    world_warm([view], slice)
+    world_towns_expect([view.eye.xz])
+    world_grove_next_anchor = view.eye; world_grove_next_reach = render_quality.grove_distance
+
+title_handover_warm_clear = ():
+    global title_handover_warm_active, title_dest_idle_warmed, title_handover_warm_minute, title_handover_surface_warmed
+    title_handover_warm_active = false
+    title_dest_idle_warmed = false
+    title_handover_warm_minute = -1
+    title_handover_surface_warmed = false
+    world_warm_clear()
+
+title_handover_warm_step = (slice: f64) -> bool:
+    global world_grove_generated
+    if not title_handover_warm_active: return true
+    world_warm_step(t, slice)
+    prepare_town_view(towns, title_handover_warm_view.eye)
+    world_grove_generated = 0
+    world_groves_warm()
+    surface_ok = world_hidden or (title_handover_surface_warmed and world_surface_settled())
+    (world_warm_settled() and world_towns_settled() and world_groves_settled() and surface_ok) or (elapsed() - title_handover_warm_since >= TITLE_HANDOVER_WARM_MOST)
+
 title_leave_step = ():
     global title_leaving, title_pick_env, title_leaving_since, title_start
     global title_new_folks, title_new_folk_at, title_new_folk_ready
@@ -10482,6 +10562,10 @@ title_leave_step = ():
         # Slice startup townsfolk mesh building behind the dusk overlay (as step_strait_load does)
         # so the Enter-to-play handover frame does not upload ~390 figure buffers alongside play's
         # first terrain pass. Fixed-step/replay runs stay synchronous for bit-identical frames.
+        if ready and pick.act == "new" and not fixed_step_run and not title_handover_warm_active:
+            if let v = title_new_game_warm_view():
+                m = if let st = title_start: st.world.minute else: living_world.minute
+                title_handover_warm_begin(v, 0.012, m)
         if ready and pick.act == "new" and not fixed_step_run and not title_new_folk_ready:
             if let start = title_start:
                 began = time()
@@ -10497,6 +10581,14 @@ title_leave_step = ():
                     if time() - began >= 0.006: break
                 if title_new_folk_at >= w.people.len(): title_new_folk_ready = true
                 if not title_new_folk_ready and elapsed() - title_leaving_since < TITLE_LEAVING_MOST: return
+        # Warm destination terrain, town details and groves in slices behind the dusk fade before
+        # jumping the camera into Porto.
+        if ready and pick.act == "new" and not fixed_step_run:
+            if not title_handover_warm_active:
+                if let v = title_new_game_warm_view():
+                    m = if let st = title_start: st.world.minute else: living_world.minute
+                    title_handover_warm_begin(v, 0.012, m)
+            if not title_handover_warm_step(build_slice(0.012)) and elapsed() - title_leaving_since < TITLE_LEAVING_MOST: return
         title_leaving = none
         print("TITLE leaving after {(elapsed() - title_leaving_since) * 1000.0:.0} ms at frame {frame_number()}, shaders pending {shaders_pending()}, sounds made {audio_built}, far economy pending {far_opening_pending()}")
         title_choose(pick)
@@ -18332,7 +18424,7 @@ update_frame = (dt: f64, saves: bool = true):
     served_want = leisure.sitting != "" and t < served_look_until and served_look_until < 1e8 and leisure_ui != 1 and not stay.active
     if served_want: served_look_t = min(1.0, served_look_t + dt / 0.55)
     else: served_look_t = max(0.0, served_look_t - dt / 0.65)
-    if geography_enabled and (frame_number() % 20 == 0 or (ambient_town.settlement >= 0 and not ambient_town.done)): ambient_update(if me.mode == .free: free.pos else: if me.mode == .aboard: pc.state.position else: me.pos)
+    if geography_enabled and (fixed_step_run or title_handover_frame < 0 or frame_number() > title_handover_frame + 4) and (frame_number() % 20 == 0 or (ambient_town.settlement >= 0 and not ambient_town.done)): ambient_update(if me.mode == .free: free.pos else: if me.mode == .aboard: pc.state.position else: me.pos)
     if frame_number() % 60 == 0: walker_check_met()
     if not geography_enabled: crowd_hold_step(dt)
     if geography_enabled:
@@ -18421,7 +18513,8 @@ update_frame = (dt: f64, saves: bool = true):
             update_descent_camera(descent_camera,descent_render_pose(d,battle.render_alpha),dt,input=descent_camera.ready,ground=surface_height)
             descent_camera.look.distance=wheel_kept(descent_camera.look.distance,held,menus_open())
             if d.phase==.canopy:d.yaw=descent_camera.look.yaw
-    when TARGET == "wasm": speech_loading.step_speech_warmup(living_world,speech_warmup)
+    when TARGET == "wasm":
+        if fixed_step_run or title_handover_frame < 0 or frame_number() > title_handover_frame + 6: speech_loading.step_speech_warmup(living_world,speech_warmup)
     if not world_held():
         if scenario_engagement(battle) or newsreel_engagement(battle): commit_scenario_aircraft(living_world,battle)
         else if reel_live.phase != .away: commit_scenario_aircraft(living_world,battle,NEWSREEL_ENGAGEMENT)
@@ -18480,7 +18573,7 @@ update_frame = (dt: f64, saves: bool = true):
                 if homeward.cue != "": morse_cue_start(morse_captions, "R/T", homeward.cue, homeward.cue_at, BATTLE_RADIO_UNIT, BATTLE_RADIO_LEAD)
                 else if homeward.signal.way == .lamp: morse_cue_start(morse_captions, "Lamp", homeward.signal.word, homeward.signal.since, SIGNAL_UNIT, 0.0, signal_period(homeward.signal), homeward.signal.until, false, false)
     if not world_held(): rt_later_step()
-    if not world_held(): update_folk(folks, living_world, towns, if me.mode==.free:free.pos else:if me.mode == .aboard: pc.state.position else: me.pos, dt, scene_camera(), ear_forward, sight_aware = frame_number() > 10)
+    if not world_held() and (fixed_step_run or title_handover_frame < 0 or frame_number() > title_handover_frame + 1): update_folk(folks, living_world, towns, if me.mode==.free:free.pos else:if me.mode == .aboard: pc.state.position else: me.pos, dt, scene_camera(), ear_forward, sight_aware = frame_number() > 10)
     if eye_on_folk_frame > 0 and frame_number() >= eye_on_folk_frame: eye_on_folk()
     # (the hotel's bar room: its places moved in out of sight, and the terrace's people drawn there)
     rain_move_step(dt)
@@ -18502,10 +18595,11 @@ update_frame = (dt: f64, saves: bool = true):
         liftoff_frame = frame_number()
         print("LIFTOFF frame {liftoff_frame} engine {part_health(pc.state.damage, PartId.engine):.3} smoke {pc.state.damage.smoke:.3}")
     rain_move_place()
-    update_walk_around(dt)
-    cat_step(dt)
+    if fixed_step_run or title_handover_frame < 0 or frame_number() > title_handover_frame + 1:
+        update_walk_around(dt)
+        cat_step(dt)
     wild_view_warm()
-    if not title.open:
+    if not title.open and (fixed_step_run or title_handover_frame < 0 or frame_number() > title_handover_frame + 2):
         step_wildlife_scene(dt, towns, vessels.ships, all_air_traffic, free, wild_env)
         if wild_trace and floor(t * 2.0) != floor((t - dt) * 2.0):
             trace_wildlife(t, world_ambience.sound.hits.len(), world_ambience.sound.pending.len())
@@ -18625,13 +18719,13 @@ update_frame = (dt: f64, saves: bool = true):
     where = if flying: pc.state.position else: me.pos
     shore = abs(f64(surface_height(f64(where.x), f64(where.z)))) * 8.0 + (if flying: f64(where.y) * 2.0 else: 0.0)
     # (the sounds go by the speed as designed: true speed / the speed scale)
-    if not title.open:
+    if not title.open and (fixed_step_run or title_handover_frame < 0 or frame_number() > title_handover_frame + 1):
         update_audio(audio, dt, flying and not pc.state.moored, pc.state.throttle, if flying: pc.feedback.speed else: 0.0, shore, not flying, where, pc.kind, if flying: pc.feedback else: FlightFeedback(), in_descent=me.mode==.descent, engine_health=if flying: part_health(pc.state.damage, PartId.engine) else: 1.0)
     # (a storm heard from the aircraft: rain on it, gusting wind, thunder after the strikes)
     raining = if weather_active and f64(where.y) < f64(weather_here.ceiling+weather_here.storm*5200.0): f64(weather_here.rain) else: 0.0
     storm_sound_step(storm_audio, flying and not pc.state.moored, pc.cockpit_view, raining, if flying: f64(weather_turbulence(pc.state.position)) else: 0.0, f64(length(pc.state.velocity)), where, weather_seconds)
     # (behind the title the world is heard only through the title's own sound)
-    if not title.open:
+    if not title.open and (fixed_step_run or title_handover_frame < 0 or frame_number() > title_handover_frame + 1):
         world_ambience.sound.enabled = dbg.snd_world
         ear = scene_camera()
         world_ambience.indoors = hotel_zone(hotel, ear) == .indoors
@@ -18639,10 +18733,11 @@ update_frame = (dt: f64, saves: bool = true):
             playing = [loop v in world_ambience.sound.loops: "{v.source.kind}:{v.level:.3}:{v.source.soft:.2}:{f64(length(v.source.pos-ear)):.0}m"]
             offered = [loop v in world_ambience.sound.sources: "{v.kind}:{v.gain:.3}"]
             print("AMBIENCE frame {frame_number()} ear {ear.x:.0},{ear.y:.1},{ear.z:.0} hour {f64(lt.local_minute(living_world.minute))/60.0:.1} indoors {world_ambience.indoors} loops {playing} offered {offered} hits {world_ambience.sound.hits.len()}")
-        ambience_scene_step(world_ambience,living_world,vessels,towns,groves,ear,dt,flying,wind_now_vec(),if flying: pc.state.position else: none,time_lapse=presentation.thermal.active)
-        wildlife_voices(world_ambience,wildlife,ear)
-        life_audio.update_life_audio(life_sound,living_world,ear,t,dbg.snd_world[3],flying,
-            (a: vec3,b: vec3) -> f64: ambience_obstruction(a,b,towns))
+        if fixed_step_run or title_handover_frame < 0 or frame_number() > title_handover_frame + 3:
+            ambience_scene_step(world_ambience,living_world,vessels,towns,groves,ear,dt,flying,wind_now_vec(),if flying: pc.state.position else: none,time_lapse=presentation.thermal.active)
+            wildlife_voices(world_ambience,wildlife,ear)
+            life_audio.update_life_audio(life_sound,living_world,ear,t,dbg.snd_world[3],flying,
+                (a: vec3,b: vec3) -> f64: ambience_obstruction(a,b,towns))
         if me.mode == .aboard and not cockpit_radio.muted:
             radio.radio_receive(cockpit_radio,dt,living_world.minute,pc.state.position,height)
             broadcast.radio_update_content(cockpit_radio,radio_bulletin,living_world)
@@ -18718,7 +18813,7 @@ update_frame = (dt: f64, saves: bool = true):
     # on a phone for as long as one walked; a build under way restarts below if one leaves its reach)
     jumped_on_foot = grass_was_walking and grass.built and grass_moved > grass.resident_radius
     grass_was_walking = me.mode == .walking
-    if (me.mode == .walking or afloat or (me.mode == .aboard and f64(grass_actor.y)-surface_height(f64(grass_actor.x),f64(grass_actor.z))<25.0)) and (grass_needs_refresh(grass,grass_actor,scene_camera()) or (grass.built and grass_moved > 6.0)):
+    if (fixed_step_run or title_handover_frame < 0 or frame_number() > title_handover_frame + 4) and (me.mode == .walking or afloat or (me.mode == .aboard and f64(grass_actor.y)-surface_height(f64(grass_actor.x),f64(grass_actor.z))<25.0)) and (grass_needs_refresh(grass,grass_actor,scene_camera()) or (grass.built and grass_moved > 6.0)):
         if me.mode == .walking and ((not grass.built and not grass_job.active) or jumped_on_foot):
             # (no field near, or a jump out of it: made in the arrival's larger slice, as the
             # terrain is after a jump; whole at once it was up to 200 ms stepping ashore)
@@ -19409,6 +19504,13 @@ draw = ():
             __aegean_progress(2, title_prep_fraction())
             quality_next_frame()
             return
+    if not fixed_step_run and not shader_audit_on and not title.open and title_fade_into_play and frame_number() <= title_handover_frame + 1:
+        if frame_number() == title_handover_frame + 1:
+            global title_left_at
+            title_left_at = t
+        clear(rgba(0.075, 0.1, 0.15, 1.0))
+        quality_next_frame()
+        return
     render_eye_low=vec3(0,0,0)
     # The reel has its own light.
     light_hour=if title.open: title_now.hour else: sky_hour()
@@ -19569,7 +19671,14 @@ draw = ():
     # (AEGEAN_NO_WORLD: the interface over a blank sky, no world drawn: tests that work the menus
     # under software rendering, tests/gamepad_play_test.py; during title_leaving the screen is full
     # opaque dusk with only the propeller, so skip the occluded 3D pass)
-    if not world_hidden and not (title.open and title_leaving != none and not title_preparing_strait()): draw_world(L)
+    if not world_hidden and not (title.open and (title_leaving != none or (not fixed_step_run and pending_load_game != none)) and not title_preparing_strait()):
+        draw_world(L)
+    else if not world_hidden and not fixed_step_run and title.open and title_handover_warm_active and not title_preparing_strait():
+        global title_handover_surface_warmed
+        w_min = if title_handover_warm_minute >= 0: title_handover_warm_minute else: living_world.minute
+        w_L = light_at(f64(lt.local_minute(w_min)) / 60.0, sky_days_override ?? f64(w_min) / 1440.0)
+        world_warm_surface(title_handover_warm_view.eye, title_handover_warm_view.look, w_L)
+        title_handover_surface_warmed = true
     if me.mode == .aboard and not world_hidden: draw_flight_lens(pc,if scene_camera().y < weather_here.ceiling+weather_here.storm*5200.0: f64(weather_here.rain) else: 0.0,t)
     # Upscale the finished scene; overlays retain their existing logical coordinates.
     full_resolution()
@@ -19596,6 +19705,12 @@ draw = ():
         return
     # (play begun from the title: the scene comes up out of the dusk it left)
     # (over the whole window, letterbox and all, as the title's dusk was)
+    if not fixed_step_run and not shader_audit_on and title_fade_into_play and frame_number() == title_handover_frame + 2:
+        global title_left_at
+        title_left_at = t
+        rect(visible_rect(), rgba(0.075, 0.1, 0.15, 1.0))
+        quality_next_frame()
+        return
     dusk = if title_fade_into_play: 1.0-smoothstep(0.0,0.7,t-title_left_at) else: 0.0
     if dusk>0.0: rect(visible_rect(),rgba(0.075,0.1,0.15,f32(dusk)))
     # (tests: the title's layers in the first seconds of play, AEGEAN_TITLE_PICK)
