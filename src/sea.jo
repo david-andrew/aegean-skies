@@ -80,6 +80,8 @@ struct SeaParams:
     ripple_phase: vec4[5]
     ripple_back: vec4[3]            # (the same for the five ripple bands)
     glint_facets: Texture = Texture()
+    fleck_tile: Texture = Texture()
+    gust_tile: Texture = Texture()
     specular_sun: vec4 = vec4(0,1,0,1)  # real disc direction and visible fraction
     glint_phase: vec4
     glint_pixel: f32 = 0.0016       # metres across a pixel per metre of distance (1 / the focal length in pixels)
@@ -410,7 +412,8 @@ sea_ripples = (p: vec2,u: SeaParams,dist: f32,depth: f32 = 1000.0,calm: f32 = 0.
     result += sea_ripple_band(p,u.ripple_phase[1],dist,q1,u.ripple_back[0].zw)
     # (the short ones, over the shore's last stretch, calm instead: lower, down to three tenths at
     # the waterline, rather than a reflection each, which would cost a sine apiece)
-    result += (sea_ripple_band(p,u.ripple_phase[2],dist)+sea_ripple_band(p,u.ripple_phase[3],dist)+sea_ripple_band(p,u.ripple_phase[4],dist))*(0.3+0.7*still)
+    if dist < 96.0:
+        result += (sea_ripple_band(p,u.ripple_phase[2],dist)+sea_ripple_band(p,u.ripple_phase[3],dist)+sea_ripple_band(p,u.ripple_phase[4],dist))*(0.3+0.7*still)
     result
 
 # fine ripples raised by the wind (their slope), shorter than the swells, filtered by distance
@@ -501,35 +504,94 @@ sea_marks = (p: vec2, smear: vec2, dist: f32, wd: vec2, u: SeaParams) -> f32:
             if abs(m) > abs(acc): acc = m
     acc
 
-# Zero-shutter fast path of sea_fleck/sea_marks when smear == (0, 0) (stationary/slow camera).
-sea_fleck_still = (p: vec2, size: f32, seed: f32, anchor: vec4) -> f32:
-    q = p / size + anchor.xy
-    cell = floor(q) + anchor.zw
-    r1 = hash21(cell + vec2(41.0 + seed, 7.0))
-    if r1 < 0.6: return 0.0
-    r2 = hash21(cell + vec2(3.0, 59.0 + seed))
-    r3 = hash21(cell + vec2(17.0 + seed, 23.0))
-    c = vec2(0.25, 0.25) + vec2(r2, r3) * 0.5 - fract(q)
-    if abs(c.x) >= 0.17 or abs(c.y) >= 0.17: return 0.0
-    m = 1.0 - smoothstep(0.1, 0.17, length(c))
-    if r1 > 0.82: m else: -m
+const FLECK_HASH_N = 128
+sea_fleck_tile: Texture
+sea_fleck_hash_image = () -> Image:
+    img = image(FLECK_HASH_N, FLECK_HASH_N)
+    loop y in 0..FLECK_HASH_N:
+        loop x in 0..FLECK_HASH_N:
+            c = vec2(f32(x), f32(y))
+            img.set(x, y, vec4(hash21(c + vec2(41.0, 7.0)), hash21(c + vec2(3.0, 59.0)), hash21(c + vec2(17.0, 23.0)), 1.0))
+    img
+
+# Precomputed 32x32-cell periodic smoothstep value-noise tile (128x128 bilinear) replacing
+# 8 per-pixel hash21() calls in gust() on open-sea shaders (5.12 km / 1.76 km repeat periods).
+const GUST_NOISE_CELLS = 32
+const GUST_NOISE_TEXELS = 4
+const GUST_NOISE_SIZE = GUST_NOISE_CELLS * GUST_NOISE_TEXELS
+sea_gust_tile: Texture
+_gust_cell_noise = (x: int, y: int, off_x: f32, off_y: f32) -> f32:
+    hash21(vec2(f32(x & (GUST_NOISE_CELLS - 1)) + off_x, f32(y & (GUST_NOISE_CELLS - 1)) + off_y))
+sea_gust_noise_image = () -> Image:
+    img = image(GUST_NOISE_SIZE, GUST_NOISE_SIZE)
+    loop y in 0..GUST_NOISE_SIZE:
+        cy = y / GUST_NOISE_TEXELS
+        fy = (f32(y % GUST_NOISE_TEXELS) + 0.5) / f32(GUST_NOISE_TEXELS)
+        uy = fy * fy * (3.0 - 2.0 * fy)
+        loop x in 0..GUST_NOISE_SIZE:
+            cx = x / GUST_NOISE_TEXELS
+            fx = (f32(x % GUST_NOISE_TEXELS) + 0.5) / f32(GUST_NOISE_TEXELS)
+            ux = fx * fx * (3.0 - 2.0 * fx)
+            a0 = _gust_cell_noise(cx, cy, 0.0, 0.0); b0 = _gust_cell_noise(cx + 1, cy, 0.0, 0.0)
+            c0 = _gust_cell_noise(cx, cy + 1, 0.0, 0.0); d0 = _gust_cell_noise(cx + 1, cy + 1, 0.0, 0.0)
+            n0 = (a0 + (b0 - a0) * ux) * (1.0 - uy) + (c0 + (d0 - c0) * ux) * uy
+            a1 = _gust_cell_noise(cx, cy, 17.0, 3.0); b1 = _gust_cell_noise(cx + 1, cy, 17.0, 3.0)
+            c1 = _gust_cell_noise(cx, cy + 1, 17.0, 3.0); d1 = _gust_cell_noise(cx + 1, cy + 1, 17.0, 3.0)
+            n1 = (a1 + (b1 - a1) * ux) * (1.0 - uy) + (c1 + (d1 - c1) * ux) * uy
+            img.set(x, y, vec4(n0, n1, 0.0, 1.0))
+    img
+
+sea_gust_fast = (p: vec2, drift: vec2, tile: Texture) -> f32:
+    q = p - drift
+    n0 = sample_lod(tile, q * (1.0 / (160.0 * f32(GUST_NOISE_CELLS))), 0.0).x
+    n1 = sample_lod(tile, q * (1.0 / (55.0 * f32(GUST_NOISE_CELLS))), 0.0).y
+    smoothstep(0.3, 0.8, n0 * 0.6 + n1 * 0.4)
+
+# Exact analytic circle/capsule fleck using a 128x128 NEAREST hash tile (0 hash21 calls per pixel).
+sea_fleck_eval = (q: vec2, c_base: vec2, smear: vec2, smear_len2: f32, size: f32, off: vec2, shift: vec2, tile: Texture) -> f32:
+    cell = floor(q) + c_base
+    h = sample_lod(tile, (cell + off + vec2(0.5, 0.5)) * (1.0 / f32(FLECK_HASH_N)), 0.0)
+    if h.x < 0.6: return 0.0
+    c = (vec2(0.25, 0.25) + h.yz * 0.5 - fract(q)) * size + shift
+    d: f32 = 0.0
+    if smear_len2 < 0.000001:
+        lim = 0.17 * size
+        if abs(c.x) >= lim or abs(c.y) >= lim: return 0.0
+        d = length(c) / size
+    else:
+        t = clamp(dot(c, smear) / smear_len2, 0.0, 1.0)
+        d = length(c - smear * t) / size
+    m = 1.0 - smoothstep(0.1, 0.17, d)
+    if h.x > 0.82: m else: -m
+
+sea_fleck_fast = (p: vec2, smear: vec2, smear_len2: f32, size: f32, off: vec2, anchor: vec4, tile: Texture) -> f32:
+    inv = 1.0 / size
+    c_base = anchor.zw - floor(anchor.zw * (1.0 / f32(FLECK_HASH_N))) * f32(FLECK_HASH_N)
+    q0 = p * inv + anchor.xy
+    best = sea_fleck_eval(q0, c_base, smear, smear_len2, size, off, smear, tile)
+    if smear_len2 >= 0.000001:
+        q1 = (p - smear) * inv + anchor.xy
+        if floor(q1) != floor(q0):
+            v1 = sea_fleck_eval(q1, c_base, smear, smear_len2, size, off, vec2(0, 0), tile)
+            if abs(v1) > abs(best): best = v1
+    best
 
 sea_marks_open = (p: vec2, smear: vec2, dist: f32, u: SeaParams) -> f32:
     acc: f32 = 0.0
-    still = dot(smear, smear) < 0.000001
+    smear_len2 = dot(smear, smear)
     if dist < 325.0:
         v0 = smoothstep(dist * 0.004, dist * 0.009, 1.3)
         if v0 > 0.0:
-            m0 = (if still: sea_fleck_still(p, 1.3, 0.0, u.mark_phase[0]) else: sea_fleck(p, smear, 1.3, 0.0, u.mark_phase[0])) * v0
+            m0 = sea_fleck_fast(p, smear, smear_len2, 1.3, vec2(0, 0), u.mark_phase[0], u.fleck_tile) * v0
             if abs(m0) > abs(acc): acc = m0
     if dist < 900.0:
         v1 = smoothstep(dist * 0.004, dist * 0.009, 3.6)
         if v1 > 0.0:
-            m1 = (if still: sea_fleck_still(p, 3.6, 13.0, u.mark_phase[1]) else: sea_fleck(p, smear, 3.6, 13.0, u.mark_phase[1])) * v1
+            m1 = sea_fleck_fast(p, smear, smear_len2, 3.6, vec2(23, 59), u.mark_phase[1], u.fleck_tile) * v1
             if abs(m1) > abs(acc): acc = m1
     v2 = smoothstep(dist * 0.004, dist * 0.009, 10.0)
     if v2 > 0.0:
-        m2 = (if still: sea_fleck_still(p, 10.0, 26.0, u.mark_phase[2]) else: sea_fleck(p, smear, 10.0, 26.0, u.mark_phase[2])) * v2
+        m2 = sea_fleck_fast(p, smear, smear_len2, 10.0, vec2(71, 17), u.mark_phase[2], u.fleck_tile) * v2
         if abs(m2) > abs(acc): acc = m2
     acc
 
@@ -1471,7 +1533,7 @@ sea_shore_material = (i: SeaOut, u: SeaParams) -> vec4:
     dist = length(i.world - u.cam)
     ds = sea_depth_lookup(p, u)
     depth = ds.x; shelter = ds.y
-    g = gust(p, u.drift)
+    g = sea_gust_fast(p, u.drift, u.gust_tile)
     rough = clamp(0.1 + u.wind.z / 12.0 * (0.45 + 0.9 * g), 0.0, 1.5)
     sk = sea_slick(i.calm, u.wind.z); g = mix(g, 0.1, sk); rough = rough*(1.0-0.6*sk)
     s = sea_swell_shore(local, u, dist, depth, i.calm)
@@ -1484,7 +1546,7 @@ sea_close_material = (i: SeaOut, u: SeaParams) -> vec4:
     dist = length(i.world - u.cam)
     ds = sea_depth_lookup(p, u)
     depth = ds.x; shelter = ds.y
-    g = gust(p, u.drift)
+    g = sea_gust_fast(p, u.drift, u.gust_tile)
     rough = clamp(0.1 + u.wind.z / 12.0 * (0.45 + 0.9 * g), 0.0, 1.5)
     sk = sea_slick(i.calm, u.wind.z); g = mix(g, 0.1, sk); rough = rough*(1.0-0.6*sk)
     s = sea_swell_close(local, u, dist, depth, i.calm)
@@ -1639,7 +1701,7 @@ sea_shore_surf_material = (i: SeaOut, u: SeaParams) -> vec4:
     dist = length(i.world - u.cam)
     ds = sea_depth_lookup(p, u)
     depth = ds.x; shelter = ds.y
-    g = gust(p, u.drift)
+    g = sea_gust_fast(p, u.drift, u.gust_tile)
     rough = clamp(0.1 + u.wind.z / 12.0 * (0.45 + 0.9 * g), 0.0, 1.5)
     sk = sea_slick(i.calm, u.wind.z); g = mix(g, 0.1, sk); rough = rough*(1.0-0.6*sk)
     s = sea_swell_shore(local, u, dist, depth, i.calm)
@@ -1651,7 +1713,7 @@ sea_close_surf_material = (i: SeaOut, u: SeaParams) -> vec4:
     dist = length(i.world - u.cam)
     ds = sea_depth_lookup(p, u)
     depth = ds.x; shelter = ds.y
-    g = gust(p, u.drift)
+    g = sea_gust_fast(p, u.drift, u.gust_tile)
     rough = clamp(0.1 + u.wind.z / 12.0 * (0.45 + 0.9 * g), 0.0, 1.5)
     sk = sea_slick(i.calm, u.wind.z); g = mix(g, 0.1, sk); rough = rough*(1.0-0.6*sk)
     s = sea_swell_close(local, u, dist, depth, i.calm)
@@ -1664,7 +1726,7 @@ sea_shore_ship_material = (i: SeaOut, u: SeaParams) -> vec4:
     dist = length(i.world - u.cam)
     ds = sea_depth_lookup(p, u)
     depth = ds.x; shelter = ds.y
-    g = gust(p, u.drift)
+    g = sea_gust_fast(p, u.drift, u.gust_tile)
     rough = clamp(0.1 + u.wind.z / 12.0 * (0.45 + 0.9 * g), 0.0, 1.5)
     sk = sea_slick(i.calm, u.wind.z); g = mix(g, 0.1, sk); rough = rough*(1.0-0.6*sk)
     s = sea_swell_shore(local, u, dist, depth, i.calm)
@@ -1676,7 +1738,7 @@ sea_close_ship_material = (i: SeaOut, u: SeaParams) -> vec4:
     dist = length(i.world - u.cam)
     ds = sea_depth_lookup(p, u)
     depth = ds.x; shelter = ds.y
-    g = gust(p, u.drift)
+    g = sea_gust_fast(p, u.drift, u.gust_tile)
     rough = clamp(0.1 + u.wind.z / 12.0 * (0.45 + 0.9 * g), 0.0, 1.5)
     sk = sea_slick(i.calm, u.wind.z); g = mix(g, 0.1, sk); rough = rough*(1.0-0.6*sk)
     s = sea_swell_close(local, u, dist, depth, i.calm)
@@ -1694,7 +1756,7 @@ sea_mid_material = (i: SeaOut, u: SeaParams, surf: bool = false) -> vec4:
     depth = ds.x; shelter = ds.y
     wd = u.wind.xy
     ws = u.wind.z
-    g = if dist >= 12000.0: 0.5 else: mix(gust(p, u.drift), 0.5, smoothstep(2500.0, 12000.0, dist))
+    g = if dist >= 12000.0: 0.5 else: mix(sea_gust_fast(p, u.drift, u.gust_tile), 0.5, smoothstep(2500.0, 12000.0, dist))
     rough = clamp(0.1 + ws / 12.0 * (0.45 + 0.9 * g), 0.0, 1.5)
     sk = sea_slick(i.calm, ws); g = mix(g, 0.1, sk); rough = rough*(1.0-0.6*sk)
     s = sea_swell_mid(local,u,dist,depth,i.calm)
@@ -2038,6 +2100,7 @@ struct SeaSector:
 const SEA_SECTORS = 8
 const SEA_NEAR_SECTORS = 16
 sea_close_sectors: SeaSector[] = []
+sea_close_air_sectors: SeaSector[] = []
 sea_shore_sectors: SeaSector[] = []
 sea_mid_sectors: SeaSector[] = []
 
@@ -2117,7 +2180,7 @@ _sea_sector_needs_surf = (sec: SeaSector, res: vec2, origin: vec3) -> bool:
 
 # rings around the camera: fine near it, coarse far out
 build_sea_mesh = () -> Mesh:
-    global sea_close_mesh, sea_shore_mesh, sea_close_sectors, sea_shore_sectors, sea_mid_sectors
+    global sea_close_mesh, sea_shore_mesh, sea_close_sectors, sea_close_air_sectors, sea_shore_sectors, sea_mid_sectors
     close_idx: u32[]
     shore_idx: u32[]
     vs: SeaVertex[]
@@ -2150,12 +2213,24 @@ build_sea_mesh = () -> Mesh:
             else:
                 idx.extend([a,b,c,b,d,c])
     sea_close_sectors = []
+    sea_close_air_sectors = []
     sea_shore_sectors = []
     sea_mid_sectors = []
+    # Airborne close-sea ring subset (>=8 m radial spacing, sharing the exact outer ring at
+    # radii[close_end] so sea_shore_sectors stitches seamlessly) cuts sub-pixel nadir micro-triangles
+    # and vertex cost when the camera is well above the water.
+    air_radii: f64[] = [0.0]
+    last_air = 0.0
+    loop k in 1..close_end:
+        if radii[k] - last_air >= 8.0 and radii[close_end] - radii[k] >= 6.0:
+            air_radii.push(radii[k])
+            last_air = radii[k]
+    air_radii.push(radii[close_end])
     near_step = seg / SEA_NEAR_SECTORS
     loop sec in 0..SEA_NEAR_SECTORS:
         s0 = sec * near_step; s1 = (sec + 1) * near_step
         sea_close_sectors.push(_build_sea_sector(radii, 0, close_end, seg, s0, s1))
+        sea_close_air_sectors.push(_build_sea_sector(air_radii, 0, air_radii.len() - 1, seg, s0, s1))
         sea_shore_sectors.push(_build_sea_sector(radii, close_end, shore_end, seg, s0, s1))
     step = seg / SEA_SECTORS
     loop sec in 0..SEA_SECTORS:
@@ -2511,6 +2586,8 @@ sea_params = (depth: Texture, L: Light, t: f64, w: Wind, cam_vel: vec3, shadows:
     p.glint_gain = 14.0*L.glare
     p.glint_sun = if L.glint_sun.x >= 0.0: L.glint_sun else: L.sun
     p.glint_facets = sea_facet_tile
+    p.fleck_tile = sea_fleck_tile
+    p.gust_tile = sea_gust_tile
     if L.afterglow.x > 0.0 and glow_sea_share(L) > 0.0:
         g = glow_sea_sun(L)
         keep = (mix(L.sun,vec3(1,1,1),0.45)*0.7)/(mix(g.1,vec3(1,1,1),0.45)*0.76)
@@ -2630,7 +2707,8 @@ draw_sea = (m: Mesh, depth: Texture, L: Light, t: f64, w: Wind, cam_vel: vec3 = 
             if _sea_sector_visible(sec, p.residual, planes):
                 sh = if has_ships and _sea_sector_hits_ships(sec, p.residual, p.surf_ships, ship_n): ship_shore else: if split_surf_sectors and not _sea_sector_needs_surf(sec, p.residual, p.origin): deep_shore else: shore
                 draw(sh, sec.mesh, p)
-        loop sec in sea_close_sectors:
+        close_list = if f64(scene_camera().y) > 25.0 and sea_close_air_sectors.len() == SEA_NEAR_SECTORS: sea_close_air_sectors else: sea_close_sectors
+        loop sec in close_list:
             if _sea_sector_visible(sec, p.residual, planes):
                 sh = if has_ships and _sea_sector_hits_ships(sec, p.residual, p.surf_ships, ship_n): ship_close else: if split_surf_sectors and not _sea_sector_needs_surf(sec, p.residual, p.origin): deep_close else: close
                 draw(sh, sec.mesh, p)
@@ -2664,10 +2742,16 @@ rush_of = (vel: vec3,water_level:f64=0.0) -> vec4:
 
 # (the GPU programs: made once the window is open)
 init_sea = ():
-    global sea_facet_tile
+    global sea_facet_tile, sea_fleck_tile, sea_gust_tile
     sea_facet_tile = texture(sea_facet_image(),true)
     set_repeat(sea_facet_tile,true)
     set_mipmaps(sea_facet_tile,true)
+    sea_fleck_tile = texture(sea_fleck_hash_image(),false)
+    set_repeat(sea_fleck_tile,true)
+    set_mipmaps(sea_fleck_tile,false)
+    sea_gust_tile = texture(sea_gust_noise_image(),true)
+    set_repeat(sea_gust_tile,true)
+    set_mipmaps(sea_gust_tile,false)
     global sea_sh, sea_close_sh, sea_shore_sh, far_sea_sh, far_sea_tri, coast_sea_sh
     far_sea_sh = make_shader(shader(far_sea_vs, far_sea_fs))
     far_sea_tri = mesh([FarSeaVertex(vec2(-1, -1)), FarSeaVertex(vec2(3, -1)), FarSeaVertex(vec2(-1, 3))])
@@ -2676,8 +2760,8 @@ init_sea = ():
     sea_surf_shaders()
     when TARGET == "wasm":
         sea_sh = if tweaks.surf and render_quality.tier > 0: sea_surf_sh else: make_shader(if world_logarithmic:shader(sea_depth_vs,sea_depth_fs) else:shader(sea_vs,sea_fs))
-        sea_close_sh = if tweaks.surf: sea_close_surf_sh else: make_shader(if world_logarithmic:shader(sea_depth_vs,sea_close_depth_fs) else:shader(sea_vs,sea_close_fs))
-        sea_shore_sh = sea_close_sh
+        sea_shore_sh = make_shader(if world_logarithmic:shader(sea_depth_vs,sea_shore_depth_fs) else:shader(sea_vs,sea_shore_fs))
+        sea_close_sh = make_shader(if world_logarithmic:shader(sea_depth_vs,sea_close_depth_fs) else:shader(sea_vs,sea_close_fs))
         coast_sea_sh = if tweaks.surf: coast_sea_surf_sh else: make_shader(if world_logarithmic:shader(sea_depth_vs,coast_sea_depth_fs) else:shader(sea_vs,coast_sea_fs))
     else:
         sea_sh = make_shader(if world_logarithmic:shader(sea_depth_vs,sea_depth_fs) else:shader(sea_vs,sea_fs))
