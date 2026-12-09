@@ -4,7 +4,7 @@ Two workflows run on GitHub Actions (`.github/workflows/`):
 
 | Workflow | Runs on | Does |
 | --- | --- | --- |
-| `pages.yml` | push to `main`, manual | guard, geography/terrain/sea/flight checks, builds the web page (`aegean.jo`'s `build:` block puts `site/head.html` in `<head>` and copies `site/web/*` — icons from `tools/site_icons.py`, manifest, and `preview.png` drawn by `tools/site_preview.sh` on a GPU — beside `index.html`), checks the built head and files (`tests/site_head_test.py --check build/site`), and deploys it |
+| `pages.yml` | push to `main`, manual | guard, geography/terrain/sea/flight checks, builds the web page (`aegean.jo`'s `build:` block puts `site/head.html` in `<head>` and copies `site/web/*` — icons from `tools/site_icons.py`, manifest, and `preview.png` drawn by `tools/site_preview.sh` on a GPU — beside `index.html`), checks the built head and files (`tests/site_head_test.py --check build/site`), boots each `AEGEAN_SCENARIO` (hand, strait, newsreel, canal) in the release web build under headless Chrome and fails on any trap, panic or page error in its first frames (`tools/test_web_scenarios.mjs`), and deploys it |
 | `tests.yml` | push to any `t3/**` branch, manual | guard, then the whole test suite in 6 parallel jobs; never on `main` |
 | `captures.yml` | manual only (`tools/ci_capture.py`) | builds the game once, runs a list of headless screenshot captures in parallel jobs, uploads the PNGs, logs and optional MP4s |
 
