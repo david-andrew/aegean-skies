@@ -145,6 +145,7 @@ def run_seed(
     welcome: bool,
     timeout_s: int,
     newcomer: bool = False,
+    logs: Path | None = None,
 ) -> SeedResult:
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix=f"wander-s{seed}-") as td:
@@ -173,6 +174,10 @@ def run_seed(
             out = (exc.stdout or b"").decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
             err = f"TIMEOUT after {timeout_s}s"
     wall = time.monotonic() - t0
+    if logs is not None:
+        # (the seed's whole output, kept: WANDER_HASH=n lines line two runs up, tools/wander_diverge.py)
+        logs.mkdir(parents=True, exist_ok=True)
+        (logs / f"seed-{seed}.log").write_text(out + ("\n--- stderr ---\n" + err if err else ""))
     sr = SeedResult(seed=seed, returncode=rc, wall_s=round(wall, 2), stderr_tail=err[-600:])
     for line in out.splitlines():
         if line.startswith("WANDER_FOUND "):
@@ -487,6 +492,8 @@ def main() -> int:
     ap.add_argument("--newcomer", action="store_true", help="Run in newcomer mode (walk/linger, learn of board before using it, fly claimed jobs)")
     ap.add_argument("--margins-only", action="store_true", help="Only run live-engine margins probe")
     ap.add_argument("--out", type=Path, default=None, help="Directory to write summary.json and summary.md")
+    ap.add_argument("--only-seeds", type=str, default="", help="Comma-separated seeds to run instead of --start-seed/--seeds")
+    ap.add_argument("--logs", type=Path, default=None, help="Keep each seed's full output here as seed-N.log")
     ap.add_argument("--smoke", action="store_true", help="Run smoke assertions for CI")
     args = ap.parse_args()
 
@@ -503,12 +510,12 @@ def main() -> int:
             print(json.dumps(margins, indent=2))
             return 0
 
-        seeds = list(range(args.start_seed, args.start_seed + args.seeds))
+        seeds = [int(x) for x in args.only_seeds.split(",") if x.strip()] or list(range(args.start_seed, args.start_seed + args.seeds))
         results: list[SeedResult] = []
         with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
             futs = {
                 pool.submit(
-                    run_seed, binary, s, args.days, args.max_frames, not args.no_welcome, args.timeout, args.newcomer
+                    run_seed, binary, s, args.days, args.max_frames, not args.no_welcome, args.timeout, args.newcomer, args.logs
                 ): s
                 for s in seeds
             }
