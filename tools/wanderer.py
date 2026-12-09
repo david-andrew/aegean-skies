@@ -131,6 +131,7 @@ class SeedResult:
     wall_s: float
     stats: dict[str, str] = field(default_factory=dict)
     hand: dict[str, str] = field(default_factory=dict)
+    world: dict[str, str] = field(default_factory=dict)
     found: dict[str, dict[str, dict]] = field(default_factory=dict)  # kind -> channel -> event
     days: list[dict[str, str]] = field(default_factory=list)
     events: list[dict[str, str]] = field(default_factory=list)
@@ -198,6 +199,8 @@ def run_seed(
             sr.events.append(parse_kv(line))
         elif line.startswith("WANDER_STATS "):
             sr.stats = parse_kv(line)
+        elif line.startswith("WANDER_WORLD "):
+            sr.world = parse_kv(line)
         elif line.startswith("WANDER_HAND "):
             sr.hand = parse_kv(line)
     return sr
@@ -494,6 +497,7 @@ def main() -> int:
     ap.add_argument("--out", type=Path, default=None, help="Directory to write summary.json and summary.md")
     ap.add_argument("--only-seeds", type=str, default="", help="Comma-separated seeds to run instead of --start-seed/--seeds")
     ap.add_argument("--logs", type=Path, default=None, help="Keep each seed's full output here as seed-N.log")
+    ap.add_argument("--allow-bare-world", action="store_true", help="Run on even when the far economy was not made (no far-opening bake)")
     ap.add_argument("--smoke", action="store_true", help="Run smoke assertions for CI")
     args = ap.parse_args()
 
@@ -535,6 +539,15 @@ def main() -> int:
                 )
 
         results.sort(key=lambda r: r.seed)
+        bare = [r.seed for r in results if r.world.get("far_populated") == "false"]
+        if bare and not args.allow_bare_world:
+            sys.stderr.write(
+                f"WANDERER: the far economy was not made for seed(s) {bare}: no current opening bake "
+                "(assets/baked/far-opening-*). Bake as the workflow does (tools/bake.jo, then "
+                "tools/bake_far_opening.jo) and build the wanderer after it: the binary carries the assets it was built with, "
+                "and a bake copied from another checkout is stale. Results are not comparable with CI.\n"
+            )
+            return 3
         summary = summarize(results)
         md = format_markdown(summary, margins)
         print("\n" + md)
