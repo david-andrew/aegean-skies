@@ -1,0 +1,256 @@
+# A full harbour's buoy, played through on the game's own keys (run by tools/buoy_replay.sh). Every
+# berth at Porto is taken by other aircraft and the player comes in in the Gull: the hand on the quay
+# points him to the buoy; he taxis to it, throws his line, makes fast, calls the launch, rides ashore,
+# takes it out to her again, casts off and leaves. Only the filling of the berths and where she starts
+# are set; the rest is the pilot's keys.
+#   AEGEAN_BUOY_REPLAY=far      the quay is full before he comes: the buoys are out when he arrives
+#   AEGEAN_BUOY_REPLAY=watched  it fills with him lying off it, looking at the one place for a buoy:
+#                               it isn't put out in his sight; he is told to come round again, and is
+#                               then told it is out
+# It prints BUOY_REPLAY lines and ends with BUOY_REPLAY PASS, or FAIL naming where it stuck.
+build:
+    name = "Aegean buoy replay"
+    js = "../src/web_compat.js"
+
+import '../aegean.jo' as game
+use '../src/flight.jo'
+use '../src/pilot.jo'
+use '../src/offshore_moorings.jo'
+import '../src/player_berth.jo' as berth
+import '../src/harbour_launch.jo' as launches
+import '../src/living_types.jo' as lt
+import '../src/berth_transfer.jo' as transfer
+import '../src/quay_hand.jo' as qh
+import '../src/living_life.jo' as life
+use '../src/world_point.jo'
+
+enum Stop: settle, full, refused, waved, turned, taxi, line, fast, riding_in, ashore, riding_out, off, gone, done
+stop = Stop.settle
+stop_since = 0
+watched = (env("AEGEAN_BUOY_REPLAY") ?? "far") == "watched"
+frame_limit = to_int(env("SLOPPY_FRAMES") ?? "20000") ?? 20000
+last_pilot = vec3(0, 0, 0)
+last_mode = ""
+placed_at = -1                      # (the frame she was last set somewhere: no continuity asked of it)
+had_buoys = 0
+target = vec3(0, 0, 0)
+turn_sign = 1.0
+turn_err_was = 10.0
+turn_check_at = 0
+nearest_pass = 1e9                  # (the launch's nearest to another aircraft)
+pressed_at = -1000
+
+say = (text: str): print("BUOY_REPLAY f={frame_number()} {text}")
+fail = (text: str):
+    say("FAIL {text} ({stop}; mode {game.me.mode} at {game.pc.state.position}, {length(game.pc.state.velocity):.1} m/s, moored {game.pc.state.moored}, buoys {berth.buoys_near.len()}, hand {qh.quay_hand.person} {qh.quay_hand.stage})")
+    exit(1)
+
+key_event = (frame: int, key: Key, down: bool): __script.push((frame,int(key),down,vec2(f32(frame),0)))
+press = (frame: int, key: Key, duration: int = 2):
+    key_event(frame, key, true); key_event(frame + duration, key, false)
+throttle = (n: int, want: f64):
+    change = clamp(want, -1.0, 1.0) - game.pc.throttle
+    if abs(change) >= 0.032:
+        press(n + 1, if change > 0: Key.shift else: Key.z, min(13, max(1, int(round(abs(change) * 100)))))
+
+advance = (next: Stop):
+    global stop, stop_since
+    stop = next; stop_since = frame_number()
+    say("stop {stop}")
+
+# the key an action is offered on now, pressed (at most once a second); whether it was offered
+take = (n: int, act: str) -> bool:
+    global pressed_at
+    page = if game.me.mode == .walking: game.observed_walk_offers() else: game.offers_now()
+    loop o in page:
+        if o.act == act:
+            if n - pressed_at > 60:
+                pressed_at = n
+                say("pressing {game.offer_key_name(o.key)}: {o.words}")
+                press(n + 1, o.key)
+            return true
+    false
+
+# The Gull set down on the water, still, heading `h`.
+set_craft = (at: vec3, h: f64):
+    global placed_at
+    game.hand_release()
+    unmoor(game.pc.state); berth.rope.tied = false
+    game.pc.state.position = vec3(at.x, f32(game.pc.spec.float_height), at.z)
+    game.pc.state.velocity = vec3(0, 0, 0); game.pc.state.precise_ready = false
+    game.pc.state.orientation = quat_euler(0, -h, 0)
+    game.pc.throttle = 0.0; game.pc.aim_heading = h; game.pc.aim_climb = 0.0
+    game.pc.placed = false
+    game.me.mode = .aboard
+    placed_at = frame_number()
+
+bearing = (a: vec3, b: vec3) -> f64: atan2(f64(b.x - a.x), -f64(b.z - a.z))
+
+# Taxiing toward a point at about `speed` m/s, steered with A and D, the throttle on Shift and Z.
+taxi_to = (n: int, to: vec3, speed: f64):
+    global turn_sign, turn_err_was, turn_check_at
+    st = game.pc.state
+    err = angle_delta(bearing(st.position, to), heading(st))
+    if n >= turn_check_at:
+        if abs(err) > 0.25 and abs(err) > turn_err_was + 0.05: turn_sign = -turn_sign; say("turning the other way on the water")
+        turn_err_was = abs(err); turn_check_at = n + 90
+    if abs(err) > 0.12: press(n + 1, if err * turn_sign > 0.0: Key.d else: Key.a, 8)
+    v = f64(length(st.velocity))
+    throttle(n, if v < speed - 0.5: 0.2 else: if v > speed + 0.8: 0.0 else: 0.08)
+
+# Every berth at Porto taken by some other moored aircraft.
+fill_berths = ():
+    mine = game.living_world.people[game.living_world.player].craft
+    others = [loop a in game.living_world.aircraft: if a.id != mine and a.state == .moored: a.id]
+    docks = game.towns[0].docks
+    loop k in 0..docks.len():
+        if k >= others.len(): fail("only {others.len()} aircraft to fill {docks.len()} berths with")
+        c = others[k]
+        lt.place_pose(game.living_world.aircraft[c].pose, world_point(vec3(docks[k].x, 0, docks[k].z)))
+        game.living_world.aircraft[c].place = 0; game.living_world.aircraft[c].dock = k
+    if not game.quay_full(0): fail("the berths filled, but the quay isn't full")
+    say("{docks.len()} berths taken: {docks}")
+    say("launch steps {game.launch_steps(0)}")
+
+# what the hand is calling to the pilot now, or ""
+called = () -> str:
+    if game.t >= game.quay_words_until or qh.quay_hand.person < 0: return ""
+    k = game.folk_of(qh.quay_hand.person)
+    if k < 0: "" else: game.folks[k].line
+
+checks = (n: int):
+    global last_pilot, last_mode, had_buoys, nearest_pass
+    # (no buoy comes where the pilot would see it come)
+    count = berth.buoys_near.len()
+    if had_buoys == 0 and count > 0:
+        loop m in berth.buoys_near:
+            say("buoy out at {m.at}, {length(m.at - game.pc.state.position):.0} m off, watched {game.buoy_watched(m.at)}")
+            if game.buoy_watched(m.at): fail("a buoy was put out in the pilot's sight")
+            clear = false
+            loop d in game.launch_steps(0):
+                if game.launch_way_clear(0, d, m.at): clear = true; say("the launch's way to it is clear from {d}")
+            if not clear: fail("the launch can't reach that buoy")
+    had_buoys = count
+    # (nobody is moved by a jump)
+    here = if game.me.mode == .aboard: game.pc.state.position else: game.me.pos
+    mode = "{game.me.mode}"
+    if n > placed_at + 2 and mode == last_mode and not game.skip.active:
+        step = f64(length(here - last_pilot))
+        pace = if game.me.mode == .aboard: f64(length(game.pc.state.velocity)) else: if game.launch.active: 24.0 else: 6.0
+        if step > pace / 60.0 * 2.5 + 0.6: fail("the pilot jumped {step:.2} m in a frame")
+    last_pilot = here; last_mode = mode
+    # (the launch goes through no aircraft)
+    if game.launch.active:
+        at = launches.launch_pose(game.launch).0
+        loop p in game.others_at():
+            nearest_pass = min(nearest_pass, f64(length(p.xz - at.xz)))
+        if nearest_pass < 9.0: fail("the launch came {nearest_pass:.1} m from the middle of an aircraft")
+
+tick = ():
+    global target
+    n = frame_number()
+    if n >= frame_limit - 2 and stop != .done: fail("out of time")
+    checks(n)
+    if n - stop_since > 4500: fail("stuck")
+    if n % 120 == 0 and qh.quay_hand.person >= 0:
+        p = game.living_world.people[qh.quay_hand.person]
+        say("hand {qh.quay_hand.person} {qh.quay_hand.stage} since {qh.quay_hand.since:.1} at {p.pose.pos}; {p.occupation} {p.state} trip {p.trip} carriage {p.carriage} owner {p.move_owner} free {life.life_free(game.living_world, qh.quay_hand.person)}")
+    st = game.pc.state
+    if st.crashed or st.capsized: fail("the Gull crashed")
+    town = game.towns[0]
+    out = vec3(town.out.x, 0, town.out.y)
+    side = vec3(-out.z, 0, out.x)
+    dock = town.docks[0]
+    ms = offshore_moorings(0, berth.swing_radius(game.pc.kind))
+    match stop:
+        .settle:
+            if n < 120: return
+            if ms.len() == 0: fail("no moorings off Porto for a Gull")
+            fill_berths()
+            if watched:
+                # (one place for a buoy, so that he is looking at all there are)
+                at = dock + out * 22.0 - side * 12.0
+                only = ms[0]
+                loop m in ms:
+                    if length(m.at - at) < length(only.at - at): only = m
+                mooring_cache[int(ceil(berth.swing_radius(game.pc.kind)))] = [only]
+                set_craft(at, bearing(at, only.at))
+            else: set_craft(dock + out * 1600.0, bearing(out, vec3(0, 0, 0)))
+            advance(.full)
+        .full:
+            if watched:
+                if n == stop_since + 1 or n == stop_since + 120:
+                    loop m in ms: say("mooring at {m.at}, {length(m.at - st.position):.0} m off, watched {game.buoy_watched(m.at)}")
+                if n > stop_since + 120: advance(.refused)
+            else if berth.buoys_near.len() > 0:
+                # (to one side of the berth, nose to the quay, so she does not hide the hand)
+                set_craft(dock + out * 22.0 - side * 12.0, bearing(out, vec3(0, 0, 0)))
+                advance(.waved)
+            else if n > stop_since + 300: fail("no buoy put out off a full harbour")
+        .refused:
+            # (the way ashore he can't be shown yet is at least told him)
+            if berth.buoys_near.len() > 0: fail("no test: a buoy could be put out of his sight from here")
+            if called().contains("buoy out for you"):
+                say("told: {called()}")
+                set_craft(st.position, heading(st) + PI)
+                advance(.turned)
+        .turned:
+            if berth.buoys_near.len() > 0: advance(.waved)
+        .waved:
+            if called().contains("Tie up"):
+                say("told: {called()}")
+                bd = 1e18
+                loop m in berth.buoys_near:
+                    d = f64(length(m.at - st.position))
+                    if d < bd: bd = d; target = m.at
+                advance(.taxi)
+        .taxi:
+            d = f64(length((target - st.position).xz))
+            offered = take(n, "buoy")
+            if offered: advance(.line)
+            else if n % 10 == 0:
+                taxi_to(n, target, if d > 70.0: 5.0 else: if d > 35.0: 2.5 else: 1.4)
+                if n % 300 == 0: say("taxiing: {d:.0} m from the buoy at {length(st.velocity):.1} m/s")
+        .line:
+            if n % 10 == 0: throttle(n, 0.0)
+            if st.moored:
+                if berth.offshore == none: fail("made fast, but not to the buoy")
+                say("fast to the buoy")
+                advance(.fast)
+            else if berth.line.stage == "": _ = take(n, "buoy")
+        .fast:
+            if n > stop_since + 60 and not game.launch.active: _ = take(n, "launch-ashore")
+            if game.launch.active: advance(.riding_in)
+        .riding_in:
+            if game.me.mode == .walking and not game.launch.active and not transfer.xfer_active(game.xfer):
+                say("ashore at {game.me.pos}; launch no nearer an aircraft than {nearest_pass:.1} m")
+                if f64(game.me.pos.y) < 0.8: fail("put ashore in the water")
+                if not st.moored or berth.offshore == none: fail("the aircraft is no longer on the buoy")
+                advance(.ashore)
+        .ashore:
+            if n > stop_since + 120: _ = take(n, "launch-out")
+            if game.launch.active: advance(.riding_out)
+        .riding_out:
+            if game.me.mode == .aboard:
+                say("aboard again; launch no nearer an aircraft than {nearest_pass:.1} m")
+                advance(.off)
+        .off:
+            if n % 10 == 0 and n > stop_since + 120:
+                taxi_to(n, st.position + out * 400.0, 6.0)
+                if berth.buoys_near.len() == 0: fail("the buoy went while he was beside it")
+            if not st.moored and f64(length((st.position - target).xz)) > 150.0:
+                if berth.offshore != none: fail("away, but still held to be on the buoy")
+                say("away under way, {length(st.velocity):.1} m/s")
+                set_craft(dock + out * 4000.0, bearing(vec3(0, 0, 0), out))
+                advance(.gone)
+        .gone:
+            if berth.buoys_near.len() == 0: say("PASS"); advance(.done); exit(0)
+            if n > stop_since + 300: fail("the buoy still out with nobody about")
+        .done: pass
+
+update = (dt: f64):
+    game.update(dt)
+    tick()
+
+draw = ():
+    game.draw()

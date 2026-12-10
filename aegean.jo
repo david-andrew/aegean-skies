@@ -189,7 +189,7 @@ use 'src/mooring.jo'
 use 'src/player_mooring.jo'
 use 'src/player_berth.jo'
 from 'src/aircraft_boats.jo' import big_boat, offshore_only, swing_radius, wake_width, boat_spray_scale, boat_paints
-from 'src/offshore_moorings.jo' import OffshoreMooring, offshore_moorings, nearest_harbour, harbour_docks, clear_water_near, buoy_swing
+from 'src/offshore_moorings.jo' import OffshoreMooring, offshore_moorings, nearest_harbour, harbour_docks, harbour_berths, clear_water_near, buoy_swing
 import 'src/harbour_launch.jo' as launches
 use 'src/vessel_types.jo'
 use 'src/vessels.jo'
@@ -11133,20 +11133,57 @@ launch_alongside = () -> vec3:
     side = quat_rotate(pc.state.orientation, vec3(1, 0, 0))
     world_vec(craft_offset(pc.state, quat_rotate(pc.state.orientation, m.exit))) + side * f32(aircraft_profile(pc.kind).width + 1.6)
 
-# the dock berth of the buoy's harbour nearest a point
+# where the launch lies by a dock berth of the buoy's harbour: in the berth, or where an aircraft lies
+# in it, at the steps at its pier's end
+launch_steps = (place: int) -> vec3[]:
+    others = others_at()
+    steps: vec3[]
+    loop d in harbour_berths(place):
+        if not dock_taken(d.at, others):
+            steps.push(d.at)
+            continue
+        end = d.quay_b + normalize(d.quay_b - d.quay_a) * f32(d.width * 0.5 + 0.8)
+        if sea_depth_ok(end, 0.9): steps.push(vec3(end.x, d.at.y, end.y))
+    if steps.len() > 0: steps else: harbour_docks(place)
+
+# the launch's way between its steps and an aircraft out on a buoy, going and coming: through no other
+# aircraft, and no pier
+launch_way_clear = (place: int, steps: vec3, alongside: vec3) -> bool:
+    by = [loop p in others_at(): if f64(length(p.xz - steps.xz)) < 2500.0: p]
+    loop outward in [true, false]:
+        r = launches.launch_ride(place, steps, alongside, outward)
+        loop k in 0..33:
+            r.t = r.duration * f64(k) / 32.0
+            at = launches.launch_pose(r).0
+            loop p in by:
+                if f64(length(p.xz - at.xz)) < 10.0: return false
+            if f64(length(at.xz - steps.xz)) > 12.0 and f64(length(at.xz - alongside.xz)) > 12.0 and not sea_depth_ok(at.xz, 0.9): return false
+    true
+
+# the steps for a pilot at a point, or an aircraft there: the nearest the launch has a clear way from
+# (or the nearest, when it has none; looked for again every half second)
+_launch_steps_kept: (vec3, bool)[]
+_launch_steps_at = vec3(0, 0, 0)
+_launch_steps_frame = -100
 launch_dock = (near: vec3) -> vec3:
+    global _launch_steps_kept, _launch_steps_at, _launch_steps_frame
+    alongside = launch_alongside()
+    if frame_number() - _launch_steps_frame >= 30 or frame_number() < _launch_steps_frame or f64(length(alongside - _launch_steps_at)) > 3.0:
+        _launch_steps_kept = [loop d in launch_steps(offshore!.place): (d, launch_way_clear(offshore!.place, d, alongside))]
+        _launch_steps_at = alongside; _launch_steps_frame = frame_number()
     best = offshore!.dock; bd = 1e18
-    loop d in harbour_docks(offshore!.place):
-        l = f64(length(d.xz - near.xz))
-        if l < bd: bd = l; best = d
+    loop d in _launch_steps_kept:
+        l = f64(length(d.0.xz - near.xz)) + (if d.1: 0.0 else: 5000.0)
+        if l < bd: bd = l; best = d.0
     best
 
 # on foot by a dock of the harbour whose buoy the aircraft lies on
 by_launch_dock = () -> bool:
     if offshore == none or not pc.state.moored or me.mode != .walking: return false
-    loop d in harbour_docks(offshore!.place):
-        if f64(length(d.xz - me.pos.xz)) < 16.0: return true
-    false
+    near = 1e18
+    loop d in harbour_docks(offshore!.place): near = min(near, f64(length(d.xz - me.pos.xz)))
+    # (by the one the launch lies at: where that berth is taken, it is at the pier's end)
+    near < 60.0 and f64(length(launch_dock(me.pos).xz - me.pos.xz)) < (if near < 16.0: 32.0 else: 16.0)
 
 # the harbour launch out to the aircraft (outward) or back to the dock: paid, then ridden. Out: the
 # launch lies at the steps and the pilot steps down into it. Back: it comes out to her empty first,
@@ -11371,9 +11408,19 @@ quay_full = (place: int) -> bool:
                 if not dock_taken(d, others): return false
     berths > 0
 
+# a place on the water the pilot would see a buoy put out at: near enough, and on the screen
+buoy_watched = (at: vec3) -> bool:
+    if f64(length(at - scene_camera())) >= 900.0: return false
+    if let p = world_to_screen(at):
+        edge = f64(screen_width()) * 0.1
+        return f64(p.x) > -edge and f64(p.x) < f64(screen_width()) + edge and f64(p.y) > -edge and f64(p.y) < f64(screen_height()) + edge
+    false
+
+buoys_to_come = false               # (a full quay's, not yet out only because the pilot is looking)
+
 # the buoys about (once in a while: a harbour's are found once, then kept)
 refresh_buoys = ():
-    global buoys_near, buoys_at, offshore
+    global buoys_near, buoys_at, buoys_to_come, offshore
     if not pc.state.moored: offshore = none
     at = if me.mode == .aboard: pc.state.position else: me.pos
     h = nearest_harbour(at.xz, 2500.0)
@@ -11382,11 +11429,19 @@ refresh_buoys = ():
         # are for her too, or a full harbour leaves her pilot no way ashore. Found while still too
         # far off to be seen, or out of view, and there till she has left the harbour)
         if h >= 0 and h == buoys_at: return
-        buoys_near = []; buoys_at = -1
+        buoys_near = []; buoys_at = -1; buoys_to_come = false
         if h < 0 or me.mode != .aboard or pc.state.moored or not quay_full(h): return
-        laid = offshore_moorings(h, swing_radius(pc.kind))
-        loop m in laid:
-            if f64(length(m.at - scene_camera())) < 900.0 and world_to_screen(m.at) != none: return
+        # (those he would see come are left for when he looks away: one is enough to lie to; and those
+        # the launch can't fetch him from, for the aircraft at the quay, are no use)
+        steps = launch_steps(h)
+        laid: OffshoreMooring[]
+        loop m in offshore_moorings(h, swing_radius(pc.kind)):
+            reached = false
+            loop d in steps:
+                if not reached and launch_way_clear(h, d, m.at): reached = true
+            if reached and buoy_watched(m.at): buoys_to_come = true
+            else if reached: laid.push(m)
+        if laid.len() == 0: return
         buoys_near = laid; buoys_at = h
         return
     if h == buoys_at: return
@@ -15918,7 +15973,7 @@ help_replot_tow = (v: Vessel):
 # Each frame aboard: the wingman down and alongside, the cans; the boat routed, coming, alongside,
 # the tow under way, in at the harbour.
 help_step = (dt: f64):
-    global sos, sos_wreck_tilt, sos_tried, help_tow_at, help_tow_h, beached_still
+    global sos, sos_wreck_tilt, sos_tried, help_tow_at, help_tow_h, beached_still, tow_words_due
     beached_still = if me.mode == .aboard and craft_beached_stuck(pc.state): beached_still + dt else: 0.0
     if sos.stage == .none: return
     sos.since += dt
@@ -16100,8 +16155,9 @@ help_step = (dt: f64):
             return
         retire_sea_lane(vessels, old)
         sos.lane = lane
-        sos.eta = help_minutes(f64(length(to!.0 - v.position.xz)) * 1.25, help_boat_speed(sos.vessel))
+        sos.eta = help_lane_wait_minutes(sos.vessel)
         sos.stage = .towing; sos.since = 0.0
+        tow_words_due = sos.salvage_port < 0
         # (the aircraft on the line: moored to the boat's stern, nosed after it; a wreck keeps its list)
         vessels.ships[k].desired_speed = if sos.salvage_port >= 0: 0.75 else: 1.0
         if sos.salvage_port >= 0:
@@ -16115,10 +16171,6 @@ help_step = (dt: f64):
         rope.tied = true; rope.anchor = tow_stern(v); rope.loose = rope.anchor
         if sos.salvage_port >= 0:
             help_say(sos.name,"Line fast. We are bringing her back to {sos.harbour_name}.")
-        else if help_wreck():
-            # (the pilot aboard on the after deck, the wreck towed in behind)
-            help_say(sos.name, "Come aboard; she'll follow on the line. {capital(sos.harbour_name)}, {help_eta_words(sos.eta)}.")
-        else: help_say(sos.name, "Made fast. {capital(sos.harbour_name)}, {help_eta_words(sos.eta)}.")
         return
     if sos.stage == .towing or sos.stage == .warping:
         if not pc.state.moored:
@@ -16128,6 +16180,13 @@ help_step = (dt: f64):
         if v.status==.stopped or li<0 or vessels.lanes[li].status==.blocked:
             help_route_failed()
             return
+        if tow_words_due and vessels.lanes[li].status == .ready:
+            # (said once the way in is found, so the time told is the time the skip then shows)
+            tow_words_due = false
+            sos.eta = help_lane_wait_minutes(v.id)
+            # (the pilot of a wreck aboard on the after deck, the wreck towed in behind)
+            first = if help_wreck(): "Come aboard; she'll follow on the line." else: "Made fast."
+            help_say(sos.name, "{first} {capital(sos.harbour_name)}, {help_eta_words(sos.eta)}.")
         if sos.salvage_port >= 0 and sos.fee == 0 and vessels.lanes[li].status == .ready:
             distance = vessels.lanes[li].distance
             sos.fee = tow_fee(distance,true)
@@ -16322,13 +16381,17 @@ help_pilot_home = ():
     say_toast("Flown on to {tw.name}. Ask the harbour crew to recover your aircraft.")
     sos = HelpCall()
 
+tow_words_due = false               # (a tow just begun, its skipper yet to say how long it will be)
+
 # The card while help is on its way: who, and what to do meanwhile.
 # (what is left of a tow, as the boat is making way: shown with its skip once it is more than a
 # couple of minutes; a sailing boat in light airs tows four kilometres in over an hour)
 tow_left_words = () -> str:
     k = vessel_index(vessels, sos.vessel)
     if k < 0: return ""
-    left = help_minutes(lane_left(vessels, vessels.ships[k]), help_boat_speed(sos.vessel)) - 3
+    li = sea_lane_index(vessels, vessels.ships[k].lane)
+    if li < 0 or vessels.lanes[li].status != .ready: return ""
+    left = help_lane_wait_minutes(sos.vessel)
     if left <= 2: "" else: ", {help_eta_words(left)}"
 
 help_card = () -> str:
@@ -21265,6 +21328,11 @@ nearest_dock_any = (reach: f64) -> vec3?:
             if l < bd: bd = l; best = d
     best ?? port_mooring(p, reach)
 
+# Not sent for by work of their own (a crate to carry to an aircraft, a trip to make).
+hand_spared = (person: int) -> bool:
+    w = living_world
+    w.people[person].carriage < 0 and (w.people[person].far_home >= 0 or life_free(w, person))
+
 # Someone of the harbour free to come: shown, standing about (not carrying, talking, guiding,
 # riding, awaited for cargo or bound to a load), the nearest within reach of the bollard.
 hand_candidate = (bollard: vec3) -> int:
@@ -21274,7 +21342,7 @@ hand_candidate = (bollard: vec3) -> int:
         f = folks[k]
         if not f.shown or f.person == w.player or f.fare_riding or f.carrying or f.posture != 0: continue
         if not way_is_free(k) or scene_holds(f.person) or scene_guide.person == f.person: continue
-        if portage.cargo_awaited(w, f.person) >= 0 or w.people[f.person].carriage >= 0 or (f.person in w.fares): continue
+        if portage.cargo_awaited(w, f.person) >= 0 or not hand_spared(f.person) or (f.person in w.fares): continue
         if w.people[f.person].occupation == .patrol or w.people[f.person].occupation == .pirate: continue
         d = f64(length(f.pos.xz - bollard.xz))
         if d < bd and f64(length(f.pos.xz - me.pos.xz)) > 2.0: bd = d; best = f.person
@@ -21284,7 +21352,18 @@ _hand_seated_t = 0.0
 _hand_idle_t = 0.0
 quay_words_until = -1.0             # (that line, over the hand's head as seen from the cockpit: the
                                     # townspeople's own lines are drawn for a pilot on foot beside them)
-quay_full_said = false              # (waved off a full quay, and told, since she last came down)
+quay_full_said = ""                 # (waved off a full quay, what he was told since she last came down)
+
+# What the hand calls to a pilot off a full quay: the buoy where one is out, a berth free farther
+# along, or that they will put one out (they do once he looks away: refresh_buoys).
+quay_full_words = () -> str:
+    if buoys_near.len() > 0:
+        if quay_full_said == "": return "Berths are full. Tie up at the buoy, the launch will bring you in."
+        return "The buoy's out for you. Tie up there, the launch will bring you in."
+    h = nearest_harbour(pc.state.position.xz, 2500.0)
+    if h < 0 or not quay_full(h): return "Full up here, I'm afraid. Try a berth farther along."
+    if buoys_to_come: return "Full up, I'm afraid. Come round again, we'll have a buoy out for you."
+    "Full up, I'm afraid. Someone will be off before long."
 
 # Each frame: a hand called by day as she comes in to a free berth (or sits at hers, to let go),
 # let go when they are done; their arms; and where the line may be thrown to them.
@@ -21296,11 +21375,13 @@ quay_hand_frame = (dt: f64):
     at_dock = offshore == none and vessel_mooring.vessel < 0 and not pc.spec.landplane
     _hand_seated_t = if me.mode == .aboard and pc.state.moored: _hand_seated_t + dt else: 0.0
     global quay_full_said
-    if pc.state.moored or not pc.state.on_water: quay_full_said = false
+    if pc.state.moored or not pc.state.on_water: quay_full_said = ""
     if quay_hand.person >= 0:
         k = folk_of(quay_hand.person)
         far = f64(length(pc.state.position.xz - quay_hand.bollard.xz)) > 60.0
-        if k < 0 or not day or far or not at_dock or (me.mode != .aboard and me.mode != .walking):
+        # (called off to their own work, they go, and another comes: held to it, they walked off with
+        # the pilot never told a thing)
+        if k < 0 or not hand_spared(quay_hand.person) or not day or far or not at_dock or (me.mode != .aboard and me.mode != .walking):
             hand_release()
             return
         moored_here = pc.state.moored and rope.tied and f64(length(rope.anchor.xz - quay_hand.bollard.xz)) < 4.0
@@ -21333,12 +21414,12 @@ quay_hand_frame = (dt: f64):
                 if quay_hand.refusing:
                     # (both arms crossing over: no room here)
                     folks[k].waving = 0.85 + 0.15 * sin(t * 9.0)
-                    if not quay_full_said and t - folks[k].line_t > 4.0:
-                        # (once each time she comes down here: to the buoy where there is one, the
-                        # harbour launch, seen, bringing a pilot in from it)
+                    told = if buoys_near.len() > 0: "buoy" else: "none"
+                    if quay_full_said != told and quay_full_said != "buoy" and t - folks[k].line_t > 4.0:
+                        # (once each time she comes down here, and again when the buoy is out after all)
                         global quay_full_said
-                        quay_full_said = true
-                        folks[k].line = if buoys_near.len() > 0: "Berths are full. Tie up at the buoy, the launch will bring you in." else: "Full up here, I'm afraid."
+                        folks[k].line = quay_full_words()
+                        quay_full_said = told
                         folks[k].line_t = t
                         global quay_words_until
                         quay_words_until = t + 7.0
