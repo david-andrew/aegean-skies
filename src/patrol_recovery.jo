@@ -243,7 +243,7 @@ report_patrol_loss = (w: mut lt.World,b: mut Battle,p: mut Sortie,f: mut VesselF
 # The yard line can reach farther than the gangway for a relief pilot.
 berth_course = (f: mut VesselFleet,boat: mut StationLaunch,h: BattleHome,slot: int,duty: LaunchDuty) -> bool:
     berth=h.dock+h.step*f32(slot)
-    reach=if duty==.handover: 12.0 else: 24.0
+    reach=if duty in [LaunchDuty.handover,LaunchDuty.relief_home]: 12.0 else: 24.0
     loop i in 0..8:
         turn=[0,1,-1,2,-2,3,-3,4][(i+boat.tries)%8]*PI/4
         way=h.out*f32(cos(turn))+vec3(-h.out.z,0,h.out.x)*f32(sin(turn))
@@ -252,12 +252,81 @@ berth_course = (f: mut VesselFleet,boat: mut StationLaunch,h: BattleHome,slot: i
         if launch_course(f,boat,vec3(q.x,0,q.y),h.place,duty): return true
     false
 
+collecting_relief = (boat: StationLaunch) -> bool:
+    boat.duty in [LaunchDuty.relief_out,LaunchDuty.relief_boarding,LaunchDuty.relief_home,LaunchDuty.relief_landing]
+
+fetch_slip_pilot = (w: mut lt.World,b: Battle,p: Sortie,f: mut VesselFleet,boat: mut StationLaunch,h: BattleHome):
+    if not h.afloat or w.minute<boat.retry or boat.craft in p.yard.posted: return
+    i=combat_index(b,boat.craft); k=vessel_index(f,boat.vessel)
+    if i<0 or k<0 or (not needs_relief(w,b.actors[i]) and not stranded_inland(b.actors[i])): return
+    at=f.ships[k].position.xz
+    if not at_station_boat(h,boat,at): return
+    boat.retry=w.minute+60
+    port=packet_port(w,boat,h,false,false,true) ?? return
+    # Let a nearer returning packet land her passengers, or pick them up
+    # herself if she is already bound for the same recruiting counter.
+    loop packet in p.yard.launches:
+        if packet.side!=boat.side or packet.slot!=3: continue
+        if packet.destination==port.0 and packet.duty in [LaunchDuty.stores_out,LaunchDuty.loading]: return
+        j=vessel_index(f,packet.vessel)
+        if j<0 or packet.reserve.len()==0: continue
+        remaining=max(f64(length(f.ships[j].position.xz-at)),lane_left(f,f.ships[j]))
+        if remaining<=2*f64(length(port.1-at)): return
+    # Take both passages from here. The launch is collecting a pilot at a
+    # recruiting office, which need not have any fuel for her return.
+    need=2*packet_passage_lots(at,port.1)
+    tank=w.war.launch_fuel.get(boat.vessel,lt.FarStock()).qty[4]
+    if tank+workshop_qty(w,boat.side,4)-tow_bunker_reserve(w,boat.side)<need: return
+    fill_launch(w,boat.side,boat.vessel,-1,need)
+    if w.war.launch_fuel.get(boat.vessel,lt.FarStock()).qty[4]<need: return
+    if launch_course(f,boat,vec3(port.1.x,0,port.1.y),port.0,.relief_out): boat.destination=port.0
+
+# This cutter keeps its casualty and workshop payment while away. The
+# bunkered passages carry only its own relief, independently of packet freight.
+sail_slip_pilot = (w: mut lt.World,p: mut Sortie,f: mut VesselFleet,boat: mut StationLaunch,h: BattleHome,dt: f64,minute: bool,skipped: bool):
+    k=vessel_index(f,boat.vessel)
+    if k<0: return
+    ship=f.ships[k]
+    if boat.duty==.relief_landing:
+        if boat.reserve.len()>0:
+            person=boat.reserve[0]; stand=h.dock+h.step*f32(boat.slot)
+            if not crew_walk(w,person,stand+vec3(0,1.4,0),dt): return
+            p.yard.posted[boat.craft]=person; w.far.people[person].vehicle=TENDER_ID
+            boat.reserve.clear()
+        boat.duty=.workshop; return
+    if boat.duty==.relief_boarding:
+        if boat.reserve.len()==0:
+            if not minute: return
+            person=sign_relief_pilot(w,boat.side,boat.destination)
+            if person>=0:
+                boat.reserve.push(person); p.yard.recruits+=1
+                w.far.people[person].vehicle=boat.vessel
+        if boat.reserve.len()>0 and not crew_walk(w,boat.reserve[0],ship.position+vec3(0,1.6,0),dt): return
+        _=berth_course(f,boat,h,boat.slot,.relief_home)
+        return
+    arrived=sail_launch(f,boat,dt,skipped)
+    if boat.reserve.len()>0:
+        lt.place_pose(w.people[boat.reserve[0]].pose,world_point(f.ships[k].position+vec3(0,1.6,0)))
+    if arrived>0:
+        boat.duty=if boat.duty==.relief_out: LaunchDuty.relief_boarding else: LaunchDuty.relief_landing
+    else if arrived<0 and minute and w.minute>=boat.retry:
+        release_launch_lane(f,k); boat.tries+=1; boat.retry=w.minute+30
+        if boat.duty==.relief_home: _=berth_course(f,boat,h,boat.slot,.relief_home)
+        else:
+            if let quay=vessel_berth(boat.destination,.motor_caique):
+                _=launch_course(f,boat,vec3(quay.0.x,0,quay.0.y),boat.destination,.relief_out)
+
 work_launch = (w: mut lt.World,b: mut Battle,p: mut Sortie,f: mut VesselFleet,boat: mut StationLaunch,h: BattleHome,dt: f64,minute: bool,skipped: bool):
     if boat.duty==.alongside:
         if minute: report_patrol_loss(w,b,p,f,boat,h)
         return
     if boat.duty==.workshop:
-        if minute: fit_patrol_aircraft(w,b,p,boat,h)
+        if minute:
+            fit_patrol_aircraft(w,b,p,boat,h)
+            if boat.duty==.workshop: fetch_slip_pilot(w,b,p,f,boat,h)
+        return
+    if collecting_relief(boat):
+        sail_slip_pilot(w,p,f,boat,h,dt,minute,skipped)
         return
     k=vessel_index(f,boat.vessel); i=combat_index(b,boat.craft)
     if k<0 or i<0: return
@@ -442,7 +511,10 @@ stores_packet = (w: mut lt.World,p: mut Sortie,b: Battle,f: mut VesselFleet,boat
             if h.afloat:
                 loop slot in 0..p.flight_roster.len():
                     id=p.flight_roster[slot]
-                    if id not in p.yard.posted and (slot,id) not in postings: postings.push((slot,id))
+                    fetching=false
+                    loop launch in p.yard.launches:
+                        if launch.craft==id and collecting_relief(launch): fetching=true
+                    if not fetching and id not in p.yard.posted and (slot,id) not in postings: postings.push((slot,id))
             loop slot,id in postings:
                 if berth_course(f,boat,h,slot,.handover):
                     boat.destination=slot; boat.craft=id; return
@@ -551,7 +623,7 @@ service_patrol_station = (w: mut lt.World,b: mut Battle,p: mut Sortie,f: mut Ves
                         target=6000
                         if boat.slot==3: target=min(16000,oil+max(0,workshop_qty(w,boat.side,4)-tow_bunker_reserve(w,boat.side)))
                         fill_launch(w,boat.side,boat.vessel,-1,target)
-            if oil==0 and boat.duty in [LaunchDuty.outward,LaunchDuty.towing,LaunchDuty.stores_home,LaunchDuty.stores_out,LaunchDuty.handover,LaunchDuty.returning_to_berth]:
+            if oil==0 and boat.duty in [LaunchDuty.outward,LaunchDuty.towing,LaunchDuty.stores_home,LaunchDuty.stores_out,LaunchDuty.handover,LaunchDuty.returning_to_berth,LaunchDuty.relief_out,LaunchDuty.relief_home]:
                 f.ships[k].desired_speed=0
                 if boat.duty!=.outward or not at_station_boat(home,boat,at):
                     p.yard.launches[n]=boat; continue
