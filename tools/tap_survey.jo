@@ -1,0 +1,221 @@
+# Taps on the things a player is walked to, in the whole game, at each authored harbour: from the
+# quay beside the berth to each thing in reach and back, then thing to thing. The game does all it
+# does (its path desk, its follower, its replans and its refusal); TAP lines say how each walk went:
+# arrived, refused ("Can't get through from here."), stopped short without a word, or cut off by
+# someone speaking, and how often it paused or turned sharply on the way.
+# Run headless as the wanderer runs (the environment in tools/wanderer.py base_env), with
+# AEGEAN_WELCOME=1; TAP_ONLY=1,2 for some harbours, TAP_PER_KIND things of a kind (3). About 25
+# minutes for all six on two workers.
+build:
+    name = "Aegean tap survey"
+    js = "../src/web_compat.js"
+
+import '../aegean.jo' as game
+use '../src/world_actions.jo'
+use '../src/objects.jo'
+use '../src/approach_anchors.jo'
+
+base_update: (f64) -> void = game.update
+base_draw: () -> void = game.draw
+
+# (each harbour's berths, Porto's last: a start beside each in turn)
+only = [loop x in split(env("TAP_ONLY") ?? "1,2,3,4,5,0", ","): to_int(x) ?? 0]
+order: int[] = []
+docks: int[] = []          # (the berth beside which the block starts; -1 Porto's hotel desk, -2 its coffee house)
+here = vec3(0, 0, 0)       # (where the block starts)
+per_kind = to_int(env("TAP_PER_KIND") ?? "3") ?? 3
+
+struct Want:
+    act: str
+    sub: str
+    then: str
+    label: str
+    stand: vec3
+    berth: bool = false
+
+struct Trial:
+    from: str
+    to: Want
+
+stage = 0                  # 0 settle at a harbour, 1 plan its trials, 2 tap, 3 walking, 4 tidy up
+hi = -1                    # index into order
+wait_until = 0
+berth = vec3(0, 0, 0)
+trials: Trial[] = []
+ti = 0
+start = vec3(0, 0, 0)
+start_f = 0
+start_t = 0.0
+prev = vec3(0, 0, 0)
+seg_prev = vec3(0, 0, 0)
+seg_dir = vec2(0, 0)
+pause_run = 0
+pauses = 0
+turns = 0
+plan_frames = 0
+moved_once = false
+max_replans = 0
+ui_seen = ""
+short_seen = false
+tidy_tries = 0
+totals: {str: int} = {}
+
+keypress = (n: int, k: Key):
+    __script.push((n, int(k), true, vec2(f32(n), 0)))
+    __script.push((n + 2, int(k), false, vec2(f32(n + 2), 0)))
+
+_berth_thing = (p: vec3) -> FootThing:
+    FootThing("", "", "", "Berth", p - vec3(0.3, 0, 0.3), p + vec3(0.3, 1.0, 0.3), p, origin = p)
+
+_wanted = (th: FootThing) -> bool:
+    if th.act == "talk" or th.act == "cat" or th.act == "pick-lot" or th.act == "set-lot" or th.act == "aboard" or th.act == "receiver": return false
+    if th.then == "bath-pool" or th.then == "bath-keeper" or th.folk >= 0 or th.crowd >= 0 or th.walker >= 0: return false
+    true
+
+_find = (ft: FootThing[], w: Want) -> int:
+    loop k in 0..ft.len():
+        th = ft[k]
+        if th.act == w.act and th.sub == w.sub and th.then == w.then and th.label == w.label and f64(length(th.stand.xz - w.stand.xz)) < 0.3: return k
+    -1
+
+_place = (p: vec3):
+    game.me.pos = vec3(p.x, f32(walk_height(game.towns, f64(p.x), f64(p.z))), p.z)
+
+_plan = () -> Trial[]:
+    ft = game.foot_things()
+    picked: Want[]
+    kinds: {str: int} = {}
+    loop th in ft:
+        if not _wanted(th): continue
+        key = "{th.act}/{th.sub}/{th.then}"
+        if kinds.get(key, 0) >= per_kind: continue
+        near = false
+        loop w in picked:
+            if f64(length(w.stand.xz - th.stand.xz)) < 1.0: near = true
+        if near: continue
+        kinds[key] = kinds.get(key, 0) + 1
+        picked.push(Want(th.act, th.sub, th.then, th.label, th.stand))
+    b = Want("", "", "", "Berth", berth, berth = true)
+    h = Want("", "", "", "Start", here, berth = true)
+    out: Trial[]
+    loop w in picked:
+        if docks[hi] >= 0:
+            out.push(Trial("Berth", w)); out.push(Trial(w.label, b))
+        else:
+            # (from the hotel or the coffee house: to the thing, from it back to the aircraft, out
+            # again, and back to where he started)
+            out.push(Trial("Start", w)); out.push(Trial(w.label, b)); out.push(Trial("Berth", w)); out.push(Trial(w.label, h))
+    if picked.len() > 1:
+        out.push(Trial("Berth", picked[0]))
+        loop i in 1..picked.len(): out.push(Trial(picked[i - 1].label, picked[i]))
+        out.push(Trial(picked[picked.len() - 1].label, b))
+    print("TAPPLAN harbour={game.towns[order[hi]].name} berth={docks[hi]} things={picked.len()} trials={out.len()}")
+    out
+
+_count = (k: str):
+    totals[k] = totals.get(k, 0) + 1
+
+_end_trial = (n: int, result: str):
+    tr = trials[ti]
+    me = game.me.pos
+    gap = f64(length(me.xz - tr.to.stand.xz))
+    print("TAP harbour={replace(game.towns[order[hi]].name, " ", "_")} berth={docks[hi]} from={replace(tr.from, " ", "_")} to={replace(tr.to.label, " ", "_")} result={result} dist={f64(length(start.xz - tr.to.stand.xz)):.1f} gap={gap:.1f} frames={n - start_f} plan_frames={plan_frames} pauses={pauses} turns={turns} replans={max_replans} ui={ui_seen} partial={short_seen} end={me.x:.1f},{me.z:.1f}")
+    _count(result)
+    if pauses > 0 or turns > 0: _count("stutter")
+
+update = (dt: f64):
+    global stage, hi, here, short_seen, wait_until, berth, trials, ti, start, start_f, start_t, prev, seg_prev, seg_dir, pause_run, pauses, turns, plan_frames, moved_once, max_replans, ui_seen, tidy_tries
+    base_update(dt)
+    n = frame_number()
+    if n < 30: return
+    if n == 30:
+        loop k in only:
+            loop d in 0..game.towns[k].docks.len(): order.push(k); docks.push(d)
+            if k == 0:
+                order.push(0); docks.push(-1); order.push(0); docks.push(-2)
+    if stage == 0:
+        if wait_until == 0:
+            hi += 1
+            if hi >= order.len():
+                print("TAPTOTAL {totals}")
+                exit(0)
+            tw = game.towns[order[hi]]
+            anchors = approach_craft_anchors(game.towns, tw.center, tw.docks[max(0, docks[hi])], none)
+            berth = if anchors.len() > 0: anchors[0] else: tw.center
+            here = berth
+            if docks[hi] < 0:
+                at = if docks[hi] == -1: game.hotel.desk else: game.coffee.seat
+                got = approach_anchors(game.towns, at, at, vec2(0, 0), [1.2, 1.8, 2.4], exact_first = false)
+                here = if got.len() > 0: got[0] else: at
+            _place(here)
+            wait_until = n + 300
+        else if n >= wait_until:
+            wait_until = 0; stage = 1
+        return
+    if stage == 1:
+        trials = _plan(); ti = 0; stage = 2
+        return
+    if stage == 2:
+        if ti >= trials.len():
+            stage = 0; wait_until = 0
+            return
+        tr = trials[ti]
+        ft = game.foot_things()
+        k = -1
+        if tr.to.berth:
+            ft = [_berth_thing(tr.to.stand)]; k = 0
+        else: k = _find(ft, tr.to)
+        if k < 0 and tr.from == "Berth":
+            # (out of a tap's reach from the aircraft: walked over to it all the same, as a player
+            # walking up and tapping it on the way would be)
+            ft = [FootThing("", "", "", tr.to.label, tr.to.stand - vec3(0.3, 0, 0.3), tr.to.stand + vec3(0.3, 1.0, 0.3), tr.to.stand, origin = tr.to.stand)]; k = 0
+        if k < 0:
+            print("TAP harbour={replace(game.towns[order[hi]].name, " ", "_")} berth={docks[hi]} from={replace(tr.from, " ", "_")} to={replace(tr.to.label, " ", "_")} result=not-offered")
+            _count("not-offered")
+            ti += 1
+            return
+        start = game.me.pos; start_f = n; start_t = game.t; prev = start; seg_prev = start; seg_dir = vec2(0, 0)
+        pause_run = 0; pauses = 0; turns = 0; plan_frames = 0; moved_once = false; max_replans = 0; ui_seen = ""; short_seen = false
+        game.foot_go(ft, k)
+        stage = 3
+        return
+    if stage == 3:
+        tr = trials[ti]
+        me = game.me.pos
+        step = f64(length((me - prev).xz))
+        to_goal = f64(length(me.xz - tr.to.stand.xz))
+        if game.foot_goal >= 0 and game.foot_goal_plan_key != "": plan_frames += 1
+        walking = game.foot_goal >= 0 and game.foot_goal_plan_key == ""
+        if step > 0.01: moved_once = true
+        if walking and moved_once and to_goal > 1.0 and step < 0.003:
+            pause_run += 1
+            if pause_run == 8: pauses += 1
+        else: pause_run = 0
+        if (n - start_f) % 6 == 0:
+            v = (me - seg_prev).xz
+            if walking and f64(length(v)) > 0.05 and to_goal > 1.0:
+                d = normalize(v)
+                if f64(length(seg_dir)) > 0.5 and f64(dot(d, seg_dir)) < 0.5: turns += 1
+                seg_dir = d
+            seg_prev = me
+        max_replans = max(max_replans, game.foot_goal_replans)
+        if game.foot_goal_short: short_seen = true
+        if game.ui != .none and ui_seen == "": ui_seen = "{game.ui}"
+        prev = me
+        if game.foot_goal < 0 or n - start_f > 3600:
+            refused = game.pilot_word == "Can't get through from here." and game.pilot_word_until > start_t
+            result = if n - start_f > 3600: "timeout" else: if refused: "refused" else: if ui_seen != "" and to_goal < 4.0: "arrived" else: if ui_seen != "": "cut-off" else: if to_goal > 2.3: "short" else: "arrived"
+            _end_trial(n, result)
+            if game.foot_goal >= 0: game.foot_cancel(false)
+            ti += 1; stage = 4; tidy_tries = 0; wait_until = n + 30
+        return
+    if stage == 4:
+        if n < wait_until: return
+        if (game.ui != .none or game.leisure.sitting != "") and tidy_tries < 6:
+            keypress(n + 1, Key.escape); tidy_tries += 1; wait_until = n + 40
+            return
+        stage = 2
+
+draw = ():
+    n = frame_number()
+    if game.ui != .none or n < 4 or n % 10 == 0: base_draw()
