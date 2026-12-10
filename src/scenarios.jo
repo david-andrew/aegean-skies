@@ -35,6 +35,8 @@ import 'living_jobs.jo' as jobs
 import 'far_scene.jo' as far
 import 'life_scene.jo' as venues
 import 'cargo_scene.jo' as cargo
+import 'world.jo' as land
+import 'geography.jo' as geography
 
 # These IDs reuse existing meshes/markings, so repeated loads allocate no aircraft models.
 const STRAIT_BLUE_MODEL = 7
@@ -186,8 +188,30 @@ _scenario_body = (w: mut data.World, craft: int, model: int, models: CraftModel[
 # The seed-1934 world before either flight is registered. The shipping bake is independent
 # of formation size. An unbaked checkout uses the same sliced far-economy opening as the title.
 const STRAIT_BAKE = "strait-opening-v1"
-strait_opening_key = (seed: data.World) -> u64:
-    hash((far.far_opening_key(seed),data.AIRFRAMES,hash(embed('life_scene.jo')),hash(embed('cargo_scene.jo')),hash(embed('town_life_scene.jo')),hash(embed('../assets/living-routes.bin'))))
+const CANAL_BAKE = "canal-opening-v1"
+const HAND_BAKE = "hand-opening-v1"
+const NEWSREEL_BAKE = "newsreel-opening-v1"
+const WIRE_BAKE = "far-opening-wire-v1"
+
+# The compiler fingerprints the full imported source tree, including the simulation and
+# standard library. The writer runs through the game's entry point so it sees the same ID.
+# Include the external world data and the current airframe table as well as the starting world.
+scenario_opening_key = (name: str, seed: data.World) -> u64:
+    hash((PROGRAM_BUILD_ID,name,to_bytes(seed),speed_scale,data.AIRFRAMES,land.land_bake_hash,
+        hash(geography.macro_field.packed),hash(baked_asset(SETTLEMENT_REGISTRY_BAKE)),
+        hash(baked_asset(CANAL_LAYOUT_BAKE)),
+        hash(embed('../assets/living-routes.bin')),hash(embed('../assets/lake-basins.bin'))))
+
+scenario_opening_stamp = (key: u64, payload: u8[]) -> int: int(hash((key,hash(payload))))
+
+scenario_opening_payload = (name: str, seed: data.World) -> u8[]?:
+    file = baked_asset(name+".bin")
+    if file == none or file!.len() <= 8: return none
+    packed = file![8..file!.len()]
+    if get_le(file!,0,8) != scenario_opening_stamp(scenario_opening_key(name,seed),packed):
+        if env("AEGEAN_SCENARIO_TIMING") != none: print("SCENARIO_BAKE {name} key mismatch")
+        return none
+    packed
 
 enum StraitBuildStage: seed, inflate_bake, read_bake, cargo, venues, economy, ready
 struct StraitOpening:
@@ -205,10 +229,8 @@ step_strait_opening = (j: mut StraitOpening, towns: Town[], budget: f64) -> bool
                 return false
             j.world=life.build_world(u64(1934),harbors_from_towns(towns))
             j.stage=.cargo
-            if let key=baked_asset(STRAIT_BAKE+".key"):
-                if let packed=baked_asset(STRAIT_BAKE+".bin"):
-                    if str_from_bytes(key)=="{strait_opening_key(j.world)}":
-                        j.unpack=inflater(packed); j.stage=.inflate_bake
+            if let packed=scenario_opening_payload(STRAIT_BAKE,j.world):
+                j.unpack=inflater(packed); j.stage=.inflate_bake
         .inflate_bake:
             if j.unpack.step(budget):
                 bytes=j.unpack.result()
@@ -221,6 +243,7 @@ step_strait_opening = (j: mut StraitOpening, towns: Town[], budget: f64) -> bool
                 j.read=ByteReader[data.World](); j.stage=.cargo
                 if loaded is data.World and far.publish_baked_opening(loaded):
                     j.world=loaded; j.stage=.ready
+                    if env("AEGEAN_SCENARIO_TIMING") != none: print("SCENARIO_BAKE {STRAIT_BAKE} used")
         .cargo:
             cargo.configure_cargo_scene(j.world,towns); j.stage=.venues
         .venues:
@@ -233,6 +256,29 @@ step_strait_opening = (j: mut StraitOpening, towns: Town[], budget: f64) -> bool
             if far.far_opening_step(j.world,j.economy,budget): j.stage=.ready
         .ready: pass
     j.stage==.ready
+
+scenario_world_seed = (towns: Town[], seed: u64) -> data.World:
+    loop not settlement_registry_ready: _=prepare_settlement_registry()
+    life.build_world(seed,harbors_from_towns(towns))
+
+# Make the world through the far economy, before adding the scenario's aircraft and fixtures.
+# Only the Strait starts at the seed world's own time. It still loads in slices from the menu.
+make_scenario_opening = (w: mut data.World, towns: Town[], hour: f64) -> data.World:
+    if hour >= 0.0:
+        start=int(round(hour*60.0))
+        life.advance_minutes(w,(start-data.local_minute(w.minute)+1440)%1440)
+    opening=StraitOpening(stage=.cargo,world=w)
+    loop not step_strait_opening(opening,towns,1e30): pass
+    opening.world
+
+load_scenario_opening = (name: str, towns: Town[], number: u64, hour: f64) -> data.World:
+    seed=scenario_world_seed(towns,number)
+    if let packed=scenario_opening_payload(name,seed):
+        if let bytes=inflate(packed):
+            if let baked=far.far_bake_read(bytes):
+                if env("AEGEAN_SCENARIO_TIMING") != none: print("SCENARIO_BAKE {name} used")
+                return baked
+    make_scenario_opening(seed,towns,hour)
 
 build_strait = (towns: Town[], models: CraftModel[], per_side:int = 8) -> ScenarioState:
     opening=StraitOpening()
@@ -317,15 +363,8 @@ build_start_game = (towns:Town[],models:CraftModel[]) -> ScenarioState:
 const CANAL_LAUNCH_SECONDS = 11.0
 build_canal_takeoff=(towns:Town[],models:CraftModel[])->ScenarioState:
     init_canal_geometry()
-    # Establish the date before populating the distant ports. This is a new
-    # scenario, so those ports open at dawn without playing a whole day in the menu.
-    loop not settlement_registry_ready: _=prepare_settlement_registry()
-    seed=life.build_world(u64(1934),harbors_from_towns(towns))
-    dawn=int(round(CANAL_ESCAPE_HOUR*60.0))
-    life.advance_minutes(seed,(dawn-data.local_minute(seed.minute)+1440)%1440)
-    opening=StraitOpening(stage=.cargo,world=seed)
-    loop not step_strait_opening(opening,towns,1e30): pass
-    s=strait_departure(opening.world,models,2)
+    w=load_scenario_opening(CANAL_BAKE,towns,u64(1934),CANAL_ESCAPE_HOUR)
+    s=strait_departure(w,models,2)
     mine=s.world.people[s.world.player].craft
     f=s.flyer
     f.state=water_start(f.spec,canal_launch,canal_heading)
@@ -406,13 +445,7 @@ _newsreel_home = (w: data.World, side: int, place: int) -> BattleHome:
 # for the first pass with the player a few lengths behind; Salvatore Greco on his beat behind
 # Agios Nikolaos; the morning ferry just out of Agios Nikolaos for Porto Vecchio.
 build_newsreel = (towns: Town[], models: CraftModel[]) -> ScenarioState:
-    loop not settlement_registry_ready: _=prepare_settlement_registry()
-    seed=life.build_world(u64(NEWSREEL_SEED),harbors_from_towns(towns))
-    start=int(round(NEWSREEL_HOUR*60.0))
-    life.advance_minutes(seed,(start-data.local_minute(seed.minute)+1440)%1440)
-    opening=StraitOpening(stage=.cargo,world=seed)
-    loop not step_strait_opening(opening,towns,1e30): pass
-    w=opening.world
+    w=load_scenario_opening(NEWSREEL_BAKE,towns,u64(NEWSREEL_SEED),NEWSREEL_HOUR)
     w.weather=[]
     mine=w.people[w.player].craft
     scene.scene_player_departure(w)
@@ -464,14 +497,7 @@ build_newsreel = (towns: Town[], models: CraftModel[]) -> ScenarioState:
 # hand_begin), the lift already under way.
 const HAND_HOUR = 9.3
 build_hand = (towns: Town[], models: CraftModel[]) -> ScenarioState:
-    loop not settlement_registry_ready: _=prepare_settlement_registry()
-    seed=life.build_world(u64(1900),harbors_from_towns(towns))
-    start=int(round(HAND_HOUR*60.0))
-    life.advance_minutes(seed,(start-data.local_minute(seed.minute)+1440)%1440)
-    # (the far economy made, as every set piece has it)
-    opening=StraitOpening(stage=.cargo,world=seed)
-    loop not step_strait_opening(opening,towns,1e30): pass
-    w=opening.world
+    w=load_scenario_opening(HAND_BAKE,towns,u64(1900),HAND_HOUR)
     w.weather=[]
     scene.scene_player_departure(w)
     mikra=towns[3].center
@@ -509,14 +535,9 @@ build_hand = (towns: Town[], models: CraftModel[]) -> ScenarioState:
 const WIRE_HOUR = 6.0 + 14.0 / 60.0
 const WIRE_FRONT = [5, 3]           # (which of the town's houses)
 const WIRE_FELL = 274               # minutes before that the shock was (twenty to two)
+
 build_wire = (towns: Town[], models: CraftModel[]) -> ScenarioState:
-    loop not settlement_registry_ready: _=prepare_settlement_registry()
-    seed=life.build_world(u64(1928),harbors_from_towns(towns))
-    start=int(round(WIRE_HOUR*60.0))
-    life.advance_minutes(seed,(start-data.local_minute(seed.minute)+1440)%1440)
-    opening=StraitOpening(stage=.cargo,world=seed)
-    loop not step_strait_opening(opening,towns,1e30): pass
-    w=opening.world
+    w=load_scenario_opening(WIRE_BAKE,towns,u64(1928),WIRE_HOUR)
     w.weather=[]
     fell=w.minute-WIRE_FELL
     # (worse here than the debug menu's: the houses on the front are down altogether)
@@ -541,7 +562,8 @@ build_wire = (towns: Town[], models: CraftModel[]) -> ScenarioState:
     tw=towns[WIRE_PLACE]
     out=vec3(tw.out.x,0,tw.out.y);right=vec3(out.z,0,-out.x)
     at=tw.center+out*31.0-right*36.0
-    h=atan2(-f64(out.x),f64(out.z))-0.12
+    # (her nose to the town: aegean.jo _wire_first_view has the view there too)
+    h=atan2(-f64(out.x),f64(out.z))+0.35
     model=default_craft_model(.gull)
     f=make_flyer(.gull,model,models[model].contacts,vec3(at.x,0,at.z),h)
     f.spec=strait_gull(model,models,vec3(at.x,0,at.z),h).0
