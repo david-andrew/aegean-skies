@@ -162,6 +162,11 @@ query names it.
   find's `on` names her, so the ledger says who holds it and it goes where she goes. A save made
   mid-lift raises it again from the start on load. `AEGEAN_LIFT_AT=<s>` begins the lift that far
   in (about 25 s the diver back aboard, 60 s breaking the surface, 75 s hanging, 100 s aboard).
+  A `fallen_house` is one of a town's houses down, by its town and its site's seed: the town's mesh
+  and sites are built again without it, and its rubble, the rubble's solids and its household's tent
+  in the square put in (`src/town_damage.jo`, `src/town_shelter.jo`; `tests/town_damage_test.jo`).
+  `AEGEAN_FALLEN="all"|"none"|"1 3"`, or the debug menu's Place page, sets which of Kalamos's three
+  are down; ordinary play never does.
 
 Capture folds a **copy** of traffic, daily life, portage, far transport and player ownership; it
 never releases a live scene lease to save. Club aircraft are checkpointed under their separate
