@@ -222,7 +222,7 @@ pixels tall on a yacht that is white and cream all over, so the crew stand where
 The morning after the shock at Kalamos (`src/last_wire.jo`; `build_wire` in src/scenarios.jo; the scene
 in aegean.jo under "the last wire"). A scenario only: ordinary play never has it.
 
-- **Opening:** first light, 05:44, the Gull at rest off the pier. The town as `src/town_damage.jo` has it
+- **Opening:** first light, 06:14, the Gull at rest off the pier. The town as `src/town_damage.jo` has it
   after QUAKE_HOUSES, dust over it, two dozen people asleep or sat by fires on the ground by the water
   (`src/square_night.jo`), the telegraph's pole down in the sea. The schoolteacher, who keeps the post,
   wades out with the list of those who answered to their names.
