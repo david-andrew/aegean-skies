@@ -14,6 +14,11 @@ import '../src/living_seed.jo' as seed
 import '../src/living_types.jo' as lt
 import '../src/living_boats.jo' as boats
 import '../src/living_geometry.jo' as geo
+import '../src/geography.jo' as geography
+import '../src/settlements.jo' as settlements
+import '../src/offshore_moorings.jo' as moorings
+import '../src/world_bytes.jo' as codec
+from '../src/aircraft_boats.jo' import swing_radius
 
 assert(load_land(embed('../assets/terrain.bin')))
 
@@ -211,18 +216,19 @@ test "every core harbour's working-boat mark and fishing route keep clear of sea
         loop d in h.docks:
             assert(f64(length((land-d).xz)) >= 25.0, "harbour {h.place} boat landing too close to dock")
         assert(geo.water_segment(land,geo.boat_mark(h)), "harbour {h.place} boat landing blocked from boat_mark")
-        route = geo.fishing_route(h)
-        assert(route.len() == 10)
+        route, gate = geo.fishing_route(h)
+        if h.place==0: assert(route[2]==geo.boat_mark(h) and gate<0,"Porto's separate fishing approach changed")
         assert(geo.water_path_valid(route), "harbour {h.place} fishing route crosses land")
         # Offshore waypoints (mark, fairway, ground, return) keep full clearance from seaplane moorings and lanes.
-        loop i in 2..8:
+        first = if route[2]==geo.boat_mark(h): 2 else: 3
+        loop i in first..first+6:
             p = route[i]
             assert(geo.seaplane_lane_clear(h,p,70.0,false), "harbour {h.place} waypoint {p} fouls seaplane lane")
             loop d in h.docks:
                 assert(f64(length((p-d).xz)) >= 75.0, "harbour {h.place} waypoint too close to dock")
             assert(f64(length((p-h.buoy).xz)) >= 75.0, "harbour {h.place} waypoint too close to buoy")
         # Stationary fishing ground keeps clear of the offshore air_runway circle too.
-        assert(geo.seaplane_lane_clear(h,route[4],90.0,true), "harbour {h.place} fishing ground inside air_runway")
+        assert(geo.seaplane_lane_clear(h,route[first+2],90.0,true), "harbour {h.place} fishing ground inside air_runway")
 
 test "workboats and scene vessels under way give way to an aircraft on a take-off run":
     # 1. Scene vessel crossing ahead of an accelerating seaplane brakes to zero before entering the lane.
@@ -358,6 +364,219 @@ test "fisher walks to pier boat landing, steps aboard, rides seated, and steps a
     assert(idx2 >= 0 and f64(length((folks[idx2].pos - shore).xz)) < 0.6)
 
 import '../src/living_services.jo' as svc
+
+# Run canonical schedules on the minute and publish the same hull positions between minutes.
+boat_test_frame = (w: mut lt.World, fleet: mut VesselFleet, bindings: mut VesselBindings, hazards: VesselAirHazard[] = []):
+    w.tick += 1
+    if w.tick % lt.TICKS_PER_MINUTE == 0:
+        w.minute = w.tick/lt.TICKS_PER_MINUTE
+        boats.advance_workboats(w)
+        svc.advance_public_boats(w)
+    sync_workboat_vessels(fleet,bindings,w,1.0/60.0,hazards=hazards)
+
+test "a paid ferry puts its passengers ashore with every aircraft dock occupied":
+    loop dest in 1..6:
+        w = seed.build_world()
+        id = svc.request_ferry(w,5,dest)
+        assert(id>=0)
+        w.minute = w.public_boats[0].dispatch_minute; w.tick = w.minute*lt.TICKS_PER_MINUTE
+        svc.advance_public_boats(w)
+        delivery = w.public_boats[0].delivery_segment
+        loop i in 0..delivery-3: w.tick += w.trips[id].segment_ticks[i]
+        svc.advance_public_boat_trip(w,id,w.tick)
+        fleet = VesselFleet(); bindings = VesselBindings()
+        h = w.harbors[dest]
+        hazards = [loop at in h.docks+[h.buoy]: VesselAirHazard(at,vec3(0,0,0))]
+        sync_workboat_vessels(fleet,bindings,w,1.0/60.0,hazards=hazards)
+        last = fleet.ships[0].position
+        loop step in 0..20000:
+            boat_test_frame(w,fleet,bindings,hazards)
+            p = fleet.ships[0].position
+            assert(length((p-last).xz)<0.15,"ferry jumped at harbour {dest}")
+            loop other in hazards: assert(length((p-other.pos).xz)>24.0,"ferry closed on a moored aircraft at harbour {dest}")
+            last = p
+            if w.public_boats[0].delivered: break
+        assert(w.public_boats[0].delivered,"passenger stranded at harbour {dest}")
+        assert(w.people[5].place==dest and length((w.people[5].pose.pos-geo.boat_landing(h,ferry=true).0).xz)<0.1)
+
+test "a ferry diverts around an overflow mooring and still gives way to a moving seaplane":
+    assert(geography.load_geography(embed('../assets/world.bin')))
+    geography.geography_enabled = true
+    settlements.init_settlements()
+    w = seed.build_world()
+    id = svc.request_ferry(w,5,1)
+    assert(id>=0)
+    w.minute = w.public_boats[0].dispatch_minute; w.tick = w.minute*lt.TICKS_PER_MINUTE
+    svc.advance_public_boats(w)
+    trip = w.trips[id]
+    fairway = [loop i in 0..w.public_boats[0].delivery_segment: if trip.route[i]==geo.boat_fairway(w.harbors[1]): i][0]
+    inbound = fairway-1
+    loop i in 0..inbound: w.tick += trip.segment_ticks[i]
+    coast_leg = length((trip.route[fairway]-trip.route[inbound]).xz)
+    w.tick += int(f64(trip.segment_ticks[inbound])*f64(max(0.0,1.0-180.0/coast_leg)))
+    svc.advance_public_boat_trip(w,id,w.tick)
+
+    # Find a real offshore buoy whose swing circle lies across the fairway.
+    radius = swing_radius(.hughes_h4)
+    hd = aircraft_profile(.hughes_h4)
+    clearance = sqrt(hd.span*hd.span*0.25+hd.length*hd.length*0.36)+6.0
+    at: vec3? = none
+    loop buoy in moorings.offshore_moorings(1,radius):
+        if geo.ferry_leg_gap(trip.route[fairway],trip.route[fairway+1],buoy.at) < clearance:
+            at = moorings.moored_centre(buoy.at,buoy.heading,hd.length)
+            if geo.ferry_leg_gap(trip.route[fairway],trip.route[fairway+1],at!) < clearance: break
+            at = none
+    geography.geography_enabled = false
+    settlements.init_settlements()
+    assert(at!=none)
+    fleet = VesselFleet(); bindings = VesselBindings()
+    sync_workboat_vessels(fleet,bindings,w,1.0/60.0)
+    last = fleet.ships[0].position
+    dir = normalize((trip.route[fairway]-trip.route[inbound]).xz)
+    across = vec2(-dir.y,dir.x)
+    crossing = last.xz+dir*65.0-across*100.0
+    original_route = w.trips[id].route
+    loop frame in 0..90:
+        now = crossing+across*f32(frame*34)/60.0
+        flying = VesselAirHazard(vec3(now.x,1.5,now.y),vec3(across.x,0,across.y)*34.0,true)
+        boat_test_frame(w,fleet,bindings,[flying])
+        assert(length((fleet.ships[0].position-last).xz)<0.17)
+        assert(fleet.ships[0].speed==0.0 and w.trips[id].route==original_route)
+    h = w.harbors[1]
+    hazards = [loop pos in h.docks: VesselAirHazard(pos,vec3(0,0,0),moored_clearance=geo.FERRY_DOCK_CLEARANCE)]
+    hazards.push(VesselAirHazard(at!,vec3(0,0,0),moored_clearance=clearance))
+    resumed = false
+    loop frame in 0..28000:
+        boat_test_frame(w,fleet,bindings,hazards)
+        p = fleet.ships[0].position
+        assert(length((p-last).xz)<0.17,"ferry jumped while diverting")
+        assert(length((p-at!).xz)>=f32(clearance)-0.01,"ferry crossed the moored aircraft's clearance at frame {frame}, {length((p-at!).xz):.1f} < {clearance:.1f} m, hull {p}, aircraft {at!}")
+        last = p
+        if not resumed and w.trips[id].route!=original_route:
+            saved = codec.world_from_bytes(codec.world_to_bytes(w))
+            assert(saved is lt.World)
+            w = saved
+            fleet = VesselFleet(); bindings = VesselBindings()
+            resumed = true
+        if w.public_boats[0].delivered: break
+    assert(resumed,"ferry never found a diversion")
+    assert(w.public_boats[0].delivered and w.people[5].place==1)
+
+test "a fisherman and a departing ferry take turns at the same Kalamos landing":
+    w = seed.build_world()
+    now = 1440+490-lt.EPOCH_LOCAL_MINUTE
+    w.minute = now-90; w.tick = w.minute*lt.TICKS_PER_MINUTE
+    shore, along = geo.boat_landing(w.harbors[1],ferry=true)
+    passenger = 11; fisher = 12
+    assert(w.people[passenger].place==1 and w.people[fisher].place==1)
+    w.people[passenger].pose.pos = shore
+    w.people[fisher].pose.pos = shore-w.harbors[1].out*65.0
+    ferry = svc.request_ferry(w,passenger,0)
+    assert(ferry>=0)
+    w.minute = now; w.tick = now*lt.TICKS_PER_MINUTE
+    fishing = boats.begin_fishing(w,fisher)
+    assert(fishing>=0)
+    svc.advance_public_boats(w)
+    fleet = VesselFleet(); bindings = VesselBindings()
+    first_fish = false; then_ferry = false
+    hazards = [loop pos in w.harbors[1].docks: VesselAirHazard(pos,vec3(0,0,0),moored_clearance=geo.FERRY_DOCK_CLEARANCE)]
+    loop step in 0..16000:
+        boat_test_frame(w,fleet,bindings,hazards)
+        i = vessel_index(fleet,WORKBOAT_ID_BASE+fishing)
+        j = vessel_index(fleet,WORKBOAT_ID_BASE+ferry)
+        fish_alongside = i>=0 and length((fleet.ships[i].position-along).xz)<1.0
+        ferry_alongside = j>=0 and length((fleet.ships[j].position-along).xz)<1.0
+        assert(not (fish_alongside and ferry_alongside),"both boats lie at the same landing")
+        if i>=0 and j>=0: assert(length((fleet.ships[i].position-fleet.ships[j].position).xz)>14.0,"the ferry came through the fishing boat")
+        if fish_alongside: first_fish = true
+        if ferry_alongside: then_ferry = first_fish
+        if then_ferry: break
+    assert(first_fish and then_ferry,"both boats must use the landing")
+
+test "an arriving ferry waits clear of the quay while a fishing boat casts off":
+    w = seed.build_world()
+    now = 1440+840-lt.EPOCH_LOCAL_MINUTE
+    w.minute = now-90; w.tick = w.minute*lt.TICKS_PER_MINUTE
+    id = svc.request_ferry(w,5,1)
+    assert(id>=0)
+    w.minute = now; w.tick = now*lt.TICKS_PER_MINUTE
+    svc.advance_public_boats(w)
+    gate = w.trips[id].boat_arrival_gate
+    assert(gate>=0)
+    loop s in 0..gate: w.tick += w.trips[id].segment_ticks[s]
+    svc.advance_public_boat_trip(w,id,w.tick)
+    assert(w.trips[id].segment==gate)
+    w.minute = w.tick/lt.TICKS_PER_MINUTE
+    fish = boats.begin_fishing(w,12)
+    assert(fish>=0,"fish could not cast off at {lt.local_clock_text(w.minute)}")
+    fleet = VesselFleet(); bindings = VesselBindings()
+    sync_workboat_vessels(fleet,bindings,w,1.0/60.0)
+    last = fleet.ships[vessel_index(fleet,WORKBOAT_ID_BASE+id)].position
+    waited = false
+    loop step in 0..16000:
+        boat_test_frame(w,fleet,bindings)
+        i = vessel_index(fleet,WORKBOAT_ID_BASE+id)
+        j = vessel_index(fleet,WORKBOAT_ID_BASE+fish)
+        p = fleet.ships[i].position
+        assert(length((p-last).xz)<0.17,"ferry jumped at an occupied landing")
+        assert(length((p-fleet.ships[j].position).xz)>14.0,"ferry overlapped the fishing boat")
+        if w.trips[fish].boat_berth!=none and fleet.ships[i].speed==0.0: waited = true
+        last = p
+        if w.public_boats[0].delivered: break
+    assert(waited and w.public_boats[0].delivered and w.people[5].place==1)
+
+test "two ferries wait apart offshore and put both passengers ashore in turn":
+    w = seed.build_world()
+    now = 1440+480-lt.EPOCH_LOCAL_MINUTE
+    w.minute = now-90; w.tick = w.minute*lt.TICKS_PER_MINUTE
+    porto = svc.request_ferry(w,5,1)
+    mikra = svc.request_ferry(w,19,1)
+    assert(porto>=0 and mikra>=0)
+    w.minute = now; w.tick = now*lt.TICKS_PER_MINUTE
+    svc.advance_public_boats(w)
+    assert(boats.begin_fishing(w,12)>=0)
+    # Put the two regular voyages at the holding areas at the same minute.
+    loop id in [porto,mikra]:
+        trip = w.trips[id]
+        assert(trip.state==.active and trip.boat_arrival_gate>=0)
+        underway = trip.segment_ticks[0..trip.boat_arrival_gate].sum()
+        w.trips[id].departed_tick -= underway
+        w.trips[id].last_tick -= underway
+        svc.advance_public_boat_trip(w,id,w.tick)
+        assert(w.trips[id].segment==trip.boat_arrival_gate)
+    fleet = VesselFleet(); bindings = VesselBindings()
+    sync_workboat_vessels(fleet,bindings,w,1.0/60.0)
+    a = fleet.ships[vessel_index(fleet,WORKBOAT_ID_BASE+porto)]
+    b = fleet.ships[vessel_index(fleet,WORKBOAT_ID_BASE+mikra)]
+    assert(a.speed==0.0 and b.speed==0.0)
+    loop step in 0..24000:
+        i = vessel_index(fleet,WORKBOAT_ID_BASE+porto)
+        j = vessel_index(fleet,WORKBOAT_ID_BASE+mikra)
+        assert(length((fleet.ships[i].position-fleet.ships[j].position).xz)>14.0,"two ferries overlapped while waiting for the landing")
+        if w.public_boats[0].delivered and w.public_boats[1].delivered: break
+        boat_test_frame(w,fleet,bindings)
+    assert(w.public_boats[0].delivered and w.public_boats[1].delivered and w.people[5].place==1 and w.people[19].place==1)
+
+test "Selene to Agios ferries use the boat fairway even with an aircraft on the harbour buoy":
+    w = seed.build_world()
+    assert(svc.request_ferry(w,5,2)>=0) # another ferry already has a waiting position
+    id = svc.request_ferry(w,20,2)
+    assert(id>=0)
+    h = w.harbors[2]
+    trip = w.trips[id]
+    assert(not (h.buoy in trip.route) and not (w.harbors[4].buoy in trip.route))
+    assert(geo.water_path_valid(trip.route) and trip.boat_arrival_gate>=0)
+    w.minute = w.public_boats[1].dispatch_minute; w.tick = w.minute*lt.TICKS_PER_MINUTE
+    svc.advance_public_boats(w)
+    fairway = [loop i in 0..w.public_boats[1].delivery_segment: if trip.route[i]==geo.boat_fairway(h): i][0]
+    w.tick += w.trips[id].segment_ticks[0..fairway].sum()
+    svc.advance_public_boat_trip(w,id,w.tick)
+    hazards = [loop at in h.docks+[h.buoy]: VesselAirHazard(at,vec3(0,0,0),moored_clearance=geo.FERRY_DOCK_CLEARANCE)]
+    fleet = VesselFleet(); bindings = VesselBindings()
+    loop step in 0..18000:
+        boat_test_frame(w,fleet,bindings,hazards)
+        if w.public_boats[1].delivered: break
+    assert(w.public_boats[1].delivered and w.people[20].place==2)
 
 test "paid public ferry comes alongside Porto pier, embarks passengers, yields, lands at destination pier, and returns empty":
     w = seed.build_world()
