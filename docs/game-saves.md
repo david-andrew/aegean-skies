@@ -169,7 +169,8 @@ query names it.
   the square: the minutes they have worked at it are its `stage` (`src/town_shelter.jo`;
   `tests/town_damage_test.jo`). `AEGEAN_FALLEN="all"|"none"|"1 3"|"5half"`, with `pitched` for the
   tents up already, or the debug menu's Place page, sets which of Kalamos's are down; ordinary
-  play never does.
+  play never does. A `wire_list` is the list of names from Kalamos (docs/SCENARIOS.md, "The last
+  wire"), in that scenario only.
 
 Capture folds a **copy** of traffic, daily life, portage, far transport and player ownership; it
 never releases a live scene lease to save. Club aircraft are checkpointed under their separate

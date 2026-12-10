@@ -216,3 +216,28 @@ pixels tall on a yacht that is white and cream all over, so the crew stand where
   src/newsreel_calendar.jo) and the yacht waits at the quay. The papers ("The Picture Put Off"), talk,
   leads and the board card ("Put off: our villain was grounded.") follow the new day; again if lost again.
 - **Tests:** `tests/newsreel_word_test.jo` (the put-off calendar, card and paper).
+
+## The last wire
+
+The morning after the shock at Kalamos (`src/last_wire.jo`; `build_wire` in src/scenarios.jo; the scene
+in aegean.jo under "the last wire"). A scenario only: ordinary play never has it.
+
+- **Opening:** first light, 05:44, the Gull at rest off the pier. The town as `src/town_damage.jo` has it
+  after QUAKE_HOUSES, dust over it, two dozen people asleep or sat by fires on the ground by the water
+  (`src/square_night.jo`), the telegraph's pole down in the sea. The schoolteacher, who keeps the post,
+  wades out with the list of those who answered to their names.
+- **The list** is one `wire_list` entry of the change ledger: `word` where it is (keeper, pilot, boat,
+  sent), `lift` when it left there, `crew` how many had not answered then, `sent`/`pair`/`kept` when, where
+  and by whom it was got to a working wire, `stage` who has been found since.
+- **Taken:** to Leila at Porto Vecchio's dock, or whoever keeps the post at another harbour. **Not
+  taken:** she keeps it by the pier's end and the caique sails with it at half past nine, ten hours' rumour
+  ahead of it. **Taken and never delivered:** written out again after eight hours. No way strands it.
+- **After:** the paper leads with it at every harbour but Kalamos (no word; what is said; the names, how
+  they came, and a correction if the rumour had been printed), and people's small talk of the day, their
+  home or their troubles answers from it. The miller comes down from his mill; the flier reads her own
+  name in Porto Vecchio; the nurse at Agios Nikolaos asks for a passage over, an ordinary one.
+- **Tests:** `tests/last_wire_test.jo`, `tests/wire_start_test.jo`; `tools/wire_replay.sh` plays its three
+  ways through to the paper (the Hand replay workflow); wanderers begun in it: `gh workflow run
+  wander-nightly.yml --ref <branch> -f scenario=wire -f days=2 -f max_frames=60000`.
+- **Captures:** `AEGEAN_SCENARIO=wire AEGEAN_TITLE=0`, `AEGEAN_WIRE_VIEW="x y z tx ty tz [frame]"`,
+  `AEGEAN_WIRE_TRACE=1`.

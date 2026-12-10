@@ -1,0 +1,292 @@
+# The last wire, played through on ordinary inputs (run by tools/wire_replay.sh). The scenario's start
+# (AEGEAN_SCENARIO=wire): first light the morning after at Kalamos, the Gull at rest off its pier.
+# WIRE_REPLAY_ROUTE:
+#   names  in to the schoolteacher in the shallows, takes the list (key 1), out to the open roads,
+#          the production autopilot to Porto Vecchio and in to its dock, hands it over; the paper
+#          prints the names, by air
+#   stay   tells her they are stopping (key 0), ties up, goes ashore and lets the day go by: the
+#          caique takes it at half past nine, all the way on the water; by noon the paper has only
+#          rumour; in the evening the names, by the caique, and the paper's apology for the rumour
+#   late   stops, goes up to her on the pier (put there by the replay), takes it on foot, and never
+#          delivers it: it is written out again and goes by the caique
+# Every frame the pilot moves continuously. It prints WIRE_REPLAY lines and ends with WIRE_REPLAY
+# PASS, or FAIL naming where it stuck.
+build:
+    name = "Aegean wire replay"
+    js = "../src/web_compat.js"
+
+import '../aegean.jo' as game
+use '../src/flight.jo'
+use '../src/pilot.jo'
+use '../src/controller.jo'
+use '../src/air_pilot.jo'
+import '../src/last_wire.jo' as wl
+import '../src/world_changes.jo' as wc
+import '../src/world_change_types.jo' as wct
+use '../src/sea_path.jo'
+use '../src/world.jo'
+from '../src/living_types.jo' import local_minute, local_clock_text
+
+enum Stop: opening, meet, out, fly, hand_in, tie, ashore, pier, wait, done
+stop = Stop.opening
+route = env("WIRE_REPLAY_ROUTE") ?? "names"
+# WIRE_REPLAY_SHOW=1 (stills): stops to look: the caique going, the square by day, the paper open
+show = env("WIRE_REPLAY_SHOW") != none
+last_stick = vec2(0,0)
+frame_limit = to_int(env("SLOPPY_FRAMES") ?? "60000") ?? 60000
+last_pilot = vec3(0,0,0)
+last_mode = ""
+stop_since = 0
+turn_sign = 1.0                     # (which of A and D turns her toward the target on the water: found by trying)
+turn_err_was = 10.0
+turn_check_at = 0
+asked_until = 0                     # (the minute a skip is to)
+lap = 0
+pressing = false
+put_by = 0
+line_at = -9999
+skip_ended = 0
+runway = AirRunway(vec3(0,0,0), vec3(0,0,0), 0.0)
+
+# Taxiing on the water toward `target` at about `speed` m/s, steered with A and D (as the Porto tape
+# turns her), the throttle on Shift and Z.
+taxi_to = (n: int, target: vec3, speed: f64):
+    global turn_sign, turn_err_was, turn_check_at
+    st = game.pc.state
+    # (on the water the stick is the rudder and elevator: centred, so only the keys steer)
+    move_stick(n, 0.0, 0.0)
+    delta = target - st.position
+    course = atan2(f64(delta.x), -f64(delta.z))
+    err = angle_delta(course, heading(st))
+    # (every second: if the error grew while turning, the keys turn the other way)
+    if n >= turn_check_at:
+        if abs(err) > 0.25 and abs(err) > turn_err_was + 0.05: turn_sign = -turn_sign; say("turning the other way on the water")
+        turn_err_was = abs(err); turn_check_at = n + 60
+    if abs(err) > 0.12: press(n + 1, if err * turn_sign > 0.0: Key.d else: Key.a, 8)
+    v = f64(length(st.velocity))
+    throttle(n, if v < speed - 1.0: 0.25 else: if v > speed + 1.5: 0.0 else: 0.12)
+
+say = (text: str): print("WIRE_REPLAY f={frame_number()} {local_clock_text(game.living_world.minute)} {text}")
+fail = (text: str):
+    say("FAIL {text}")
+    exit(1)
+
+key_event = (frame: int, key: Key, down: bool): __script.push((frame,int(key),down,vec2(f32(frame),0)))
+press = (frame: int, key: Key, duration: int=2):
+    key_event(frame,key,true); key_event(frame+duration,key,false)
+
+stick_axis = (v: f64) -> f64:
+    if abs(v)<0.006: return 0.0
+    sign(v)*(0.12+0.88*pow(min(abs(v),1.0),1/1.6))
+move_stick = (n: int, x: f64, y: f64):
+    global last_stick
+    stick=vec2(f32(round(x*100)/100),f32(round(y*100)/100))
+    if stick==last_stick: return
+    last_stick=stick
+    __script.push((n+1,-400,false,stick))
+throttle = (n: int, target: f64):
+    change=clamp(target,-1.0,1.0)-game.pc.throttle
+    if abs(change)>=0.032:
+        press(n+1,if change>0: Key.shift else: Key.z,min(13,max(1,int(round(abs(change)*100)))))
+advance = (target: Stop):
+    global stop, stop_since
+    stop = target; stop_since = frame_number()
+    say("stop {stop}")
+
+continuity = (n: int):
+    global last_pilot, last_mode
+    here = if game.me.mode == .aboard: game.pc.state.position else: game.me.pos
+    mode = "{game.me.mode}"
+    if n > 2 and mode == last_mode and not game.skip.active:
+        step = f64(length(here-last_pilot))
+        allowed = (if game.me.mode == .aboard: f64(length(game.pc.state.velocity)) else: 6.0)/60.0*2.5+0.6
+        if step > allowed: fail("the pilot jumped {step:.2} m in a frame (mode {game.me.mode}, allowed {allowed:.2})")
+    last_pilot = here; last_mode = mode
+
+
+# The choice on offer with this act, taken as a key or a click would.
+choose = (act: str) -> bool:
+    global pressing
+    o = game.offers_now()
+    loop k in 0..o.len():
+        if o[k].act == act:
+            ctl.choice = k; pressing = true
+            return true
+    false
+
+# The hours gone by, to a local minute of the day, as a stay passes them.
+pass_to = (m: int, doing: str):
+    left = (m - local_minute(game.living_world.minute) + 1440) % 1440
+    if left > 0: game.leisure_skip(left, doing)
+    say("passing {left} minutes")
+
+paper = (place: int) -> (str, str):
+    p = game.paper_of(place)
+    if let l = p.lead: return (l.head, l.body)
+    ("", "")
+
+expect_paper = (head: str, part: str):
+    p = paper(0)
+    say("the Porto Vecchio paper: '{p.0}': {p.1}")
+    if p.0 != head: fail("the paper should lead with '{head}'")
+    if part != "" and not p.1.contains(part): fail("the paper says nothing of '{part}'")
+
+expect_words = (who: int, key: str):
+    words = wl.wire_words(game.living_world, who)
+    say("{game.living_world.people[who].name} ({words.0}): {words.1}")
+    if words.0 != key: fail("{game.living_world.people[who].name} should be saying '{key}'")
+
+tick = ():
+    global lap, runway, put_by, line_at, skip_ended, last_mode
+    n = frame_number()
+    w = game.living_world
+    if n >= frame_limit - 2 and stop != .done: fail("stuck at {stop}")
+    if put_by > 0: put_by -= 1; last_mode = ""
+    else: continuity(n)
+    state = game.pc.state
+    if game.me.mode == .aboard and (state.crashed or state.capsized): fail("the Gull crashed at {state.position} ({stop})")
+    if n < 30: return
+    c = wl.wire_list(w)
+    if c == none:
+        if n > 300: fail("no list in the ledger")
+        return
+    where = wl.wire_where(w)
+    k = game.folk_of(wl.WIRE_KEEPER)
+    d = if k >= 0: f64(length(game.folks[k].pos.xz - game.wire_pilot_at().xz)) else: -1.0
+    if n % 600 == 0: say("watch: {stop}, list '{where}', at {state.position} {length(state.velocity):.1} m/s water {state.on_water} moored {state.moored}; the keeper {d:.0} m off")
+    match stop:
+        .opening:
+            # (she has come down into the water with it inside half a minute)
+            if k >= 0 and f64(w.people[wl.WIRE_KEEPER].pose.pos.y) < -0.3:
+                say("the keeper is in the water, {d:.0} m off, at second {f64(n) / 60.0:.1}")
+                if n > 1800: fail("she was over half a minute coming")
+                advance(.meet)
+            if n > 2400: fail("the keeper never came out: she is at {if k >= 0: "{game.folks[k].pos}" else: "nowhere"}")
+        .meet:
+            if n % 10 == 0 and k >= 0: taxi_to(n, game.folks[k].pos, if d > 45.0: 3.0 else: if d > game.WIRE_REACH - 1.5: 1.5 else: 0.0)
+            if d < game.WIRE_REACH and n % 90 == 0: press(n + 1, if route == "names": Key.n1 else: Key.n0)
+            if route == "names" and where == "pilot": say("took the list"); advance(.out)
+            if route != "names" and game.wire_stopping > 0: say("stopping here"); advance(.tie)
+            if n - stop_since > 6000: fail("never met the keeper: {d:.0} m off")
+        .out:
+            # (out to the open roads, seaward)
+            tw = game.towns[1]
+            if n % 10 == 0:
+                go = tw.center + vec3(tw.out.x, 0, tw.out.y) * 420.0 - vec3(tw.out.y, 0, -tw.out.x) * 60.0
+                taxi_to(n, go, 9.0)
+                if f64(length(state.position.xz - go.xz)) < 60.0:
+                    p = game.towns[0]
+                    e = game.flight_env(game.t, p.center)
+                    runway = air_runway(p.center, vec3(p.out.x, 0, p.out.y), e.wind, surface_height, 220.0)
+                    game.capture_takeoff = true
+                    game.capture_takeoff_plan = FlightPlan(target = runway.touchdown, taxi_target = p.docks[0], altitude = 220.0, takeoff_heading = atan2(f64(tw.out.x), -f64(tw.out.y)), landing_heading = runway.heading, speed = game.pc.spec.stall_speed * 1.5)
+                    say("off to Porto Vecchio, its water lane found {runway.valid}")
+                    advance(.fly)
+            if n - stop_since > 9000: fail("never got out to the roads")
+        .fly:
+            if n % 900 == 0: say("flying: {game.capture_takeoff_plan.phase} {length(state.position.xz - game.towns[0].center.xz):.0} m from Porto at {state.position.y:.0} m, {length(state.velocity):.0} m/s")
+            if state.moored or game.capture_takeoff_plan.phase == .done:
+                game.capture_takeoff = false
+                say("in at Porto Vecchio: moored {state.moored}, {length(state.position.xz - game.towns[0].docks[0].xz):.0} m off the dock")
+                advance(.hand_in)
+            if game.capture_takeoff_plan.phase == .failed: fail("the flight failed")
+        .hand_in:
+            if state.moored and not game.was_moored: game.tie_up()
+            if where == "sent":
+                say("handed in at {c!.pair} by {c!.kept}, {w.minute - c!.began} minutes after the shock")
+                if c!.kept != "pilot" or c!.pair != 0: fail("it should have gone in with the pilot, at Porto Vecchio")
+                advance(.wait); lap = 0
+            # (at the dock: she asks, answered with the first; else ashore, and she comes over)
+            else if game.me.mode == .aboard:
+                if n % 120 == 0: press(n + 1, Key.n1)
+                if n - stop_since > 900 and n % 60 == 0 and choose("ashore"): say("going ashore")
+            if n - stop_since > 9000: fail("nobody took it in: {game.me.mode}, place {game.game_place_at(state.position)}, offers {[loop o in game.offers_now(): o.act]}")
+        .tie:
+            q = game.wire_at(33.0, -10.0)
+            away = f64(length(state.position.xz - q.xz))
+            if n % 10 == 0 and not state.moored and n - line_at > 900: taxi_to(n, vec3(q.x, 0, q.z), if away > 16.0: 1.6 else: 0.0)
+            # (a line out, and the engine left alone while she is hauled in on it)
+            if n % 60 == 0 and not state.moored and n - line_at > 900 and choose("moor"): say("a line out"); line_at = n; key_event(n + 1, Key.d, false); key_event(n + 1, Key.a, false)
+            if n % 10 == 0 and n - line_at < 900: throttle(n, 0.0)
+            if n % 60 == 30 and choose("ashore"): say("going ashore")
+            if game.me.mode == .walking: advance(if route == "late": Stop.pier else: Stop.ashore)
+            if n - stop_since > 9000: fail("never got ashore: {away:.0} m off, offers {[loop o in game.offers_now(): o.act]}")
+        .ashore:
+            if show and lap == 0 and n - stop_since == 200: pass_to(566, "Stopping at Kalamos")
+            if n - stop_since == (if show: 2400 else: 600): pass_to(600, "Stopping at Kalamos"); lap = 1
+            if lap == 1 and n - stop_since > (if show: 3000 else: 700) and not game.skip.active:
+                lap = 0
+                if where != "boat": fail("the caique should have it by ten: '{where}'")
+                if w.people[wl.WIRE_MILLER].place != wl.WIRE_PLACE: fail("the miller never came down")
+                expect_words(12, "here-kostas"); expect_words(14, "here-yusuf"); expect_words(wl.WIRE_KEEPER, "here-boat")
+                advance(.wait)
+        .pier:
+            # (up to her, where she waits with it by the pier's end: put there by the replay)
+            if n - stop_since == 4000 and k >= 0:
+                put_by = 20
+                at = game.folks[k].pos + vec3(0.9, 0, 0.9)
+                game.me.pos = vec3(at.x, f32(game.walk_height(game.towns, f64(at.x), f64(at.z))), at.z)
+                game.walker_point = game.world_point(game.me.pos)
+                say("up to her on the pier at {game.me.pos}")
+            if n - stop_since > 4000 and n % 90 == 0: press(n + 1, Key.n1)
+            if where == "pilot": say("took it on foot"); advance(.wait); lap = 0
+            if n - stop_since > 6500: fail("she never gave it on the pier: {d:.1} m off")
+        .wait:
+            at = n - stop_since
+            if game.skip.active: skip_ended = n
+            # (the world a moment to catch up with the hours)
+            if n - skip_ended < 40: return
+            match route:
+                "names":
+                    if lap == 0 and at > 300: lap = 1; pass_to((local_minute(c!.sent) + wl.WIRE_PRINT + 5) % 1440, "Waiting at Porto Vecchio")
+                    else if lap == 1 and at > 420:
+                        expect_paper("Kalamos: The Names", "came over by air")
+                        expect_words(wl.WIRE_FLIER, "there-marina-read")
+                        told = false
+                        loop e in game.notebook.notes:
+                            if e.text.contains("Handed the Kalamos list"): told = true
+                        if not told: fail("the notebook has no word of it")
+                        if show and game.ui == .none:
+                            game.paper_today = game.paper_of(0); game.paper_view = game.PaperView()
+                            game.ui = .leisure; game.leisure_ui = 9
+                            say("the paper open")
+                            lap = 2
+                        else: say("PASS"); advance(.done); exit(0)
+                    else if lap == 2 and at % 200 == 0: say("PASS"); advance(.done); exit(0)
+                "stay":
+                    if lap == 0:
+                        # (her way over, all of it on the water)
+                        way = game.wire_boat_way
+                        long = sea_path_length(way)
+                        if way.len() < 2 or long < 1000.0: fail("the caique has no way over")
+                        loop m in 3..int(long / 20.0) - 3:
+                            p = sea_path_at(way, f64(m) * 20.0).0
+                            if height(f64(p.x), f64(p.y)) > 0.0: fail("the caique's way crosses land at {p}")
+                        say("the caique's way: {long:.0} m, all water")
+                        lap = 1; pass_to(750, "Stopping at Kalamos")
+                    else if lap == 1: expect_paper("What Is Said of Kalamos", ""); lap = 2; pass_to(1150, "Stopping at Kalamos")
+                    else:
+                        if where != "sent" or c!.kept != "boat": fail("the caique never got it there: '{where}' '{c!.kept}'")
+                        expect_paper("Kalamos: The Names", "caique")
+                        if not paper(0).1.contains("we are sorry"): fail("the paper never owned to its rumour")
+                        expect_words(wl.WIRE_KEEPER, "here-sent")
+                        say("PASS"); advance(.done); exit(0)
+                _:
+                    if lap == 0 and at > 120: lap = 1; pass_to((local_minute(w.minute) + wl.WIRE_COPY + 10) % 1440, "Going nowhere with it")
+                    else if lap == 1 and at > 240:
+                        if where != "boat": fail("it was never written out again: '{where}'")
+                        lap = 2; pass_to((local_minute(w.minute) + wl.WIRE_SAIL + wl.WIRE_PRINT + 10) % 1440, "Going nowhere")
+                    else if lap == 2 and at > 360:
+                        if where != "sent" or c!.kept != "boat": fail("the second copy never got there: '{where}'")
+                        expect_paper("Kalamos: The Names", "caique")
+                        say("PASS"); advance(.done); exit(0)
+        .done: pass
+
+update = (dt: f64):
+    global pressing
+    game.update(dt)
+    if pressing: ctl.choice = -1; pressing = false
+    tick()
+
+draw = ():
+    game.draw()
