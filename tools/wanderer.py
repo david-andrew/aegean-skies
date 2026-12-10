@@ -131,6 +131,7 @@ class SeedResult:
     wall_s: float
     stats: dict[str, str] = field(default_factory=dict)
     hand: dict[str, str] = field(default_factory=dict)
+    wire: dict[str, str] = field(default_factory=dict)
     world: dict[str, str] = field(default_factory=dict)
     found: dict[str, dict[str, dict]] = field(default_factory=dict)  # kind -> channel -> event
     days: list[dict[str, str]] = field(default_factory=list)
@@ -154,7 +155,12 @@ def run_seed(
         env["WANDER_SEED"] = str(seed)
         env["WANDER_DAYS"] = str(days)
         env["WANDER_MAX_FRAMES"] = str(max_frames)
-        if welcome:
+        # (WANDER_SCENARIO: one of Pause > Scenarios to begin in, rather than the game's own start)
+        scenario = os.environ.get("WANDER_SCENARIO", "")
+        if scenario:
+            env["AEGEAN_SCENARIO"] = scenario
+            env["AEGEAN_TITLE"] = "0"
+        elif welcome:
             env["AEGEAN_WELCOME"] = "1"
         if newcomer:
             env["WANDER_NEWCOMER"] = "1"
@@ -203,6 +209,8 @@ def run_seed(
             sr.world = parse_kv(line)
         elif line.startswith("WANDER_HAND "):
             sr.hand = parse_kv(line)
+        elif line.startswith("WANDER_WIRE "):
+            sr.wire = parse_kv(line)
     return sr
 
 
@@ -573,6 +581,7 @@ def main() -> int:
                         "found": r.found,
                         "events": r.events,
                         "hand": r.hand,
+                        "wire": r.wire,
                         "days_count": len(r.days),
                     }
                     for r in results
@@ -588,6 +597,12 @@ def main() -> int:
                 md += (f"\n\n## The hand from the deep\n\nOf {len(hands)} seeds: {near} came within 500 m of the Vrettos boat, "
                        f"{count('heard_word')} heard of her ashore, {count('down_near')} came down on the water near her, "
                        f"{count('terms')} heard the brothers' terms.")
+            # (the scenario "The last wire", begun in and wandered off from: where the list ended up)
+            wires = [(r.seed, r.wire) for r in results if r.wire]
+            if wires:
+                md += "\n\n## The last wire\n\n| seed | first | answer | list | by | at | hours | nurse | paper |\n|---|---|---|---|---|---|---|---|---|\n"
+                for s, v in wires:
+                    md += f"| {s} | {v.get('mood')} | {v.get('pick', '')} | {v.get('where')} | {v.get('kept')} | {v.get('at')} | {v.get('hours')} | {v.get('nurse')} | {v.get('paper', '').replace('_', ' ')} |\n"
             (args.out / "summary.md").write_text(md + "\n")
 
         if args.smoke:
