@@ -236,8 +236,18 @@ in aegean.jo under "the last wire"). A scenario only: ordinary play never has it
   they came, and a correction if the rumour had been printed), and people's small talk of the day, their
   home or their troubles answers from it. The miller comes down from his mill; the flier reads her own
   name in Porto Vecchio; the nurse at Agios Nikolaos asks for a passage over, an ordinary one.
-- **Tests:** `tests/last_wire_test.jo`, `tests/wire_start_test.jo`; `tools/wire_replay.sh` plays its three
+- **Stopping** (`src/wire_asks.jo`): one at a time, and a good while apart, people come over and ask. Despina,
+  for Yusuf, who is up at his mill (he comes down, and the list is one fuller; shouted at on foot, or flown
+  over low). Evi's father, or Despina, for the nurse at Agios Nikolaos (an ordinary fare; she goes among the
+  hurt). Yusuf, for a sack of grain from Porto Vecchio (an ordinary job; his mill turns, and by the evening
+  there is bread). And old Anna at the fire asks nothing: sit down by it and she tells it, and keeps the place.
+  Each is a `wire_ask` entry of the ledger, can be said no to, and is seen to by somebody in the end.
+- **The day** (`src/square_day.jo`): the fires kept, the pot going round at noon and at dusk, the stones of a
+  fallen house passed hand to hand to a stack, beds rolled, blankets out on a line, more tents, lanterns.
+- **Tests:** `tests/last_wire_test.jo`, `tests/wire_asks_test.jo`, `tests/wire_start_test.jo`; `tools/wire_replay.sh` plays its four
   ways through to the paper (the Hand replay workflow); wanderers begun in it: `gh workflow run
-  wander-nightly.yml --ref <branch> -f scenario=wire -f days=2 -f max_frames=60000`.
+  wander-nightly.yml --ref <branch> -f scenario=wire -f days=2 -f max_frames=60000`
+  (`WANDER_WIRE=stay`: all of them say they are stopping).
 - **Captures:** `AEGEAN_SCENARIO=wire AEGEAN_TITLE=0`, `AEGEAN_WIRE_VIEW="x y z tx ty tz [frame]"`,
+  `AEGEAN_WIRE_HOUR=<minute>`, `AEGEAN_WIRE_ASKS="miller,nurse,bread,fire"` (already seen to),
   `AEGEAN_WIRE_TRACE=1`.
