@@ -1,7 +1,7 @@
-// Boot check for the web build: each AEGEAN_SCENARIO (hand, strait, newsreel, canal) must start in
+// Boot check for the web build: each AEGEAN_SCENARIO must start in
 // the release WASM page and run its first frames with no trap, panic or page error. The scenario
 // loaders have the biggest stack frames in the game: with the 1 MiB shadow stack of Sloppy 0.45.2
-// all four overflowed into the globals at boot (0.46.0 has 8 MiB and a "stack overflow" panic).
+// the original four overflowed into the globals at boot (0.46.0 has 8 MiB and a "stack overflow" panic).
 // Headless WebGL2 compatibility proxy (software GL), not phone timing. Node22+, Chromium.
 // node tools/test_web_scenarios.mjs <chromium> <built/index.html> [frames=30]
 import {spawn} from 'node:child_process';
@@ -13,7 +13,7 @@ import {openPage} from './web_page.mjs';
 const [chrome, pageArg, framesArg = '30'] = process.argv.slice(2);
 if (!chrome || !pageArg) { console.error('usage: node tools/test_web_scenarios.mjs <chromium> <built/index.html> [frames]'); process.exit(2); }
 const FRAMES = Number(framesArg);
-const SCENARIOS = ['hand', 'strait', 'newsreel', 'canal'];
+const SCENARIOS = ['hand', 'strait', 'newsreel', 'canal', 'wire'];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const served = await openPage(resolve(pageArg));

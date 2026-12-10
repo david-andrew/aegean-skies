@@ -236,17 +236,31 @@ sea_band_keep_fast = (x: f32, inv: f32, loss: f32, calm: f32) -> f32:
 sea_shoal = (depth: f32, storm: f32, height: f32) -> f32:
     mix(1.0, smoothstep(0.0, 1.0, 0.6*depth/max(height, 0.1)), storm)
 
-# (in the vertex shader: the depth map's coarse depth at p, m; open sea past its edges)
-sea_depth_coarse = (p: vec2, u: SeaParams) -> f32:
+# Hardware filtering can quantize the interpolation weights of the RGBA8 depth map.
+# At eight bits, a 23.4 m texel has steps about 9 cm apart, visible in the breaking crest.
+# Interpolate the same four texels in shader precision for that phase calculation.
+sea_macro_depth_sample = (t: Texture, uv: vec2, precise: bool) -> f32:
+    if not precise: return sample(t, uv).x * 60.0
+    last = vec2(texture_size(t)) - vec2(1,1)
+    q = clamp(uv * (last + vec2(1,1)) - vec2(0.5,0.5), vec2(0,0), last)
+    at = ivec2(floor(q))
+    next = ivec2(min(vec2(at) + vec2(1,1), last))
+    f = fract(q)
+    a = mix(texel(t, at).x, texel(t, ivec2(next.x, at.y)).x, f.x)
+    b = mix(texel(t, ivec2(at.x, next.y)).x, texel(t, next).x, f.x)
+    mix(a, b, f.y) * 60.0
+
+# The depth map's coarse depth at p, in metres. Open sea past its edges.
+sea_depth_coarse = (p: vec2, u: SeaParams, precise: bool = false) -> f32:
     uv = (p + vec2(DEPTH_EXTENT * 0.5, DEPTH_EXTENT * 0.5)) / DEPTH_EXTENT
-    depth = if uv.x > 0.0 and uv.x < 1.0 and uv.y > 0.0 and uv.y < 1.0: sample(u.depth, uv).x * 60.0 else: 60.0
+    depth = if uv.x > 0.0 and uv.x < 1.0 and uv.y > 0.0 and uv.y < 1.0: sea_macro_depth_sample(u.depth, uv, precise) else: 60.0
     if u.expanded > 0.5 and (abs(p.x) >= 12000.0 or abs(p.y) >= 12000.0):
-        depth = if abs(p.x) < 250000.0 and abs(p.y) < 200000.0: sample(u.world_depth, p / vec2(500000,400000) + vec2(0.5,0.5)).x * 60.0 else: 60.0
+        depth = if abs(p.x) < 250000.0 and abs(p.y) < 200000.0: sea_macro_depth_sample(u.world_depth, p / vec2(500000,400000) + vec2(0.5,0.5), precise) else: 60.0
         # (and the finer map round the camera, as the water's colour reads it: sea_material)
         near_uv = (p-u.local_area.xy)/max(u.local_area.z,1.0)+vec2(0.5,0.5)
         edge_dist = max(abs(near_uv.x-0.5),abs(near_uv.y-0.5))
         if u.local_area.w > 0.5 and edge_dist < 0.5:
-            depth = mix(depth,sample(u.local_depth,near_uv).x*60.0,1.0-smoothstep(0.45,0.49,edge_dist))
+            depth = mix(depth,sea_macro_depth_sample(u.local_depth, near_uv, precise),1.0-smoothstep(0.45,0.49,edge_dist))
     depth
 
 # Fast 2-tap macro seabed slope |grad depth| (m/m) in the vertex shader ONLY on shallow coastal
@@ -1282,11 +1296,12 @@ sea_material = (i: SeaOut, u: SeaParams, refined: bool,inland:bool=false,fine_de
                 if contact.y > 0.99:
                     c_d = max(0.0, -contact.x)
                     shore_depth = mix(depth, c_d, 1.0 - smoothstep(0.6, 1.6, c_d))
-            if min(depth, shore_depth) < mix(2.25, 4.3, u.surf.y):
+            if u.surf.y > 0.005 and min(depth, shore_depth) < mix(2.25, 4.3, u.surf.y):
                 vy_s = clamp((u.cam.y - i.world.y) / max(dist, 0.1), 0.0, 1.0)
                 surf_pix = max(dist * u.glint_pixel * (1.0 + 1.4 * (1.0 - vy_s)), 0.01)
                 pre_n = if storm_water: sample_lod(u.storm_noise, surf_beach_lace_uv(p, u.time) * STORM_NOISE_SCALE, 0.0).x else: 0.5
-                surf_wave = surf_sea_eval(p, u.time, shore_depth, depth, vec2(0, 1), i.surf_hint, u.surf.y, i.calm, dist, surf_pix, 0.0, storm_water, pre_n)
+                macro_depth = sea_depth_coarse(p, u, precise=true)
+                surf_wave = surf_sea_eval(p, u.time, shore_depth, macro_depth, vec2(0, 1), i.surf_hint, u.surf.y, i.calm, dist, surf_pix, 0.0, storm_water, pre_n)
                 # Translucent sunlit emerald-aqua through the thin steepening top of a shoaling crest
                 if surf_wave.crest_glow > 0.005:
                     crest_col = vec3(0.20, 0.90, 0.86) * (u.sun * 0.92 + u.sky_top * 0.28)
@@ -1669,10 +1684,11 @@ sea_open_surf_shade = (i: SeaOut, u: SeaParams, local: vec2, p: vec2, dist: f32,
                 if contact.y > 0.99:
                     c_d = max(0.0, -contact.x)
                     shore_depth = mix(depth, c_d, 1.0 - smoothstep(0.6, 1.6, c_d))
-            if min(depth, shore_depth) < mix(2.25, 4.3, u.surf.y):
+            if u.surf.y > 0.005 and min(depth, shore_depth) < mix(2.25, 4.3, u.surf.y):
                 vy_s = clamp((u.cam.y - i.world.y) / max(dist, 0.1), 0.0, 1.0)
                 surf_pix = max(dist * u.glint_pixel * (1.0 + 1.4 * (1.0 - vy_s)), 0.01)
-                surf_wave = surf_sea_eval(p, u.time, shore_depth, depth, vec2(0, 1), i.surf_hint, u.surf.y, i.calm, dist, surf_pix, 0.0, false, 0.5)
+                macro_depth = sea_depth_coarse(p, u, precise=true)
+                surf_wave = surf_sea_eval(p, u.time, shore_depth, macro_depth, vec2(0, 1), i.surf_hint, u.surf.y, i.calm, dist, surf_pix, 0.0, false, 0.5)
                 # Translucent sunlit emerald-aqua through the thin steepening top of a shoaling crest
                 if surf_wave.crest_glow > 0.005:
                     crest_col = vec3(0.20, 0.90, 0.86) * (u.sun * 0.92 + u.sky_top * 0.28)
