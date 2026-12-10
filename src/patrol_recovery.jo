@@ -5,6 +5,7 @@ use 'sortie.jo'
 from 'tender.jo' import TENDER_ID
 use 'patrol_launch.jo'
 use 'patrol_workshop.jo'
+from 'patrol_supply.jo' import tow_bunker_reserve
 use 'radio_help.jo'
 use 'vessels.jo'
 use 'sea_routes.jo'
@@ -168,6 +169,37 @@ at_station_boat = (h: BattleHome,boat: StationLaunch,at: vec2) -> bool:
 # The launch tank holds 10 ml lots; bunker for the return and drift at the casualty.
 tow_passage_fuel = (metres: f64) -> int: min(24000,int(ceil(metres*0.6*2.8/10.0))+500)
 
+# The motor caiques carry a 50 m deck hose. Only an idle crew lying at this
+# station can lend its uncommitted fuel. Keep its normal low-water mark aboard.
+const LAUNCH_LOW_FUEL = 1500
+const FUEL_HOSE_REACH = 50.0
+pump_tow_fuel = (w: mut lt.World,b: Battle,p: Sortie,f: VesselFleet,boat: mut StationLaunch,h: BattleHome,at: vec2,shortfall: int,dt: f64):
+    boat.fuel_lender= -1
+    metered_lots=boat.pump_lots+50.0*dt
+    roster=if h.afloat: p.flight_roster else: p.foe_roster
+    loop donor in p.yard.launches:
+        if donor.side!=boat.side or donor.vessel==boat.vessel or donor.slot>=roster.len() or donor.duty!=.alongside: continue
+        craft=roster[donor.slot]; ci=combat_index(b,craft)
+        if craft in p.yard.jobs or (ci>=0 and patrol_loss(b.actors[ci])): continue
+        j=vessel_index(f,donor.vessel)
+        if j<0: continue
+        ship=f.ships[j]
+        if ship.status!=.docked or ship.lane>=0 or not at_station_boat(h,donor,ship.position.xz) or length(ship.position.xz-at)>FUEL_HOSE_REACH: continue
+        tank=w.war.launch_fuel.get(donor.vessel,lt.FarStock())
+        spare=tank.qty[4]-LAUNCH_LOW_FUEL
+        if spare<=0: continue
+        # Half a litre per second while the boatmen have the hose rigged.
+        qty=min(min(shortfall,spare),int(metered_lots))
+        if qty<=0:
+            boat.fuel_lender=donor.vessel; boat.pump_lots=metered_lots; return
+        batch=stock.far_stock_take(tank,w.cargo_sources,4,qty) ?? continue
+        receiving=w.war.launch_fuel.get(boat.vessel,lt.FarStock())
+        if not stock.far_stock_add(receiving,batch): continue
+        w.war.launch_fuel[donor.vessel]=tank; w.war.launch_fuel[boat.vessel]=receiving
+        boat.fuel_lender=donor.vessel; boat.pump_lots=metered_lots-floor(metered_lots)
+        return
+    boat.pump_lots=0.0
+
 # Report the casualty from the aircraft's actual position. A launched boat
 # cannot attach a line until its surveyed course brings it alongside.
 report_patrol_loss = (w: mut lt.World,b: mut Battle,p: mut Sortie,f: mut VesselFleet,boat: mut StationLaunch,h: BattleHome):
@@ -199,7 +231,7 @@ report_patrol_loss = (w: mut lt.World,b: mut Battle,p: mut Sortie,f: mut VesselF
     # Orders can still be worked after a ceasefire from the same paid stock.
     if at_station_boat(h,boat,v.position.xz):
         fill_launch(w,boat.side,boat.vessel,-1,tow_passage_fuel(f64(length(dx.xz))))
-    if w.war.launch_fuel.get(boat.vessel,lt.FarStock()).qty[4]<=0: return
+    if w.war.launch_fuel.get(boat.vessel,lt.FarStock()).qty[4]<=0 and not at_station_boat(h,boat,v.position.xz): return
     if not launch_course(f,boat,along,-1,.outward): return
     if at_station_boat(h,boat,v.position.xz) and f.ships[k].lane>=0: f.ships[k].desired_speed=0
     if not transfer(w,w.far.treasury[h.side],w.far.districts[port].household_account,fee,.repair,a.craft): return
@@ -248,9 +280,14 @@ work_launch = (w: mut lt.World,b: mut Battle,p: mut Sortie,f: mut VesselFleet,bo
             if chart==.ready:
                 # Load for both surveyed legs, including room to follow a drifting hull.
                 need=tow_passage_fuel(f.lanes[li].distance)
+                w.war.longest_tow_lots[h.side]=max(w.war.longest_tow_lots[h.side],need)
                 fill_launch(w,boat.side,boat.vessel,-1,need)
-                if w.war.launch_fuel.get(boat.vessel,lt.FarStock()).qty[4]<need:
-                    f.ships[k].desired_speed=0; return
+                shortfall=need-w.war.launch_fuel.get(boat.vessel,lt.FarStock()).qty[4]
+                if shortfall>0:
+                    f.ships[k].desired_speed=0
+                    pump_tow_fuel(w,b,p,f,boat,h,v.position.xz,shortfall,dt)
+                    return
+                boat.fuel_lender= -1; boat.pump_lots=0
                 f.ships[k].desired_speed=1
     arrival=sail_launch(f,boat,dt,skipped); v=f.ships[k]
     if arrival<0:
@@ -349,7 +386,6 @@ station_has_casualty = (p: Sortie,h: BattleHome) -> bool:
 # again for the way round headlands.
 const PACKET_FUEL_LOW = 550000
 const PACKET_FUEL_LOAD = 600000
-const PACKET_TOW_RESERVE = 40000
 packet_passage_ml = (from: vec2,to: vec2) -> int: int(f64(length(to-from))*0.6*1.35)+2000
 
 # The passage is measured in millilitres; the stock ledger issues whole 10 ml lots.
@@ -422,7 +458,7 @@ stores_packet = (w: mut lt.World,p: mut Sortie,b: Battle,f: mut VesselFleet,boat
         # the reserve its launches keep for a tow)
         if h.afloat:
             tank=w.war.launch_fuel.get(boat.vessel,lt.FarStock()).qty[4]
-            fill_launch(w,side,boat.vessel,-1,min(need,tank+max(0,workshop_qty(w,side,4)-PACKET_TOW_RESERVE)))
+            fill_launch(w,side,boat.vessel,-1,min(need,tank+max(0,workshop_qty(w,side,4)-tow_bunker_reserve(w,side))))
         else: fill_launch(w,side,boat.vessel,h.place,need)
         if w.war.launch_fuel.get(boat.vessel,lt.FarStock()).qty[4]<need: return
         if launch_course(f,boat,vec3(port.1.x,0,port.1.y),port.0,.stores_out):
@@ -493,14 +529,18 @@ service_patrol_station = (w: mut lt.World,b: mut Battle,p: mut Sortie,f: mut Ves
             if boat.burn_ml>=10:
                 boat.burn_ml-=f64(burn_launch(w,boat.vessel,int(boat.burn_ml/10))*10)
             oil=w.war.launch_fuel.get(boat.vessel,lt.FarStock()).qty[4]
-            if minute and oil<1500:
+            if minute and oil<LAUNCH_LOW_FUEL:
                 if boat.duty==.loading: fill_launch(w,boat.side,boat.vessel,boat.destination,16000)
                 else if at_station_boat(home,boat,at):
                     called=if home.afloat: p.orders.hostile else: p.opposing_orders.hostile
                     if called or station_has_casualty(p,home):
-                        fill_launch(w,boat.side,boat.vessel,-1,if boat.slot==3: 16000 else: 6000)
+                        target=6000
+                        if boat.slot==3: target=min(16000,oil+max(0,workshop_qty(w,boat.side,4)-tow_bunker_reserve(w,boat.side)))
+                        fill_launch(w,boat.side,boat.vessel,-1,target)
             if oil==0 and boat.duty in [LaunchDuty.outward,LaunchDuty.towing,LaunchDuty.stores_home,LaunchDuty.stores_out,LaunchDuty.handover,LaunchDuty.returning_to_berth]:
-                f.ships[k].desired_speed=0; p.yard.launches[n]=boat; continue
+                f.ships[k].desired_speed=0
+                if boat.duty!=.outward or not at_station_boat(home,boat,at):
+                    p.yard.launches[n]=boat; continue
             if oil>0 and f.ships[k].desired_speed==0: f.ships[k].desired_speed=if boat.duty==.towing: 0.75 else: 1.0
         if boat.slot==3: stores_packet(w,p,b,f,boat,home,dt,minute,skipped)
         else: work_launch(w,b,p,f,boat,home,dt,minute,skipped)
