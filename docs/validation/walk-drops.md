@@ -21,6 +21,15 @@ edge: the ground every 2 cm, the largest rise or fall between neighbours, agains
 for everyone. The path search allows itself 0.77 m, so the small difference where the samples fall
 along an edge never makes it offer a step a walker refuses. The 0.8 m limit itself is unchanged.
 
+The same stride accident had let two baked island roads climb onto far ports' quays 0.82 m above
+them (tests/access_connections_test.jo, segment 110): a long probe started higher up the road and
+saw 0.79 m. The drop off those quays' ramp abutments was already exempt from the guard; the rise
+back onto them now is too, up to 1.0 m (WALK_RAMP_RISE), outside the legacy harbours only.
+
+With townsfolk walking a little differently, the shared dice roll differently: in the evening
+replay someone at the Gull now asks for a ride at dawn, so the tape turns them down (Escape) and
+walks on 12 frames longer (tools/evening_replay_part2.input).
+
 ## Survey, 2144 walks offered
 
 | | old edge rule | new edge rule |
