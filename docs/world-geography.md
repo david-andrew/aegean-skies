@@ -53,7 +53,8 @@ docs/game-saves.md). It is pure, and the only place its shape is worked out:
 
 No bake, `terrain_key` or settlement layout knows of it, and with none of it every height is bit
 for bit what it was (`tests/risen_land_test.jo`). What is drawn is what is stood on, read back
-from the textures at every sample and between (`tests/risen_land_draw_test.py`).
+from the textures at every sample and between (`tests/risen_land_draw_test.py`); and so it is the
+moment a saved game is loaded (`tests/risen_land_save_test.py`).
 
 A stamp must stay within its island's drawn samples as deep as 28 m (below that the sea is opaque),
 and clear of land: `RISEN_REACH` round its middle must be sea, for the fields map keeps no copy of
