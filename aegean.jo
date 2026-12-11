@@ -361,6 +361,8 @@ use 'src/quake_houses.jo'
 use 'src/risen_land.jo'
 use 'src/risen_ground.jo'
 use 'src/risen_boats.jo'
+use 'src/eruption.jo'
+use 'src/eruption_view.jo'
 import 'src/hand_carry.jo' as hcarry
 use 'src/town_mesh.jo'
 use 'src/town_life_scene.jo'
@@ -9531,7 +9533,9 @@ debug_view = () -> DebugView:
         v.maps.sort((a: DebugMap): a.title)
     if dbg.open and dbg.page == 2:
         if let qk = quake.quake_of(living_world): v.quake = if qk.word == "fallen": "Come, {clock_text(living_world, qk.began)}" else: "To come, {clock_text(living_world, qk.began)}"
-        if let l = wc.new_land_at(living_world, NEW_LAND_X, NEW_LAND_Z): v.new_land = max(l.high, 0.0)
+        if let l = wc.new_land_at(living_world, NEW_LAND_X, NEW_LAND_Z):
+            if l.what == "eruption": v.eruption = wc.eruption_of(l, living_world.tick).days
+            else: v.new_land = max(l.high, 0.0)
         v.houses = [loop q in QUAKE_HOUSES: DebugHouse(q.name, quake_states(q), wc.house_state(living_world, QUAKE_PLACE, q.house))]
     v.craft = int(pc.kind)                # (the type, as the menu lists them; the model index differs past the first four)
     v.fuel = pc.state.fuel / max(pc.spec.fuel_capacity, 0.001)
@@ -10963,6 +10967,7 @@ debug_apply = (was: DebugView, v: DebugView, r: DebugResult):
         .house_fall:
             if r.house >= 0 and r.house < QUAKE_HOUSES.len(): fallen_house_set(r.house, r.house_state)
         .new_land: new_land_to(if r.new_land <= 0.0: RISEN_SUNK else: r.new_land, NEW_LAND_SPEED)
+        .eruption: wc.eruption_set(living_world, NEW_LAND_X, NEW_LAND_Z, r.new_land)
         .quake_tonight: quake.quake_set(living_world, quake.quake_tonight(living_world))
         .quake_now: quake_at_once()
         .quake_undo:
@@ -13062,6 +13067,7 @@ if let v = env("AEGEAN_CAPTURE_LOSE"):
     capture_lose_frame = if w.len() > 1: to_int(w[1]) ?? 120 else: 120
 if startup_aegean_capture_panel=="scenarios":dbg.page=6;capture_pause_frame=60
 if startup_aegean_capture_panel=="world":dbg.page=3;capture_pause_frame=60
+if startup_aegean_capture_panel=="place":dbg.page=2;capture_pause_frame=60
 if startup_aegean_capture_panel=="flight":dbg.page=8;capture_pause_frame=60
 if startup_aegean_capture_panel=="aircraft":dbg.page=1;capture_pause_frame=60
 if startup_aegean_capture_panel=="paint":dbg.page=PAINT_PAGE;capture_pause_frame=60
@@ -19926,6 +19932,7 @@ draw_world = (L: Light):
         draw_custom((): draw_wakes(wakes, L, t), transparent = true)
         if title.open and title_shot.kind == .low and title_shot.pace == 2: draw_custom((): draw_wakes(title_wakes, L, t), transparent = true)
         draw_custom((): draw_vessel_wakes(vessel_view,L,t), transparent = true)
+        if eruption_shown.on: draw_custom((): draw_eruption_stain(L, t, wind_now_vec()), transparent = true)
         draw_vessel_spray(vessel_spray,L,t)
         draw_custom((): draw_wildlife_marks(wildlife, L, t), transparent = true)
     draw_custom((): draw_vessel_smoke(vessel_view,L,t), transparent = true)
@@ -19933,6 +19940,7 @@ draw_world = (L: Light):
     draw_custom((): draw_prop_discs(L),transparent=true)
     draw_curved_particles(smoke_ps, false)
     zone("thermal steam");draw_thermal_steam(t,L);zone_end()
+    if eruption_shown.on: draw_custom((): draw_eruption_steam(L, t, wind_now_vec()), transparent = true)
     draw_curved_particles(dust_ps, false)
     if towns_after.len() > 0: draw_ruin_dust(L, t)
     if wire_sleepers.len() > 0: draw_wire_fires(L, t)
@@ -20849,17 +20857,35 @@ new_land_to = (high: f64, speed: f64 = 0.0):
 # it is drawn at once; and the boats.
 new_land_stands = ():
     lands: RisenLand[] = []
+    erupting = false
     loop c in living_world.changes:
         if c.kind != .new_land or c.ended >= 0: continue
         lands.push(RisenLand(risen_island(c.x, c.z), c.x, c.z, round(wc.new_land_high(c, living_world.tick) * 10.0) / 10.0))
+        if c.what == "eruption" and not erupting:
+            erupting = true
+            set_eruption_shown(true, c.x, c.z, wc.eruption_of(c, living_world.tick))
+    if not erupting and eruption_shown.on: set_eruption_shown(false, 0.0, 0.0, EruptionNow())
     if not set_risen_lands(lands): return
     took = risen_ground_show()
     if new_land_trace: print("NEWLAND f={frame_number()} {[loop l in risen_lands: "{l.high:.1} m at {l.x:.0} {l.z:.0}"]} drawn in {took:.2} ms")
     boats_look_again(vessels)
     ferries_look_again(living_world)
 
+# AEGEAN_ERUPTION="<days>" (captures, debug): an eruption there, that many days in (src/eruption.jo: 0.8 the
+# stained sea, 3.7 a shoal, 5.2 awash, 8.5 an island growing, 14.5 grown, 75 months on); with a second number,
+# its clock runs that many days to each minute of the capture's own (a time-lapse; not otherwise)
+eruption_env = env("AEGEAN_ERUPTION") ?? ""
+eruption_lapse = 0.0
 new_land_frame = ():
-    global new_land_env
+    global new_land_env, eruption_env, eruption_lapse
+    if eruption_env != "" and frame_number() >= 2 and not title.open:
+        asked = [loop s in split(eruption_env, " "): to_float(s) ?? 0.0]
+        eruption_env = ""
+        wc.eruption_set(living_world, NEW_LAND_X, NEW_LAND_Z, asked[0])
+        if asked.len() > 1: eruption_lapse = asked[1]
+    if eruption_lapse > 0.0:
+        loop i in 0..living_world.changes.len():
+            if living_world.changes[i].what == "eruption" and living_world.changes[i].ended < 0: living_world.changes[i].moves -= int(eruption_lapse * ERUPTION_TICKS_A_DAY / 3600.0)
     if new_land_env != "" and frame_number() >= 2 and not title.open:
         asked = [loop s in split(new_land_env, " "): to_float(s) ?? 0.0]
         new_land_env = ""

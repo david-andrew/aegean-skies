@@ -182,7 +182,13 @@ query names it.
   A `new_land` is land risen from the sea (docs/world-geography.md, "Land risen from the sea"): how
   high its top stands is a pure function of the world's tick, so a save made as it grows goes on
   from there. `AEGEAN_NEW_LAND="15"` stands it 15 m high off Thera Minor, `"5 40"` then grows it to
-  40 as it is watched; the debug menu's Place page grows it to 5, 15 or 40 m, or sinks it.
+  40 as it is watched; the debug menu's Place page grows it to 5, 15 or 40 m, or sinks it. One with
+  `what` "eruption" is built by an eruption begun at the tick `moves` (src/eruption.jo): how high it
+  stands, its steam, its stained sea and its glow are all the age that tick gives it, so nothing is
+  stepped and a save loaded at any time shows it as it is then. `AEGEAN_ERUPTION="<days>"` (a second
+  number runs its clock that many days to each minute, a time-lapse for captures), or the Place
+  page's stages: the stained sea (0.8 days), a shoal (3.7), awash (5.2), an island growing (8.5), grown
+  (14.5), later (75).
 
 Capture folds a **copy** of traffic, daily life, portage, far transport and player ownership; it
 never releases a live scene lease to save. Club aircraft are checkpointed under their separate
