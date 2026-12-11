@@ -224,7 +224,7 @@ in aegean.jo under "the last wire"). A scenario only: ordinary play never has it
 
 - **Opening:** first light, 06:14, the Gull at rest off the pier. The town as `src/town_damage.jo` has it
   after QUAKE_HOUSES, dust over it, two dozen people asleep or sat by fires on the ground by the water
-  (`src/square_night.jo`), the telegraph's pole down in the sea. The schoolteacher, who keeps the post,
+  (`src/square_night.jo`), the telegraph's pole down across the square and its wire slack. The schoolteacher, who keeps the post,
   wades out with the list of those who answered to their names.
 - **The list** is one `wire_list` entry of the change ledger: `word` where it is (keeper, pilot, boat,
   sent), `lift` when it left there, `crew` how many had not answered then, `sent`/`pair`/`kept` when, where
