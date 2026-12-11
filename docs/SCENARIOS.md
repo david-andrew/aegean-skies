@@ -298,5 +298,7 @@ itself it is a debug-only piece for now: nothing in an ordinary game starts one.
   island.
 - **Tests:** `tests/island_situation_test.jo` (the opening the same every time, its invariants, the two
   watchers, the mail loaded and delivered with no call at the island), `tests/eruption_words_test.jo`.
-- **Captures:** `AEGEAN_SCENARIO=island AEGEAN_TITLE=0`; the eruption's own `AEGEAN_ERUPTION=<days>`
-  with `AEGEAN_VIEW_AT` for the island from anywhere.
+- **Captures:** `AEGEAN_SCENARIO=island AEGEAN_TITLE=0`, with `AEGEAN_VIEW_AT="x y z tx ty tz [hour]"`
+  for the free camera there once it has loaded (any scenario; its own hour kept), to see the caiques
+  (near `-7189 -1151` and `-7646 -1911`); the eruption's own `AEGEAN_ERUPTION=<days>` with
+  `AEGEAN_VIEW_AT` for the island from anywhere.
