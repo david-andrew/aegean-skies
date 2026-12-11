@@ -15880,24 +15880,36 @@ help_search = (at: vec3, need: HelpNeed, salvage: int = -1, boat: bool = true):
 # surveyed way; she comes in real time, and holds there. The pilot's place is kept in the call's
 # float_offset. False when she has no berth or no way.
 search_launch = (at: vec3, need: HelpNeed, place: int) -> bool:
-    global sos, sos_serial
-    kind = VesselKind.canal_launch
+    global sos
+    # (the harbour's own working launch, lying at her berth: she puts out, nothing new appears)
+    k = yard_launch(place)
+    if k < 0: return false
+    boat = vessels.ships[k]
+    if boat.status == .underway: return false
+    kind = boat.kind
     spec = vessel_spec(kind)
-    berth = vessel_berth(place, kind) ?? return false
+    start = boat.position.xz
     afloat = me.mode == .aboard and pc.state.on_water
-    target = if afloat: help_alongside(at, vec3(berth.0.x, 0, berth.0.y), pc.spec.span, spec.length) else: search_water_near(at, spec.draft + 2.0) ?? return false
-    id = HELP_VESSEL + sos_serial + 1
-    lane = request_sea_lane(vessels, -1, -1, berth.0, target.xz, spec.draft, spec.beam * 0.5 + 2.0, anchorage = true)
+    target = if afloat: help_alongside(at, vec3(start.x, 0, start.y), pc.spec.span, spec.length) else: search_water_near(at, spec.draft + 2.0) ?? return false
+    lane = request_sea_lane(vessels, place, -1, start, target.xz, spec.draft, spec.beam * 0.5 + 2.0, anchorage = true)
     if lane < 0: return false
-    yaw = atan2(f64(target.x - berth.0.x), f64(target.z - berth.0.y))
-    if not spawn_vessel(vessels, Vessel(id = id, kind = kind, owner = max(0, launches.harbour_account(living_world, place)), lane = lane, position = vec3(berth.0.x, f32(water_level_at(f64(berth.0.x), f64(berth.0.y))), berth.0.y), yaw = yaw, status = .waiting_route)):
+    if not set_vessel_route(vessels, boat.id, lane):
         retire_sea_lane(vessels, lane)
         return false
-    sos_serial += 1
-    d = f64(length(target.xz - berth.0))
-    sos = HelpCall(stage = .routing, by = .search, need = need, name = "the launch from {help_harbour_name(place)}", kind = kind, vessel = id, lane = lane,
+    d = f64(length(target.xz - start))
+    sos = HelpCall(stage = .routing, by = .search, need = need, name = "the launch from {help_harbour_name(place)}", kind = kind, vessel = boat.id, lane = lane,
         harbour = place, harbour_name = help_harbour_name(place), alongside = vec3(target.x, at.y, target.z), float_offset = at, eta = help_minutes(d * 1.25, spec.speed))
     true
+
+# The harbour's working launch back to her berth from wherever her work left her, on a surveyed way.
+yard_launch_home = (id: int, port: int):
+    k = vessel_index(vessels, id)
+    if k < 0: return
+    berth = vessel_berth(port, vessels.ships[k].kind) ?? return
+    if f64(length(vessels.ships[k].position.xz - berth.0)) < 6.0: return
+    spec = vessel_spec(vessels.ships[k].kind)
+    lane = request_sea_lane(vessels, -1, port, vessels.ships[k].position.xz, berth.0, spec.draft, spec.beam * 0.5 + 2.0, berth.1)
+    if lane >= 0 and not set_vessel_route(vessels, id, lane): retire_sea_lane(vessels, lane)
 
 # ---- the search, in the world (src/search_party.jo) ----
 
@@ -15928,6 +15940,11 @@ search_party_step = (dt: f64):
     r = search_party_route()
     if sos.stage == .coming:
         lead = search_party_at().0
+        # (he has walked in to a harbour himself: word comes to them, and they go back)
+        if me.mode == .walking and recovery_quay(p) >= 0:
+            say_toast("Word goes up to the harbour crew from {sos.harbour_name} that you're down safe; they turn back.")
+            help_drop()
+            return
         if f64(length(p.xz - sos.alongside.xz)) > 25.0:
             if f64(length(p.xz - lead.xz)) > 2500.0:
                 say_toast("The harbour crew from {sos.harbour_name} have turned back; there was no finding you.")
@@ -15962,12 +15979,19 @@ search_boat_step = (dt: f64):
         else if li < 0 or vessels.lanes[li].status == .blocked or sos.since > 12.0:
             help_search(sos.float_offset, sos.need, boat = false)
         return
+    if me.mode == .walking and recovery_quay(p) >= 0:
+        say_toast("{capital(sos.name)} has turned back; you're in at a harbour.")
+        help_drop()
+        return
     if f64(length(p.xz - sos.float_offset.xz)) > 250.0:
         say_toast("{capital(sos.name)} has turned back; you weren't where she was sent.")
         help_drop()
         return
     if sos.stage == .coming:
-        if v.status == .docked or v.status == .anchored or (v.status == .underway and lane_left(vessels, v) < 4.0 and v.speed < 0.2):
+        # (in, or held up short of the spot (the wreck afloat in her way, the shallows) but near enough
+        # to wade out to: she holds there)
+        near = f64(length(v.position.xz - p.xz)) < 90.0
+        if v.status == .docked or v.status == .anchored or (v.status == .underway and lane_left(vessels, v) < 4.0 and v.speed < 0.2) or (near and (v.status == .stopped or v.speed < 0.05)):
             if v.status == .underway: _ = stop_vessel(vessels, v.id)
             sos.stage = .alongside; sos.since = 0.0
             say_toast(if me.mode == .aboard: "{capital(sos.name)}: We'll get a line on her and take you in to {sos.harbour_name}." else: "{capital(sos.name)}: Wade out and come aboard; we'll take you in to {sos.harbour_name}.")
@@ -16009,7 +16033,8 @@ advance_search_party = (minutes: int):
 search_party_figs: Figure[] = []
 draw_search_party = (L: Light):
     global search_party_figs
-    if not help_on_foot() or (sos.stage != .coming and sos.stage != .alongside): return
+    # (with him too while the card comes down over the walk to the harbour: nobody vanishes)
+    if not help_on_foot() or (sos.stage != .coming and sos.stage != .alongside and not (sos.stage == .done and skip.active)): return
     if search_party_figs.len() == 0:
         search_party_figs = [build_outfit_figure(Outfit(.coat, NAVY, under = WHITE, legs = NAVY, hat_kind = 1, hat = HAT_CAP[0]), 1771, age = 44, merged = true),
             build_outfit_figure(Outfit(.coat, rgba(0.36, 0.3, 0.22, 1), under = WHITE, legs = rgba(0.2, 0.2, 0.22, 1), hat_kind = 1, hat = HAT_CAP[0]), 2903, age = 27, merged = true)]
@@ -17003,7 +17028,10 @@ help_arrive = ():
         fee=tow_fee(distance,true)
         paid=help_pay(living_world,launches.harbour_account(living_world,sos.harbour),fee,"search",sos.harbour)
         say_toast("{if help_on_foot(): "Brought down to {sos.harbour_name} by the harbour crew" else: "Brought in to {sos.harbour_name}"}. {phoenix_text(fee)} for the search{if paid: "." else: ", owed."}")
+        launch = sos.vessel; home_port = sos.harbour
         help_drop()
+        # (the harbour's launch, her search done, sails home to her berth)
+        if launch >= YARD_LAUNCH: yard_launch_home(launch, home_port)
         return
     if pc.state.moored: unmoor(pc.state)
     if sos.salvage_port >= 0 or help_need(pc.state,pc.spec.fuel_capacity)==.tow:
