@@ -271,6 +271,7 @@ use 'src/talk_bubbles.jo'
 use 'src/talk_hold.jo'
 use 'src/job_bearing.jo'
 use 'src/help_inland.jo'
+use 'src/search_party.jo'
 use 'src/scene_hold.jo'
 use 'src/scene_seek.jo'
 use 'src/invitations.jo'
@@ -2793,6 +2794,7 @@ leisure_time_step = (dt: f64):
                     break
                 if (time() - began) * 1000.0 >= SLEEP_FRAME_MS: break
             if skip.after == 5 and step > 0: advance_help_passage(step)
+            if skip.after == 16 and step > 0: advance_search_party(step)
             if skip.after == 13 and step > 0 and pc.state.moored and salvage_draft() < pc.spec.float_height:
                 # The fitters rig replacement floats during the paid work.
                 water = water_level_at(f64(pc.state.position.x),f64(pc.state.position.z))
@@ -2804,6 +2806,7 @@ leisure_time_step = (dt: f64):
                 living.advance_minutes(living_world,1)
                 patrol_wait_minute()
             if skip.after == 5 and step > 0: advance_help_passage(step)
+            if skip.after == 16 and step > 0: advance_search_party(step)
             if skip.after == 13 and pc.state.moored and salvage_draft() < pc.spec.float_height:
                 # The fitters rig replacement floats during the paid work.
                 water = water_level_at(f64(pc.state.position.x),f64(pc.state.position.z))
@@ -9121,6 +9124,22 @@ job_bearing = (id: int) -> str:
     j = living_world.jobs[id]
     if j.origin < 0 or j.origin >= living_world.harbors.len() or j.destination < 0 or j.destination >= living_world.harbors.len(): return ""
     bearing_line(SETTLEMENTS[j.destination].name, living_world.harbors[j.origin].center, living_world.harbors[j.destination].center)
+
+# The places of the jobs one has taken on to fly, other than `place` itself (for "Where is...?").
+job_way_places = (place: int) -> int[]:
+    out: int[]
+    loop id, st in my_jobs:
+        if st != lt.JobState.claimed or not (id in living_world.jobs): continue
+        j = living_world.jobs[id]
+        if j.delivery_mode != .aircraft or j.destination == place or j.destination < 0 or j.destination >= SETTLEMENTS.len() or j.destination >= living_world.harbors.len(): continue
+        if not out.contains(j.destination): out.push(j.destination)
+    out
+
+# Where a place lies, as somebody here says it: a point of the compass and a round distance.
+job_way_line = (place: int, dest: int) -> str:
+    if place < 0 or place >= living_world.harbors.len(): return "{SETTLEMENTS[dest].name}? I couldn't tell you from here."
+    d = living_world.harbors[dest].center - living_world.harbors[place].center
+    "{SETTLEMENTS[dest].name}? {capital(bearing_word(f64(d.x), f64(d.z)))} of here, {bearing_km(f64(length(d.xz)))}."
 
 # what the one giving a job says of charts, when nothing the pilot carries shows the place and a
 # counter in this harbour sells a sheet that does ("": he has one, or there is none to be had here)
@@ -15828,7 +15847,7 @@ survey_yards = (at: vec2): survey_yards(at, vessels, living_world)
 
 # If nothing can reach the pilot on a live route, wait through the same clock as a long tow.
 # Search and return time come from the distance to a harbour and an offshore vessel's speed.
-help_search = (at: vec3, need: HelpNeed, salvage: int = -1):
+help_search = (at: vec3, need: HelpNeed, salvage: int = -1, boat: bool = true):
     global sos
     help_drop()
     if salvage >= 0 and not pc.state.on_ground and not pc.spec.landplane:
@@ -15843,11 +15862,168 @@ help_search = (at: vec3, need: HelpNeed, salvage: int = -1):
     d=f64(length(dest.xz-at.xz))
     eta=max(30,2*help_minutes(d*1.25,vessel_spec(.coastal_steamer).speed))
     name=if place==TENDER_PLACE:TENDER_NAME else:help_harbour_name(place)
-    # (up in the hills no boat can come: the harbour crew walk up, a mile in twenty minutes or so by
-    # the paths, after a quarter of an hour getting together)
+    # (up in the hills no boat can come: two of the harbour crew walk up from the town's edge on his
+    # side, really, at a walk, along a way over dry ground: src/search_party.jo. Where they set out
+    # is kept in the call's float_offset, the time they have walked in its since)
     foot = salvage < 0 and need != .pickup and place != TENDER_PLACE and help_inland(at)
-    if foot: eta = max(30, 15 + help_minutes(d * 1.4, 1.3))
-    sos=HelpCall(stage=.coming,by=.search,need=need,salvage_port=salvage,name=if foot: "the harbour crew from {name}" else: "a search boat",harbour=place,harbour_name=name,alongside=at,eta=eta)
+    if foot:
+        start = search_start(dest, at)
+        eta = help_minutes(search_length(search_route(start, at)), SEARCH_WALK)
+        sos=HelpCall(stage=.coming,by=.search,need=need,name="the harbour crew from {name}",harbour=place,harbour_name=name,alongside=at,float_offset=start,eta=eta)
+        return
+    # (by the sea: the harbour's launch, out to the nearest water she can reach, really sailing)
+    if boat and salvage < 0 and need != .pickup and place != TENDER_PLACE and search_launch(at, need, place): return
+    sos=HelpCall(stage=.coming,by=.search,need=need,salvage_port=salvage,name="a search boat",harbour=place,harbour_name=name,alongside=at,eta=eta)
+
+# The harbour's launch sent to a pilot down where the ordinary help found no way, or ashore by the
+# sea: from her berth to the nearest water deep enough off him (his aircraft, if she floats), on a
+# surveyed way; she comes in real time, and holds there. The pilot's place is kept in the call's
+# float_offset. False when she has no berth or no way.
+search_launch = (at: vec3, need: HelpNeed, place: int) -> bool:
+    global sos, sos_serial
+    kind = VesselKind.canal_launch
+    spec = vessel_spec(kind)
+    berth = vessel_berth(place, kind) ?? return false
+    afloat = me.mode == .aboard and pc.state.on_water
+    target = if afloat: help_alongside(at, vec3(berth.0.x, 0, berth.0.y), pc.spec.span, spec.length) else: search_water_near(at, spec.draft + 2.0) ?? return false
+    id = HELP_VESSEL + sos_serial + 1
+    lane = request_sea_lane(vessels, -1, -1, berth.0, target.xz, spec.draft, spec.beam * 0.5 + 2.0, anchorage = true)
+    if lane < 0: return false
+    yaw = atan2(f64(target.x - berth.0.x), f64(target.z - berth.0.y))
+    if not spawn_vessel(vessels, Vessel(id = id, kind = kind, owner = max(0, launches.harbour_account(living_world, place)), lane = lane, position = vec3(berth.0.x, f32(water_level_at(f64(berth.0.x), f64(berth.0.y))), berth.0.y), yaw = yaw, status = .waiting_route)):
+        retire_sea_lane(vessels, lane)
+        return false
+    sos_serial += 1
+    d = f64(length(target.xz - berth.0))
+    sos = HelpCall(stage = .routing, by = .search, need = need, name = "the launch from {help_harbour_name(place)}", kind = kind, vessel = id, lane = lane,
+        harbour = place, harbour_name = help_harbour_name(place), alongside = vec3(target.x, at.y, target.z), float_offset = at, eta = help_minutes(d * 1.25, spec.speed))
+    true
+
+# ---- the search, in the world (src/search_party.jo) ----
+
+# the crew's way up, made again only when where they set out or where they go changes
+_party_key = (vec3(0, 0, 0), vec3(0, 0, 0))
+_party_route: vec3[] = []
+search_party_route = () -> vec3[]:
+    global _party_key, _party_route
+    if _party_key.0 != sos.float_offset or _party_key.1 != sos.alongside or _party_route.len() == 0:
+        _party_route = search_route(sos.float_offset, sos.alongside)
+        _party_key = (sos.float_offset, sos.alongside)
+    _party_route
+
+# where the crew's leader is now, and which way he faces
+search_party_at = () -> (vec3, f64):
+    r = search_party_route()
+    walked = if sos.stage == .coming: sos.since * SEARCH_WALK else: search_length(r)
+    search_at(r, walked)
+
+# where the pilot is: in his aircraft, or on foot
+_search_pilot = () -> vec3: if me.mode == .aboard: pc.state.position else: me.pos
+
+# Each frame of the crew on their way: on along it; at him, they say so, and see him down; if he has
+# moved off, after him (their way made again from where they are), or, gone far off, home again.
+search_party_step = (dt: f64):
+    global sos
+    p = _search_pilot()
+    r = search_party_route()
+    if sos.stage == .coming:
+        lead = search_party_at().0
+        if f64(length(p.xz - sos.alongside.xz)) > 25.0:
+            if f64(length(p.xz - lead.xz)) > 2500.0:
+                say_toast("The harbour crew from {sos.harbour_name} have turned back; there was no finding you.")
+                help_drop()
+                return
+            sos.float_offset = lead; sos.alongside = p; sos.since = 0.0
+            return
+        if sos.since * SEARCH_WALK >= search_length(r) - 2.0:
+            sos.stage = .alongside; sos.since = 0.0
+            say_toast("The harbour crew from {sos.harbour_name}: There you are. Come down with us; it's not far.")
+            return
+        if vpressed(.f): help_wait()
+    else if sos.stage == .alongside:
+        # (a moment for the greeting, then down with them, the way they came, behind the card)
+        if sos.since > 4.0 or vpressed(.f): search_go()
+
+# Each frame of the launch sent out: routed, coming, holding off him; F takes him aboard (from his
+# aircraft, the line passed and the tow begun); if he has gone off along the shore, she turns back.
+search_boat_step = (dt: f64):
+    global sos
+    k = vessel_index(vessels, sos.vessel)
+    li = sea_lane_index(vessels, sos.lane)
+    p = _search_pilot()
+    if k < 0:
+        help_search(sos.float_offset, sos.need, boat = false)
+        return
+    v = vessels.ships[k]
+    if sos.stage == .routing:
+        if li >= 0 and vessels.lanes[li].status == .ready:
+            sos.stage = .coming; sos.since = 0.0
+            say_toast("{capital(sos.name)} is putting out to you, {help_eta_words(help_lane_wait_minutes(sos.vessel))}.")
+        else if li < 0 or vessels.lanes[li].status == .blocked or sos.since > 12.0:
+            help_search(sos.float_offset, sos.need, boat = false)
+        return
+    if f64(length(p.xz - sos.float_offset.xz)) > 250.0:
+        say_toast("{capital(sos.name)} has turned back; you weren't where she was sent.")
+        help_drop()
+        return
+    if sos.stage == .coming:
+        if v.status == .docked or v.status == .anchored or (v.status == .underway and lane_left(vessels, v) < 4.0 and v.speed < 0.2):
+            if v.status == .underway: _ = stop_vessel(vessels, v.id)
+            sos.stage = .alongside; sos.since = 0.0
+            say_toast(if me.mode == .aboard: "{capital(sos.name)}: We'll get a line on her and take you in to {sos.harbour_name}." else: "{capital(sos.name)}: Wade out and come aboard; we'll take you in to {sos.harbour_name}.")
+        else if v.status == .stopped:
+            help_search(sos.float_offset, sos.need, boat = false)
+        else if vpressed(.f): help_wait()
+    else if sos.stage == .alongside:
+        if vpressed(.f) or (me.mode == .aboard and sos.since > 4.0): search_go()
+
+# How long still, as said: what is left of the crew's walk, or of the launch's way, else as told.
+search_eta_words = () -> str:
+    if help_on_foot() and sos.stage == .coming: return help_eta_words(help_minutes(max(0.0, search_length(search_party_route()) - sos.since * SEARCH_WALK), SEARCH_WALK))
+    if sos.vessel >= 0 and sos.stage == .coming: return help_eta_words(help_lane_wait_minutes(sos.vessel))
+    help_eta_words(sos.eta)
+
+# On with them: down with the crew the way they came, or aboard the launch and in (from his
+# aircraft, under tow), behind the card, to the harbour (help_arrive).
+search_go = ():
+    global sos
+    if sos.stage != .alongside or skip.active: return
+    if help_on_foot():
+        back = max(5, help_minutes(search_length(search_party_route()), SEARCH_WALK))
+        sos.stage = .done
+        leisure_skip(back, "walking down to {sos.harbour_name} with the harbour crew", after = 6)
+        return
+    k = vessel_index(vessels, sos.vessel)
+    from = if k >= 0: vessels.ships[k].position else: sos.alongside
+    minutes = max(5, help_minutes(f64(length(from.xz - help_harbour_at(sos.harbour).xz)) * 1.25, vessel_spec(sos.kind).speed))
+    sos.stage = .done
+    leisure_skip(minutes, if me.mode == .aboard: "under tow to {sos.harbour_name}" else: "taken in to {sos.harbour_name}", after = 6)
+
+# A skipped wait for the crew: each minute of it walked (src/search_party.jo search_skipped).
+advance_search_party = (minutes: int):
+    global sos
+    if not help_on_foot() or sos.stage != .coming: return
+    sos.since = search_skipped(search_party_route(), sos.since, minutes)
+
+# the two of them, on their way or with him
+search_party_figs: Figure[] = []
+draw_search_party = (L: Light):
+    global search_party_figs
+    if not help_on_foot() or (sos.stage != .coming and sos.stage != .alongside): return
+    if search_party_figs.len() == 0:
+        search_party_figs = [build_outfit_figure(Outfit(.coat, NAVY, under = WHITE, legs = NAVY, hat_kind = 1, hat = HAT_CAP[0]), 1771, age = 44, merged = true),
+            build_outfit_figure(Outfit(.coat, rgba(0.36, 0.3, 0.22, 1), under = WHITE, legs = rgba(0.2, 0.2, 0.22, 1), hat_kind = 1, hat = HAT_CAP[0]), 2903, age = 27, merged = true)]
+    r = search_party_route()
+    walking = sos.stage == .coming
+    walked = if walking: sos.since * SEARCH_WALK else: search_length(r) - 2.5
+    loop k in 0..2:
+        at, yaw = search_at(r, walked - f64(k) * 2.4)
+        side = vec3(f32(cos(yaw)), 0, f32(-sin(yaw))) * f32(if k == 0: 0.0 else: 0.8)
+        q = at + side
+        q = vec3(q.x, f32(walk_height(towns, f64(q.x), f64(q.z))), q.z)
+        p = _search_pilot()
+        face = if walking: yaw else: atan2(f64(p.x - q.x), f64(p.z - q.z))
+        draw_figure(search_party_figs[k], q, face, if walking: walked * 1.3 + f64(k) * 1.7 else: 0.0, if walking: 0.8 else: 0.0, L, t)
 
 help_inland = (at: vec3) -> bool: help_inland_at(f64(at.x), f64(at.z))
 
@@ -16191,6 +16367,12 @@ help_step = (dt: f64):
     beached_still = if me.mode == .aboard and craft_beached_stuck(pc.state): beached_still + dt else: 0.0
     if sos.stage == .none: return
     sos.since += dt
+    if sos.by==.search and help_on_foot():
+        search_party_step(dt)
+        return
+    if sos.by==.search and sos.vessel>=0:
+        search_boat_step(dt)
+        return
     if sos.by==.search:
         if sos.need==.pickup and me.mode!=.descent:help_drop();return
         at=if me.mode==.aboard:pc.state.position else:me.pos
@@ -16610,7 +16792,7 @@ tow_left_words = () -> str:
 
 help_card = () -> str:
     if sos.by==.search and sos.stage==.coming:
-        return "F  wait for {sos.name} ({help_eta_words(sos.eta)})"
+        return "F  wait for {sos.name} ({search_eta_words()})"
     match sos.stage:
         .routing: "{capital(sos.name)} is putting out."
         .coming: if sos.by == .pilot and sos.need == .pickup: "{sos.name} is coming for you." else: if sos.need == .pickup: "{capital(sos.name)} is coming." else: "{capital(sos.name)} is coming.   Y  R/T"
@@ -16670,9 +16852,30 @@ help_wait = ():
     if sos.stage==.coming and sos.by==.wingman:
         # The player can wait for a boat instead of sitting through the aircraft's whole approach.
         help_route_failed()
+    if skip.active: return
+    # (the crew on foot: their own walk, fast-forwarded minute by minute, the last of it seen)
+    if help_on_foot() and sos.stage==.coming:
+        r=search_party_route()
+        left=search_length(r)-sos.since*SEARCH_WALK
+        if left<SEARCH_SEEN+10.0:
+            say_toast("Nearly here.")
+            return
+        leisure_skip(max(1,int(ceil((left-SEARCH_SEEN)/SEARCH_WALK/60.0))),"waiting for the harbour crew from {sos.harbour_name}",after=16)
+        return
+    if sos.by==.search and sos.vessel>=0 and (sos.stage==.coming or sos.stage==.routing):
+        k=vessel_index(vessels,sos.vessel)
+        li=sea_lane_index(vessels,sos.lane)
+        if k<0 or li<0 or vessels.lanes[li].status!=.ready:
+            say_toast("They're still finding the way.")
+            return
+        if lane_left(vessels,vessels.ships[k])<SEEN_COMING+20.0:
+            say_toast("Nearly here.")
+            return
+        leisure_skip(max(1,help_lane_wait_minutes(sos.vessel)),"waiting for {sos.name}",after=5)
+        return
     if sos.by==.search and sos.stage==.coming:
         sos.stage=.done
-        leisure_skip(sos.eta,if help_on_foot(): "waiting for the harbour crew from {sos.harbour_name}" else: "waiting for a search boat to {sos.harbour_name}",after=6)
+        leisure_skip(sos.eta,"waiting for a search boat to {sos.harbour_name}",after=6)
         return
     if sos.need == .pickup and sos.by != .pilot and sos.stage == .carrying:
         k = vessel_index(vessels, sos.vessel)
@@ -17335,7 +17538,9 @@ walk_offers = () -> Offer[]:
     global _walk_offers_frame, _walk_offers_valid, _walk_offers_kept
     if me.mode != .walking or walk_offers_suppressed(): return []
     if sos.by == .search:
-        if sos.stage == .coming: return [Offer(.f,"wait for {sos.name} ({help_eta_words(sos.eta)})","search-wait")]
+        if sos.stage == .coming: return [Offer(.f,"wait for {sos.name} ({search_eta_words()})","search-wait")]
+        if sos.stage == .alongside and sos.vessel >= 0: return [Offer(.f,"wade out and go aboard {sos.name}","search-board")]
+        if sos.stage == .alongside and help_on_foot(): return [Offer(.f,"go down with the harbour crew","search-board")]
         return []
     if _walk_offers_valid and _walk_offers_frame == frame_number(): return _walk_offers_kept
     o = _walk_offers_now()
@@ -17437,7 +17642,7 @@ aboard_offers = () -> Offer[]:
             if pc.spec.landplane: offer_add(o,"fetch","send for the aerodrome lorry",.r)
             else: offer_add(o,"wreck-call","call for help",.r)
         else if sos.stage == .coming or sos.stage == .towing:
-            words = if sos.by == .search: "wait for {sos.name} ({help_eta_words(sos.eta)})" else: "wait for the boat"
+            words = if sos.by == .search: "wait for {sos.name} ({search_eta_words()})" else: "wait for the boat"
             offer_add(o, "pickup-wait", words, .f)
         if player_bail_eligible() and not pc.spec.landplane:
             offer_add(o, "bail-out", "bail out", .t, hold = true)
@@ -18668,6 +18873,7 @@ update_frame = (dt: f64, saves: bool = true):
                       say_toast("Switched papers to your {living_world.aircraft[other].kind}.")
               if act == "salvage": help_call(false, surface_only=true, salvage=recovery_quay(me.pos))
               if act == "salvage-wait" or act == "search-wait": help_wait()
+              if act == "search-board": search_go()
               if act == "yard-repair": recovery_repair()
               if gaze_hour:
                   # (an hour goes by under the stars; the sky has turned when it has)
@@ -19840,6 +20046,7 @@ draw_world = (L: Light):
         draw_company(Lw)
         draw_ride_walking(Lw)
         draw_rider_out(Lw)
+        draw_search_party(Lw)
         draw_fare_climbs(Lw)
         draw_tender_xfer(Lw)
         draw_adrift_line()
@@ -20641,8 +20848,10 @@ draw = ():
             picked = draw_pilot_chart(fonts, the_chart(), towns, living_world, position, facing, point,
                 traffic, vessels, buoys_near, war_chart, packets_now, ride, hud_clock_text())
             if picked >= 0: _ = living.select_map(living_world, picked, living_world.player)
-    # (on a touch screen: the stick and the buttons, over everything)
+    # (on a touch screen: the stick and the buttons, over everything, in the game's own type)
+    set_font(fonts.ui)
     draw_pad()
+    set_font()
     # (which build this is: always in the pause menu, in play while the setting is on)
     # (not over a panel's foot: in play only with nothing open; with the pause menu, in the corner)
     draw_build_label(fonts, dbg.open or (options.build_label and not title.open and ui == .none and not show_chart and not notebook.open), corner = dbg.open)
@@ -23976,11 +24185,13 @@ draw_ui = ():
             global talk_way_menu
             if talk_way_menu:
                 wps = town_way_places(f.place, f.person)
-                if wps.len() == 0:
+                # (the places of the work one has taken on first: where they lie, in a word)
+                jobs_to = job_way_places(f.place)
+                if wps.len() + jobs_to.len() == 0:
                     talk_way_menu = false
                 else:
                     heard = spoken_peek("talk", ui_line)
-                    says = [loop wp in wps: wp.ask]
+                    says = [loop d in jobs_to: "Where is {SETTLEMENTS[d].name}?"] + [loop wp in wps: wp.ask]
                     their_x = -1.0
                     if let at = world_to_screen(folk_view_position(f) + vec3(0, 1.5, 0)): their_x = f64(at.x)
                     mine = talk_pilot_feet() + vec3(0, if leisure.sitting != "": 1.2 else: 1.65, 0)
@@ -23994,8 +24205,14 @@ draw_ui = ():
                     talk_option_labels = says
                     c = reply_bubbles(fonts, mine, says, "Back.", said_fade(heard), heard.ready, their_x, keep_off, strength, pin_key = "talk:{f.person}", arrows = me.mode != .aboard)
                     if vpressed(.escape) or ctl_talk(.escape): c = says.len()
-                    if c >= 0 and c < wps.len():
-                        wp = wps[c]
+                    if c >= 0 and c < jobs_to.len():
+                        global talk_bubbles
+                        talk_bubbles_pilot(talk_bubbles, says[c], t)
+                        talk_way_menu = false
+                        ui_turn.replies = []
+                        ui_line = said_by(living_world.people[f.person].name, job_way_line(f.place, jobs_to[c]))
+                    else if c >= jobs_to.len() and c < says.len():
+                        wp = wps[c - jobs_to.len()]
                         global talk_bubbles
                         talk_bubbles_pilot(talk_bubbles, wp.ask, t)
                         talk_way_menu = false
@@ -24016,7 +24233,7 @@ draw_ui = ():
             cat_says = cat_talk_answers(f.person)
             cat_k = answers.len() - ntop - work_k
             loop a in cat_says: answers.push(a)
-            way_offer = not ui_turn.exhausted and town_way_places(f.place, f.person).len() > 0
+            way_offer = not ui_turn.exhausted and (town_way_places(f.place, f.person).len() > 0 or job_way_places(f.place).len() > 0)
             way_k = answers.len() - ntop - work_k
             if way_offer: answers.push("Where is...?")
             sale_start=answers.len()
