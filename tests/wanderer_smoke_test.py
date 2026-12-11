@@ -28,9 +28,12 @@ def main() -> int:
         "--smoke",
         "--seeds", "2",
         "--days", "2",
-        "--max-frames", "16000",
+        # (long enough for a day to turn over with flying in it: the pilot used to stop dead at
+        # the quay's edge short of his aircraft, never fly, and sit on a terrace till the next day;
+        # going along the edge now, he boards and flies, and the day turns later)
+        "--max-frames", "40000",
         "--workers", "2",
-        "--timeout", "360",
+        "--timeout", "600",
     ]
     res = subprocess.run(cmd, cwd=ROOT, env=env)
     return res.returncode
