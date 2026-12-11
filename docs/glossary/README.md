@@ -4517,7 +4517,7 @@ of it. There are no needs meters and no penalties, ever (`docs/leisure.md`).
 - **Rules:** it begins only with **New game** from the title (never in a scenario, never in a loaded
   game: a world saved before it existed loads with it done). It ends for good with the first job
   delivered, two minutes in the air, a job taken after asking Paolo, or the Hints turned off. It
-  is a few short lines, said once. The corner's "H  all the keys" stays for everyone, as do the
+  is a few short lines, said once. The corner's "hold H  all the keys" stays for everyone, as do the
   board's keys and the radio's work line.
 - **Code:** `src/newcomer.jo` (`welcome_finished`, `welcome_jobs`, the words, `throttle_said` and
   the rest by `Hands`); `src/living_life.jo` `welcome_begin`, `welcome_holds` (Paolo's day);
