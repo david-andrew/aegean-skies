@@ -276,3 +276,27 @@ scene in aegean.jo under "Kalamos put up again").
 - **Tests:** `tests/rebuild_test.jo`; `tools/rebuild_replay.sh` plays the three weeks with saves and loads
   all through (the Hand replay workflow; `REBUILD_FROM=<k>` starts part way).
 - **Captures:** `AEGEAN_REBUILD="<day> <minute of the day>"` with `AEGEAN_WIRE_VIEW`.
+
+## The new island
+
+The fourth morning of the eruption off Thera Minor's south-west cliffs (`build_island` in
+src/scenarios.jo; the eruption is in docs/world-geography.md, "An eruption building it"). Like the eruption
+itself it is a debug-only piece for now: nothing in an ordinary game starts one.
+
+- **Opening:** 08:15, aboard the Gull at a free berth in Kryfo Cove, facing out of the cove. The mail
+  for Kalamos has been posted by someone at the cove and taken by the pilot (`errand_parcel`, then
+  `take_job`); it is brought down to the berth and loaded in a few minutes, as any mail is. The steam
+  lies behind the cove's cliff, so it is seen once in the air: the way east to Kalamos passes about
+  two kilometres south of it. A prepared opening (`island-opening-v1`) is baked with the others.
+- **Hearsay** (`src/eruption_words.jo`): on day four the cove's fishermen and sailors talk of the sea
+  breaking where the chart says sixty metres, and of the steam.
+- **The island:** a shoal with the swell breaking on it and steam off it. Two caiques lie at anchor a
+  mile off on the cove's side, watching. Taxi or drift within 260 m of its shore while it steams and the
+  pilot is told once that the water is warm and the caiques keep a mile off (again only after going
+  700 m away). Nothing there hurts; nothing waits there.
+- **No dead end:** the mail is delivered at Kalamos as any other, whether or not anyone goes near the
+  island.
+- **Tests:** `tests/island_situation_test.jo` (the opening the same every time, its invariants, the two
+  watchers, the mail loaded and delivered with no call at the island), `tests/eruption_words_test.jo`.
+- **Captures:** `AEGEAN_SCENARIO=island AEGEAN_TITLE=0`; the eruption's own `AEGEAN_ERUPTION=<days>`
+  with `AEGEAN_VIEW_AT` for the island from anywhere.

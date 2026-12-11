@@ -74,3 +74,11 @@ its lava runs into the sea (`eruption_entry`); the rest of its shore is dark. Pu
 view are drawn as half as many, larger and denser, and each puff's lighting and haze is worked out at its
 corners: on the laptop's GPU that took the steam at its thickest from 5 ms to about 1.5. The ground shader's rock
 takes one more uniform for the glow of its cracks (`GroundParams.risen_glow`); no texture is added.
+
+How it is heard of (`src/eruption_words.jo`): the first day or two the fishermen of Kryfo Cove and Mikra,
+who were out there, talk of the water gone milky and warm; from day three to six the sailors and fishermen
+of the sea breaking over it and the steam; once it is an island, anyone, and the Courier leads with it at
+every harbour (days 6 to 9, and again on days 13 to 16) and the wireless's bulletin gives it (days 6 to 12). Each only in
+its own stage, and nothing in a world without one (`tests/eruption_words_test.jo`). Near it on the water
+the pilot is told once of the hot water. The situation "The new island" (docs/SCENARIOS.md) opens on its
+fourth morning.

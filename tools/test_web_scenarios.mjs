@@ -13,7 +13,7 @@ import {openPage} from './web_page.mjs';
 const [chrome, pageArg, framesArg = '30'] = process.argv.slice(2);
 if (!chrome || !pageArg) { console.error('usage: node tools/test_web_scenarios.mjs <chromium> <built/index.html> [frames]'); process.exit(2); }
 const FRAMES = Number(framesArg);
-const SCENARIOS = ['hand', 'strait', 'newsreel', 'canal', 'wire'];
+const SCENARIOS = ['hand', 'strait', 'newsreel', 'canal', 'wire', 'island'];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const served = await openPage(resolve(pageArg));
