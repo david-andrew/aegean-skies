@@ -269,7 +269,7 @@ scene in aegean.jo under "Kalamos put up again").
   it is on the ledger, so it goes up the same watched, slept through or flown away from. The Vrettos
   brothers bring the timber in on days 5, 9 and 13, and the bell.
 - **The bell** is hauled up the tower at ten on day 18, or the morning after the last house if that is later. Two
-  evenings later there is **supper in the square**; the register is called again at it, and there is now one
+  evenings later, or on the next dry one, there is **supper in the square**; the register is called again at it, and there is now one
   name more on it, the pilot's. The morning after, the school plants **the garden** where Old Anna's house
   stood: she won't have it built again. Thirty-six plants, one for each name on that first list, and a
   lemon for Irene Mavrou, whom nobody tells.
