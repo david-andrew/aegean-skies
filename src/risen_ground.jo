@@ -1,0 +1,222 @@
+# Land risen from the sea (src/risen_land.jo), as it is drawn: the same heights put in the island's
+# own ground (the 14 m samples its patches, its shore and its foam are drawn from: src/terrain_lod.jo)
+# and the sea's depth map under it, over just the samples it can reach. What was there is kept, and
+# put back exactly when it goes. All of it happens at once, the frame the land changes, so the ground
+# that is seen and the ground that is stood on are never two. An ordinary game never comes in here.
+use 'world.jo'
+use 'risen_land.jo'
+use 'terrain_data.jo'
+use 'terrain_lod.jo'
+use 'terrain.jo'
+use 'sea.jo'
+use 'surf.jo'
+
+struct RisenGround:
+    land: RisenLand
+    i0: int = 0                     # the island's samples it can reach: the first, and how many
+    j0: int = 0
+    nx: int = 0
+    nz: int = 0
+    was: f32[]                      # the ground's heights there as they were
+    stuff: u8[]                     # (and its ridges, normals and pigments: cpu_materials)
+    d: f64[]                        # risen_point's two, at each
+    rough: f64[]
+    si0: int = 0                    # the sea's depth map's texels it can reach
+    sj0: int = 0
+    sn: int = 0
+    sm: int = 0
+    sea_was: f32[]
+    sea_d: f64[]
+    sea_rough: f64[]
+    shown = -1e9                    # (how high it is drawn)
+    measured = -1e9                 # (and how high it was when its patches' errors were last measured)
+
+risen_grounds: RisenGround[] = []
+risen_shown_revision = 0
+
+_risen_put = (t: Texture,img: Image,x: int,y: int):
+    flush()
+    glBindTexture(GL_TEXTURE_2D,u32(t.id))
+    glPixelStorei(GL_UNPACK_ALIGNMENT,1)
+    gl_tex_sub_image(x,y,img.width,img.height,GL_RGBA,GL_UNSIGNED_BYTE,data(img.pixels),img.pixels.len())
+
+# The bare rock's mark in the island's fields map, which holds a field's colour and share everywhere
+# else: a blue no field is, with no share (src/terrain.jo ground_surface reads it). Over all it may
+# ever cover, once, so nothing of it changes as the land grows.
+# (Row by row, its own circle of sea and nothing about it: the fields of an island's shore near by
+# are kept nowhere but in the map.)
+_risen_mark = (g: RisenGround,on: bool):
+    map = terrain_tiles[g.land.island].working
+    loop j in 0..g.nz:
+        first = -1; last = -1
+        loop i in 0..g.nx:
+            if g.d[j*g.nx+i] < 1e8:
+                if first < 0: first = i
+                last = i
+        if first < 0: continue
+        row = image(last-first+1,1)
+        loop i in 0..row.width: row.set(i,0,vec4(0,0,if on: 1.0 else: 0.0,0))
+        _risen_put(map,row,g.i0+first,g.j0+j)
+    set_mipmaps(map,true)
+
+_risen_ground_make = (l: RisenLand) -> RisenGround?:
+    if l.island < 0 or l.island >= terrain_tiles.len(): return none
+    tx = terrain_tiles[l.island].x; tz = terrain_tiles[l.island].z
+    w = terrain_tiles[l.island].heights.width; h = terrain_tiles[l.island].heights.height
+    g = RisenGround(l)
+    g.i0 = clamp(int(floor((l.x-RISEN_REACH-tx)/MESH_STEP)),0,w-1); g.j0 = clamp(int(floor((l.z-RISEN_REACH-tz)/MESH_STEP)),0,h-1)
+    g.nx = clamp(int(ceil((l.x+RISEN_REACH-tx)/MESH_STEP)),0,w-1)-g.i0+1; g.nz = clamp(int(ceil((l.z+RISEN_REACH-tz)/MESH_STEP)),0,h-1)-g.j0+1
+    # (each sample where surface_height has it, to the last bit)
+    ix = int(round((tx-island_mesh_x0[l.island])/MESH_STEP)); iz = int(round((tz-island_mesh_z0[l.island])/MESH_STEP))
+    loop j in 0..g.nz:
+        loop i in 0..g.nx:
+            at = (g.j0+j)*w+g.i0+i
+            g.was.push(terrain_tiles[l.island].cpu_heights[at])
+            loop c in 0..5: g.stuff.push(terrain_tiles[l.island].cpu_materials[at*5+c])
+            d,rough = risen_point(island_mesh_x0[l.island]+f64(ix+g.i0+i)*MESH_STEP,island_mesh_z0[l.island]+f64(iz+g.j0+j)*MESH_STEP,l.x,l.z)
+            g.d.push(d); g.rough.push(rough)
+    n = sea_depth_cpu.width
+    if n > 0:
+        cell = DEPTH_EXTENT/f64(n)
+        g.si0 = clamp(int(floor((l.x-RISEN_REACH+DEPTH_EXTENT*0.5)/cell)),0,n-1); g.sj0 = clamp(int(floor((l.z-RISEN_REACH+DEPTH_EXTENT*0.5)/cell)),0,n-1)
+        g.sn = clamp(int(ceil((l.x+RISEN_REACH+DEPTH_EXTENT*0.5)/cell)),0,n-1)-g.si0+1; g.sm = clamp(int(ceil((l.z+RISEN_REACH+DEPTH_EXTENT*0.5)/cell)),0,n-1)-g.sj0+1
+        loop j in 0..g.sm:
+            loop i in 0..g.sn:
+                g.sea_was.push(sea_depth_cpu.get(g.si0+i,g.sj0+j).x)
+                d,rough = risen_point((f64(g.si0+i)+0.5)*cell-DEPTH_EXTENT*0.5,(f64(g.sj0+j)+0.5)*cell-DEPTH_EXTENT*0.5,l.x,l.z)
+                g.sea_d.push(d); g.sea_rough.push(rough)
+    g
+
+# The drawn ground's samples, and the two maps they are drawn from.
+_risen_show_ground = (g: RisenGround,high: f64):
+    global terrain_tiles
+    ti = g.land.island; w = terrain_tiles[ti].heights.width
+    n = g.nx*g.nz
+    up: bool[]; hs: f64[]
+    up.reserve(n); hs.reserve(n)
+    hi = image(g.nx,g.nz); ma = image(g.nx,g.nz)
+    loop k in 0..n:
+        h = f64(g.was[k])
+        p = if g.d[k] > 1e8: -1e9 else: risen_profile(high,g.d[k],g.rough[k])
+        up.push(p > h)
+        if p > h: h = round(p*4096.0)/4096.0
+        hs.push(h)
+        terrain_tiles[ti].cpu_heights[(g.j0+k/g.nx)*w+g.i0+k%g.nx] = f32(h)
+        v = int(round((h+64.0)*4096.0))
+        hi.pixels[k*4] = u8(v & 255); hi.pixels[k*4+1] = u8((v>>8) & 255); hi.pixels[k*4+2] = u8((v>>16) & 255)
+        hi.pixels[k*4+3] = g.stuff[k*5]
+    loop j in 0..g.nz:
+        loop i in 0..g.nx:
+            k = j*g.nx+i
+            a = j*g.nx+max(i-1,0); b = j*g.nx+min(i+1,g.nx-1); c = max(j-1,0)*g.nx+i; d = min(j+1,g.nz-1)*g.nx+i
+            loop q in 0..4: ma.pixels[k*4+q] = g.stuff[k*5+1+q]
+            if up[k] or up[a] or up[b] or up[c] or up[d]:
+                nx = (hs[a]-hs[b])/(MESH_STEP*f64(max(b-a,1)))
+                nz = (hs[c]-hs[d])/(MESH_STEP*f64(max((d-c)/g.nx,1)))
+                l = 1.0/sqrt(1.0+nx*nx+nz*nz)
+                ma.pixels[k*4] = u8(round((nx*l*0.5+0.5)*255.0)); ma.pixels[k*4+1] = u8(round((nz*l*0.5+0.5)*255.0))
+            at = (g.j0+j)*w+g.i0+i
+            loop q in 0..4: terrain_tiles[ti].cpu_materials[at*5+q+1] = ma.pixels[k*4+q]
+    _risen_put(terrain_tiles[ti].heights,hi,g.i0,g.j0)
+    _risen_put(terrain_tiles[ti].materials,ma,g.i0,g.j0)
+
+# The patches it stands on: their bounds and their errors at each level, as the bake measures them
+# (src/terrain_data.jo bake_render_tile); and new ones where the island's ground was too deep to have
+# any. (One once made stays: too deep to be drawn, it costs a comparison.) The errors are most of the
+# work, and only choose how finely a patch is drawn: not `measure`, they are left as they were.
+_risen_show_patches = (g: RisenGround,measure: bool = true):
+    global terrain_tiles,terrain_tile_low,terrain_tile_high,terrain_tile_err5,terrain_tile_coarse,terrain_sel_settled
+    ti = g.land.island; w = terrain_tiles[ti].heights.width
+    hs = terrain_tiles[ti].cpu_heights
+    loop pz in g.j0/32..(g.j0+g.nz-2)/32+1:
+        loop px in g.i0/32..(g.i0+g.nx-2)/32+1:
+            p = LandPatchData(px*32,pz*32,1e9,-1e9,[0.0,0.0,0.0,0.0,0.0,0.0],false)
+            loop j in 0..33:
+                row = (p.z+j)*w+p.x
+                loop i in 0..33:
+                    h = f64(hs[row+i])
+                    p.low = min(p.low,h); p.high = max(p.high,h)
+            at = -1
+            loop k in 0..terrain_tiles[ti].patches.len():
+                if terrain_tiles[ti].patches[k].data.x == p.x and terrain_tiles[ti].patches[k].data.z == p.z: at = k
+            if at < 0 and p.high < -40.0: continue
+            # (deeper than it is ever drawn: its levels are nothing to anyone)
+            if at >= 0 and not measure: p.error = terrain_tiles[ti].patches[at].data.error
+            else if p.high >= -28.0:
+                loop lev in 1..6:
+                    step = 1<<lev; e = p.error[lev-1]
+                    loop j in 0..33:
+                        az = min(j/step*step,32-step)
+                        loop i in 0..33:
+                            ax = min(i/step*step,32-step)
+                            c = (p.z+az)*w+p.x+ax
+                            t = triangle_height(f64(hs[c]),f64(hs[c+step]),f64(hs[c+step*w]),f64(hs[c+step*w+step]),f64(i-ax)/f64(step),f64(j-az)/f64(step))
+                            e = max(e,abs(f64(hs[(p.z+j)*w+p.x+i])-t))
+                    p.error[lev] = e
+            p.shore = p.low <= 1.0 and p.high >= -1.0
+            if at >= 0: terrain_tiles[ti].patches[at].data = p
+            else:
+                made = terrain_tiles[ti].patches.len()
+                fresh = TerrainPatch(p,[-1,-1,-1,-1],lod=5.0,goal=5)
+                loop k in 0..made:
+                    q = terrain_tiles[ti].patches[k].data
+                    side = if q.z == p.z and q.x == p.x-32: 0 else: if q.z == p.z and q.x == p.x+32: 1 else: if q.x == p.x and q.z == p.z-32: 2 else: if q.x == p.x and q.z == p.z+32: 3 else: -1
+                    if side < 0: continue
+                    fresh.neighbor[side] = k
+                    terrain_tiles[ti].patches[k].neighbor[side xor 1] = made
+                terrain_tiles[ti].patches.push(fresh)
+    if terrain_tile_coarse.len() == terrain_tiles.len():
+        lo = 1e9; top = -1e9; e5 = 0.0
+        loop q in terrain_tiles[ti].patches:
+            lo = min(lo,q.data.low); top = max(top,q.data.high); e5 = max(e5,q.data.error[5])
+        terrain_tile_low[ti] = lo; terrain_tile_high[ti] = top; terrain_tile_err5[ti] = e5
+        terrain_tile_coarse[ti] = false
+    terrain_sel_settled = false
+    ground_redrawn()
+
+# The sea's depth over it, and the shelter of the water about it.
+_risen_show_sea = (g: RisenGround,high: f64):
+    if g.sn <= 0: return
+    depths = g.sea_was
+    loop k in 0..depths.len():
+        if g.sea_d[k] > 1e8: continue
+        depths[k] = min(depths[k],f32(clamp(-risen_profile(high,g.sea_d[k],g.sea_rough[k])/60.0,0.0,1.0)))
+    sea_depth_patch(g.si0,g.sj0,g.sn,g.sm,depths)
+
+# What is drawn made what stands (src/risen_land.jo risen_lands), if it isn't already: each frame,
+# before anything is drawn. The milliseconds it took (0: nothing had changed).
+risen_ground_show = () -> f64:
+    global risen_grounds,risen_shown_revision
+    if risen_shown_revision == risen_revision or terrain_tiles.len() == 0: return 0.0
+    t0 = time()
+    risen_shown_revision = risen_revision
+    kept: RisenGround[]
+    loop mut g in risen_grounds:
+        still = false
+        loop l in risen_lands:
+            if l.island == g.land.island and l.x == g.land.x and l.z == g.land.z: still = true
+        if still: kept.push(g); continue
+        _risen_show_ground(g,-1e6)
+        _risen_show_patches(g)
+        _risen_show_sea(g,-1e6)
+        _risen_mark(g,false)
+    risen_grounds = kept
+    loop l in risen_lands:
+        at = -1
+        loop k in 0..risen_grounds.len():
+            if l.island == risen_grounds[k].land.island and l.x == risen_grounds[k].land.x and l.z == risen_grounds[k].land.z: at = k
+        if at < 0:
+            made = _risen_ground_make(l) ?? continue
+            _risen_mark(made,true)
+            at = risen_grounds.len()
+            risen_grounds.push(made)
+        if risen_grounds[at].shown == l.high: continue
+        _risen_show_ground(risen_grounds[at],l.high)
+        # (a metre's growth alters them by next to nothing: not each tenth of one)
+        measure = abs(l.high-risen_grounds[at].measured) >= 1.0
+        _risen_show_patches(risen_grounds[at],measure)
+        if measure: risen_grounds[at].measured = l.high
+        _risen_show_sea(risen_grounds[at],l.high)
+        risen_grounds[at].shown = l.high
+    surf_look_again()
+    (time()-t0)*1000.0

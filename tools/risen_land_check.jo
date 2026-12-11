@@ -1,0 +1,161 @@
+# Land risen from the sea (src/risen_land.jo): the ground that is drawn is the ground that is stood
+# on. The island's own textures are read back from the GPU (or from SLOPPY_SOFTWARE=1's) after the
+# land is put in them, and the ground they draw worked out from those bytes, as the shaders do: at
+# every sample, and at points all over the dome and its shore between them, it must be exactly what
+# walking, landing and the boats are told (surface_height). So must the sea's depth there. Then the
+# land grows, and sinks again, and every byte must be as it was before. Headless, no sound.
+# tests/risen_land_draw_test.py runs it. Prints what a change of size costs.
+use '../src/world.jo'
+use '../src/risen_land.jo'
+use '../src/risen_ground.jo'
+use '../src/terrain_lod.jo'
+use '../src/terrain_data.jo'
+use '../src/coast_field.jo'
+use '../src/coast_mesh.jo'
+use '../src/sea.jo'
+
+const X = -6190.0
+const Z = -2270.0
+
+struct ReadVertex:
+    pos: vec2
+struct ReadOut:
+    pos: vec4
+struct ReadParams:
+    map: Texture
+    at: vec2
+read_vs = (v: ReadVertex,u: ReadParams) -> ReadOut: ReadOut(vec4(v.pos,0,1))
+read_fs = (i: ReadOut,u: ReadParams) -> vec4: vec4(texel(u.map,ivec2(floor(i.pos.xy)+u.at)).xyz,1)
+# (the alpha carries a byte of its own: read as a colour)
+read_alpha_fs = (i: ReadOut,u: ReadParams) -> vec4:
+    a = texel(u.map,ivec2(floor(i.pos.xy)+u.at)).w
+    vec4(a,a,a,1)
+
+window("Risen land check",64,64)
+assert(load_land(embed('../assets/terrain.bin')))
+load_terrain(embed('../assets/terrain_lod.bin'))
+init_coast_mesh()
+_ = build_depth_texture()
+program = make_shader(shader(read_vs,read_fs))
+alphas = make_shader(shader(read_vs,read_alpha_fs))
+tri = mesh([ReadVertex(vec2(-1,-1)),ReadVertex(vec2(3,-1)),ReadVertex(vec2(-1,3))])
+
+# A w by h part of a texture from (x, y): its red, green and blue, and its alpha as a fourth.
+read_back = (t: Texture,x: int,y: int,w: int,h: int) -> u8[]:
+    target = render_target(w,h,false)
+    rgb: Image; al: Image
+    loop pass_ in 0..2:
+        draw_to(target)
+        clear(BLACK)
+        depth_test(.off); blend(.none); cull(.none)
+        draw(if pass_ == 0: program else: alphas,tri,ReadParams(t,vec2(f32(x),f32(y))))
+        if pass_ == 0: rgb = screenshot()
+        else: al = screenshot()
+        draw_to_screen()
+    free_render_target(target)
+    out: u8[]
+    out.reserve(w*h*4)
+    loop j in 0..h:
+        loop i in 0..w:
+            # (whichever way up the picture comes: the fragment's own y is the texel's)
+            k = ((if read_flipped: h-1-j else: j)*w+i)*4
+            out.extend([rgb.pixels[k],rgb.pixels[k+1],rgb.pixels[k+2],al.pixels[k]])
+    out
+read_flipped = false
+
+ti = risen_island(X,Z)
+tw = terrain_tiles[ti].heights.width; th = terrain_tiles[ti].heights.height
+drawn_height = (b: u8[],i: int,j: int) -> f64: f64(int(b[(j*tw+i)*4])+int(b[(j*tw+i)*4+1])*256+int(b[(j*tw+i)*4+2])*65536)/4096.0-64.0
+same_ground = (b: u8[]) -> bool:
+    loop j in 0..th:
+        loop i in 0..tw:
+            if abs(drawn_height(b,i,j)-f64(terrain_tiles[ti].cpu_heights[j*tw+i])) > 0.0: return false
+    true
+first = read_back(terrain_tiles[ti].heights,0,0,tw,th)
+if not same_ground(first):
+    read_flipped = true
+    first = read_back(terrain_tiles[ti].heights,0,0,tw,th)
+assert(same_ground(first),"the ground as baked can't be read back")
+first_stuff = read_back(terrain_tiles[ti].materials,0,0,tw,th)
+first_fields = read_back(terrain_tiles[ti].working,0,0,tw,th)
+cell = DEPTH_EXTENT/f64(sea_depth_cpu.width)
+dx = int((X+DEPTH_EXTENT*0.5)/cell)-40; dz = int((Z+DEPTH_EXTENT*0.5)/cell)-40
+first_sea = read_back(sea_depth_shown,dx,dz,80,80)
+first_patches = [loop p in terrain_tiles[ti].patches: p.data]
+
+ix = int(round((terrain_tiles[ti].x-island_mesh_x0[ti])/MESH_STEP)); iz = int(round((terrain_tiles[ti].z-island_mesh_z0[ti])/MESH_STEP))
+costs: str[] = []
+loop high in [5.0,15.0,40.0,39.9,27.3]:
+    assert(set_risen_lands([RisenLand(ti,X,Z,high)]))
+    took = risen_ground_show()
+    costs.push("{high:.1} m: {took:.2} ms")
+    ground = read_back(terrain_tiles[ti].heights,0,0,tw,th)
+    stuff = read_back(terrain_tiles[ti].materials,0,0,tw,th)
+    fields = read_back(terrain_tiles[ti].working,0,0,tw,th)
+    corners = 0; points = 0; dry = 0; slanted = 0
+    loop j in 0..th-1:
+        loop i in 0..tw-1:
+            ax = island_mesh_x0[ti]+f64(ix+i)*MESH_STEP; az = island_mesh_z0[ti]+f64(iz+j)*MESH_STEP
+            if not risen_near(ax,az): continue
+            a = drawn_height(ground,i,j); b = drawn_height(ground,i+1,j); c = drawn_height(ground,i,j+1); d = drawn_height(ground,i+1,j+1)
+            assert(a == f64(terrain_tiles[ti].cpu_heights[j*tw+i]),"what is drawn near and far differ at {ax} {az}")
+            # (the corner itself: a hair inside the cell, whose rounding is its own)
+            corners += 1
+            loop n in 0..6:
+                u = [0.0,0.31,0.77,0.52,0.93,0.12][n]; v = [0.0,0.43,0.61,0.08,0.97,0.86][n]
+                x = ax+u*MESH_STEP; z = az+v*MESH_STEP
+                # (the same triangles the ground and the shore are drawn with, and their rocks)
+                fx = (x-island_mesh_x0[ti])/MESH_STEP; fz = (z-island_mesh_z0[ti])/MESH_STEP
+                if floor(fx) != f64(ix+i) or floor(fz) != f64(iz+j): continue
+                mine = if min(min(a,b),min(c,d)) < 192.0 and max(max(a,b),max(c,d)) > -10.0: coast_contact(a,b,c,d,fx-floor(fx),fz-floor(fz),ax,az) else: triangle_height(a,b,c,d,fx-floor(fx),fz-floor(fz))
+                told = surface_height(x,z)
+                assert(abs(mine-told) < 0.000001,"at {x} {z}: drawn {mine}, stood on {told}")
+                points += 1
+                if told > 0.0: dry += 1
+            # Its light: the normal drawn leans the way the ground does.
+            k = (j*tw+i)*4
+            if a > 1.0 and i > 0 and j > 0 and on_dome(ax,az):
+                nx = f64(stuff[k])/127.5-1.0; nz = f64(stuff[k+1])/127.5-1.0
+                gx = (drawn_height(ground,i-1,j)-b)/28.0; gz = (drawn_height(ground,i,j-1)-c)/28.0
+                l = sqrt(1.0+gx*gx+gz*gz)
+                assert(abs(nx-gx/l) < 0.01 and abs(nz-gz/l) < 0.01,"lit wrong at {ax} {az}")
+                slanted += 1
+            # Bare rock all over it.
+            if a > 0.0 and on_dome(ax,az): assert(fields[k+2] > 250 and fields[k] == 0 and fields[k+3] == 0,"no rock at {ax} {az}")
+    assert(dry > 60 and slanted > 10,"{dry} points ashore")
+    # The sea's depth map, to a byte.
+    sea = read_back(sea_depth_shown,dx,dz,80,80)
+    loop j in 0..80:
+        loop i in 0..80:
+            x = (f64(dx+i)+0.5)*cell-DEPTH_EXTENT*0.5; z = (f64(dz+j)+0.5)*cell-DEPTH_EXTENT*0.5
+            want = clamp(-height(x,z)/60.0,0.0,1.0)*255.0
+            assert(abs(f64(sea[(j*80+i)*4])-want) < 1.01,"the sea's depth at {x} {z}: {sea[(j*80+i)*4]}, {want}")
+    # The patches' bounds hold what is in them.
+    loop p in terrain_tiles[ti].patches:
+        loop j in 0..33:
+            loop i in 0..33:
+                h = f64(terrain_tiles[ti].cpu_heights[(p.data.z+j)*tw+p.data.x+i])
+                assert(h >= p.data.low and h <= p.data.high)
+        loop s in 0..4:
+            if p.neighbor[s] >= 0: assert(p.neighbor[s] < terrain_tiles[ti].patches.len())
+    print("RISEN {high:.1} m: {corners} samples and {points} points of drawn ground where they are stood on, {dry} ashore; {terrain_tiles[ti].patches.len()} patches")
+on_dome = (x: f64,z: f64) -> bool: (x-X)*(x-X)+(z-Z)*(z-Z) < 300.0*300.0
+# (growing a tenth of a metre at a time, as it is watched)
+total = 0.0; worst = 0.0
+loop k in 0..200:
+    _ = set_risen_lands([RisenLand(ti,X,Z,20.0+f64(k)*0.1)])
+    took = risen_ground_show()
+    total += took; worst = max(worst,took)
+_ = set_risen_lands([])
+_ = risen_ground_show()
+assert(read_back(terrain_tiles[ti].heights,0,0,tw,th) == first,"the ground was not put back")
+assert(read_back(terrain_tiles[ti].materials,0,0,tw,th) == first_stuff,"the ground's look was not put back")
+assert(read_back(terrain_tiles[ti].working,0,0,tw,th) == first_fields,"the fields were not put back")
+assert(read_back(sea_depth_shown,dx,dz,80,80) == first_sea,"the sea's depth was not put back")
+loop k in 0..first_patches.len():
+    p = terrain_tiles[ti].patches[k].data
+    assert(p.x == first_patches[k].x and p.z == first_patches[k].z and p.low == first_patches[k].low and p.high == first_patches[k].high)
+print("RISEN LAND PASS ({costs.join(", ")}; growing, {total/200.0:.2} ms a tenth of a metre, {worst:.2} at most)")
+update = (dt: f64): pass
+draw = (): pass
+when TARGET != "wasm": quit()

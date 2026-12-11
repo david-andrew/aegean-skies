@@ -174,6 +174,10 @@ query names it.
   (`src/quake.jo`; `tests/quake_test.jo`): the minute it is to come, and then that it has. It is the
   world's minute that comes to it, so no skip passes it by, and all of it is as of then. No ordinary
   game has one unless it is asked for: the debug menu's Place page, or `AEGEAN_QUAKE`.
+  A `new_land` is land risen from the sea (docs/world-geography.md, "Land risen from the sea"): how
+  high its top stands is a pure function of the world's tick, so a save made as it grows goes on
+  from there. `AEGEAN_NEW_LAND="15"` stands it 15 m high off Thera Minor, `"5 40"` then grows it to
+  40 as it is watched; the debug menu's Place page grows it to 5, 15 or 40 m, or sinks it.
 
 Capture folds a **copy** of traffic, daily life, portage, far transport and player ownership; it
 never releases a live scene lease to save. Club aircraft are checkpointed under their separate
