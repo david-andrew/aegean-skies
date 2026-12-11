@@ -35,3 +35,26 @@ Bump `GEOGRAPHY_VERSION` when changing generator behavior, not only authored dat
 Relevant checks are `tests/geography_test.jo`, `tests/world_detail_test.jo`, `tools/terrain_check.jo`, `tools/world_cache_check.jo`, `tools/world_depth_check.jo`, and the 720-frame `tools/world_flight.jo`. Use the headless/silent environment in the README. `tools/geography_stats.jo` reports sampled region area/peaks and the native/wasm fingerprint. The game's `AEGEAN_WORLD_CHECK=1` prints the same fingerprint in either backend.
 
 The whole-world chart omits subpixel erosion at its roughly 780 m horizontal pixel spacing; its coastline/profile geometry uses the same source. The local chart remains unchanged. The sea's exact near-water queries retain authoritative source heights, while wholly dry/deep cells can skip erosion. Neither the sea material nor the sky/cloud implementation is changed.
+
+## Land risen from the sea
+
+`src/risen_land.jo` holds stamps on the old islands' ground: for now one dome of bare black rock,
+off Thera Minor's south-west cliffs, as high as the world's ledger has it (`new_land`,
+docs/game-saves.md). It is pure, and the only place its shape is worked out:
+
+- `canonical_height` and `height` (`src/world.jo`) take the higher of the ground as it was and the
+  stamp, so walking, flight contact, boats' soundings, swell and sea paths all have it. Every memo
+  of those asks `risen_revision`, or is told (`src/surface_corners.jo`, `src/sea.jo` swell_depth).
+- `src/risen_ground.jo` puts the same 14 m corners in the island's height and material textures,
+  the bare rock's mark in its fields map (read by `ground_surface` in `src/terrain.jo`), the new
+  depths in the sea's depth map, and the patches' bounds: only the samples it can reach, in the
+  frame it changes. What was there is kept and put back to the byte.
+- `src/risen_boats.jo` has any sea lane it lies across found again, from where its boat is.
+
+No bake, `terrain_key` or settlement layout knows of it, and with none of it every height is bit
+for bit what it was (`tests/risen_land_test.jo`). What is drawn is what is stood on, read back
+from the textures at every sample and between (`tests/risen_land_draw_test.py`).
+
+A stamp must stay within its island's drawn samples as deep as 28 m (below that the sea is opaque),
+and clear of land: `RISEN_REACH` round its middle must be sea, for the fields map keeps no copy of
+what its mark would cover. Two must not overlap.
