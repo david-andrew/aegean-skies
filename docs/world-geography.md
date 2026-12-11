@@ -59,3 +59,14 @@ moment a saved game is loaded (`tests/risen_land_save_test.py`).
 A stamp must stay within its island's drawn samples as deep as 28 m (below that the sea is opaque),
 and clear of land: `RISEN_REACH` round its middle must be sea, for the fields map keeps no copy of
 what its mark would cover. Two must not overlap.
+
+### An eruption building it
+
+`src/eruption.jo` gives an eruption's state for its age in days, a pure function: the sea stained and
+warm over it for a day and a half; a shoal by day four, the swell breaking on it; a black back awash
+among clouds of steam by day six; then an island growing for a week to 40 m, its steam thinning for
+weeks after. `src/eruption_view.jo` draws what is not ground, over the world as the wakes are and never
+in the sea's program: the stained sea (a translucent sheet, milky green over the vent and rust as it
+drifts downwind, with pumice rafts made out only near), and the steam (painted puffs from the top, its
+hot shore, or the water over it), lit from below by the hot rock after dark. The ground shader's rock
+takes one more uniform for the glow of its cracks (`GroundParams.risen_glow`); no texture is added.
