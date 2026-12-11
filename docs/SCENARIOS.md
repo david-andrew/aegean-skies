@@ -220,7 +220,9 @@ pixels tall on a yacht that is white and cream all over, so the crew stand where
 ## The last wire
 
 The morning after the shock at Kalamos (`src/last_wire.jo`; `build_wire` in src/scenarios.jo; the scene
-in aegean.jo under "the last wire"). A scenario only: ordinary play never has it.
+in aegean.jo under "the last wire"). Ordinary play has it only when asked: the quake itself is in the
+world's own time (`src/quake.jo`), set from the debug menu's Place page or by `AEGEAN_QUAKE=tonight`
+(or `now`, or a number of minutes), and the morning after is this one, from wherever the pilot wakes.
 
 - **Opening:** first light, 06:14, the Gull at rest off the pier. The town as `src/town_damage.jo` has it
   after QUAKE_HOUSES, dust over it, two dozen people asleep or sat by fires on the ground by the water
@@ -244,7 +246,9 @@ in aegean.jo under "the last wire"). A scenario only: ordinary play never has it
   Each is a `wire_ask` entry of the ledger, can be said no to, and is seen to by somebody in the end.
 - **The day** (`src/square_day.jo`): the fires kept, the pot going round at noon and at dusk, the stones of a
   fallen house passed hand to hand to a stack, beds rolled, blankets out on a line, more tents, lanterns.
-- **Tests:** `tests/last_wire_test.jo`, `tests/wire_asks_test.jo`, `tests/wire_start_test.jo`; `tools/wire_replay.sh` plays its four
+- **After that:** those sleeping out go home over four nights, and the fires are let go out; Radio
+  Mandolinata is off the air for five days. The houses stay down (rebuilding is not made yet).
+- **Tests:** `tests/quake_test.jo` (the quake in an ordinary game, saved all through it), `tests/last_wire_test.jo`, `tests/wire_asks_test.jo`, `tests/wire_start_test.jo`; `tools/wire_replay.sh` plays its five
   ways through to the paper (the Hand replay workflow); wanderers begun in it: `gh workflow run
   wander-nightly.yml --ref <branch> -f scenario=wire -f days=2 -f max_frames=60000`
   (`WANDER_WIRE=stay`: all of them say they are stopping).

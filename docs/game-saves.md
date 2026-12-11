@@ -170,7 +170,10 @@ query names it.
   `tests/town_damage_test.jo`). `AEGEAN_FALLEN="all"|"none"|"1 3"|"5half"`, with `pitched` for the
   tents up already, or the debug menu's Place page, sets which of Kalamos's are down; ordinary
   play never does. A `wire_list` is the list of names from Kalamos (docs/SCENARIOS.md, "The last
-  wire"), and a `wire_ask` something asked of the pilot there, in that scenario only.
+  wire"), and a `wire_ask` something asked of the pilot there. A `quake` is the one that brings them
+  (`src/quake.jo`; `tests/quake_test.jo`): the minute it is to come, and then that it has. It is the
+  world's minute that comes to it, so no skip passes it by, and all of it is as of then. No ordinary
+  game has one unless it is asked for: the debug menu's Place page, or `AEGEAN_QUAKE`.
 
 Capture folds a **copy** of traffic, daily life, portage, far transport and player ownership; it
 never releases a live scene lease to save. Club aircraft are checkpointed under their separate
