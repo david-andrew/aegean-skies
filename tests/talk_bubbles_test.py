@@ -6,6 +6,7 @@ where each of the pilot's reply bubbles was drawn):
 - Space finishes the line at once and does nothing else, and so does a click on their bubble;
 - Tab turns to the next set, a number says that set's reply, a click on a bubble says it, a click
   on an arrow turns the sets, a click on Goodbye ends it;
+- the keyboard's arrows turn the sets and reach a reply, Enter says it, and he stands while they do;
 - a controller's d-pad reaches a reply and A says it, a bumper turns the sets, B is goodbye;
 - what is said puts the pilot's words over his head, then the person's answer arrives;
 - an answer to their question fades away unanswered and the subjects stay;
@@ -189,6 +190,18 @@ def main():
         assert said is not None and talk[said]["words"] != "", "A said nothing"
         assert probe[at + 296]["ui"] == "talk" and probe[at + 306]["ui"] == "none", "B did not end it"
         print("a controller: the d-pad reached a reply, a bumper turned the set, A said it, B left")
+
+        # ---- the keyboard's arrows, as the arrows drawn under the replies say: right to the next set
+        # and left back, down to a reply and Enter says it, and he does not walk off on them
+        steps = [key(first + 20, "space"), key(at, "right"), key(at + 10, "left"), key(at + 20, "right"), key(at + 30, "down"), key(at + 40, "down"), key(at + 50, "up"), key(at + 60, "enter")]
+        probe, talk = run(work, "arrows", at + 120, " ".join(steps))
+        assert talk[at + 4]["set"] == "1", f"right turned nothing: {talk[at + 4]}"
+        assert talk[at + 14]["set"] == "0" and talk[at + 24]["set"] == "1", talk[at + 24]
+        assert talk[at + 34]["reach"] == "0" and talk[at + 44]["reach"] == "1" and talk[at + 54]["reach"] == "0", talk[at + 54]
+        assert abs(float(talk[at + 58]["gap"]) - float(talk[at - 1]["gap"])) < 0.05, "the arrows walked him"
+        said = said_by(talk, at + 60, 6)
+        assert said is not None and talk[said]["words"] != "", "Enter said nothing"
+        print("the arrows: right and left turned the sets, down and up reached a reply, Enter said it")
 
         # ---- pressing a number key while a line is streaming finishes the line instead of being dropped
         probe, talk = run(work, "num-skip", first + 60, "1:mouse=5x5 " + key(first + 30, "n1"))
