@@ -67,6 +67,10 @@ warm over it for a day and a half; a shoal by day four, the swell breaking on it
 among clouds of steam by day six; then an island growing for a week to 40 m, its steam thinning for
 weeks after. `src/eruption_view.jo` draws what is not ground, over the world as the wakes are and never
 in the sea's program: the stained sea (a translucent sheet, milky green over the vent and rust as it
-drifts downwind, with pumice rafts made out only near), and the steam (painted puffs from the top, its
-hot shore, or the water over it), lit from below by the hot rock after dark. The ground shader's rock
+drifts downwind, with pumice rafts made out only near, and a low haze of steam over it that is what
+shows of it from a boat), and the steam (painted puffs from the top, its hot shore, or the water over
+it), lit from below by the hot rock after dark: the vent, the cracks hotter toward it, and the two places
+its lava runs into the sea (`eruption_entry`); the rest of its shore is dark. Puffs that fill much of the
+view are drawn as half as many, larger and denser, and each puff's lighting and haze is worked out at its
+corners: on the laptop's GPU that took the steam at its thickest from 5 ms to about 1.5. The ground shader's rock
 takes one more uniform for the glow of its cracks (`GroundParams.risen_glow`); no texture is added.
