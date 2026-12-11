@@ -69,6 +69,12 @@ def main():
         # (the card read: the bill of fare, still sat)
         _, ui = run(work, "menu", 100, AEGEAN_LEISURE="seat", AEGEAN_SEAT_USE="60:menu")
         assert any(u["leisure"] == "13" and u["sitting"] == "hotel" for u in ui if int(u["f"]) > 62), ui
+        # (sat, the view looks out past the table, the horizon in it, and Q and E turn it)
+        things, _ = run(work, "turn", 120, AEGEAN_LEISURE="seat", SLOPPY_INPUT="50:q+ 80:q-")
+        at = {int(d["f"]): d for d in things}
+        assert float(at[40]["pitch"]) < 0.4, f"the view looks down at the deck: {at[40]['pitch']} rad"
+        turned = float(at[90]["yaw"]) - float(at[40]["yaw"])
+        assert 0.8 < turned < 1.2, f"Q turned the seated view {turned:.2f} rad in half a second"
     print("seated look: ok")
 
 
