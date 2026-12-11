@@ -147,6 +147,17 @@ goods, news at the next harbor). Near the player, aircraft are flown by the flig
 outcome is what happens. There is no attempt to make a die and a flight model agree: the player
 sees consequences either way.
 
+## Help that comes
+
+Help for a pilot down is somebody in the world, on their way in real time, whether or not he waits
+for them. A launch or a passing boat sails a surveyed way to him; up in the hills, two of the
+nearest harbour's crew walk up from the town's edge on his side over dry ground
+(`src/search_party.jo`); to a pilot on a beach, the harbour's launch comes to the nearest water deep
+enough for her. Waiting (F) skips the same journey minute by minute, as sleep does, and leaves its
+last stretch to be seen. If he moves off, the crew follow him; gone far, they turn back and say so.
+`tests/search_boat_test.jo` and the test in `src/search_party.jo` hold both to a stated time with
+no input.
+
 ## People are not killed (at first)
 
 A pilot shot down ditches and is picked up, injured for some days, and their aircraft is wrecked

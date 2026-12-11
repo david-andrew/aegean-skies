@@ -8,7 +8,7 @@ from pathlib import Path
 from porto_replay import Frame
 from replay_fuel import fuel_accuracy
 
-LAST = {"sea": 18850, "shore": 3610, "radio": 15460, "swimmer": 14060, "late": 10710}
+LAST = {"sea": 18850, "shore": 5700, "radio": 15460, "swimmer": 14060, "late": 10710}
 ZERO = (0.0, 0.0, 0.0)
 HZ = 60
 
@@ -115,15 +115,21 @@ def check_stages(r):
         dry = stage("dry unserved shore", bail.n, 220, lambda f: f["mode"] == "walking" and f["quay"] == "-1"
                     and float(f["land"]) > 0 and "r:shore-help" in f["offers"],
                     lambda f: f"ordinary shore-flare offer, ground {f['land']} m")
+        # (the harbour's launch, sent out really: routed, then coming; a wait skips her way but her
+        # last stretch, which she sails in view; she holds off the shore and he wades out to her)
         flare = stage("fire shore flare", dry.n, 380, lambda f: f["by"] == "search" and f["need"] == "none"
-                      and f["stage"] == "coming" and abs(float(f["time"]) - float(f["flare"])) < .03
+                      and f["stage"] in ("routing", "coming") and abs(float(f["time"]) - float(f["flare"])) < .03
                       and dist(f.point("flare_at"), f.point("pilot")) < .1 and int(f["eta"]) > 0,
                       lambda f: f"flare leaves the pilot's position, {f['eta']} minute search")
-        wait = stage("wait for shore search", flare.n, 300, lambda f: f.yes("skip") and "search_boat" in f["reason"])
-        stage("shore pilot back at Porto", wait.n, 130, lambda f: f["quay"] == "0" and f["mode"] == "walking"
+        wait = stage("wait for the harbour launch", flare.n, 300, lambda f: f.yes("skip") and "launch" in f["reason"])
+        held = stage("launch holds off the shore", wait.n, 2500, lambda f: f["stage"] == "alongside"
+                     and "f:search-board" in f["offers"] and int(f["minute"]) > int(wait["minute"]),
+                     lambda f: f"her last stretch sailed in view, in by minute {f['minute']}")
+        board = stage("wade out and go aboard", held.n, 200, lambda f: f.yes("skip") and "taken_in" in f["reason"])
+        stage("shore pilot back at Porto", board.n, 130, lambda f: f["quay"] == "0" and f["mode"] == "walking"
               and f.yes("abandoned") and f.yes("crashed") and not f.yes("moored")
-              and horizontal(f.point("plane"), f.point("pilot")) > 3000 and int(f["minute"]) >= int(wait["minute"]) + int(wait["eta"]),
-              "wreck still offshore, elapsed search time and harbour receipt")
+              and horizontal(f.point("plane"), f.point("pilot")) > 3000 and int(f["minute"]) > int(board["minute"]),
+              "wreck still offshore, the passage in and harbour receipt")
         return
 
     ditch = stage("ditch in the sea", wreck.n, 200, lambda f: f["mode"] == "aboard" and f.yes("water")
@@ -250,7 +256,7 @@ def check_money(r, charges):
         expected = {ev["pay fitters"].n: int(ev["fitters quote"]["quote"])}
     else:
         arrival = ev["shore pilot back at Porto"]
-        request = ev["wait for shore search"]
+        request = ev["wait for the harbour launch"]
         expected = {}
     if r.branch == "sea":
         tug = ev["ask the harbour crew"]["vessel"]
@@ -366,7 +372,8 @@ def check_rescuers(r):
 
 
 def passage_seconds(prev, f):
-    if f.yes("skip") and f["salvage"] == "0" and f["stage"] in ("coming", "towing"):
+    # (a skipped wait for the harbour launch, a salvage or a search, advances her along her way)
+    if f.yes("skip") and (f["salvage"] == "0" or f["by"] == "search") and f["stage"] in ("coming", "towing"):
         return max(0, int(f["minute"]) - int(prev["minute"])) * 60
     return 0
 
