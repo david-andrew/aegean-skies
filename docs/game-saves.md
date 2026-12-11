@@ -183,7 +183,7 @@ query names it.
   stepped and a save loaded at any time shows it as it is then. `AEGEAN_ERUPTION="<days>"` (a second
   number runs its clock that many days to each minute, a time-lapse for captures), or the Place
   page's stages: the stained sea (0.8 days), a shoal (3.7), awash (5.2), an island growing (8.5), grown
-  (14.5), months on (75).
+  (14.5), later (75).
 
 Capture folds a **copy** of traffic, daily life, portage, far transport and player ownership; it
 never releases a live scene lease to save. Club aircraft are checkpointed under their separate
