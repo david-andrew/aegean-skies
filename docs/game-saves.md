@@ -182,7 +182,7 @@ query names it.
   stands, its steam, its stained sea and its glow are all the age that tick gives it, so nothing is
   stepped and a save loaded at any time shows it as it is then. `AEGEAN_ERUPTION="<days>"` (a second
   number runs its clock that many days to each minute, a time-lapse for captures), or the Place
-  page's stages: the stained sea (0.8 days), a shoal (3), awash (5.2), an island growing (8.5), grown
+  page's stages: the stained sea (0.8 days), a shoal (3.7), awash (5.2), an island growing (8.5), grown
   (14.5), months on (75).
 
 Capture folds a **copy** of traffic, daily life, portage, far transport and player ownership; it
