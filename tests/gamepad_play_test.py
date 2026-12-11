@@ -63,10 +63,10 @@ def main():
         assert at(s, 350)["tpage"] == "0", at(s, 350)
         print("title: d-pad to Situations, A opened it, B came back")
 
-        # the pause menu: Start; RB two pages along to Gamepad (Game, Settings, Gamepad: its focus
-        # on the page, the Gamepad tab); the d-pad down past "Left stick steers the aim" to Invert Y;
-        # A ticks it; B carries on
-        parts = [press(70, "start")] + [press(90 + 8 * k, "rb") for k in range(2)]
+        # the pause menu: Start; RB three pages along to Gamepad (Game, Situations, Settings,
+        # Gamepad: its focus on the page, the Gamepad tab); the d-pad down past "Left stick steers
+        # the aim" to Invert Y; A ticks it; B carries on
+        parts = [press(70, "start")] + [press(90 + 8 * k, "rb") for k in range(3)]
         parts += [press(180, "down"), press(195, "down"), press(225, "a"), press(245, "b")]
         s = run(work, "pause", 270, " ".join(parts))
         assert at(s, 80)["paused"] == "true", at(s, 80)
@@ -84,10 +84,11 @@ def main():
         s = run(work, "title-stick", 360, script, AEGEAN_TITLE="1")
         assert at(s, 220)["tfocus"] == "1" and at(s, 260)["tpage"] == "2" and at(s, 350)["tpage"] == "0", (at(s, 220), at(s, 260), at(s, 350))
         print("title by stick: hat to Situations, trigger opened it, back came back")
-        # (the pause menu: right twice from the Game tab is Gamepad; down three to Invert Y, the
+        # (the pause menu: the tabs in rows of three, Game, Situations, Settings over Gamepad and
+        # Paint: down from the Game tab is Gamepad; from that bottom row down two to Invert Y, the
         # trigger ticks it, back carries on)
-        parts = [name, btn(70, 7), hat(90, 4, 1), hat(100, 4, 1), btn(135, 0)]
-        parts += [hat(160, 5, 1), hat(170, 5, 1), hat(180, 5, 1), btn(200, 0), btn(230, 2)]
+        parts = [name, btn(70, 7), hat(100, 5, 1), btn(135, 0)]
+        parts += [hat(160, 5, 1), hat(170, 5, 1), btn(200, 0), btn(230, 2)]
         s = run(work, "pause-stick", 260, " ".join(parts))
         assert at(s, 80)["paused"] == "true" and at(s, 150)["page"] == "11", (at(s, 80), at(s, 150))
         assert at(s, 190)["sinvert"] == "false" and at(s, 220)["sinvert"] == "true", (at(s, 190), at(s, 220))
