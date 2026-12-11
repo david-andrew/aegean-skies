@@ -247,7 +247,8 @@ world's own time (`src/quake.jo`), set from the debug menu's Place page or by `A
 - **The day** (`src/square_day.jo`): the fires kept, the pot going round at noon and at dusk, the stones of a
   fallen house passed hand to hand to a stack, beds rolled, blankets out on a line, more tents, lanterns.
 - **After that:** those sleeping out go home over four nights, and the fires are let go out; Radio
-  Mandolinata is off the air for five days. The houses stay down (rebuilding is not made yet).
+  Mandolinata is off the air until the fourth morning, when the pole is put up again. In the scenario
+  itself the houses stay down; a quake in an ordinary game has them built again, below.
 - **Tests:** `tests/quake_test.jo` (the quake in an ordinary game, saved all through it), `tests/last_wire_test.jo`, `tests/wire_asks_test.jo`, `tests/wire_start_test.jo`; `tools/wire_replay.sh` plays its five
   ways through to the paper (the Hand replay workflow); wanderers begun in it: `gh workflow run
   wander-nightly.yml --ref <branch> -f scenario=wire -f days=2 -f max_frames=60000`
@@ -255,3 +256,23 @@ world's own time (`src/quake.jo`), set from the debug menu's Place page or by `A
 - **Captures:** `AEGEAN_SCENARIO=wire AEGEAN_TITLE=0`, `AEGEAN_WIRE_VIEW="x y z tx ty tz [frame]"`,
   `AEGEAN_WIRE_HOUR=<minute>`, `AEGEAN_WIRE_ASKS="miller,nurse,bread,fire"` (already seen to),
   `AEGEAN_WIRE_TRACE=1`.
+
+### Kalamos put up again
+
+The weeks after the shock in an ordinary game (`src/rebuild.jo`; the meshes in `src/town_rebuild.jo`; the
+scene in aegean.jo under "Kalamos put up again").
+
+- **Days 3 to 5:** a line of hands clears the street; on the fourth morning the pole goes up, and the wire
+  and Radio Mandolinata with it; those whose houses stand go home.
+- **Days 5 to 18:** the houses, in REBUILDS' order, Despina's first for its oven. A house goes up by the
+  minutes its crew are at it, in work hours and only while one of Kostas, Despina or Yusuf is in Kalamos;
+  it is on the ledger, so it goes up the same watched, slept through or flown away from. The Vrettos
+  brothers bring the timber in on days 5, 9 and 13, and the bell.
+- **The bell** is hauled up the tower at ten on day 18, or the morning after the last house if that is later. Two
+  evenings later there is **supper in the square**; the register is called again at it, and there is now one
+  name more on it, the pilot's. The morning after, the school plants **the garden** where Old Anna's house
+  stood: she won't have it built again. Thirty-six plants, one for each name on that first list, and a
+  lemon for Irene Mavrou, whom nobody tells.
+- **Tests:** `tests/rebuild_test.jo`; `tools/rebuild_replay.sh` plays the three weeks with saves and loads
+  all through (the Hand replay workflow; `REBUILD_FROM=<k>` starts part way).
+- **Captures:** `AEGEAN_REBUILD="<day> <minute of the day>"` with `AEGEAN_WIRE_VIEW`.

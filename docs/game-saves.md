@@ -174,6 +174,10 @@ query names it.
   (`src/quake.jo`; `tests/quake_test.jo`): the minute it is to come, and then that it has. It is the
   world's minute that comes to it, so no skip passes it by, and all of it is as of then. No ordinary
   game has one unless it is asked for: the debug menu's Place page, or `AEGEAN_QUAKE`.
+  After it (`src/rebuild.jo`; `tests/rebuild_test.jo`) the `quake` keeps the last minute worked (`lift`),
+  the minute the last house was done (`sent`), and whether the register has been called again (`kept`);
+  each `fallen_house` the minute it was begun (`lift`), the minutes worked at it (`crew`) and when it was
+  done (`ended`). What day it is says the rest: the pole, the timber, the bell, the supper and the garden.
 
 Capture folds a **copy** of traffic, daily life, portage, far transport and player ownership; it
 never releases a live scene lease to save. Club aircraft are checkpointed under their separate
