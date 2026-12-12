@@ -307,10 +307,12 @@ itself it is a debug-only piece for now: nothing in an ordinary game starts one.
   `take_job`); it is brought down to the berth and loaded in a few minutes, as any mail is. The steam
   lies behind the cove's cliff, so it is seen once in the air: the way east to Kalamos passes about
   two kilometres south of it. A prepared opening (`island-opening-v1`) is baked with the others.
-- **Hearsay** (`src/eruption_words.jo`): on day four the cove's fishermen and sailors talk of the sea
-  breaking where the chart says sixty metres, and of the steam.
-- **The island:** a shoal with the swell breaking on it and steam off it. Two caiques lie at anchor a
-  mile off on the cove's side, watching. Taxi or drift within 260 m of its shore while it steams and the
+- **Hearsay** (`src/eruption_words.jo`): on day four the cove's smugglers (it has no fishermen) and the
+  islands' sailors and fishermen talk of the sea breaking where the chart says sixty metres, and of the steam.
+- **The island:** a shoal with the swell breaking on it and steam off it. Two of the cove's own people lie a
+  mile off on the cove's side in their caiques, watching: its smuggler who isn't posting the mail and its
+  mechanic, out since 06:40 (`begin_watching` in src/living_boats.jo, the world's own working-boat trip
+  sent there instead of to the grounds) and home a little after noon. Taxi or drift within 260 m of its shore while it steams and the
   pilot is told once that the water is warm and the caiques keep a mile off (again only after going
   700 m away). Nothing there hurts; nothing waits there.
 - **No dead end:** the mail is delivered at Kalamos as any other, whether or not anyone goes near the

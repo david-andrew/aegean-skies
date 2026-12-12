@@ -77,3 +77,31 @@ They are never inserted into the core harbor/trip-indexed adapter.
 Use `AIR_SCENE=traffic|dusk|meet|quay`, `AIR_BASELINE=1` for the old far-model rendering, and
 `AIR_CPU=3600` for the eight-aircraft control/physics workload. Run timings only on the
 quiet laptop under its bench lock. The implementation report records measured results.
+
+## The Orenthian airship (debug-only for now)
+
+Orenthia's airship flies a goodwill and mail crossing from her shed behind Orenthessa to Kalyrassa
+aerodrome, over the islands on the way (`src/airship.jo`; the plan is in the scratch notes). Nothing
+in an ordinary game sets her crossing yet: she is brought in from the debug menu's Place page ("The
+Orenthian airship": leaves in 3 h, over us now, moored, put off by the war, none) or by
+`AEGEAN_AIRSHIP` (`due [hours]`, `over [seconds]`, `arrived`, `put_off`, `none`, or the minutes since
+she was let up; `AEGEAN_AIRSHIP` also traces her every ten seconds).
+
+- **The ledger** holds one `airship` entry: the tick she is let up (`moves`), the day's wind she drifts
+  in (`fx`, `fz`) and how it stands (`word`: due, put_off, flying, arrived). If Orenthia and Kalyra are
+  at war when she is to go, she stays in her shed and is put off.
+- **Her flight** is a simple airship's, the float model of Sky Barons: she turns at most 0.03 rad/s
+  toward where she is going, eases her speed (92 m/s as the world draws speeds: 100 km/h at the speed
+  scale of 3.3) and climb (±4 m/s) toward what she wants, keeps 520 m over the sea and 320 m over any
+  ground ahead, drifts in the wind, and slows and comes down to her lines over the last 9 km. The whole
+  crossing is stepped once a second from the entry alone, about 52 minutes of play (some thirteen hours
+  of the world's day), so where she is at any tick is read off one track: the same through a skip, a
+  save and a load (`tests/airship_test.jo`).
+- **Her look** is a plain stand-in for now (an envelope 230 by 36 m with four fins and a gondola, about
+  2,400 triangles, the ordinary object shader), drawn within 40 km. On the laptop's GPU it costs at
+  most about 0.3 ms at 600 m and nothing at 3 km; close by she hides more than she costs.
+- **Sound:** none yet. `airship_drone` in aegean.jo is how loud her four engines would be where the
+  camera is (0 to 1); nothing plays it until a drone is approved.
+- **Where she comes down** for the night (a later slice): Kalamos's upper fields, about (-1200, -80),
+  76 m up and 1.1 km south of the village, some 14 m of relief over 250 by 60 m running east and
+  west. The ground behind Porto Vecchio's harbour rises 20 to 80 m over the same span.
