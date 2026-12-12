@@ -299,7 +299,10 @@ scene in aegean.jo under "Kalamos put up again").
   (7–11), and Farid, his roofs done, for a lift home; any of a house's people, for a ladder held
   (5 on, in working hours). Each is an ordinary job on the board (his a day before anyone else's) or,
   the line and the ladder, his hands for a while; each can be said no to, and the caique, or other
-  hands, see to it in the end (`help_minute`). What he saw to is spoken of for six days after
+  hands, see to it in the end (`help_minute`). Despina, too, for Omar, ten, to be flown to his aunt Aylin
+  Yilmaz on Mikra till there's a roof again (days 1–3): a household's child carried as a passenger
+  (`RIDER_CHILD`), met on Mikra's harbour by his aunt; on the morning caique if the pilot doesn't, and home
+  with her on it once Kalamos stands again. What he saw to is spoken of for six days after
   (`help_talk`), and at the supper a place is kept for him. `tests/help_asks_test.jo`;
   `tools/quake_night.sh` `QN_AT=line` plays the line through.
 - **Tests:** `tests/rebuild_test.jo`; `tools/rebuild_replay.sh` plays the three weeks with saves and loads

@@ -179,6 +179,9 @@ query names it.
   (`crew`), and whether the register has been called again (`kept`);
   each `fallen_house` the minute it was begun (`lift`), the minutes worked at it (`crew`) and when it was
   done (`ended`). What day it is says the rest: the pole, the timber, the bell, the supper and the garden.
+  A job's or a fare's passenger from `RIDER_CHILD` (1000000) on is a household's child, not one of the
+  world's people (src/living_types.jo `rider_child`); while their fare has them the household is `away`,
+  and a save with a child both carried and at home is refused.
   A `new_land` is land risen from the sea (docs/world-geography.md, "Land risen from the sea"): how
   high its top stands is a pure function of the world's tick, so a save made as it grows goes on
   from there. `AEGEAN_NEW_LAND="15"` stands it 15 m high off Thera Minor, `"5 40"` then grows it to
