@@ -174,6 +174,7 @@ use 'src/craft_shadow.jo'
 use 'src/look_outline.jo'
 use 'src/hydrofoil.jo'
 use 'src/townsfolk.jo'
+use 'src/folk_lift.jo'
 use 'src/far_scene.jo'
 use 'src/ambient_crowd.jo'
 use 'src/crowd_figures.jo'
@@ -3899,7 +3900,7 @@ passenger_flight_ready = () -> bool:
     fares.passenger_flight_ready(pc.state, pc.spec.fuel_capacity, living_world.aircraft[c], at_hand, being_worked_on)
 
 # The nearest grown townsperson to take up from the dock, if there is a seat to spare.
-ride_candidate = (reach: f64) -> int:
+ride_candidate = (reach: f64, in_view: bool = false) -> int:
     if ride.stage != .none or me.mode != .walking or not passenger_flight_ready(): return -1
     if lt.AIRFRAMES[int(pc.kind)].seats < 1 or fare_uses_cockpit(): return -1
     best = -1; bd = reach
@@ -3910,7 +3911,13 @@ ride_candidate = (reach: f64) -> int:
         if p.age < 12 or f.person == living_world.player or f.person in living_world.fares or scene_handing(f.person): continue
         if f.person in ride_declined and living_world.minute - ride_declined[f.person] < 1440: continue
         d = f64(length(f.pos - me.pos))
-        if d < bd: best = k; bd = d
+        if d >= bd: continue
+        # Volunteering a seat requires seeing whom we're addressing. Someone asking
+        # us for a ride can still call from behind.
+        if in_view:
+            head = folk_view_position(f) + vec3(0, 1.5, 0)
+            if not _on_screen(head) or not world_hud_seen(head): continue
+        best = k; bd = d
     best
 
 ride_start = (k: int):
@@ -8111,6 +8118,50 @@ air_visual=make_air_view()
 air_events=AirEvents()
 air_meet_view=make_air_meet_view()
 all_air_traffic=traffic
+# (where a load comes out of an aircraft lying by a point, for one taking it up: by its cockpits,
+# the last first (a second seat is where a load rides), src/folk_lift.jo)
+_craft_openings = (m: mat4, model: CraftModel, kind: Craft, span: f64, toward: vec3) -> LiftOpening[]:
+    # (the way aboard from the quay toward `toward`, as the pilot steps: its quay, the wing's or
+    # float's edge, and the step beside the seat)
+    way: vec3[] = []
+    if let bp = berth_path(towns, m, model.cockpit - vec3(0, 1.55, 0), model.exit, span, toward, lower_wing(kind)):
+        way = [bp.quay, transform_point(m, bp.edge), transform_point(m, bp.rim)]
+        if let wg = lower_wing(kind):
+            q = transform_point(inverse(m), bp.quay)
+            if abs(f64(bp.rim.y - wg.y)) < 0.01:
+                # The wing IS the footing. Where the tip overlaps stone, step
+                # onto it from outside the tip instead of walking underneath.
+                if abs(f64(q.x)) < f64(wg.x) + 0.3:
+                    side = if bp.rim.x < 0: -1.0 else: 1.0
+                    start = transform_point(m, vec3(f32(side) * (wg.x + 0.55), wg.y, bp.rim.z))
+                    h = walk_height(towns, f64(start.x), f64(start.z))
+                    start.y = f32(h)
+                    edge = transform_point(m, vec3(f32(side) * (wg.x - 0.3), wg.y, bp.rim.z))
+                    way = []
+                    if h > 0.4 and abs(h - f64(edge.y)) <= XFER_RISE and cargo_scene.walk_leg_clear(towns, toward, start):
+                        way = [start, edge, transform_point(m, bp.rim)]
+                    else if kind == .gull and cargo_scene.walk_leg_clear(towns, toward, bp.quay):
+                        steps = aft_float_steps(q, bp.rim, model.exit, XFER_GAP, XFER_RISE)
+                        if steps.len() > 0: way = [bp.quay] + [loop foot in steps: transform_point(m, foot)]
+            else:
+                # A high wing over a float or deck can block the body.
+                loop at in [q, bp.edge, bp.rim]:
+                    if abs(f64(at.x)) < f64(wg.x) + 0.3 and f64(wg.y) > f64(at.y) + 0.3 and f64(wg.y) < f64(at.y) + 1.9: way = []
+    out = [loop c in model.cockpits: LiftOpening(transform_point(m, c - vec3(0, 0.9, 0)), transform_point(m, c - vec3(0, 0.3, 0)), way)]
+    # (a hull's deck where one steps off, on her middle (a float's is to one side): its hatch)
+    if abs(f64(model.exit.x)) < 0.6: out.push(LiftOpening(transform_point(m, model.exit - vec3(0, 0.7, 0)), transform_point(m, model.exit + vec3(0, 0.05, 0)), way))
+    out
+# The manifest determines the aircraft. A nearer cockpit belongs to another load.
+set_lift_openings((craft: int, p: vec3) -> LiftOpening[]?:
+    missing: LiftOpening[]
+    if craft == living_world.people[living_world.player].craft:
+        if pc.state.moored and pc.model >= 0 and pc.model < craft_models.len():
+            return _craft_openings(craft_transform(pc), craft_models[pc.model], pc.kind, pc.spec.span, p)
+        return missing
+    loop tr in all_air_traffic:
+        if tr.craft != craft or not tr.visible or tr.flying or tr.model < 0 or tr.model >= craft_models.len(): continue
+        return _craft_openings(translation(tr.state.position) * quat_to_mat4(tr.state.orientation), craft_models[tr.model], tr.kind, tr.spec.span, p)
+    missing)
 view_target=TargetView()
 target_scan=0.0
 wakes: WakeTrail[] = [loop k in 0..traffic.len() + 1: WakeTrail()]
@@ -9170,6 +9221,8 @@ agree_cargo_job = (id: int, choice: lt.CarriageChoice) -> str:
     # (a new pilot's first job: the sender gives them the day for it, finding the place included)
     first = welcome_active(living_world) and not welcome_jobs(living_world).0
     chart = if j.delivery_mode == .aircraft: job_chart_word(id) else: ""
+    if chart != "":
+        log_note(notebook, "{living_world.people[j.poster].name}: {chart}", clock_text(living_world, living_world.minute))
     if first and living_world.jobs[id].due_minute < living_world.minute + 720:
         living_world.jobs[id].due_minute = living_world.minute + 720
         living_world.jobs[id].expire_minute = max(living_world.jobs[id].expire_minute, living_world.minute + 720 + 120)
@@ -9924,6 +9977,7 @@ load_scenario = (key: str, given: ScenarioState? = none, prepared_folks: Folk[]?
     bind_living_player(pc,living_world,traffic_scene)
     landplane_ashore()
     me=Player(mode=if next.mode==.aboard:Mode.aboard else:if next.mode==.free:Mode.free else:Mode.walking,pos=next.position,yaw=next.yaw)
+    clear_folk_lifts()
     if let prepared=prepared_folks: folks=prepared
     else:
         folks=[];sync_folk(folks,living_world,towns)
@@ -10293,6 +10347,7 @@ apply_saved_game = (game: lt.SaveGame,session: GameSession,prepared_folks: Folk[
     follow=session.follow;follow_frame=FollowFrame();free=session.free;descent_camera=DescentCamera()
     global cam_last, served_look_t
     camera_blend_cancel(cam_blend); cam_last = CameraPose(); served_look_t = 0.0
+    clear_folk_lifts()
     if let ready_folks = prepared_folks: folks = ready_folks
     else: folks=[];sync_folk(folks,living_world,towns)
     project_film_fuel(0.0)
@@ -18285,7 +18340,7 @@ _walk_offers_now = () -> Offer[]:
     offer_add(o, "cat-thank", cat_thank_offer(), .t)
     offer_add(o, "cat-name", cat_name_offer(), .k)
     fish_offers(o)
-    k_ride = ride_candidate(10.0)
+    k_ride = ride_candidate(10.0, in_view = true)
     if not held and not busy and k_ride >= 0: offer_add(o, "ride-offer", "offer {split(living_world.people[folks[k_ride].person].name, " ")[0]} a flight", .k)
     if not held and not busy and swim_here(): offer_add(o, "swim", "go for a swim", .g)
     if not held and not busy and wire_fire_near(): offer_add(o, "wire-fire", "sit down by the fire")
@@ -19614,7 +19669,7 @@ update_frame = (dt: f64, saves: bool = true):
               if act == "cat-thank": cat_thank()
               if act == "launch-out": start_launch(true)
               if act == "ride-offer":
-                  k = ride_candidate(10.0)
+                  k = ride_candidate(10.0, in_view = true)
                   if k >= 0:
                       ride_start(k)
                       log_note(notebook, ride_flight_agreed_note(split(living_world.people[ride.person].name, " ")[0]), clock_text(living_world, living_world.minute))
@@ -21727,7 +21782,13 @@ handover_waited = (id: int) -> bool:
 handover_act = (target: portage.CargoHandover, self_carry: bool = false) -> str:
     k = folk_of(target.receiver)
     if k < 0 or not folks[k].shown or length(folks[k].pos - me.pos) > (if ui == .talk: TALK_END_METRES else: 3.5): return ""
-    result = portage.request_handover(living_world, target, self_carry)
+    # Don't dispatch or pay a porter for a hold they can't reach. The pilot
+    # still has the usual option to take the load ashore at the berth.
+    inaccessible = false
+    if not self_carry and target.craft >= 0 and target.lot in living_world.cargo and living_world.cargo[target.lot].where == .aircraft:
+        if let openings = lift_openings(target.craft, target.berth):
+            inaccessible = hold_lift(target.berth, 0.0, openings, (q: vec2) -> bool: walk_height(towns, f64(q.x), f64(q.y)) > 0.4) == none
+    result = portage.request_handover(living_world, target, self_carry or inaccessible)
     match result.state:
         .assigned:
             line = if result.person == target.receiver: "I'll fetch it." else: "{living_world.people[result.person].name} will fetch it."
@@ -21740,6 +21801,7 @@ handover_act = (target: portage.CargoHandover, self_carry: bool = false) -> str:
         .underway: return portage.cargo_status(living_world, target.job)
         .set_down:
             line = "Leave it {portage.cargo_delivery_address(living_world, target.job)}."
+            if inaccessible: line = "I can't get aboard. Can you bring it ashore? " + line
             folks[k].line = line; folks[k].line_t = t
             return line
         _: return ""
@@ -26422,7 +26484,12 @@ draw_ui = ():
                 j = living_world.jobs[res.take]
                 pin_notice(notebook, res.take, j.poster, "{job_cargo(res.take)} to {SETTLEMENTS[j.destination].name}".replace("the ", ""), "{living_world.people[j.poster].name} at {SETTLEMENTS[j.origin].name} wants it there by {clock_text(living_world, j.due_minute)}. {phoenix_text(j.reward_cents)}.", clock_text(living_world, living_world.minute))
                 ui_job = res.take
-                ui_line = "{living_world.people[j.poster].name} offers {phoenix_text(j.reward_cents)}. The goods wait at the warehouse. Who will carry them?"
+                # (what, where to and by when, with the pay, as the notice had it)
+                ui_line = "{living_world.people[j.poster].name} offers {phoenix_text(j.reward_cents)} for {job_cargo(res.take)} to {SETTLEMENTS[j.destination].name}, by {clock_text(living_world, j.due_minute)}."
+                if j.delivery_mode == .foot:
+                    ui_line += " Carry it on foot from the warehouse to the {if j.drop_store == .boat: "boat at the dock" else: "doorstep"}."
+                else if j.cargo_mode != .none:
+                    ui_line += " The goods wait at the warehouse. Who will carry them to the aircraft?"
                 ui = .handling
             if res.closed: ui = .none
         .contract:
@@ -26458,7 +26525,7 @@ draw_ui = ():
                 if c.origin != ui_place or c.kind != .freight: ui = .board; return
                 poster = c.poster
                 if c.phase == .open and c.deadline >= living_world.minute:
-                    answers.push("Arrange the carrying with the sender."); choices.push(.automatic)
+                    answers.push("The sender sees it to the aircraft."); choices.push(.automatic)
             else:
                 if ui_job < 0 or not (ui_job in living_world.jobs): ui = .board; return
                 j = living_world.jobs[ui_job]
@@ -26467,7 +26534,7 @@ draw_ui = ():
                     if j.delivery_mode == .foot:
                         answers.push("I'll carry it on foot."); choices.push(.player)
                     else:
-                        answers.push("Arrange the carrying with the sender."); choices.push(.automatic)
+                        answers.push("The sender sees it to the aircraft."); choices.push(.automatic)
                         if j.cargo_mode != .none:
                             answers.push("The sender hires a dock porter."); choices.push(.porter)
                             answers.push("I'll fetch and load it myself."); choices.push(.player)

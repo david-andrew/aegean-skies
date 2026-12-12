@@ -163,10 +163,42 @@
     proto.getItem = function(key) { const value = get.call(this, key); return bodyKey(key) ? livingStoreDecode(value) : value; };
     Object.defineProperty(proto, "__aegeanWideLivingStore", {value:true});
   }
-  root.AegeanWeb = { specializeUniforms, chooseTier, QUALITY_MODES, QUALITY_MAX_PIXELS, cappedSize, resolutionPlan, livingStoreEncode, livingStoreDecode, installLivingStorage };
+  // touches() only contains fingers still down when the next game update runs.
+  // Remember a short, single-finger canvas press that ended entirely between
+  // samples. The engine already gives us its release position as mouse_pos().
+  function watchQuickTaps(target) {
+    let down = null, ready = false;
+    const clear = () => { down = null; ready = false; };
+    const check = e => {
+      const t = e.changedTouches[0];
+      if (!down || !t || t.identifier !== down.id ||
+          Math.hypot(t.clientX - down.x, t.clientY - down.y) > 9) down = null;
+    };
+    target.addEventListener("touchstart", e => {
+      clear();
+      if (e.touches.length !== 1 || e.target.tagName !== "CANVAS") return;
+      const t = e.touches[0];
+      down = {id:t.identifier, x:t.clientX, y:t.clientY, time:e.timeStamp};
+    }, true);
+    target.addEventListener("touchmove", check, true);
+    target.addEventListener("touchend", e => {
+      check(e);
+      ready = !!down && !e.touches.length && e.timeStamp - down.time < 300;
+      down = null;
+    }, true);
+    target.addEventListener("touchcancel", clear, true);
+    target.addEventListener("blur", clear);
+    return () => {
+      const tap = ready;
+      clear(); // a finger still down now belongs to the ordinary sampled path
+      return tap ? 1 : 0;
+    };
+  }
+  root.AegeanWeb = { watchQuickTaps, specializeUniforms, chooseTier, QUALITY_MODES, QUALITY_MAX_PIXELS, cappedSize, resolutionPlan, livingStoreEncode, livingStoreDecode, installLivingStorage };
   if (typeof module !== "undefined") module.exports = root.AegeanWeb;
   if (typeof Storage !== "undefined") installLivingStorage(Storage.prototype);
   if (typeof WebGL2RenderingContext === "undefined") return;
+  sloppy.env.__aegean_quick_tap = watchQuickTaps(window);
   const mobile = navigator.userAgentData?.mobile || /Android|iPhone|iPad/i.test(navigator.userAgent) ||
     (navigator.maxTouchPoints > 1 && Math.min(screen.width, screen.height) <= 1024);
   const query = new URLSearchParams(location.search);

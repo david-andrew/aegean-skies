@@ -99,4 +99,21 @@ const desktop4k=resolutionPlan(2149,1209,1920,1080,2,518400,false);
 assert.deepEqual(desktop4k.display,[3840,2160]);
 assert.deepEqual(desktop4k.scene,[960,540]);
 
-
+// One touch entirely between game updates.
+const {watchQuickTaps} = require('../src/web_compat.js');
+const on = {};
+const sample = watchQuickTaps({addEventListener(name, f) { on[name] = f; }});
+function finger(type, timeStamp, x = 15, count = 1) {
+  const t = {identifier: 5, clientX: x, clientY: 40};
+  on[type]({target:{tagName:'CANVAS'}, touches:Array(count).fill(t), changedTouches:[t], timeStamp});
+}
+const down = () => finger('touchstart', 0);
+const up = (time = 1, x = 15) => finger('touchend', time, x, 0);
+down(); up(); assert.equal(sample(), 1); assert.equal(sample(), 0);
+down(); assert.equal(sample(), 0); up(); assert.equal(sample(), 0);
+down(); finger('touchmove', 1, 55); up(2); assert.equal(sample(), 0);
+down(); up(2, 44); assert.equal(sample(), 0);
+down(); up(310); assert.equal(sample(), 0);
+down(); finger('touchstart', 1, 16, 2); up(2); assert.equal(sample(), 0);
+down(); on.touchcancel(); up(); assert.equal(sample(), 0);
+down(); up(); on.blur(); assert.equal(sample(), 0);

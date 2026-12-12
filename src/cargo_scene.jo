@@ -1,5 +1,6 @@
 import 'town_exclusions.jo' as excl
 use 'crowd_motion.jo'
+use 'folk_lift.jo'
 # Terrain-aware, visible carriage. Cargo IDs and saved Person poses are authoritative.
 use 'objects.jo'
 use 'world.jo'
@@ -453,6 +454,44 @@ configure_cargo_scene = (w: mut World, towns: Town[]):
             c = w.cargo[id]
             if c.place == place and c.where == .warehouse and length(c.pos - (old + out * f32(max(0, c.good)) * 0.9)) < 1.0: w.cargo[id].pos = _cargo_ground(towns, warehouse + out * f32(max(0, c.good)) * 0.9)
 
+# At a mooring the route ends on stone. Keep the same task reserved there while
+# the porter crosses to the opening and back. Until they reach it the lot is
+# still aboard, including for payment, weight, cancellation and saves.
+_scene_carriage_reached = (w: mut World, towns: Town[], id: int):
+    task = w.carriage[id]
+    if task.phase == .fetch and task.unloading and w.cargo[task.cargo].where == .aircraft:
+        craft = cargo_craft(w, w.cargo[task.cargo])
+        at = w.people[task.person].pose.pos
+        if let openings = lift_openings(craft, at):
+            if craft >= 0 and craft == w.people[w.jobs[task.job].carrier].craft and cargo_loading_spot(w, craft) != none:
+                if let reachable = hold_lift(at, 0.0, openings, (q: vec2) -> bool: walk_height(towns, f64(q.x), f64(q.y)) > 0.4):
+                    l = reachable
+                    l.carriage = id
+                    set_folk_lift(task.person, l)
+                    return
+            w.carriage[id].blocked = "waiting for access to the aircraft's hold"
+            w.carriage[id].retry_tick = w.tick + 120
+            return
+    cargo_carriage_reached(w, id)
+
+# Occupy this scene tick until the porter has returned to the walking route.
+_step_aircraft_lift = (w: mut World, id: int, dt: f64) -> bool:
+    task = w.carriage[id]
+    p = task.person
+    if let lift = folk_lifts.get(p):
+        if lift.carriage != id: return false
+        l = lift
+        l.left = max(0.0, l.left - dt)
+        if task.phase == .fetch and l.total - l.left >= l.walk:
+            cargo_carriage_reached(w, id)
+            if w.people[p].carrying != task.cargo:
+                set_folk_lift(p, none)
+                return true
+        if l.left <= 0.0: set_folk_lift(p, none)
+        else: set_folk_lift(p, l)
+        return true
+    false
+
 # Called inside the aircraft adapter's 60 Hz clock, before minute decisions.
 # Empty towns opt into fully abstract motion (headless world tests).
 step_cargo_scene = (w: mut World, towns: Town[], observer: vec3, dt: f64):
@@ -467,10 +506,12 @@ step_cargo_scene = (w: mut World, towns: Town[], observer: vec3, dt: f64):
             living_fault("cargo_scene.invalid_carrier",guard_context(w)+" carriage={id} person={p}")
             continue
         if not cargo_carriage_live(w, task):
+            set_folk_lift(p, none)
             cargo_cancel_carriage(w, id); continue
         near = towns.len() > 0 and length(w.people[p].pose.pos - observer) < (if task.move_owner == .scene: 350.0 else: 300.0)
         if not near:
             if task.move_owner == .scene:
+                set_folk_lift(p, none)
                 w.carriage[id].move_owner = .abstract_world
                 w.people[p].move_owner = .abstract_world; w.carriage[id].last_tick = w.tick - 1
             continue
@@ -482,6 +523,7 @@ step_cargo_scene = (w: mut World, towns: Town[], observer: vec3, dt: f64):
         if scene_holds(p):
             scene_hold_step(w,p,dt)
             continue
+        if _step_aircraft_lift(w, id, dt): continue
         if task.blocked != "" and not cargo_retry_carriage(w, id): continue
         task = w.carriage[id]
         if task.waypoint<0 or (task.scene_path_phase != task.phase and task.route.len()==0):
@@ -498,14 +540,14 @@ step_cargo_scene = (w: mut World, towns: Town[], observer: vec3, dt: f64):
             w.carriage[id].route = path; w.carriage[id].waypoint = 1
             w.carriage[id].scene_path_phase = task.phase
         task = w.carriage[id]
-        if task.waypoint >= task.route.len(): cargo_carriage_reached(w, id); continue
+        if task.waypoint >= task.route.len(): _scene_carriage_reached(w, towns, id); continue
         target = task.route[task.waypoint]
         delta = target.xz - w.people[p].pose.pos.xz
         distance = f64(length(delta))
         speed = (if task.phase == .carry: 0.95 else: 1.25)*scene_pace(p)
         if distance < 0.12:
             w.carriage[id].waypoint += 1
-            if w.carriage[id].waypoint >= task.route.len(): cargo_carriage_reached(w, id)
+            if w.carriage[id].waypoint >= task.route.len(): _scene_carriage_reached(w, towns, id)
             continue
         move = delta * f32(min(1.0, speed * dt / distance))
         pos = crowd_walk(w,towns,p,move)
