@@ -131,12 +131,14 @@ she was let up; `AEGEAN_AIRSHIP` also traces her every ten seconds).
 - **The night at Kalamos** (`what` "night"; src/airship.jo "the night down", src/airship_night.jo), behind
   the same switches (`AEGEAN_AIRSHIP=squall|coming_down|moored [seconds]`; the Place page's second row).
   A squall some two kilometres short of the islands carries away her starboard after propeller (its
-  disc stops; a little vapour trails from the car while she is on three engines). She turns for
+  disc stops). She turns for
   Kalamos, comes in over its square low enough to drop a weighted bag where it falls, and holds over
   the upper fields at 110 m. One of the village comes out, fetches the bag, carries it to the square
   and reads it out; then the village's people come out of their doors (48 of them, drawn as one crowd
   in the place's own dress, the way the big towns' unnamed people are) and walk up through the square
-  to her lines, a lantern in every third pair of hands after dark. When two in three have a line she is
+  to her lines, a lantern in every third pair of hands after dark: each throws a pool of warm light on
+  the grass and the hands near it, her car's windows light the ground under her, and a touch of moonlight
+  on her cover keeps her a pale shape over the dark field (glows as the quake's lantern is drawn). When two in three have a line she is
   walked down onto them, turned to lie east and west along the field, her keel 8 m over the highest
   ground under her, and lies there the night. When the message is read her engineer's want goes to
   Porto Vecchio, and the part is posted there as an ordinary, refusable job (`ErrandKind.part`, a
@@ -151,3 +153,9 @@ she was let up; `AEGEAN_AIRSHIP` also traces her every ten seconds).
   `job`; `sent`: the caique's trip) and the clock, so a save, a load or a skip finds them where they
   were. Cost: the 48 hands and their lines add about 0.6 ms on the laptop's GPU and 0.4 ms of CPU on the
   phone, which holds its 30 fps. `tests/airship_night_test.jo`.
+- **After her night:** while she lies on the fields the islands talk of her down at Kalamos; for four days
+  after she is let up, of the village holding her all night (and, if the pilot flew her the part, of
+  that); the Courier has "The Airship's Night at Kalamos" for two days from the morning after.
+- **The wanderers** report `WANDER_AIRSHIP` at the end of a run (her stage, the part's job and who carried
+  it, the caique's trip, anyone of the world's own left on the upper fields), and `tools/wanderer.py`
+  fails a run of four days or more in which she has not reached Kalyrassa or anyone is left there.
