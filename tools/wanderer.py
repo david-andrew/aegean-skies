@@ -188,7 +188,12 @@ def run_seed(
     sr = SeedResult(seed=seed, returncode=rc, wall_s=round(wall, 2), stderr_tail=err[-600:])
     # (WANDER_QUAKE=<day>: the quake's lines, shown; a broken save, a child carried and at home both,
     # ruins left once Kalamos stands, fail the seed)
-    for line in out.splitlines():
+    for line in (out + "\n" + (err or "")).splitlines():
+        # (anyone with a trip and a place at once, or any save refused: the player would lose it unawares)
+        if line.startswith("TWO_PLACES") or line.startswith("[game save]"):
+            print(f"[seed {seed}] {line}", flush=True)
+            if sr.returncode == 0:
+                sr.returncode = 3
         if line.startswith("WANDER_QUAKE"):
             print(f"[seed {seed}] {line}", flush=True)
             if line.startswith("WANDER_QUAKE_FAIL") and sr.returncode == 0:
