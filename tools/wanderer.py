@@ -186,6 +186,13 @@ def run_seed(
         logs.mkdir(parents=True, exist_ok=True)
         (logs / f"seed-{seed}.log").write_text(out + ("\n--- stderr ---\n" + err if err else ""))
     sr = SeedResult(seed=seed, returncode=rc, wall_s=round(wall, 2), stderr_tail=err[-600:])
+    # (WANDER_QUAKE=<day>: the quake's lines, shown; a broken save, a child carried and at home both,
+    # ruins left once Kalamos stands, fail the seed)
+    for line in out.splitlines():
+        if line.startswith("WANDER_QUAKE"):
+            print(f"[seed {seed}] {line}", flush=True)
+            if line.startswith("WANDER_QUAKE_FAIL") and sr.returncode == 0:
+                sr.returncode = 3
     for line in out.splitlines():
         if line.startswith("WANDER_FOUND "):
             kv = parse_kv(line)
