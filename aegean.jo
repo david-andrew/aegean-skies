@@ -272,6 +272,7 @@ use 'src/talk_hold.jo'
 use 'src/job_bearing.jo'
 use 'src/help_inland.jo'
 use 'src/search_party.jo'
+use 'src/rescue_landing.jo'
 use 'src/scene_hold.jo'
 use 'src/scene_seek.jo'
 use 'src/invitations.jo'
@@ -11279,7 +11280,7 @@ _xfer_stuck = 0.0
 berth_xfer_step = (dt: f64) -> bool:
     global xfer, _xfer_stuck, me
     if not xfer_active(xfer): return false
-    if me.mode != .walking or (not pc.state.moored and not landplane_parked()):
+    if me.mode != .walking or (xfer.kind != "rescue-ashore" and not pc.state.moored and not landplane_parked()):
         xfer_called_off()
         return false
     at = craft_transform(pc)
@@ -11537,6 +11538,10 @@ launch_xfer_done = (kind: str):
     else if kind == "launch-ashore":
         came_ashore(me.pos, true, true, living_world, game_place_at, town_here, deliver_here)
         launch.active = false
+    else if kind == "rescue-ashore":
+        # (up off the rescue boat's deck: ashore, in the world's town where the landing is)
+        came_ashore(me.pos, false, false, living_world, game_place_at, town_here, deliver_here)
+        help_ashore_done()
 
 # A climb called off on the quay (walked away from the steps): the launch stays at its steps.
 xfer_called_off = ():
@@ -15936,7 +15941,25 @@ help_search = (at: vec3, need: HelpNeed, salvage: int = -1, boat: bool = true):
         return
     # (by the sea: the harbour's launch, out to the nearest water she can reach, really sailing)
     if boat and salvage < 0 and need != .pickup and place != TENDER_PLACE and search_launch(at, need, place): return
+    # (no launch can come: ashore, the harbour crew walk along the shore to him if there is a dry way)
+    if salvage < 0 and need != .pickup and place != TENDER_PLACE and help_dry_way(dest, at):
+        start = search_start(dest, at)
+        eta = help_minutes(search_length(search_route(start, at)), SEARCH_WALK)
+        sos=HelpCall(stage=.coming,by=.search,need=need,name="the harbour crew from {name}",harbour=place,harbour_name=name,alongside=at,float_offset=start,eta=eta)
+        say_toast("No boat can get in to you there. The harbour crew from {name} are coming along the shore on foot, {help_eta_words(eta)}.")
+        return
+    # (nothing can reach him there, by water or on foot: the old search, as it was; src/search_party.jo
+    # tests how rarely a beach is so placed)
     sos=HelpCall(stage=.coming,by=.search,need=need,salvage_port=salvage,name="a search boat",harbour=place,harbour_name=name,alongside=at,eta=eta)
+
+# A way over dry ground from the town at the harbour `dest` to `at` (him ashore, out of a launch's
+# reach).
+help_dry_way = (dest: vec3, at: vec3) -> bool:
+    if surface_height(f64(at.x), f64(at.z)) <= SEARCH_DRY: return false
+    r = search_route(search_start(dest, at), at)
+    loop p in r:
+        if surface_height(f64(p.x), f64(p.z)) <= SEARCH_DRY: return false
+    true
 
 # The harbour's launch sent to a pilot down where the ordinary help found no way, or ashore by the
 # sea: from her berth to the nearest water deep enough off him (his aircraft, if she floats), on a
@@ -15980,6 +16003,31 @@ boat_stand_off = (id: int, landing: vec3, back_to: vec3):
         if lane < 0: continue
         if set_vessel_route(vessels, id, lane): return
         retire_sea_lane(vessels, lane)
+
+# A boat that has landed someone, backing off the stones before she goes on.
+struct HelpBackOff:
+    vessel = -1
+    to: vec3 = vec3(0, 0, 0)
+    port = -1
+    back_to: vec3 = vec3(0, 0, 0)
+help_back_off = HelpBackOff()
+help_back_off_step = (dt: f64):
+    global help_back_off
+    b = help_back_off
+    if b.vessel < 0: return
+    k = vessel_index(vessels, b.vessel)
+    if k < 0:
+        help_back_off = HelpBackOff()
+        return
+    v = vessels.ships[k]
+    d = vec3(b.to.x - v.position.x, 0, b.to.z - v.position.z)
+    if f64(length(d)) > 0.2 and sea_depth_ok((v.position + normalize(d) * 1.0).xz, vessel_spec(v.kind).draft):
+        vessels.ships[k].position = v.position + normalize(d) * f32(min(f64(length(d)), 0.8 * dt))
+        vessels.ships[k].speed = 0.0
+        return
+    help_back_off = HelpBackOff()
+    if b.vessel >= YARD_LAUNCH: yard_launch_home(b.vessel, b.port)
+    else: boat_stand_off(b.vessel, v.position, b.back_to)
 
 # The harbour's working launch back to her berth from wherever her work left her, on a surveyed way.
 yard_launch_home = (id: int, port: int):
@@ -16045,7 +16093,7 @@ search_party_step = (dt: f64):
         # (down with them in the world, at their pace; F hurries the same walk on, as sleep does)
         down = search_down_route()
         s = sos.since * SEARCH_WALK
-        total = search_length(down)
+        total = search_down_length()
         at, yaw = search_at(down, s)
         global me, follow
         me.pos = vec3(at.x, f32(walk_height(towns, f64(at.x), f64(at.z))), at.z); me.yaw = yaw
@@ -16066,12 +16114,29 @@ search_party_step = (dt: f64):
     else if sos.stage == .done:
         # (the two of them on down into the town toward the harbour, their lantern going away by
         # night; the call ends once they are in among the houses)
-        if sos.since * SEARCH_WALK > min(220.0, max(40.0, f64(length((help_harbour_at(sos.harbour) - sos.float_offset).xz)) - 20.0)): help_drop()
+        if sos.since * SEARCH_WALK > min(220.0, max(40.0, f64(length((help_harbour_at(sos.harbour) - search_town_end()).xz)) - 20.0)): help_drop()
 
-# his way down with them: their way up, turned round
+# the town's edge on his side, where the walk down ends: from the harbour toward where they found
+# him (not where they set out from, which a follow after him may have moved up the hill)
+search_town_end = () -> vec3: search_start(help_harbour_at(sos.harbour), sos.alongside)
+
+# his way down with them: from where they found him to the town's edge, made once and kept
+_down_key = (vec3(0, 0, 0), -2)
+_down_route: vec3[] = []
+_down_length = 0.0
 search_down_route = () -> vec3[]:
-    r = search_party_route()
-    [loop k in 0..r.len(): r[r.len() - 1 - k]]
+    global _down_key, _down_route, _down_length
+    if _down_key.0 != sos.alongside or _down_key.1 != sos.harbour or _down_route.len() == 0:
+        _down_route = search_route(sos.alongside, search_town_end())
+        _down_length = search_length(_down_route)
+        _down_key = (sos.alongside, sos.harbour)
+    _down_route
+search_down_length = () -> f64:
+    _ = search_down_route()
+    _down_length
+
+# the way they are walking now: up to him, or down with him
+search_walk_route = () -> vec3[]: if sos.stage == .carrying or sos.stage == .done: search_down_route() else: search_party_route()
 
 # Walked down with the crew: the walking keys and the view's own turning wait till he's down.
 search_escorted = () -> bool: help_on_foot() and sos.stage == .carrying
@@ -16091,7 +16156,7 @@ search_boat_step = (dt: f64):
         if li >= 0 and vessels.lanes[li].status == .ready:
             sos.stage = .coming; sos.since = 0.0
             say_toast("{capital(sos.name)} is putting out to you, {help_eta_words(help_lane_wait_minutes(sos.vessel))}.")
-        else if li < 0 or vessels.lanes[li].status == .blocked or sos.since > 12.0:
+        else if li < 0 or vessels.lanes[li].status == .blocked or sos.since > 90.0:
             help_search(sos.float_offset, sos.need, boat = false)
         return
     if sos.aboard:
@@ -16120,22 +16185,17 @@ search_boat_step = (dt: f64):
             # (across and up her side: then she turns for home, he aboard)
             if help_aboard_done():
                 sos.stage = .carrying; sos.since = 0.0
-                got = false
-                if let berth = help_landing_berth(sos.harbour, v.kind):
-                    spec = vessel_spec(v.kind)
-                    lane = request_sea_lane(vessels, -1, sos.harbour, v.position.xz, berth.0, spec.draft, spec.beam * 0.5 + 2.0, berth.1)
-                    if lane >= 0 and set_vessel_route(vessels, sos.vessel, lane):
-                        retire_sea_lane(vessels, sos.lane)
-                        sos.lane = lane; got = true
-                if not got: help_no_passage()
+                help_return_reset()
+                _ = help_start_return(v)
         else if vpressed(.f) or (me.mode == .aboard and sos.since > 4.0): search_go()
     else if sos.stage == .carrying:
-        if help_boat_in(v) and sos.since > 2.0: help_landed(v)
+        help_return_watch(v, dt)
+        if (help_boat_in(v) and sos.since > 2.0) or help_coming_in: help_come_alongside(v, dt)
         else if vpressed(.f): help_wait()
 
 # How long still, as said: what is left of the crew's walk, or of the launch's way, else as told.
 search_eta_words = () -> str:
-    if help_on_foot() and (sos.stage == .coming or sos.stage == .carrying): return help_eta_words(help_minutes(max(0.0, search_length(search_party_route()) - sos.since * SEARCH_WALK), SEARCH_WALK))
+    if help_on_foot() and (sos.stage == .coming or sos.stage == .carrying): return help_eta_words(help_minutes(max(0.0, search_length(search_walk_route()) - sos.since * SEARCH_WALK), SEARCH_WALK))
     if sos.vessel >= 0 and (sos.stage == .coming or sos.stage == .carrying): return help_eta_words(help_lane_wait_minutes(sos.vessel))
     help_eta_words(sos.eta)
 
@@ -16165,15 +16225,14 @@ search_go = ():
 advance_search_party = (minutes: int):
     global sos
     if not help_on_foot() or (sos.stage != .coming and sos.stage != .carrying): return
-    sos.since = search_skipped(search_party_route(), sos.since, minutes)
+    sos.since = search_skipped(search_walk_route(), sos.since, minutes)
 
 # Where each of the crew is (0 the leader, 1 the other), which way he faces, whether walking and
 # how far along: up their way, standing by him, a few steps ahead of him going down, or on past the
 # town's edge toward the harbour after.
 search_crew_pose = (k: int) -> (vec3, f64, bool, f64):
-    up = search_party_route()
-    r = if sos.stage == .carrying or sos.stage == .done: search_down_route() else: up
-    total = search_length(r)
+    r = search_walk_route()
+    total = if sos.stage == .carrying or sos.stage == .done: search_down_length() else: search_length(r)
     walking = sos.stage != .alongside
     walked = match sos.stage:
         .coming: sos.since * SEARCH_WALK
@@ -16183,8 +16242,9 @@ search_crew_pose = (k: int) -> (vec3, f64, bool, f64):
     w = walked - f64(k) * 2.4
     at, yaw = search_at(r, min(w, total))
     if w > total:
-        d = help_harbour_at(sos.harbour) - sos.float_offset
-        at = sos.float_offset + normalize(vec3(d.x, 0, d.z) + vec3(0.0001, 0, 0)) * f32(w - total); yaw = atan2(f64(d.x), f64(d.z))
+        e = search_town_end()
+        d = help_harbour_at(sos.harbour) - e
+        at = e + normalize(vec3(d.x, 0, d.z) + vec3(0.0001, 0, 0)) * f32(w - total); yaw = atan2(f64(d.x), f64(d.z))
     side = vec3(f32(cos(yaw)), 0, f32(-sin(yaw))) * f32(if k == 0: 0.0 else: 0.8)
     q = at + side
     q = vec3(q.x, f32(walk_height(towns, f64(q.x), f64(q.z))), q.z)
@@ -16209,8 +16269,8 @@ draw_search_lantern = ():
     glow = f32(night * flicker)
     # (the flame and its glass a hand's breadth across near to, a steady point far off; the glow
     # about it wide enough to find on a dark hillside at two hundred metres)
-    lamp.items.push(WorldParticle(hand, vec3(0, 0, 0), 1, 1, f32(max(0.22, dist * 0.006)), vec4(vec3(1.0, 0.8, 0.45) * 2.6, glow), precise = world_point(hand), published = hand, ready = true))
-    lamp.items.push(WorldParticle(hand, vec3(0, 0, 0), 1, 1, f32(max(1.2, dist * 0.024)), vec4(vec3(1.0, 0.62, 0.28), 0.5 * glow), precise = world_point(hand), published = hand, ready = true))
+    lamp.items.push(WorldParticle(hand, vec3(0, 0, 0), 1, 1, f32(max(0.22, dist * 0.0085)), vec4(vec3(1.0, 0.8, 0.45) * 2.6, glow), precise = world_point(hand), published = hand, ready = true))
+    lamp.items.push(WorldParticle(hand, vec3(0, 0, 0), 1, 1, f32(max(1.2, dist * 0.034)), vec4(vec3(1.0, 0.62, 0.28), 0.5 * glow), precise = world_point(hand), published = hand, ready = true))
     lamp.items.push(WorldParticle(q + vec3(0, 0.25, 0), vec3(0, 0, 0), 1, 1, 4.0, vec4(vec3(1.0, 0.6, 0.3), 0.16 * glow), precise = world_point(q), published = q, ready = true))
     draw_curved_particles(lamp, true)
 
@@ -16487,7 +16547,7 @@ pickup_retry = ():
     help_drop()
     if nearby or not pickup_launch(me.pos, true): help_search(me.pos, .pickup)
 
-pickup_step = ():
+pickup_step = (dt: f64 = 1.0 / 60.0):
     if sos.stage == .done or skip.active: return
     k = vessel_index(vessels, sos.vessel)
     if k < 0:
@@ -16525,30 +16585,87 @@ pickup_step = ():
             help_board(boat_deck_seat(v).0)
         else if help_aboard_done():
             sos.stage = .carrying; sos.since = 0.0
-            to = if sos.harbour == TENDER_PLACE: (tender_tow_end(others_at()), true) else: help_landing_berth(sos.harbour, sos.kind)
-            # (her way in: if none is found, the old cut to the harbour stands, as before)
-            got = false
-            if let berth = to:
-                spec = vessel_spec(sos.kind)
-                lane = request_sea_lane(vessels, -1, sos.harbour, v.position.xz, berth.0, spec.draft, spec.beam * 0.5 + 2.0, berth.1)
-                if lane >= 0 and set_vessel_route(vessels, sos.vessel, lane):
-                    retire_sea_lane(vessels, sos.lane)
-                    sos.lane = lane; got = true
-            if not got: help_no_passage()
+            help_return_reset()
+            _ = help_start_return(v)
     else if sos.stage == .carrying:
-        # (aboard, home with her in the world; ashore where she comes in)
-        if help_boat_in(v): help_landed(v)
+        # (aboard, home with her in the world; ashore where she comes in; a way in that will not do,
+        # another found while he stays aboard)
+        help_return_watch(v, dt)
+        if help_boat_in(v) or help_coming_in: help_come_alongside(v, dt)
         else if vpressed(.f): help_wait()
 
-# No way in for her from here (no lane, or no berth): the passage is cut to the harbour behind the
-# card, as it was before the ride home was sailed.
-help_no_passage = ():
-    global sos
-    to = if sos.harbour == TENDER_PLACE: TENDER_AT else: help_harbour_at(sos.harbour)
-    k = vessel_index(vessels, sos.vessel)
-    from = if k >= 0: vessels.ships[k].position else: sos.alongside
-    sos.stage = .done
-    leisure_skip(help_minutes(f64(length(from.xz - to.xz)), max(1.0, help_boat_speed(sos.vessel))), "taken to {sos.harbour_name}", after = 6)
+# Her way in with him aboard: to the landing at his call's harbour first, else the next harbours
+# nearest her, a surveyed way from where she lies. The one in use is help_return_lane (none: no way
+# found yet; she holds, he aboard, and it is tried again).
+help_return_lane = -1
+help_return_try = 0
+help_return_retry = 0.0
+help_return_harbours = (at: vec3) -> int[]:
+    found: (f64, int)[]
+    loop w in settlement_registry.world_settlements:
+        if w.id == sos.harbour or w.harbor.len() == 0 or abs(f64(w.harbor[0].at.y)) > 0.5: continue
+        if not (w.kind == .capital or w.kind == .port or w.kind == .market or w.kind == .fishing): continue
+        if vessel_berth(w.id, .canal_launch) == none: continue
+        d = f64(length(w.harbor[0].at.xz - at.xz))
+        if d < 40000.0: found.push((d, w.id))
+    found.sort((p: (f64, int)): p.0)
+    [sos.harbour] + [loop k in 0..min(3, found.len()): found[k].1]
+
+help_return_reset = ():
+    global help_return_try, help_return_retry
+    help_return_try = 0; help_return_retry = 0.0
+
+# The ways in to try, in order: at each harbour nearest her (his call's first), her approach to
+# the landing from a few metres out, then further out, then her own berth.
+help_return_targets = (v: Vessel) -> (int, vec2, bool)[]:
+    out: (int, vec2, bool)[]
+    loop h in help_return_harbours(v.position):
+        if h == TENDER_PLACE:
+            out.push((h, tender_tow_end(others_at()), true))
+            continue
+        if let a = rescue_alongside(towns, h, help_landing_taken(), v.kind):
+            away = normalize(vec3(a.at.x - a.edge.x, 0, a.at.z - a.edge.z) + vec3(0.0001, 0, 0))
+            loop extra in [3.0, 8.0, 16.0, 26.0]: out.push((h, (a.at + away * f32(extra)).xz, true))
+        if let b = vessel_berth(h, v.kind): out.push((h, b.0, b.1))
+    out
+
+help_start_return = (v: Vessel) -> bool:
+    global sos, help_return_lane, help_return_try
+    order = help_return_targets(v)
+    spec = vessel_spec(v.kind)
+    loop help_return_try < order.len():
+        c = order[help_return_try]
+        h = c.0
+        k = vessel_index(vessels, v.id)
+        if k >= 0 and vessels.ships[k].status == .underway: _ = stop_vessel(vessels, v.id)
+        lane = request_sea_lane(vessels, -1, h, v.position.xz, c.1, spec.draft, spec.beam * 0.5 + 2.0, c.2)
+        if lane >= 0 and set_vessel_route(vessels, v.id, lane):
+            if sos.lane != lane: retire_sea_lane(vessels, sos.lane)
+            sos.lane = lane; help_return_lane = lane
+            if h != sos.harbour:
+                sos.harbour = h; sos.harbour_name = help_harbour_name(h)
+                say_toast("{capital(sos.name)}: No way in there today; we'll put you ashore at {sos.harbour_name}.")
+            return true
+        help_return_try += 1
+    help_return_lane = -1
+    false
+
+# Each frame aboard her on the way in: her way given up as blocked, never found, or her stopped
+# well short of its end: the next way in, from where she lies.
+help_return_watch = (v: Vessel, dt: f64):
+    global help_return_try, help_return_retry
+    if help_coming_in: return
+    li = sea_lane_index(vessels, sos.lane)
+    lost = help_return_lane < 0 or sos.lane != help_return_lane or li < 0 or vessels.lanes[li].status == .blocked or (v.status == .stopped and lane_left(vessels, v) >= 30.0)
+    if not lost: return
+    help_return_retry -= dt
+    if help_return_retry > 0.0: return
+    help_return_retry = 3.0
+    if help_return_lane >= 0: help_return_try += 1
+    if not help_start_return(v):
+        # (no way in from here yet: she holds, he aboard, and they try again round the harbours)
+        help_return_try = 0
+        help_return_retry = 20.0
 
 # the docks a boat bringing someone in keeps off: his own aircraft's, and others'
 help_landing_taken = () -> vec3[]:
@@ -16559,39 +16676,97 @@ help_landing_taken = () -> vec3[]:
 # Where a boat bringing someone in puts them ashore: alongside the harbour's landing (a dock by
 # the quay), not out at her own berth; her berth when there is no such dock.
 help_landing_berth = (place: int, kind: VesselKind) -> (vec2, bool)?:
-    if let d = help_dock(place, help_landing_taken()):
-        # (a little off the aircraft's own mooring, out from the quay, within a step of the landing;
-        # she does not take the mooring itself)
-        if let land = shore_point(towns, d.0):
-            out = normalize(vec3(d.0.x - land.x, 0, d.0.z - land.z) + vec3(0.0001, 0, 0))
-            return ((d.0 + out * 8.0).xz, true)
+    # (right alongside the quay's edge by the landing, her side to the stones: src/rescue_landing.jo)
+    # (her way ends a few metres out, where a surveyed way can go; she comes in alongside from there)
+    if let a = rescue_alongside(towns, place, help_landing_taken(), kind):
+        out = normalize(vec3(a.at.x - a.edge.x, 0, a.at.z - a.edge.z) + vec3(0.0001, 0, 0))
+        return ((a.at + out * 3.0).xz, true)
     vessel_berth(place, kind)
 
 # She is in at her berth (or as near as her way goes).
 help_boat_in = (v: Vessel) -> bool:
     li = sea_lane_index(vessels, sos.lane)
     # (on her passage in, not the leg out to him: in at its end, or come to anchor or alongside there)
-    li >= 0 and vessels.lanes[li].status == .ready and v.lane == sos.lane and sos.since > 2.0 and ((lane_left(vessels, v) < 3.0 and v.speed < 0.3) or v.status == .anchored or v.status == .docked or ((v.status == .stopped or v.speed < 0.05) and lane_left(vessels, v) < 30.0))
+    li >= 0 and sos.lane == help_return_lane and vessels.lanes[li].status == .ready and v.lane == sos.lane and sos.since > 2.0 and ((lane_left(vessels, v) < 3.0 and v.speed < 0.3) or v.status == .anchored or v.status == .docked or ((v.status == .stopped or v.speed < 0.05) and lane_left(vessels, v) < 30.0))
 
 # Ashore from her deck at the berth she came in to: the pilot steps off where she lies; she stays.
+# The last of it in ordinary time: from the end of her way she edges in alongside the landing, her
+# side swinging to the stones, at a slow pace; then he steps up (help_landed).
+help_coming_in = false
+help_come_alongside = (v: Vessel, dt: f64):
+    global help_coming_in
+    k = vessel_index(vessels, v.id)
+    a = rescue_alongside(towns, sos.harbour, help_landing_taken(), v.kind) ?? none
+    if k < 0 or a == none:
+        help_coming_in = false
+        help_landed(v)
+        return
+    to = a!.at
+    d = vec3(to.x - v.position.x, 0, to.z - v.position.z)
+    # (too far, or land between: she lies where her way ended and he steps up from there if he can)
+    if not help_coming_in and (f64(length(d)) > 40.0 or not help_water_between(v.position, to, v.kind)):
+        help_landed(vessels.ships[k])
+        return
+    along = atan2(f64(-(to.z - a!.edge.z)), f64(to.x - a!.edge.x))
+    if f64(length(d)) < 0.12:
+        help_coming_in = false
+        help_landed(vessels.ships[k])
+        return
+    help_coming_in = true
+    step = min(f64(length(d)), 0.8 * dt)
+    vessels.ships[k].position = v.position + normalize(d) * f32(step)
+    vessels.ships[k].speed = 0.0
+    # (her head round parallel to the quay, whichever way along it is nearer)
+    want = if abs(angle_delta(along, v.yaw)) < PI * 0.5: along else: along + PI
+    vessels.ships[k].yaw = approach_angle(v.yaw, want, 0.6, dt)
+
+help_water_between = (a: vec3, b: vec3, kind: VesselKind) -> bool:
+    loop i in 1..12:
+        p = a + (b - a) * f32(f64(i) / 12.0)
+        if not sea_depth_ok(p.xz, vessel_spec(kind).draft): return false
+    true
+
 help_landed = (v: Vessel):
-    global sos, swim
-    seat = boat_deck_seat(v).0
+    global sos, swim, xfer, me
+    seat = boat_deck_seat(v)
     loop mut d in battle.descents:
         if d.person == living_world.player: d.released = true
     swim = Swim()
-    # (the landing nearest her: at her side, else along toward the harbour's docks)
+    # (lying alongside the landing: up from her deck onto the quay's edge, a stride, walked)
+    step: vec3? = none
+    if let a = rescue_alongside(towns, sos.harbour, help_landing_taken(), v.kind): step = rescue_step(towns, seat.0, a.edge)
+    if step == none: step = quay_step_toward(towns, seat.0, shore_point(towns, seat.0) ?? seat.0, RESCUE_STEP_MOST + 1.0)
+    if let q = step:
+        from = cam_pose_now()
+        sos.stage = .done
+        me.mode = .walking
+        place_walker_exactly(seat.0)
+        me.yaw = seat.1
+        xfer = xfer_launch_ashore(seat.0, q, seat.1)
+        xfer.kind = "rescue-ashore"
+        shore_view(from)
+        mouse_lock(false)
+        return
+    # (nowhere to step up from her: as near ashore as the landing goes, as before)
+    print("HELP no step ashore from her at {seat.0}")
     to = if let d = help_dock(sos.harbour, help_landing_taken()): d.0 else: help_harbour_at(sos.harbour)
-    # (in beside the dock: the landing at it; else the nearest along from her toward it)
-    near = if f64(length((to - seat).xz)) < 14.0 and shore_point(towns, to) != none: to else: seat
+    near = seat.0
     loop k in 0..30:
         if shore_point(towns, near) != none: break
         near = near + normalize(vec3(to.x - near.x, 0, to.z - near.z) + vec3(0.0001, 0, 0)) * 6.0
     step_ashore(near, from_aircraft = false)
     sync_walker_point()
+    help_ashore_done()
+
+# On the quay from the boat that brought him: what is owed, the word, and the boat about her
+# business, off the landing (the harbour's own launch round to her berth).
+help_ashore_done = ():
+    global sos
     follow.placed = false
     mouse_lock(false)
     name = sos.harbour_name
+    k = vessel_index(vessels, sos.vessel)
+    seat = if k >= 0: boat_deck_seat(vessels.ships[k]).0 else: me.pos
     if sos.by == .search:
         dock = if let d = help_dock(sos.harbour, others_at()): d.0 else: seat
         fee = tow_fee(f64(length(dock.xz - sos.alongside.xz)), true)
@@ -16600,13 +16775,21 @@ help_landed = (v: Vessel):
     else:
         say_toast("Safe at {name}. Ask at the dock to have your aircraft brought in.")
         log_note(notebook, "Picked up after bailing out and brought to {name}.", clock_text(living_world, living_world.minute))
-    # (she is not taken from the scene: off the landing, clear of the moorings, and round to a boat's
-    # berth in the harbour, the harbour's own launch to hers)
     launch = sos.vessel; home_port = sos.harbour; back_to = sos.alongside
     if sos.vessel < YARD_LAUNCH: sos.vessel = -1
     help_drop()
-    if launch >= YARD_LAUNCH: yard_launch_home(launch, home_port)
-    else: boat_stand_off(launch, near, back_to)
+    # (first off the stones the way she came in, slowly; then out, or round to her berth)
+    k = vessel_index(vessels, launch)
+    if k >= 0:
+        global help_back_off
+        v = vessels.ships[k]
+        out = me.pos
+        if let a = rescue_alongside(towns, home_port, help_landing_taken(), v.kind):
+            away = normalize(vec3(a.at.x - a.edge.x, 0, a.at.z - a.edge.z) + vec3(0.0001, 0, 0))
+            out = v.position + away * 12.0
+        else:
+            out = v.position
+        help_back_off = HelpBackOff(launch, out, home_port, back_to)
 
 # The boat reached a reported fix that the wreck has drifted away from.
 # Plot a fresh, surveyed leg from the boat's actual position.
@@ -16639,6 +16822,7 @@ help_replot_tow = (v: Vessel):
 help_step = (dt: f64):
     global sos, sos_wreck_tilt, sos_tried, help_tow_at, help_tow_h, beached_still, tow_words_due
     beached_still = if me.mode == .aboard and craft_beached_stuck(pc.state): beached_still + dt else: 0.0
+    help_back_off_step(dt)
     if sos.stage == .none: return
     sos.since += dt
     if sos.by==.search and help_on_foot():
@@ -16659,7 +16843,7 @@ help_step = (dt: f64):
         sos.need = .pickup
     if sos.need == .pickup and sos.by != .pilot:
         if me.mode != .descent and not sos.aboard: help_drop()
-        else: pickup_step()
+        else: pickup_step(dt)
         return
     if me.mode != .aboard and not sos.aboard and sos.salvage_port < 0 and not (sos.by == .pilot and sos.need == .pickup and me.mode == .descent):
         help_drop()
@@ -17129,7 +17313,7 @@ help_wait = ():
     if skip.active: return
     # (the crew on foot: their own walk, fast-forwarded minute by minute, the last of it seen)
     if help_on_foot() and (sos.stage==.coming or sos.stage==.carrying):
-        r=search_party_route()
+        r=search_walk_route()
         left=search_length(r)-sos.since*SEARCH_WALK
         if left<SEARCH_SEEN+10.0:
             say_toast(if sos.stage==.coming: "Nearly here." else: "Nearly down.")

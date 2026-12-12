@@ -8,7 +8,7 @@ from pathlib import Path
 from porto_replay import Frame
 from replay_fuel import fuel_accuracy
 
-LAST = {"sea": 20963, "shore": 10200, "radio": 15460, "swimmer": 14060, "late": 12830}
+LAST = {"sea": 20963, "shore": 11500, "radio": 15460, "swimmer": 14060, "late": 12830}
 ZERO = (0.0, 0.0, 0.0)
 HZ = 60
 
@@ -128,7 +128,7 @@ def check_stages(r):
         board = stage("wade out and go aboard", held.n, 2400, lambda f: f["stage"] == "carrying" and f.yes("rider")
                       and f["transfer"] == "seated", "swum out to her and up her side")
         passage = stage("hurry the passage in", board.n, 400, lambda f: f.yes("skip") and "aboard_" in f["reason"])
-        stage("shore pilot back at Porto", passage.n, 2600, lambda f: f["quay"] == "0" and f["mode"] == "walking"
+        stage("shore pilot back at Porto", passage.n, 3800, lambda f: f["quay"] == "0" and f["mode"] == "walking" and not f.yes("rider")
               and f.yes("abandoned") and f.yes("crashed") and not f.yes("moored")
               and horizontal(f.point("plane"), f.point("pilot")) > 3000 and int(f["minute"]) > int(board["minute"]),
               "wreck still offshore, the passage in and harbour receipt")

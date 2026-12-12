@@ -31,6 +31,10 @@ def main():
         play(binary, root / "sea", "bail-sea", 20000, AEGEAN_FLYING="150 60")
         # (aboard the launch, the passage in is sailed: its last stretch in ordinary time)
         play(binary, root / "shore", "audit-shore", 14000)
+        # (a rescue's way in found blocked, or not set, once he is aboard; the crew followed after him)
+        play(binary, root / "help-blocked", "help-blocked", 16000, AEGEAN_AT="1390 0 1.57")
+        play(binary, root / "help-underway", "help-underway", 16000, AEGEAN_AT="1390 0 1.57")
+        play(binary, root / "help-escort", "help-escort", 30000, AEGEAN_AT="-740 605 2.40")
 
 
 if __name__ == "__main__":
