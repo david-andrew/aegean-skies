@@ -10,6 +10,7 @@ use 'look.jo'
 use 'render_space.jo'
 use 'world.jo'
 use 'objects.jo'
+use 'town_sites.jo'
 use 'folk.jo'
 use 'folk_lift.jo'
 use 'letter_view.jo'
@@ -85,6 +86,7 @@ struct Folk:
     day: Figure? = none             # (what they wear by day; the band's players also have their
     evening: Figure? = none         # evening clothes, put on out of sight: src/wardrobe.jo)
     unseen_time: f64 = 0.0          # continuous seconds out of camera sight (for plausible off-screen catch-up)
+    indoors = false                 # (gone in at a door for the night: out of it again in the morning)
 
 const RISE_SECONDS = 0.9
 # (in their arms as drawn: not while still down drawing a load out, src/folk_lift.jo)
@@ -191,6 +193,22 @@ _folk_in_view = (pos: vec3, cam: vec3, dir: vec3, max_d: f64) -> bool:
     dl = f64(length(dir))
     if dl < 0.001: return true
     f64(dot(d / f32(dist), dir / f32(dl))) > 0.10
+
+# The front door of the house nearest `near` in a town (none: no house near enough), for those going
+# in for the night and out in the morning: they are seen to go in at it, and to come out of it, whether
+# anyone is looking or not. Their place to be at home (src/life_scene.jo) is out in the street before
+# it; the door is the drawing's.
+const FOLK_DOOR_REACH = 30.0
+const FOLK_DOOR_NEAR = 300.0        # (farther than this from the view, in or out at once)
+folk_door = (towns: Town[], place: int, near: vec3) -> vec3?:
+    if place < 0 or place >= towns.len(): return none
+    best = FOLK_DOOR_REACH; out: vec3? = none
+    loop s in towns[place].sites:
+        if s.chapel or s.service or s.warehouse: continue
+        p = site_point(s, -s.width * 0.2, s.depth * 0.5 + 0.35)
+        d = f64(length(p - near.xz))
+        if d < best: best = d; out = vec3(p.x, f32(walk_height(towns, f64(p.x), f64(p.y))), p.y)
+    out
 
 _folk_in_sight = (pos: vec3, cam: vec3, dir: vec3) -> bool:
     _folk_in_view(pos, cam, dir, 140.0)
@@ -540,18 +558,27 @@ update_folk = (folks: mut Folk[], w: mut World, towns: Town[], near: vec3, dt: f
         f.had_load = f.carrying
         f.cycling = false; f.performing = false; f.activity = .wait
         want_shown = lt.person_place(w,p.id)>=0 and p.trip < 0
+        going_in = false
         if p.far_home>=0 and p.id in w.far.people:
             a=w.far.people[p.id]; clock=lt.local_minute(w.minute)
-            if (clock<360 or clock>=1320) and length(p.pose.pos-a.home_pos)<2.0: want_shown=false
+            if (clock<360 or clock>=1320) and length(p.pose.pos-a.home_pos)<2.0: want_shown=false; going_in = true
         if p.id in w.daily_life:
             intent = w.daily_life[p.id]
             f.activity = intent.activity
             f.performing = intent.activity == .play and intent.arrived
             f.cycling = intent.mobility == .bicycle and not intent.arrived and p.carriage < 0
-            if intent.arrived and intent.anchor != "" and (intent.venue == .home or intent.venue == .shelter) and (intent.activity == .sleep or intent.activity == .rest) and not tent_anchor(intent.anchor): want_shown = false
+            if intent.arrived and intent.anchor != "" and (intent.venue == .home or intent.venue == .shelter) and (intent.activity == .sleep or intent.activity == .rest) and not tent_anchor(intent.anchor): want_shown = false; going_in = true
         # (up on the hotel's stand, the band draws them: src/band_stage.jo)
         if band_on_stage(w,p.id): want_shown = false
         was_shown = f.shown
+        # (in for the night, at their door; and out of it in the morning, near enough to be seen)
+        door: vec3? = none
+        if going_in and sight_aware and was_shown and f64(length(goal - cam)) < FOLK_DOOR_NEAR: door = folk_door(towns, f.place, goal)
+        if not was_shown and want_shown and f.indoors and sight_aware:
+            f.indoors = false
+            if let d = folk_door(towns, f.place, world_vec(f.precise)):
+                if f64(length(d - cam)) < FOLK_DOOR_NEAR:
+                    f.precise = world_point(d); old = f.precise; was_shown = true; f.shown = true
         dx_g = f64(goal.x) - f.precise.x
         dz_g = f64(goal.z) - f.precise.z
         jump_h = sqrt(dx_g * dx_g + dz_g * dz_g)
@@ -572,6 +599,9 @@ update_folk = (folks: mut Folk[], w: mut World, towns: Town[], near: vec3, dt: f
         if not sight_aware:
             f.precise = shown
             if near_ground: f.precise.y = _folk_ground(towns, f.precise.x, f.precise.z, f.precise.y)
+        else if door != none:
+            # (on their way in: stepped below)
+            pass
         else if not want_shown and was_shown and not cur_seen:
             # Going indoors out of immediate sight: hide on this frame without teleporting while shown.
             # On the next frame (was_shown == false), position snaps invisibly to `shown`.
@@ -642,7 +672,22 @@ update_folk = (folks: mut Folk[], w: mut World, towns: Town[], near: vec3, dt: f
             f.shown = want_shown
         else if want_shown:
             f.shown = true
+        else if let d = door:
+            # (to their door, and in at it, looked at or not)
+            dx = f64(d.x) - f.precise.x; dz = f64(d.z) - f.precise.z
+            hd = sqrt(dx * dx + dz * dz)
+            if hd > 0.45:
+                step_d = min(hd, min(0.25, (if timelapse: 6.0 else: 1.4) * max(dt, 0.001)))
+                (next_pt, next_yaw) = _folk_walk_step(towns, f.precise, d, step_d, dt, timelapse)
+                f.precise = next_pt
+                f.pos = world_vec(f.precise); f.published = f.pos
+                actor_render_offsets[f.person] = world_local(f.precise, p.pose.pos)
+                walking_catchup = true; walk_yaw = next_yaw
+                f.shown = true
+            else:
+                f.shown = false; f.indoors = true
         else:
+            if going_in: f.indoors = true
             # Don't pop out of existence in front of the camera: walk out of sight before hiding.
             if cur_seen and _folk_in_sight(f.pos, cam, dir):
                 if not walking_catchup:
@@ -665,7 +710,7 @@ update_folk = (folks: mut Folk[], w: mut World, towns: Town[], near: vec3, dt: f
         if f.evening != none and f.day != none:
             want = band_wanted(w,p.id) > 0
             # (or when the world moved them on in a jump: a rest, a time skip)
-            unseen = not f.shown or f64(length(f.pos - near)) > 80.0 or (jump_h > 4.0 and not cur_seen)
+            unseen = not f.shown or (jump_h > 4.0 and not cur_seen)
             if unseen: f.fig = if want: f.evening! else: f.day!
         nose = quat_rotate(p.pose.rot,vec3(0,0,-1))
         f.yaw = if walking_catchup: walk_yaw else: atan2(f64(nose.x),f64(nose.z))

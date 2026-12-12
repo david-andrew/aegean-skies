@@ -5,7 +5,7 @@ use 'look.jo'
 use 'objects.jo'
 use 'folk.jo'
 use 'wardrobe.jo'
-from 'townsfolk.jo' import person_woman
+from 'townsfolk.jo' import person_woman, folk_door
 use 'living_types.jo'
 use 'life_types.jo'
 use 'living_domestic.jo'
@@ -98,6 +98,10 @@ child_tent = (p: HouseholdResident) -> int:
 child_views: WorldPoint[] = []
 child_ready: bool[] = []
 child_moving: bool[] = []
+child_in: int[] = []                # (0 out, 1 on the way in at a door, 2 indoors: at home, or at school)
+child_door_at: vec3[] = []          # (the door, while on the way in)
+# Whether a child is indoors just now, not drawn (on their way in at the door, they are).
+child_inside = (k: int) -> bool: k < child_in.len() and child_in[k] == 2
 
 child_view_point = (k: int, p: HouseholdResident) -> WorldPoint:
     if k >= 0 and k < child_views.len() and k < child_ready.len() and child_ready[k]: child_views[k]
@@ -113,16 +117,20 @@ child_is_moving = (k: int, p: HouseholdResident) -> bool:
 # Smooth presentation motion for household children between 1-minute living-world steps.
 # Never mutates `w.households`; preserves replay determinism.
 update_life_children = (w: World, towns: Town[], dt: f64, snap: bool = false, others: vec3[] = []):
-    global child_views, child_ready, child_moving
+    global child_views, child_ready, child_moving, child_in, child_door_at
     n = w.households.len()
     loop child_views.len() < n:
         child_views.push(WorldPoint())
         child_ready.push(false)
         child_moving.push(false)
+        child_in.push(0)
+        child_door_at.push(vec3(0, 0, 0))
     if child_views.len() > n:
         child_views = child_views[0..n]
         child_ready = child_ready[0..n]
         child_moving = child_moving[0..n]
+        child_in = child_in[0..n]
+        child_door_at = child_door_at[0..n]
     # Pre-compute separated standing goals in presentation space so children glide cleanly
     # to naturally spaced spots (>= 0.78 m) without fighting raw pose pursuit.
     goals: WorldPoint[] = []
@@ -191,11 +199,35 @@ update_life_children = (w: World, towns: Town[], dt: f64, snap: bool = false, ot
         arrived = length(p.pose - p.target) < 0.4
         hidden = arrived and (p.venue == .home and child_tent(p) < 0 or p.venue == .school)
         goal = goals[k]
-        if snap or not child_ready[k] or hidden:
+        place = if p.waiting_at >= 0: p.waiting_at else: p.home
+        if snap or not child_ready[k]:
             child_views[k] = goal
             child_ready[k] = true
             child_moving[k] = not arrived
+            child_in[k] = if hidden: 2 else: 0
             continue
+        if hidden:
+            # (in at a door: walked to it from where they are, seen or not; at once only if there's none)
+            if child_in[k] == 2:
+                child_views[k] = goal; child_moving[k] = false
+                continue
+            door = folk_door(towns, place, world_vec(goal))
+            if door == none:
+                child_views[k] = goal; child_in[k] = 2; child_moving[k] = false
+                continue
+            d = door!; cur = child_views[k]; child_door_at[k] = d
+            dx = f64(d.x) - cur.x; dz = f64(d.z) - cur.z; hd = sqrt(dx * dx + dz * dz)
+            if hd < 0.3:
+                child_in[k] = 2; child_moving[k] = false
+                continue
+            move = min(hd, step_h)
+            child_views[k] = WorldPoint(cur.x + dx / hd * move, cur.y + clamp(f64(walk_height(towns, cur.x + dx / hd * move, cur.z + dz / hd * move)) - cur.y, -step_y, step_y), cur.z + dz / hd * move)
+            child_in[k] = 1; child_moving[k] = true
+            continue
+        if child_in[k] == 2:
+            # (out of the door again)
+            if let d = folk_door(towns, place, world_vec(child_views[k])): child_views[k] = world_point(d)
+        child_in[k] = 0
         cur = child_views[k]
         dx = goal.x - cur.x; dz = goal.z - cur.z
         hd = sqrt(dx * dx + dz * dz)
@@ -212,7 +244,7 @@ update_life_children = (w: World, towns: Town[], dt: f64, snap: bool = false, ot
 _child_walk_subject = (k:int,p:HouseholdResident,arrived:bool,t:f64) -> WalkSubject:
     pt = child_view_point(k, p)
     moving = child_is_moving(k, p)
-    delta = p.pose - world_vec(pt)
+    delta = if k < child_in.len() and child_in[k] == 1: child_door_at[k] - world_vec(pt) else: p.pose - world_vec(pt)
     face = if moving and length(delta.xz) > 0.05: delta else: p.target - p.pose
     yaw = if length(face.xz) > 0.1: atan2(f64(face.x), f64(face.z)) else: f64(p.id % 7)
     WalkSubject(WALK_CHILD - 3 * k, pt, yaw, if moving: 1.25 else: 0.0, phase = t * 5.5 + f64(k))
@@ -223,7 +255,7 @@ child_walk_subjects = (people:mut WalkSubject[],w:World,meshes:LifeMeshes,observ
         p=w.households[k]
         if p.away or f64(k)/f64(max(1,w.households.len()))>=life_density:continue
         arrived=length(p.pose-p.target)<0.4
-        if arrived and (p.venue==.home or p.venue==.school):continue # (one asleep in a tent too: nobody walks round them)
+        if child_inside(k) or arrived and p.venue==.home and child_tent(p)>=0:continue # (one asleep in a tent too: nobody walks round them)
         walk_offer(people,_child_walk_subject(k,p,arrived,t),observer)
 
 _draw_domestic_for = (w: World, person: int, cam: vec3, origin: vec3, planes: vec4[], L: Light, t: f64):
@@ -263,7 +295,7 @@ draw_life = (w: World, meshes: LifeMeshes, L: Light, t: f64):
             # (in their family's tent, on the bed beside the grown-up's)
             draw_figure(meshes.children[k],p.target,child_tents[child_tent(p)].1,0.0,0.0,L,t,offset=vec3(0,f32(0.1*child_lain(k)),0),posture=6,settle=child_lain(k))
             continue
-        if arrived and (p.venue == .home or p.venue == .school): continue
+        if child_inside(k): continue
         moving = child_is_moving(k, p)
         shown=walk_presentation(_child_walk_subject(k,p,arrived,t))
         draw_figure(meshes.children[k],world_vec(shown.point),shown.yaw,shown.phase,if not moving and not shown.active:0.0 else:0.7*shown.pace,L,t,wave=if not moving and p.activity==.play:0.25+0.15*sin(t*1.7+f64(k)) else:0.0,offset=world_residual(shown.point),shoulder=shown.shoulder)
