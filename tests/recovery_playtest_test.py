@@ -29,7 +29,8 @@ def main():
         play(binary, root / "room", "room-resume", 3000)
         play(binary, root / "fuel", "fuel-passenger", 3000)
         play(binary, root / "sea", "bail-sea", 20000, AEGEAN_FLYING="150 60")
-        play(binary, root / "shore", "audit-shore", 8000)
+        # (aboard the launch, the passage in is sailed: its last stretch in ordinary time)
+        play(binary, root / "shore", "audit-shore", 14000)
 
 
 if __name__ == "__main__":
