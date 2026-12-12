@@ -1,4 +1,6 @@
-# Beach rescue survey on c20399df
+# Beach rescue survey
+
+## Baseline at c20399df
 
 Seed 12345, 80 accepted points, nearest launch berth. For each beach the degree probe checks every possible lattice predecessor inside the router’s 2.2-cell goal radius at 7 m spacing across all three hull tracks. It checks from the goal outwards, so floating-point boundary ties may differ from the forward validator. All ten zero-degree cases use the 1,500 m grid. A berth-to-goal shortcut is separate from the lattice.
 
@@ -70,6 +72,29 @@ A finer independent flood on the four pocket candidates used a 5 m grid, a 900 m
 
 The launch checks three hull tracks on each edge. The river chart follows the main stem to its mouth and joins the same offshore chart the boat uses at sea. This keeps the narrow navigable reaches without paying for a fine grid over the whole map. Routes and their reverses are validated in sailing order.
 
-The shore survey checks up to 64 bearings at four-metre intervals out to 4,096 m. It advances in distance order. A candidate needs room to turn, water the launch can reach and a walking approach checked with the same collision routine the pilot uses. A failed lane advances the saved shore survey to the next candidate. Each bearing offers at most one landing after turning clearance succeeds. Each launch lane has a ceiling of 345,600 sounding units. The pilot's shore search performs up to 64 checks per frame. The separate quay crew survey performs up to 32 walking checks per frame. Harbours are tried in a deterministic order. A surveyed lane can still be blocked by a vessel or wreck during travel.
+The shore survey checks up to 64 bearings at four-metre intervals out to 4,096 m. It advances in distance order. A candidate needs room to turn, water the launch can reach and a walking approach checked with the same collision routine the pilot uses. A failed lane advances the saved shore survey to the next candidate. Each bearing offers at most one landing after turning clearance succeeds. Each launch lane has a ceiling of 345,600 soundings and 2,764,800 search iterations, including iterations that discard a neighbour without sounding. The pilot's shore search performs up to 64 checks per frame. The separate quay crew survey performs up to 32 walking checks per frame. Harbours are tried in a deterministic order. A surveyed lane can still be blocked by a vessel or wreck during travel.
 
 The pilot walks to the chosen landing, boards there, and returns along the sailed lane before the launch approaches its quay. Fast-forward advances the same walk and passage. The probe measures the rendered passenger's position during boarding and sailing and the walker's position ashore.
+
+The fixed live cases include a river bank 35.9 m above sea level, a legacy timed-search checkpoint, a quay where the working berth is on the other pier face, and a crew-only call 80 m from its quay. The shore recovery input waits for the launch after the landing survey, walks to its new boarding point and gives the physical journey time to finish. The flight to the islet and the four other recovery tapes retain their original inputs.
+
+To run the full samples use the release build of `tools/beach_rescue_probe.jo` with the same headless environment as the Recovery replay workflow. Set `BEACH_SEED=12345 BEACH_COUNT=80` for the original and `BEACH_SEED=81719 BEACH_COUNT=200` for the fresh sample. Each receipt records the actual dispatch harbour, arrival quay, survey frames, sea soundings, largest pilot step and a digest over the ready route points. With no sample count the program runs the fixed CI cases.
+
+## Dispatch measurements
+
+The original ten problem targets use the dispatch harbour chosen by the live call. A dispatch frame runs up to 32 sea soundings, then advances the shore survey if it needs another landing.
+
+| Original sample | Dispatch frames | Sea soundings during dispatch |
+|---:|---:|---:|
+| 1 | 669 | 7,235 |
+| 16 | 498 | 15,030 |
+| 21 | 2,612 | 48,707 |
+| 44 | 158 | 4,089 |
+| 47 | 1,141 | 14,595 |
+| 50 | 94 | 2,754 |
+| 53 | 7,133 | 226,840 |
+| 63 | 252 | 6,909 |
+| 71 | 477 | 14,298 |
+| 79 | 452 | 14,256 |
+
+On desktop-msi-redfox, the same 256 calls at 64 soundings used 152,059,489 inclusive Callgrind instructions after the routing change, averaging 593,982 per call against 1,709,493 on the base. The separate shore survey for sample 1 used 827,214,702 instructions across 442 calls at 64 checks, averaging 1,871,526 per call. These measurements exclude process startup and rendering. The shore and sea measurements describe separate phases. They are averages, rather than a worst-case frame cost.
