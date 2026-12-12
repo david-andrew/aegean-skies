@@ -1830,14 +1830,19 @@ On the rivers branch until it lands.
   degrees below the horizon that darker air gives way to the sky's own colour there: its haze,
   turned toward its top on the side away from a low sun, with the sun's glow and warmth round it.
   The far sea and the far land meet the sky in one soft band of air, never a dark band under a
-  hard step, and distant ranges fade into it. The horizon's own edge is covered by how much of each
+  hard step, and distant ranges fade into it. At dawn and dusk the sea meets the sky at the
+  colour of the [afterglow](#afterglow) in that direction. Low reflections pick up some of that
+  colour too. Distant ridges catch less of it, and once the sun sets the far clouds keep their
+  dark silhouettes. The horizon's own edge is covered by how much of each
   pixel lies below it, so a tilted horizon stays a smooth line.
 - **Code:** `air_tangent` and `horizon_glow` in `src/sky_air.jo` (the falloff below the tangent is
   the sky's own haze band, `exp(-18 y)`, mirrored); `SeaParams.haze_tangent`/`horizon_*` in
   `src/sea.jo` and `GroundParams.haze_tangent`/`horizon_*` with `ground_haze` in `src/terrain.jo`
   (the world terrain sets them; the old islands' ground, always close, does not); the edge's
   coverage in `far_sea_at`; `sea_intersection` in `src/render_space.jo` works in units of the eye's
-  sphere so the edge does not come in f32 steps from height.
+  sphere so the edge does not come in f32 steps from height. `glow_band_sample` in
+  `src/sky_air.jo` supplies the sky strip, `sky_reflect_glow` and `cloud_air_color`.
+  `glow_band_tangent` evaluates the same band at zero elevation for the sea and land.
 - **Capture:** `AEGEAN_VIEW="0 4000 -2000 3.1416 -0.25 12"` (and hour 18 for golden hour);
   `tests/temporal_stability_test.py` clip `pan_4000`.
 
