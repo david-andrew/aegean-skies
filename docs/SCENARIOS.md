@@ -292,6 +292,16 @@ scene in aegean.jo under "Kalamos put up again").
   name more on it, the pilot's. The morning after, the school plants **the garden** where Old Anna's house
   stood: she won't have it built again. Thirty-six plants, one for each name on that first list, and a
   lemon for Irene Mavrou, whom nobody tells.
+- **Helping** (`src/wire_asks.jo`, after the first morning's asks): one at a time, people come over
+  and ask. Irene, for the bag of letters to the post at Porto Vecchio (days 1–3); Maria or Despina,
+  for the box of medicine put by there (1–4); Kostas, for the gap in the line of hands (1–4) and
+  a box of nails from Paolo (6–12); Despina, for her cousin Farid, who tiles, to be fetched over
+  (7–11), and Farid, his roofs done, for a lift home; any of a house's people, for a ladder held
+  (5 on, in working hours). Each is an ordinary job on the board (his a day before anyone else's) or,
+  the line and the ladder, his hands for a while; each can be said no to, and the caique, or other
+  hands, see to it in the end (`help_minute`). What he saw to is spoken of for six days after
+  (`help_talk`), and at the supper a place is kept for him. `tests/help_asks_test.jo`;
+  `tools/quake_night.sh` `QN_AT=line` plays the line through.
 - **Tests:** `tests/rebuild_test.jo`; `tools/rebuild_replay.sh` plays the three weeks with saves and loads
   all through (the Hand replay workflow; `REBUILD_FROM=<k>` starts part way).
 - **Captures:** `AEGEAN_REBUILD="<day> <minute of the day>"` with `AEGEAN_WIRE_VIEW`.
