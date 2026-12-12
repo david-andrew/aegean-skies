@@ -1,0 +1,144 @@
+use '../src/flight.jo'
+use '../src/planes.jo'
+use '../src/air_taxi.jo'
+use '../src/sea_routes.jo'
+use '../src/vessel_types.jo'
+use '../src/world.jo'
+use '../src/settlements.jo'
+use '../src/tweaks.jo'
+import '../src/living_seed.jo' as seed
+import '../src/living_travel.jo' as travel
+import '../src/living_scene.jo' as scene
+import '../src/traffic.jo' as air
+
+assert(load_land(embed('../assets/terrain.bin')))
+init_settlements()
+
+test "a climb survey looks ahead of the run and keeps its start in the harbour":
+    harbor=seed.build_world().harbors[0]
+    loop deg in [120,150]:
+        wind=heading_vector(f64(deg)*PI/180.0)*6.0
+        loop run in [1012.0,1640.0,3020.0]:
+            lane=air.traffic_runway(harbor.center,harbor.out,wind,surface_height,240.0,run,true)
+            assert(lane.valid)
+            dir=heading_vector(lane.heading)
+            mark=lane.start+dir*350.0
+            assert(length(mark-harbor.center)<=2201)
+            assert(length(lane.start+dir*f32(run)-lane.touchdown)<0.1)
+            loop i in 0..int(run/10)+241:
+                d=f64(i)*10.0
+                p=lane.start+dir*f32(d)
+                assert(surface_height(f64(p.x),f64(p.z))<=max(0.0,(d-run)*0.065-90.0))
+    # The former 300 degree approach looked clear on its centreline.
+    # The Heron carried 500 m to the right during the turn onto final.
+    lane=air.traffic_runway(harbor.center,harbor.out,heading_vector(PI*5/3)*6.0,surface_height,240.0,1882.0,false)
+    assert(lane.valid)
+    dir=heading_vector(lane.heading)
+    p=lane.touchdown-dir*3700.0+vec3(-dir.z,0,dir.x)*500.0
+    assert(surface_height(f64(p.x),f64(p.z))<150)
+    dry=(x:f64,z:f64)->f64: 500.0
+    loop dep in [true,false]:
+        assert(not air.traffic_runway(harbor.center,harbor.out,vec3(0,0,0),dry,240.0,1200.0,dep).valid)
+
+test "the inshore chart goes round the Kalamos spit and survives a save in mid-search":
+    h=seed.build_world().harbors[1]
+    start=vec2(-2294.8584,1514.6268)
+    dock=h.docks[0].xz
+    # The old straight taxi actually struck land here.
+    crosses=false
+    loop i in 1..300:
+        if not sea_depth_ok(mix(start,dock,f32(i)/300.0),0.1): crosses=true
+    assert(crosses)
+    r=TaxiRoute()
+    assert(taxi_fix(r,start,dock,h.docks,h.out.xz,12.0)==none)
+    loop i in 0..5: assert(taxi_fix(r,start,dock,h.docks,h.out.xz,12.0)==none)
+    other=unwrap(from_text[TaxiRoute](to_text(r)))
+    loop i in 0..600:
+        before=r.probes
+        a=taxi_fix(r,start,dock,h.docks,h.out.xz,12.0)
+        b=taxi_fix(other,start,dock,h.docks,h.out.xz,12.0)
+        assert(r.probes-before<=TAXI_BUDGET and r.probes<=TAXI_LIMIT and a==b)
+        if a!=none: break
+    assert(r.lane.status==.ready and r.lane.points.len()>2 and r.lane.points==other.lane.points)
+    loop i in 1..r.lane.points.len():
+        a=r.lane.points[i-1]; b=r.lane.points[i]
+        n=int(ceil(f64(length(b-a))/5.0))
+        loop j in 0..n+1: assert(sea_depth_ok(mix(a,b,f32(j)/f32(n)),0.1))
+    # A berth change must invalidate the old path before any more steering.
+    assert(taxi_fix(r,start,h.buoy.xz,h.docks,h.out.xz,12.0)==none)
+    assert(r.goal==h.buoy.xz and r.lane.points.len()==0)
+
+test "a pilot cannot taxi through the pier or use a blocked chart as a direct leg":
+    h=seed.build_world().harbors[0]
+    pier=(h.center+h.out*40.0).xz
+    assert(not sea_depth_ok(pier,0.1))
+    r=TaxiRoute()
+    loop i in 0..600:
+        assert(taxi_fix(r,pier,h.buoy.xz,h.docks,h.out.xz,12.0)==none)
+        if r.lane.status==.blocked: break
+    assert(r.lane.status==.blocked and r.lane.reason!="" and r.probes<=TAXI_LIMIT)
+
+test "waiting while a pilot rounds the spit preserves the turns and the taxi burn":
+    w=seed.build_world(); h=w.harbors[1]
+    start=vec3(-2294.8584,1.65,1514.6268)
+    w.aircraft[1].pose.pos=start; w.aircraft[1].state=.approach
+    w.trips[0].destination=1; w.trips[0].claimed_dock=0
+    adapter=scene.SceneAdapter()
+    assert(scene.acquire_scene(w,adapter,1))
+    tr=air.Traffic(craft=1,person=2,trip=0,state=CraftState(position=start,on_water=true),
+        waypoint=w.trips[0].route.len()-2,plan=FlightPlan(phase=.taxi,taxi_target=h.docks[0]))
+    traffic=[tr]
+    assert(not air.taxi_charts_for_skip(traffic,w,adapter,24000))
+    loop i in 0..150:
+        if air.taxi_charts_for_skip(traffic,w,adapter,24000): break
+    assert(w.tick==0 and traffic[0].state.position==start)
+    air.fold_traffic_for_save(traffic,w,adapter)
+    t=w.trips[0]
+    assert(t.route.len()>3 and travel.water_legs(t)==t.route.len()-1)
+    fuel=w.aircraft[1].fuel_ml
+    ticks=0
+    loop k in 0..t.route.len()-2:
+        ticks+=t.segment_ticks[k]
+        travel.advance_trips(w,ticks)
+        assert(length(w.aircraft[1].pose.pos-t.route[k+1])<0.1 and length(w.aircraft[1].pose.vel)<5.01)
+        assert(w.aircraft[1].state==.taxi and fuel-w.aircraft[1].fuel_ml==ticks*20/60)
+
+test "the Minnow holds her sounded course back to Kalamos in a crosswind":
+    set_speed_scale(3.3); set_tweaks(Tweaks())
+    w=seed.build_world(); h=w.harbors[1]
+    spec=craft_spec(.minnow,build_craft(.minnow,LIVERIES[0]).contacts)
+    # Actual end of the fast rollout on the 120 degree flight from Porto.
+    start=vec3(-2467.63,0,1672.48)
+    w.trips[0].destination=1; w.trips[0].claimed_dock=0
+    w.trips[0].route=[start,h.docks[0]]; w.trips[0].water_taxi=true
+    tr=air.Traffic(craft=1,person=2,trip=0,kind=.minnow,spec=spec,state=water_start(spec,start,-PI/3))
+    air.start_traffic_plan(tr,w)
+    assert(tr.plan.phase==.taxi and not tr.air.departing)
+    e=FlightEnv(ground=surface_height,wind=heading_vector(PI*2.0/3.0)*6.0)
+    loop i in 0..60*300:
+        w.tick+=1
+        c=air.traffic_controls(tr,w,e)
+        step(tr.spec,tr.state,c,e,1.0/60.0)
+        assert(not tr.state.beached and not tr.state.crashed)
+        if tr.plan.phase==.done: break
+    assert(tr.plan.phase==.done and length(tr.state.position.xz-h.docks[0].xz)<4)
+    set_speed_scale(1)
+
+test "seaplane corridors stay closed to through shipping and an obstructed pilot waits through a skip":
+    w=seed.build_world(); h=w.harbors[0]
+    a=(h.center+h.out*1300.0).xz; b=(h.center+h.out*1900.0).xz
+    assert(not sea_harbor_lane_ok(h.buoy.xz,SeaLane(0,1,2,a,b,1.0,5.0)))
+    assert(sea_harbor_lane_ok(h.buoy.xz,SeaLane(0,-1,-1,a,b,0.1,12.0)))
+    start=h.center+h.out*40.0
+    w.aircraft[1].pose.pos=start; w.aircraft[1].state=.approach
+    adapter=scene.SceneAdapter()
+    assert(scene.acquire_scene(w,adapter,1))
+    traffic=[air.Traffic(craft=1,person=2,trip=0,state=CraftState(position=start,on_water=true),
+        waypoint=w.trips[0].route.len()-2,plan=FlightPlan(phase=.taxi,taxi_target=h.buoy))]
+    loop i in 0..150:
+        if air.taxi_charts_for_skip(traffic,w,adapter,24000): break
+    assert(traffic[0].taxi.lane.status==.blocked and w.trips[0].hold_until_tick==24000)
+    fuel=w.aircraft[1].fuel_ml
+    air.fold_traffic_for_save(traffic,w,adapter)
+    travel.advance_trips(w,24000)
+    assert(w.aircraft[1].pose.pos==start and w.aircraft[1].fuel_ml==fuel and w.aircraft[1].trip==0)

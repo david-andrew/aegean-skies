@@ -9,6 +9,7 @@ use 'prop_disc.jo'
 use 'flight_feedback.jo'
 use 'flight.jo'
 use 'air_pilot.jo'
+use 'air_taxi.jo'
 use 'combat.jo'
 use 'living_guard.jo'
 use 'living_transaction.jo'
@@ -51,6 +52,7 @@ struct Traffic:
     why_minute = -1
     combat_damage = false
     air: AirMind = AirMind()
+    taxi: TaxiRoute = TaxiRoute()
     # (a call for help answered, radio_help.jo: 1 coming down to lie alongside, 2 alongside, 3 off
     # again; its own trip taken up again once it is back up)
     assist_stage = 0
@@ -256,6 +258,7 @@ struct SceneFlightSnapshot:
     trip: int
     combat_damage = false
     air: AirMind = AirMind()
+    taxi: TaxiRoute = TaxiRoute()
     # (a call for help answered, radio_help.jo: 1 coming down to lie alongside, 2 alongside, 3 off
     # again; its own trip taken up again once it is back up)
     assist_stage = 0
@@ -270,6 +273,42 @@ traffic_profile = (w:living.World,person:int) -> AirProfile:
     if occ==.patrol:return AirProfile(.careful,280,0.98,true,true)
     AirProfile(altitude=280+f64(1000-w.people[person].traits.boldness)*0.1,friendly=soc>450)
 
+# Sound the *forward* side of a departure. The same slope and margin as
+# the glide survey apply in reverse from the far end of the water run.
+traffic_runway = (center: vec3, out: vec3, wind: vec3, ground: (f64,f64)->f64, altitude: f64, run: f64, departing: bool) -> AirRunway:
+    survey=water_lanes(center,out,wind,altitude,run)
+    # A long run may need a crosswind heading. Try these before
+    # abandoning the survey. Never shorten the water run to fit.
+    loop turn in [1.05,-1.05,1.4,-1.4]:
+        heading=survey.lanes[0].heading+turn
+        dir=heading_vector(heading)
+        loop off in [700.0,1300.0,2200.0]:
+            survey.lanes.push(WaterLane(center+out*f32(off),dir,vec3(-dir.z,0,dir.x),heading,survey.lanes[0].approach,run,24))
+    loop mut lane in survey.lanes:
+        if departing:
+            lane.target+=lane.dir*f32(run-350.0)
+            lane.dir=lane.dir*(-1.0)
+        lane.intervals=int(ceil((lane.approach+run)/60.0))
+    loop not survey_done(survey):
+        _=survey_water(survey,ground,3*(survey.lanes[0].intervals+1)*survey.lanes.len())
+        if let lane=survey.chosen:
+            if not departing and not clear_final_turn(lane,ground):
+                survey.chosen=none; survey.lane+=1; survey.sample=0
+                continue
+            start=lane.target+lane.dir*f32(if departing: run else: -350.0)
+            return AirRunway(start,lane.target,lane.heading,true)
+    AirRunway()
+
+# At the outer fix the aircraft still has to bank onto final. A Heron
+# turning over Porto carried 500 m across a clear centreline into a ridge.
+clear_final_turn = (lane: WaterLane, ground: (f64,f64)->f64) -> bool:
+    loop i in 0..11:
+        d=lane.approach-f64(i)*160.0
+        loop side in [-600.0,-300.0,300.0,600.0]:
+            p=lane.target-lane.dir*f32(d)+lane.side*f32(side)
+            if ground(f64(p.x),f64(p.z))>max(0.0,d*0.065-100.0): return false
+    true
+
 start_traffic_plan = (tr: mut Traffic, w: living.World):
     t = w.trips[tr.trip]; h = w.harbors[t.destination]
     out_heading = atan2(f64(w.harbors[t.origin].out.x), -f64(w.harbors[t.origin].out.z))
@@ -278,28 +317,38 @@ start_traffic_plan = (tr: mut Traffic, w: living.World):
     tr.plan = FlightPlan(target = h.center + h.out * 420.0, taxi_target = target,
         altitude = 240.0, speed = f64(data.AIRFRAMES[int(w.aircraft[tr.craft].kind)].cruise_mps),
         takeoff_heading = out_heading, landing_heading = atan2(-f64(h.out.x), f64(h.out.z)))
-    # (a lane with water for her own run-out: at the pure scale she touches at some 150 m/s and runs
-    # two kilometres and more on the water; the 500 m lane laid for the designed speeds ran Ricci
-    # onto the shore off Porto at 95 m/s. Where no lane is that long, the old one, as before)
-    touch = tr.spec.stall_speed * 1.3 * pure_k(tr.spec)
-    landing=air_runway(h.center,h.out,conditions.wind_at(w,h.center),surface_height,tr.plan.altitude,rollout=max(500.0,touch*touch/8.8))
-    if not landing.valid: landing=air_runway(h.center,h.out,conditions.wind_at(w,h.center),surface_height,tr.plan.altitude)
-    if landing.valid:tr.plan.target=landing.touchdown;tr.plan.landing_heading=landing.heading
-    tr.air=AirMind()
-    # (and one with water for her run off it: on the 500 m lane at the pure scale she was still on the
-    # water at a hundred metres a second when it ran out, and ran up the shore west of Porto Vecchio)
-    departure=air_runway(w.harbors[t.origin].center,w.harbors[t.origin].out,conditions.wind_at(w,tr.state.position),surface_height,tr.plan.altitude,rollout=max(500.0,touch*touch/8.8))
-    if not departure.valid: departure=air_runway(w.harbors[t.origin].center,w.harbors[t.origin].out,conditions.wind_at(w,tr.state.position),surface_height,tr.plan.altitude)
-    if departure.valid and tr.state.on_water and not t.harbor_move:
-        tr.air.departing=true;tr.air.departure=departure.start;tr.plan.takeoff_heading=departure.heading
-    tr.waypoint = max(t.segment + 1, if tr.state.on_water: 2 else: 1)
-    # A folded final taxi resumes taxiing, rather than taking off again.
-    if tr.state.on_water and length(tr.state.position - h.center) < 1000 and (t.origin != t.destination or t.segment >= t.route.len() - 2):
-        tr.waypoint = t.route.len() - 2; tr.plan.phase = .taxi; tr.air.departing=false
-    else if not tr.state.on_water:
+    tr.air=AirMind(); tr.taxi=TaxiRoute()
+    wet_legs=travel.water_legs(t)
+    tr.waypoint = max(t.segment + 1, if tr.state.on_water: max(2,wet_legs+1) else: 1)
+    tr.route_key = hash(t.route)
+    # A folded final taxi can be well over a kilometre from the harbour.
+    final_taxi = t.water_taxi and wet_legs==t.route.len()-1
+    at_destination=length(tr.state.position - h.center) < 1000 and (t.origin != t.destination or t.segment >= t.route.len() - 2)
+    if t.harbor_move or (tr.state.on_water and (final_taxi or at_destination)):
+        tr.waypoint = t.route.len() - 2; tr.plan.phase = .taxi
+        return
+    touch=tr.spec.stall_speed*1.3*pure_k(tr.spec)
+    # At the pure speed scale a fast hull can still be running at
+    # 100 m/s when the original 500 m lane ends.
+    run=max(500.0,touch*touch/8.8)
+    landing=traffic_runway(h.center,h.out,conditions.wind_at(w,h.center),surface_height,tr.plan.altitude,run,false)
+    if not landing.valid:
+        tr.taxi.lane.reason="No clear approach and run-out."
+        tr.taxi.retry_at=w.tick+1800
+        return
+    tr.plan.target=landing.touchdown; tr.plan.landing_heading=landing.heading
+    if tr.state.on_water:
+        origin=w.harbors[t.origin]
+        departure=traffic_runway(origin.center,origin.out,conditions.wind_at(w,tr.state.position),surface_height,tr.plan.altitude,run,true)
+        if not departure.valid:
+            tr.taxi.lane.reason="No clear climb out of the harbour."
+            tr.taxi.retry_at=w.tick+1800
+            return
+        tr.air.departing=true; tr.air.departure=departure.start; tr.plan.takeoff_heading=departure.heading
+    else:
         tr.plan.phase = .cruise
         # Preserve an already aligned descent across an abstract/scene handoff.
-        inward = heading_vector(tr.plan.landing_heading ?? tr.plan.takeoff_heading)
+        inward = heading_vector(landing.heading)
         delta = tr.plan.target - tr.state.position; delta.y = 0
         along = f64(dot(delta, inward))
         cross_track = length(delta - inward * f32(along))
@@ -307,12 +356,6 @@ start_traffic_plan = (tr: mut Traffic, w: living.World):
         approach_distance = max(1800.0, tr.plan.altitude / 0.065 + 500.0)
         if along > 0 and along < approach_distance and cross_track < 200 and tr.state.position.y < 280 and length(v) > 1 and dot(normalize(v), inward) > 0.85:
             tr.waypoint = t.route.len() - 2; tr.plan.phase = .descend
-    if t.harbor_move:
-        tr.plan.phase=.taxi; tr.waypoint=t.route.len()-2
-        # (a berth service begins at the berth: cast off. Taken into the scene still made fast, she was
-        # told to taxi and never let go, and sat there for good with the berth never freed)
-        if tr.state.moored: unmoor(tr.state)
-    tr.route_key = hash(t.route)
 
 _acquire_traffic = (tr: mut Traffic, w: mut living.World, adapter: mut scene.SceneAdapter):
     if not scene.acquire_scene(w, adapter, tr.craft): return
@@ -327,7 +370,7 @@ _acquire_traffic = (tr: mut Traffic, w: mut living.World, adapter: mut scene.Sce
         if snapshot is SceneFlightSnapshot and snapshot.trip == tr.trip:
             tr.state = snapshot.state; tr.plan = snapshot.plan
             tr.waypoint = snapshot.waypoint; tr.route_key = snapshot.route_key
-            tr.combat_damage = snapshot.combat_damage;tr.air=snapshot.air
+            tr.combat_damage = snapshot.combat_damage;tr.air=snapshot.air;tr.taxi=snapshot.taxi
             _restore_snapshot_health(tr.state,tr.spec,w,tr.craft)
     w.aircraft[tr.craft].scene_extension = ""; w.aircraft[tr.craft].scene_extension_tick = -1
 
@@ -337,6 +380,15 @@ _physical_remainder = (tr: Traffic, w: living.World) -> vec3[]:
     t = w.trips[tr.trip]
     points = [tr.state.position]
     last = t.route.len() - 2
+    # Sleep and waiting use this same hand-off. Keep the remaining
+    # corners, or sleeping during a taxi cuts right across the spit.
+    if tr.state.on_water and (tr.air.departing or tr.plan.phase==.taxi):
+        goal=if tr.air.departing: tr.air.departure else: tr.plan.taxi_target
+        if tr.taxi.goal==goal.xz and tr.taxi.lane.status==.ready:
+            loop i in tr.taxi.next..tr.taxi.lane.points.len():
+                q=tr.taxi.lane.points[i]
+                if q!=goal.xz: points.push(vec3(q.x,0,q.y))
+            if tr.air.departing: points.push(goal)
     if tr.waypoint < last:
         loop k in tr.waypoint..last: points.push(t.route[k])
     if tr.plan.phase == .takeoff or tr.plan.phase == .climb or tr.plan.phase == .cruise:
@@ -388,23 +440,35 @@ traffic_controls = (tr: mut Traffic, w: living.World, e: FlightEnv, contacts:Air
     # Hold calmly at the dock while the boarding pilot walks along the pier and climbs into the cockpit.
     if tr.boarding_hold and tr.state.on_water and length(tr.state.velocity.xz) < 3.0:
         return Controls(throttle = 0.0, water_brake = 1.0, anchor = true)
-    # (that hold's anchor makes her fast, and fast she stays: her pilot aboard, she casts off; else
-    # she lay tied at the berth for good, departing, and kept the berth from everyone, the
-    # player's aircraft waiting off a full Porto among them)
-    # (and a berth service, sent across the harbour to free the berth: cast off too, or she sat made
-    # fast at it for good with her engine running, the berth never freed)
-    if tr.state.moored and tr.state.on_water and (tr.air.departing or tr.plan.phase == .takeoff or (w.trips[tid].harbor_move and tr.plan.phase == .taxi)): unmoor(tr.state)
-    # Sail away from the berth at taxi speed before aligning for the water run.
+    # A failed runway survey never licenses an unsurveyed short run.
+    # Wait for a wind change at the mooring, or circle if already aloft.
+    if tr.taxi.retry_at>0 and w.tick>=tr.taxi.retry_at: start_traffic_plan(tr,w)
+    if tr.taxi.retry_at>0:
+        if tr.state.on_water: return Controls(water_brake=1,anchor=true)
+        aim=tr.state.position+heading_vector(heading(tr.state)+0.45)*1800.0
+        return air_waypoint_controls(tr.spec,tr.state,e,aim,350.0,tr.spec.cruise_speed)
+    if tr.state.moored and tr.state.on_water and tr.plan.phase==.takeoff and not tr.air.departing: unmoor(tr.state)
+    # Finish running out before surveying from the actual stopping point.
+    fix=tr.plan.taxi_target
+    if tr.air.departing or (tr.plan.phase==.taxi and tr.state.on_water):
+        if length(tr.state.velocity)>7: return Controls(water_brake=1)
+        h=w.harbors[if tr.air.departing: w.trips[tid].origin else: dest]
+        goal=if tr.air.departing: tr.air.departure else: tr.plan.taxi_target
+        next=taxi_fix(tr.taxi,tr.state.position.xz,goal.xz,h.docks,h.out.xz,tr.spec.span)
+        if next==none: return Controls(water_brake=1,anchor=true)
+        if tr.state.moored: unmoor(tr.state)
+        fix=vec3(next!.x,0,next!.y)
     if tr.air.departing:
-        taxi=FlightPlan(phase=.taxi,initialized=true,taxi_target=tr.air.departure)
+        taxi=FlightPlan(phase=.taxi,initialized=true,taxi_target=fix)
         c=air_autopilot(tr.spec,tr.state,taxi,e);c.anchor=false
-        air_think(tr.air,profile,tr.craft,dest,tr.state,tr.spec,tr.air.departure,contacts,[],player,w.tick,e)
+        air_think(tr.air,profile,tr.craft,dest,tr.state,tr.spec,fix,contacts,[],player,w.tick,e)
         tr.air.manner=.departure_taxi
         if tr.air.avoiding and not tr.air.yield_water:
             taxi.taxi_target=tr.air.aim;c=air_autopilot(tr.spec,tr.state,taxi,e);c.anchor=false
         if tr.air.yield_water:c.throttle=0;c.water_brake=1
-        if length((tr.state.position-tr.air.departure).xz)<12 and length(tr.state.velocity)<2:
+        if fix.xz==tr.air.departure.xz and length((tr.state.position-tr.air.departure).xz)<12 and length(tr.state.velocity)<2:
             tr.air.departing=false;tr.plan.phase=.takeoff;unmoor(tr.state)
+            tr.taxi=TaxiRoute()
         return c
     if tr.plan.phase==.takeoff and tr.state.on_water and length(tr.state.velocity)<5:
         error=angle_delta(tr.plan.takeoff_heading,heading(tr.state))
@@ -431,7 +495,7 @@ traffic_controls = (tr: mut Traffic, w: living.World, e: FlightEnv, contacts:Air
     # a landing or stop a taxi, and retries remain the existing FlightPlan's responsibility.
     # (on the water her way is her own: taxiing, to the berth or the buoy, not out to where she came down;
     # on her run, along it, not off towards where she is going)
-    heading_to = if tr.plan.phase == .taxi: tr.plan.taxi_target else: if tr.plan.phase == .takeoff and tr.state.on_water: tr.state.position + heading_vector(tr.plan.takeoff_heading) * 1000.0 else: tr.plan.target
+    heading_to = if tr.plan.phase == .taxi: fix else: if tr.plan.phase == .takeoff and tr.state.on_water: tr.state.position + heading_vector(tr.plan.takeoff_heading) * 1000.0 else: tr.plan.target
     air_think(tr.air,profile,tr.craft,dest,tr.state,tr.spec,heading_to,contacts,[],player,w.tick,e)
     # (coming in to her own berth, an aircraft moored at the next is no bar, nor one lying off to the
     # side: the berths are nineteen metres apart and she keeps thirty off anything lying still, so she
@@ -456,6 +520,9 @@ traffic_controls = (tr: mut Traffic, w: living.World, e: FlightEnv, contacts:Air
     if tr.state.on_water and tr.air.avoiding:
         taxi=FlightPlan(phase=.taxi,initialized=true,taxi_target=tr.air.aim)
         c=air_autopilot(tr.spec,tr.state,taxi,e);c.anchor=false;return c
+    if tr.plan.phase==.taxi and fix.xz!=tr.plan.taxi_target.xz:
+        taxi=FlightPlan(phase=.taxi,initialized=true,taxi_target=fix)
+        return air_autopilot(tr.spec,tr.state,taxi,e)
     air_autopilot(tr.spec, tr.state, tr.plan, e)
 
 # Berths can change while the plane is approaching (notably when the player docks).
@@ -744,15 +811,39 @@ update_traffic = (traffic: mut Traffic[], w: mut living.World, adapter: mut scen
             battle.actors[ci].present=tr.materialized and tr.visible
     battle.render_alpha=clamp(adapter.accumulator/FIXED_DT,0.0,1.0)
 
+# A save can resume an unfinished chart exactly. A time skip needs the
+# actual corners before it advances the abstract pilots. Finish the same
+# search in slices during the fade, without advancing clocks or bodies.
+taxi_charts_for_skip = (traffic: mut Traffic[], w: mut living.World, adapter: scene.SceneAdapter, until: int) -> bool:
+    loop k in 0..traffic.len():
+        tr=traffic[k]
+        if not scene.scene_bound(adapter,tr.craft) or not tr.state.on_water: continue
+        if tr.taxi.retry_at>0:
+            w.trips[tr.trip].hold_until_tick=until
+            continue
+        if not tr.air.departing and tr.plan.phase!=.taxi: continue
+        t=w.trips[tr.trip]
+        h=w.harbors[if tr.air.departing: t.origin else: t.destination]
+        goal=if tr.air.departing: tr.air.departure else: tr.plan.taxi_target
+        loop i in 0..4:
+            if taxi_fix(tr.taxi,tr.state.position.xz,goal.xz,h.docks,h.out.xz,tr.spec.span)!=none: break
+            if tr.taxi.lane.status==.blocked: break
+        traffic[k].taxi=tr.taxi
+        if tr.taxi.lane.status==.blocked: w.trips[tr.trip].hold_until_tick=until
+        else if tr.taxi.lane.status!=.ready: return false
+    true
+
 # Synchronize NPCs at a completed fixed tick. Use fold_living_scene_for_save for a bound player.
 # On reload only an exact matching tick restores hidden state; abstract motion invalidates it.
 fold_traffic_for_save = (traffic: mut Traffic[], w: mut living.World, adapter: mut scene.SceneAdapter):
     loop mut tr in traffic:
         if not scene.scene_bound(adapter, tr.craft): continue
-        state = SceneFlightSnapshot(tr.state, tr.plan, tr.waypoint, tr.route_key, tr.trip,tr.combat_damage,tr.air)
+        state = SceneFlightSnapshot(tr.state, tr.plan, tr.waypoint, tr.route_key, tr.trip,tr.combat_damage,tr.air,tr.taxi)
         guiding = tr.waypoint < w.trips[tr.trip].route.len() - 2
         scene.release_scene(w, adapter, tr.craft, _physical_remainder(tr, w))
-        state.waypoint = if guiding: 1 else: w.trips[tr.trip].route.len() - 2
+        t=w.trips[tr.trip]
+        state.waypoint = if guiding: 1 else: t.route.len()-2
+        if guiding and tr.air.departing and t.route[1].y<8: state.waypoint+=travel.water_legs(t)
         state.route_key = hash(w.trips[tr.trip].route)
         w.aircraft[tr.craft].scene_extension = to_text(state)
         w.aircraft[tr.craft].scene_extension_tick = w.tick
