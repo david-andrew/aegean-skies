@@ -70,6 +70,23 @@ try {
     await send('Page.navigate', {url: 'about:blank'});
     await sleep(300);
   }
+  // the quake at Kalamos in an ordinary game, and its weeks after (debug only: AEGEAN_QUAKE,
+  // AEGEAN_REBUILD), booted in the same page: the world's own, not the scenarios' smaller one
+  for (const [name, query, marker] of [['quake', 'AEGEAN_QUAKE=now', 'QUAKE set'], ['rebuild', 'AEGEAN_REBUILD=20%201100', 'REBUILD day']]) {
+    logs = []; errors = [];
+    await send('Page.navigate', {url: `${served.url}?AEGEAN_TITLE=0&AEGEAN_SEED=5&SLOPPY_NO_AUDIO=1&${query}`});
+    let n = 0, said = false;
+    const end = Date.now() + 240000;
+    while (Date.now() < end && errors.length === 0) {
+      n = await frames();
+      said = logs.some((l) => l.includes(marker));
+      if (said && n >= FRAMES * 3) break;
+      await sleep(250);
+    }
+    if (said && n >= FRAMES * 3 && errors.length === 0) console.log(`PASS  ${name} (${query}): ${n} frames, no errors`);
+    else { failed++; console.log(`FAIL  ${name} (${query}): marked=${said} frames=${n}/${FRAMES * 3} error=${errors[0] ?? '(none: timed out)'}`); }
+    await send('Page.navigate', {url: 'about:blank'});
+  }
 } finally {
   try { ws?.close(); } catch {}
   browser.kill('SIGKILL');
