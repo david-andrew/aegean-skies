@@ -128,3 +128,26 @@ she was let up; `AEGEAN_AIRSHIP` also traces her every ten seconds).
   days, they talk of having seen her, and the Courier reports it for two. If the two countries are at
   war when she was to go, the Courier, the wireless and the talk say she is put off, for three days.
   `tests/airship_words_test.jo`.
+- **The night at Kalamos** (`what` "night"; src/airship.jo "the night down", src/airship_night.jo), behind
+  the same switches (`AEGEAN_AIRSHIP=squall|coming_down|moored [seconds]`; the Place page's second row).
+  A squall some two kilometres short of the islands carries away her starboard after propeller (its
+  disc stops; a little vapour trails from the car while she is on three engines). She turns for
+  Kalamos, comes in over its square low enough to drop a weighted bag where it falls, and holds over
+  the upper fields at 110 m. One of the village comes out, fetches the bag, carries it to the square
+  and reads it out; then the village's people come out of their doors (48 of them, drawn as one crowd
+  in the place's own dress, the way the big towns' unnamed people are) and walk up through the square
+  to her lines, a lantern in every third pair of hands after dark. When two in three have a line she is
+  walked down onto them, turned to lie east and west along the field, her keel 8 m over the highest
+  ground under her, and lies there the night. When the message is read her engineer's want goes to
+  Porto Vecchio, and the part is posted there as an ordinary, refusable job (`ErrandKind.part`, a
+  magneto in a crate, Porto Vecchio to Kalamos: the core harbours' jobs want someone at a core harbour
+  to post them, and Kalyrassa has nobody the world knows by name); any of the island's couriers may
+  take it as with any job. At seven the morning after, if it has come she is let up at half past seven;
+  if not, a fisherman's caique (Porto Vecchio's, or Kalamos's going over for it, once one is home from
+  the morning's fishing) goes for it and she is let up the morning after. Let up, she flies back onto
+  her own cached track, lined up on it, and takes it up where she would have been, the little she
+  misses it by closed over a minute, on to Kalyrassa. Every stage, the bag, the fetcher and each hand's
+  walk are pure functions of the entry (`till`: when she is let up, 0 until the morning decides it;
+  `job`; `sent`: the caique's trip) and the clock, so a save, a load or a skip finds them where they
+  were. Cost: the 48 hands and their lines add about 0.6 ms on the laptop's GPU and 0.4 ms of CPU on the
+  phone, which holds its 30 fps. `tests/airship_night_test.jo`.

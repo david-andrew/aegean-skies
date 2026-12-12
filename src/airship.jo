@@ -15,6 +15,7 @@ use 'life_types.jo'
 use 'world_change_types.jo'
 use 'world_changes.jo'
 import 'world.jo' as terrain
+use 'airship_look.jo'
 
 const AIRSHIP_FROM = vec3(161100.0, 0.0, -59500.0)   # her shed, inland of Orenthessa's harbour
 const AIRSHIP_TO = vec3(-120480.0, 0.0, -87700.0)    # her mooring at Kalyrassa aerodrome, by its apron
@@ -55,13 +56,13 @@ struct AirshipTrack:
 
 _airship_track = AirshipTrack()
 
-_ground = (x: f64, z: f64) -> f64: max(0.0, terrain.height(x, z))
+airship_ground = (x: f64, z: f64) -> f64: max(0.0, terrain.height(x, z))
 
 _turn = (a: f64, b: f64) -> f64: atan2(sin(a - b), cos(a - b))
 
 # On her lines at a place: let up from it, or come down to it.
 airship_moored_at = (at: vec3, yaw: f64) -> AirshipPose:
-    AirshipPose(pos = vec3(at.x, f32(_ground(f64(at.x), f64(at.z)) + AIRSHIP_MOORED), at.z), yaw = yaw)
+    AirshipPose(pos = vec3(at.x, f32(airship_ground(f64(at.x), f64(at.z)) + AIRSHIP_MOORED), at.z), yaw = yaw)
 
 # Her whole crossing, from the entry: a pose a second, from her shed to her mooring.
 airship_track = (moves: int, fx: f64, fz: f64) -> AirshipTrack:
@@ -93,9 +94,9 @@ airship_track = (moves: int, fx: f64, fz: f64) -> AirshipTrack:
         ahead = 0.0
         loop k in 0..5:
             q = p.pos + fwd * f32(f64(k) * 600.0)
-            ahead = max(ahead, _ground(f64(q.x), f64(q.z)))
+            ahead = max(ahead, airship_ground(f64(q.x), f64(q.z)))
         cruise = max(AIRSHIP_HIGH, ahead + AIRSHIP_CLEAR)
-        want_high = if slowing: _ground(f64(goals[goal].x), f64(goals[goal].z)) + AIRSHIP_MOORED + (cruise - AIRSHIP_MOORED) * clamp((far - 600.0) / (AIRSHIP_SLOWING - 600.0), 0.0, 1.0) else: cruise
+        want_high = if slowing: airship_ground(f64(goals[goal].x), f64(goals[goal].z)) + AIRSHIP_MOORED + (cruise - AIRSHIP_MOORED) * clamp((far - 600.0) / (AIRSHIP_SLOWING - 600.0), 0.0, 1.0) else: cruise
         want_high = max(want_high, ahead + (if slowing: AIRSHIP_MOORED else: AIRSHIP_CLEAR * 0.6))
         p.climb += clamp(clamp((want_high - f64(p.pos.y)) * 0.05, -4.0, 4.0) - p.climb, -0.5, 0.5)
         # (and the wind takes her, less as she slows to come down: her crew hold her into it)
@@ -113,10 +114,10 @@ airship_of = (w: World) -> WorldChange?:
     none
 
 # A crossing set to begin at the tick `moves`, in this wind (any before it ended).
-airship_set = (w: mut World, moves: int, fx: f64, fz: f64) -> int:
+airship_set = (w: mut World, moves: int, fx: f64, fz: f64, night: bool = false) -> int:
     loop i in 0..w.changes.len():
         if w.changes[i].kind == .airship and w.changes[i].ended < 0: w.changes[i].ended = w.minute
-    world_change_add(w, WorldChange(kind = .airship, what = "crossing", x = f64(AIRSHIP_FROM.x), z = f64(AIRSHIP_FROM.z), moves = moves, fx = fx, fz = fz, word = "due"))
+    world_change_add(w, WorldChange(kind = .airship, what = if night: "night" else: "crossing", x = f64(AIRSHIP_FROM.x), z = f64(AIRSHIP_FROM.z), moves = moves, fx = fx, fz = fz, word = "due", job = -1, sent = -1))
 
 # None of it (the debug menu's None).
 airship_clear = (w: mut World):
@@ -135,7 +136,9 @@ airship_settle = (w: mut World):
         c = w.changes[i]
         if c.kind != .airship or c.ended >= 0 or w.tick < c.moves: continue
         if c.word == "due": w.changes[i].word = if _at_war(w, AIRSHIP_KALYRA, AIRSHIP_ORENTHIA): "put_off" else: "flying"
-        if w.changes[i].word == "flying":
+        if w.changes[i].word == "flying" and c.what == "night":
+            if c.till > 0 and w.tick >= airship_night(c.moves, c.fx, c.fz, c.till).t_arrive: w.changes[i].word = "arrived"
+        else if w.changes[i].word == "flying":
             t = airship_track(c.moves, c.fx, c.fz)
             if w.tick >= c.moves + t.arrived * AIRSHIP_STEP: w.changes[i].word = "arrived"
 
@@ -147,6 +150,7 @@ airship_now = (w: World) -> AirshipNow:
     if c.word == "put_off" or (c.word == "due" and w.tick >= c.moves and _at_war(w, AIRSHIP_KALYRA, AIRSHIP_ORENTHIA)):
         return AirshipNow(stage = "put_off", pose = shed, left = c.moves, arrives = c.moves)
     if w.tick < c.moves: return AirshipNow(stage = "due", pose = shed, left = c.moves, arrives = c.moves)
+    if c.what == "night": return airship_night_now(w, c)
     t = airship_track(c.moves, c.fx, c.fz)
     arrives = c.moves + t.arrived * AIRSHIP_STEP
     if w.tick >= arrives: return AirshipNow(stage = "arrived", pose = t.poses[t.arrived], left = c.moves, arrives = arrives)
@@ -166,3 +170,271 @@ airship_over_in = (tick: int, seconds: f64, fx: f64, fz: f64) -> int:
         dd = f64(dot(d, d))
         if dd < near: near = dd; best = k
     tick - best * AIRSHIP_STEP + int(seconds * 60.0)
+
+# ---------------- the night down (`what` "night") ----------------
+# Her crossing as the plan has it: a squall short of the islands carries away her starboard after
+# engine car's propeller; on three engines she turns for Kalamos, comes in over its square low enough
+# to drop a weighted bag (someone fetches it, and reads it out: hands wanted for her lines), and holds
+# over the upper fields while the town walks up to them. When most have her lines she comes down onto
+# them, and lies the night there. Her engineer wants a part (src/airship_night.jo posts the job, and
+# sends a caique for it if nobody has flown it by the morning); the morning after it has come she is
+# let up at half past seven, and flies back onto her own track to Kalyrassa, taking it up where she
+# would have been on it. All of it a pure function of the entry, its `till` (the tick she is let up,
+# 0 until the morning decides it) and the terrain, as her plain crossing is.
+const AIRSHIP_FIELD = vec3(-1200.0, 0.0, -80.0)       # Kalamos's upper fields: their middle
+const AIRSHIP_SQUARE = vec3(-1110.0, 0.0, 1000.0)     # Kalamos's square, where the bag is to fall
+const AIRSHIP_HOLD = 110.0          # m over the field she holds at while the hands walk up
+const AIRSHIP_HELD = 8.0            # m her keel rides over the highest ground under her on her lines
+const AIRSHIP_LAME = 64.0           # m/s on three engines (as the world draws speeds)
+const AIRSHIP_DOWN_SECONDS = 60     # s to come down onto the lines
+const AIRSHIP_HANDS = 48            # (the hands drawn: the village's people, as many as the phone holds)
+const AIRSHIP_WALK = 1.4            # m/s they walk
+const AIRSHIP_LIFT_MINUTE = 450     # local 07:30
+const AIRSHIP_LAME_ENGINE = 3       # (the starboard after car's)
+const AIRSHIP_BLEND = 60            # s over which her way back onto the track closes
+
+struct AirshipHand:
+    path: vec3[]                    # from her door to her place at a line (ground)
+    length = 0.0
+    leaves = 0                      # the tick she sets out, and is there
+    there = 0
+
+struct AirshipNight:
+    moves = -1
+    fx = 0.0
+    fz = 0.0
+    till = -1
+    damaged = 0                     # the step of her track the squall takes her
+    divert: AirshipPose[]           # a pose a second from there to holding over the field
+    bag_step = 0                    # (of `divert`) the bag let go over the square
+    bag_at: vec3 = vec3(0, 0, 0)    # where it falls
+    fetch: vec3 = vec3(0, 0, 0)     # the door the one who fetches it comes out of
+    t_damage = 0
+    t_bag = 0
+    t_fetched = 0                   # picked up
+    t_read = 0                      # read out in the square: the hands set out
+    t_hold = 0                      # holding over the field
+    t_down = 0                      # coming down onto the lines, from
+    t_held = 0                      # and on them
+    hands: AirshipHand[]
+    held: AirshipPose = AirshipPose()
+    rejoin: AirshipPose[]           # from her lines back onto her track (when `till` is known)
+    joins = 0                       # the step of her track she takes up again
+    t_rejoin = 0
+    t_arrive = 0
+
+_airship_night = AirshipNight()
+
+airship_ground_at = (p: vec3) -> vec3: vec3(p.x, f32(airship_ground(f64(p.x), f64(p.z))), p.z)
+
+# Flying to the goals in turn, from `start`: a pose a second. The last goal held over at `end_high` m
+# (or, `through`, flown through at speed: back onto her track).
+_airship_fly = (start: AirshipPose, goals: vec3[], fx: f64, fz: f64, cruise: f64, end_high: f64, through: bool, switch: f64 = 1500.0) -> AirshipPose[]:
+    out: AirshipPose[] = []
+    p = start
+    goal = 0
+    before = 1e30
+    loop step in 0..AIRSHIP_STEPS:
+        out.push(p)
+        to = goals[goal] - p.pos
+        far = sqrt(f64(to.x) * f64(to.x) + f64(to.z) * f64(to.z))
+        last = goal == goals.len() - 1
+        if not last and far < switch:
+            goal += 1; continue
+        # (flying through: at her nearest to it, which she can't always turn onto exactly)
+        if last and through and (far < 60.0 or (far < 800.0 and far > before)): break
+        if last: before = far
+        if last and not through and far < 40.0 and p.speed < 6.0 and abs(p.climb) < 0.3: break
+        want = atan2(f64(to.x), f64(to.z))
+        p.yaw += clamp(_turn(want, p.yaw), -AIRSHIP_TURN, AIRSHIP_TURN)
+        slowing = last and not through and far < 3000.0
+        want_speed = if slowing: max(0.0, cruise * (far - 30.0) / 3000.0) else: cruise
+        p.speed += clamp(want_speed - p.speed, -1.0, 0.6)
+        fwd = vec3(f32(sin(p.yaw)), 0, f32(cos(p.yaw)))
+        ahead = 0.0
+        loop k in 0..5:
+            q = p.pos + fwd * f32(f64(k) * 400.0)
+            ahead = max(ahead, airship_ground(f64(q.x), f64(q.z)))
+        want_high = if last and not through: max(airship_ground(f64(goals[goal].x), f64(goals[goal].z)) + end_high, ahead + 60.0) else: max(end_high, ahead + 150.0)
+        p.climb += clamp(clamp((want_high - f64(p.pos.y)) * 0.05, -4.0, 4.0) - p.climb, -0.5, 0.5)
+        drift = if slowing: clamp((far - 30.0) / 3000.0, 0.0, 1.0) else: 1.0
+        p.pos = p.pos + fwd * f32(p.speed) + vec3(f32(fx * drift), f32(p.climb), f32(fz * drift))
+    out
+
+_airship_pose_at = (poses: AirshipPose[], f: f64) -> AirshipPose:
+    if poses.len() == 0: return AirshipPose()
+    i = clamp(int(f), 0, poses.len() - 1)
+    if i >= poses.len() - 1: return poses[poses.len() - 1]
+    u = f - f64(i)
+    a = poses[i]; b = poses[i + 1]
+    AirshipPose(pos = a.pos + (b.pos - a.pos) * f32(u), yaw = a.yaw + _turn(b.yaw, a.yaw) * u, speed = a.speed + (b.speed - a.speed) * u, climb = a.climb + (b.climb - a.climb) * u)
+
+_walk_ticks = (m: f64) -> int: int(m / AIRSHIP_WALK * 60.0)
+
+# The k-th of the village's doors (round the square, the same every time).
+airship_door = (k: int) -> vec3:
+    a = f64(k) * 2.399963
+    r = 22.0 + f64((k * 37) % 50)
+    airship_ground_at(AIRSHIP_SQUARE + vec3(f32(cos(a) * r), 0, f32(sin(a) * r)))
+
+# Where the k-th hand stands at her line, in her own frame on her lines: down both sides of her.
+airship_hand_spot = (held: AirshipPose, k: int) -> vec3:
+    side = if k % 2 == 0: 1.0 else: -1.0
+    along = -95.0 + 190.0 * f64(k / 2) / f64(max(1, AIRSHIP_HANDS / 2 - 1))
+    out = AIRSHIP_R + 9.0 + f64((k * 13) % 5)
+    local = vec3(f32(side * out), 0, f32(along))
+    c = cos(held.yaw); s = sin(held.yaw)
+    w = vec3(f32(f64(local.x) * c + f64(local.z) * s), 0, f32(-f64(local.x) * s + f64(local.z) * c))
+    airship_ground_at(held.pos + w)
+
+# The line's end on her hull for the k-th hand, in her own frame.
+airship_line_root = (k: int) -> vec3:
+    side = if k % 2 == 0: 1.0 else: -1.0
+    along = -95.0 + 190.0 * f64(k / 2) / f64(max(1, AIRSHIP_HANDS / 2 - 1))
+    r = airship_radius(along)
+    vec3(f32(side * r * 0.7), f32(-r * 0.7), f32(along))
+
+# The first tick of the local minute `m` at or after `tick`.
+airship_next_local = (tick: int, m: int) -> int:
+    day = 1440 * TICKS_PER_MINUTE
+    local = ((tick / TICKS_PER_MINUTE + EPOCH_LOCAL_MINUTE) % 1440 + 1440) % 1440
+    start = tick - local * TICKS_PER_MINUTE - tick % TICKS_PER_MINUTE
+    at = start + m * TICKS_PER_MINUTE
+    if at < tick: at += day
+    at
+
+# The night's plan from the entry: cached, the same every time it is made.
+airship_night = (moves: int, fx: f64, fz: f64, till: int) -> AirshipNight:
+    global _airship_night
+    n0 = _airship_night
+    if n0.moves == moves and n0.fx == fx and n0.fz == fz and n0.till == till and n0.divert.len() > 0: return n0
+    n = AirshipNight(moves = moves, fx = fx, fz = fz, till = till)
+    a = airship_track(moves, fx, fz)
+    # (the squall: some two kilometres short of the islands)
+    best = 0; near = 1e30
+    loop k in 0..a.poses.len():
+        d = a.poses[k].pos.xz - AIRSHIP_OVER.xz
+        if f64(dot(d, d)) < near: near = f64(dot(d, d)); best = k
+    n.damaged = max(1, best - 25)
+    n.t_damage = moves + n.damaged * AIRSHIP_STEP
+    square = airship_ground_at(AIRSHIP_SQUARE)
+    n.divert = _airship_fly(a.poses[n.damaged], [square + vec3(0, 200, 0), AIRSHIP_FIELD], fx, fz, AIRSHIP_LAME, AIRSHIP_HOLD, false, 150.0)
+    n.t_hold = n.t_damage + (n.divert.len() - 1) * AIRSHIP_STEP
+    # (the bag let go nearest the square, falling where she was)
+    near = 1e30
+    loop k in 0..n.divert.len():
+        d = n.divert[k].pos.xz - square.xz
+        if f64(dot(d, d)) < near: near = f64(dot(d, d)); n.bag_step = k
+    n.bag_at = airship_ground_at(n.divert[n.bag_step].pos)
+    n.t_bag = n.t_damage + n.bag_step * AIRSHIP_STEP
+    # (fetched by one of the village, out of her door when it falls, and read out in the square)
+    n.fetch = airship_door(AIRSHIP_HANDS)
+    n.t_fetched = n.t_bag + 30 * AIRSHIP_STEP + _walk_ticks(f64(length((n.bag_at - n.fetch).xz)))
+    n.t_read = n.t_fetched + _walk_ticks(f64(length((square - n.bag_at).xz))) + 60 * AIRSHIP_STEP
+    # (the hands: out of their doors as it is read, up through the square to her lines)
+    hold = n.divert[n.divert.len() - 1]
+    # (on her lines she is walked round to lie along the field, east and west, which way is nearer, her
+    # keel some metres over the highest of the ground under her)
+    yaw = if cos(hold.yaw - PI * 0.5) >= 0.0: PI * 0.5 else: -PI * 0.5
+    top = 0.0
+    loop k in -6..7:
+        q = hold.pos + vec3(f32(sin(yaw) * f64(k) * 19.0), 0, f32(cos(yaw) * f64(k) * 19.0))
+        top = max(top, airship_ground(f64(q.x), f64(q.z)))
+    n.held = AirshipPose(pos = vec3(hold.pos.x, f32(top + AIRSHIP_R + AIRSHIP_HELD), hold.pos.z), yaw = yaw)
+    edge = square + normalize(vec3(AIRSHIP_FIELD.x - square.x, 0, AIRSHIP_FIELD.z - square.z)) * 120.0
+    arrivals: int[] = []
+    loop k in 0..AIRSHIP_HANDS:
+        door = airship_door(k)
+        spot = airship_hand_spot(n.held, k)
+        path = [door, square + vec3(f32(f64(k % 7) - 3.0), 0, f32(f64(k % 5) - 2.0)), airship_ground_at(edge + vec3(f32(f64(k % 9) * 2.0 - 8.0), 0, 0)), spot]
+        l = 0.0
+        loop s in 0..path.len() - 1: l += f64(length((path[s + 1] - path[s]).xz))
+        leaves = n.t_read + (10 + 4 * k) * AIRSHIP_STEP
+        n.hands.push(AirshipHand(path = [loop q in path: airship_ground_at(q)], length = l, leaves = leaves, there = leaves + _walk_ticks(l)))
+        arrivals.push(leaves + _walk_ticks(l))
+    arrivals.sort()
+    # (she comes down when two in three have a line, and not before she is holding over them)
+    n.t_down = max(n.t_hold, arrivals[AIRSHIP_HANDS * 2 / 3])
+    n.t_held = n.t_down + AIRSHIP_DOWN_SECONDS * AIRSHIP_STEP
+    # (let up, back onto her track some way past the field, lined up on it first)
+    if till > 0:
+        near = 1e30; k_f = 0
+        loop k in 0..a.poses.len():
+            d = a.poses[k].pos.xz - AIRSHIP_FIELD.xz
+            if f64(dot(d, d)) < near: near = f64(dot(d, d)); k_f = k
+        n.joins = min(a.arrived - 1, k_f + 60)
+        lead = a.poses[max(0, n.joins - 30)].pos
+        n.rejoin = _airship_fly(n.held, [lead, a.poses[n.joins].pos], fx, fz, AIRSHIP_CRUISE, f64(a.poses[n.joins].pos.y), true, 400.0)
+        n.t_rejoin = till + (n.rejoin.len() - 1) * AIRSHIP_STEP
+        n.t_arrive = n.t_rejoin + (a.arrived - n.joins) * AIRSHIP_STEP
+    _airship_night = n
+    n
+
+# Where the k-th hand is at this tick (none: indoors), and whether at her line.
+airship_hand_at = (n: AirshipNight, k: int, tick: int) -> (vec3, f64, bool)?:
+    h = n.hands[k]
+    going_home = n.till > 0 and tick >= n.till
+    if not going_home:
+        if tick < h.leaves: return none
+        if tick >= h.there: return (h.path[h.path.len() - 1], 0.0, true)
+        return airship_along(h.path, f64(tick - h.leaves) / 60.0 * AIRSHIP_WALK, false)
+    back = n.till + (5 + 3 * k) * AIRSHIP_STEP
+    if tick < back: return (h.path[h.path.len() - 1], 0.0, true)
+    gone = f64(tick - back) / 60.0 * AIRSHIP_WALK
+    if gone >= h.length: return none
+    airship_along(h.path, h.length - gone, true)
+
+# A walker's place along a path, `d` m from its start: (where, the way they face, false).
+airship_along = (path: vec3[], d: f64, back: bool) -> (vec3, f64, bool)?:
+    left = d
+    loop s in 0..path.len() - 1:
+        a = path[s]; b = path[s + 1]
+        l = f64(length((b - a).xz))
+        if left <= l or s == path.len() - 2:
+            u = clamp(left / max(l, 0.001), 0.0, 1.0)
+            p = a + (b - a) * f32(u)
+            dir = if back: a - b else: b - a
+            return (airship_ground_at(p), atan2(f64(dir.x), f64(dir.z)), false)
+        left -= l
+    none
+
+# Her pose and stage on the night's version of her crossing.
+airship_night_now = (w: World, c: WorldChange) -> AirshipNow:
+    a = airship_track(c.moves, c.fx, c.fz)
+    n = airship_night(c.moves, c.fx, c.fz, c.till)
+    t = w.tick
+    if t < n.t_damage:
+        return AirshipNow(stage = "crossing", pose = _airship_pose_at(a.poses, f64(t - c.moves) / f64(AIRSHIP_STEP)), left = c.moves, arrives = n.t_arrive)
+    if t < n.t_hold:
+        return AirshipNow(stage = "lame", pose = _airship_pose_at(n.divert, f64(t - n.t_damage) / f64(AIRSHIP_STEP)), left = c.moves, arrives = n.t_arrive)
+    hold = n.divert[n.divert.len() - 1]
+    if t < n.t_down: return AirshipNow(stage = "holding", pose = hold, left = c.moves, arrives = n.t_arrive)
+    if t < n.t_held:
+        u = f64(t - n.t_down) / f64(n.t_held - n.t_down)
+        e = u * u * (3.0 - 2.0 * u)
+        p = hold
+        p.pos = hold.pos + (n.held.pos - hold.pos) * f32(e)
+        p.yaw = hold.yaw + _turn(n.held.yaw, hold.yaw) * e
+        p.speed = 0.0; p.climb = 0.0
+        return AirshipNow(stage = "down", pose = p, left = c.moves, arrives = n.t_arrive)
+    if c.till <= 0 or t < c.till: return AirshipNow(stage = "down", pose = n.held, left = c.moves, arrives = n.t_arrive)
+    if t < n.t_rejoin:
+        return AirshipNow(stage = "lifting", pose = _airship_pose_at(n.rejoin, f64(t - c.till) / f64(AIRSHIP_STEP)), left = c.moves, arrives = n.t_arrive)
+    if t >= n.t_arrive: return AirshipNow(stage = "arrived", pose = a.poses[a.arrived], left = c.moves, arrives = n.t_arrive)
+    # (on her own track again, the little that her way back missed it by closed over a few seconds)
+    f = f64(t - n.t_rejoin) / f64(AIRSHIP_STEP)
+    p = _airship_pose_at(a.poses, f64(n.joins) + f)
+    miss = n.rejoin[n.rejoin.len() - 1]
+    fade = max(0.0, 1.0 - f / f64(AIRSHIP_BLEND))
+    p.pos = p.pos + (miss.pos - a.poses[n.joins].pos) * f32(fade)
+    p.yaw = p.yaw + _turn(miss.yaw, a.poses[n.joins].yaw) * fade
+    AirshipNow(stage = "crossing", pose = p, left = c.moves, arrives = n.t_arrive)
+
+# The tick she is to leave for the squall to take her `seconds` from `tick` (captures, debug), and for
+# her to begin coming down onto her lines then.
+airship_squall_in = (tick: int, seconds: f64, fx: f64, fz: f64) -> int:
+    n = airship_night(0, fx, fz, -1)
+    tick - n.t_damage + int(seconds * 60.0)
+airship_down_in = (tick: int, seconds: f64, fx: f64, fz: f64) -> int:
+    n = airship_night(0, fx, fz, -1)
+    tick - n.t_down + int(seconds * 60.0)
