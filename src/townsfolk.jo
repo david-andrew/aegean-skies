@@ -11,6 +11,8 @@ use 'render_space.jo'
 use 'world.jo'
 use 'objects.jo'
 use 'town_sites.jo'
+use 'settlements.jo'
+from 'cargo_scene.jo' import walk_leg_clear
 use 'folk.jo'
 use 'folk_lift.jo'
 use 'letter_view.jo'
@@ -88,6 +90,8 @@ struct Folk:
     unseen_time: f64 = 0.0          # continuous seconds out of camera sight (for plausible off-screen catch-up)
     indoors = false                 # (gone in at a door for the night: out of it again in the morning)
     door_at: vec3? = none           # (the door they went in at)
+    shelter_door: vec3? = none      # (committed to this way in while the public shelter is blocked)
+    shelter_retry = 0.0
 
 const RISE_SECONDS = 0.9
 # (in their arms as drawn: not while still down drawing a load out, src/folk_lift.jo)
@@ -201,14 +205,27 @@ _folk_in_view = (pos: vec3, cam: vec3, dir: vec3, max_d: f64) -> bool:
 # it; the door is the drawing's.
 const FOLK_DOOR_REACH = 30.0
 const FOLK_DOOR_NEAR = 300.0        # (farther than this from the view, in or out at once)
-folk_door = (towns: Town[], place: int, near: vec3) -> vec3?:
-    if place < 0 or place >= towns.len(): return none
-    best = FOLK_DOOR_REACH; out: vec3? = none
-    loop s in towns[place].sites:
+# The same parcels as the street and its stairs, even before a district is drawn. A registry
+# resident's home key is the seed of their own house, not an index in the visible districts.
+_folk_house_sites = (towns: Town[], place: int, near: vec3) -> TownSite[]:
+    if place >= 0 and place < towns.len(): return towns[place].sites
+    if place == CANAL_CITY_ID or not (place in settlement_by_id): return []
+    town = world_settlements[settlement_by_id[place]]
+    if town.legacy >= 0: return []
+    settlement_house_sites(town, near.xz)
+
+folk_door = (towns: Town[], place: int, near: vec3, home: str = "", clear_leg: bool = false, reach: f64 = FOLK_DOOR_REACH) -> vec3?:
+    best = reach; out: vec3? = none
+    loop s in _folk_house_sites(towns, place, near):
         if s.chapel or s.service or s.warehouse: continue
         p = site_point(s, -s.width * 0.2, s.depth * 0.5 + 0.35)
         d = f64(length(p - near.xz))
-        if d < best: best = d; out = vec3(p.x, f32(walk_height(towns, f64(p.x), f64(p.y))), p.y)
+        own = home != "" and home == "home:{place}:{s.seed}"
+        if d >= reach or (not own and d >= best): continue
+        door = vec3(p.x, f32(walk_height(towns, f64(p.x), f64(p.y))), p.y)
+        if clear_leg and not walk_leg_clear(towns, near, door): continue
+        if own: return door
+        best = d; out = door
     out
 
 # Their own house's door: the house their place to be at home is laid out from (a town's
@@ -229,7 +246,7 @@ house_door = (towns: Town[], place: int, anchor: str) -> vec3?:
 # The door someone goes in at for the night: their own house's, else the nearest.
 home_door_for = (towns: Town[], place: int, anchor: str, near: vec3) -> vec3?:
     if let d = house_door(towns, place, anchor): return d
-    folk_door(towns, place, near)
+    folk_door(towns, place, near, anchor)
 
 _folk_in_sight = (pos: vec3, cam: vec3, dir: vec3) -> bool:
     _folk_in_view(pos, cam, dir, 140.0)
@@ -300,6 +317,13 @@ _folk_adrift = (towns: Town[], p: vec3) -> bool:
     if on_quay_deck(towns, f64(p.x), f64(p.z)): return false
     tw = water_at(f64(p.x), f64(p.z))
     max(walk_height(towns, f64(p.x), f64(p.z)), walk_surface(f64(p.x), f64(p.z))) < (if tw.wet: tw.level else: 0.0) - WALK_WADE_DEPTH
+
+# A local first seen on their street can come out of a nearby house. Travellers keep
+# their approach along the quay or road. Never send a person across town to stage an entrance.
+_folk_entry = (towns: Town[], p: lt.Person, place: int, goal: vec3, cam: vec3, dir: vec3) -> vec3:
+    if place >= 0 and (p.home == place or p.far_home == place):
+        if let door = folk_door(towns, place, goal, clear_leg = true, reach = 8.0): return door
+    _entry_out_of_sight(towns, place, goal, cam, dir)
 
 # An out-of-sight walkable point near `goal` so someone arriving from abroad or emerging while the
 # player is looking walks into view along the street/quay instead of popping or warping in.
@@ -410,7 +434,7 @@ sync_folk_person = (folks: mut Folk[], w: World, towns: Town[], k: int, cam: vec
                 if band_wanted(w,p.id) > 0: folks[folks.len() - 1].fig = folks[folks.len() - 1].evening!
             return true
         seen_at = _folk_seen_at(w, towns, p.id, p.pose.pos)
-        start = if sight_aware and _folk_in_sight(seen_at, cam, dir): _entry_out_of_sight(towns, actual_place, seen_at, cam, dir) else: seen_at
+        start = if sight_aware and _folk_in_sight(seen_at, cam, dir): _folk_entry(towns, p, actual_place, seen_at, cam, dir) else: seen_at
         if towns.len() > 0 and actual_place >= 0 and actual_place < towns.len():
             start = vec3(start.x, f32(_folk_ground(towns, f64(start.x), f64(start.z), f64(start.y))), start.z)
         # (dressed by their trade and standing, the woman's version of it for a woman: src/wardrobe.jo)
@@ -580,6 +604,7 @@ update_folk = (folks: mut Folk[], w: mut World, towns: Town[], near: vec3, dt: f
         f.cycling = false; f.performing = false; f.activity = .wait
         want_shown = lt.person_place(w,p.id)>=0 and p.trip < 0
         going_in = false
+        blocked_shelter = false
         if p.far_home>=0 and p.id in w.far.people:
             a=w.far.people[p.id]; clock=lt.local_minute(w.minute)
             if (clock<360 or clock>=1320) and length(p.pose.pos-a.home_pos)<2.0: want_shown=false; going_in = true
@@ -589,16 +614,34 @@ update_folk = (folks: mut Folk[], w: mut World, towns: Town[], near: vec3, dt: f
             f.performing = intent.activity == .play and intent.arrived
             f.cycling = intent.mobility == .bicycle and not intent.arrived and p.carriage < 0
             if intent.arrived and intent.anchor != "" and (intent.venue == .home or intent.venue == .shelter) and (intent.activity == .sleep or intent.activity == .rest) and not tent_anchor(intent.anchor): want_shown = false; going_in = true
+            blocked_shelter = intent.venue == .shelter and intent.activity == .rest and intent.blocked == daily_scene.LIFE_ROUTE_OBSTRUCTED and not tent_anchor(intent.anchor)
+        # A failed route to the public shelter is not an arrival. Try a reachable neighbour
+        # from where the person actually stands, and stay outside if none can be reached.
+        if blocked_shelter and sight_aware:
+            if f.indoors:
+                want_shown = false; going_in = true
+            else if f.shown and length(f.pos - cam) < FOLK_DOOR_NEAR:
+                f.shelter_retry -= dt
+                if f.shelter_door == none and f.shelter_retry <= 0.0:
+                    f.shelter_door = folk_door(towns, f.place, f.pos, clear_leg = true)
+                    f.shelter_retry = 2.0
+                if f.shelter_door != none: want_shown = false; going_in = true
+        else:
+            f.shelter_door = none; f.shelter_retry = 0.0
         # (up on the hotel's stand, the band draws them: src/band_stage.jo)
         if band_on_stage(w,p.id): want_shown = false
         was_shown = f.shown
         # (in for the night, at their door; and out of it in the morning, near enough to be seen)
         door: vec3? = none
         anchor = if p.id in w.daily_life: w.daily_life[p.id].anchor else: ""
-        if going_in and sight_aware and was_shown and f64(length(goal - cam)) < FOLK_DOOR_NEAR: door = home_door_for(towns, f.place, anchor, goal)
+        if p.far_home >= 0 and p.far_home == f.place and p.id in w.far.people: anchor = w.far.people[p.id].home_key
+        if going_in and sight_aware and was_shown:
+            if blocked_shelter: door = f.shelter_door
+            else if f64(length(goal - cam)) < FOLK_DOOR_NEAR:
+                door = home_door_for(towns, f.place, anchor, goal)
         if not was_shown and want_shown and f.indoors and sight_aware:
             f.indoors = false
-            out_door = if f.door_at != none: f.door_at else: folk_door(towns, f.place, world_vec(f.precise))
+            out_door = if f.door_at != none: f.door_at else: folk_door(towns, f.place, world_vec(f.precise), anchor)
             f.door_at = none
             if let d = out_door:
                 if f64(length(d - cam)) < FOLK_DOOR_NEAR:
@@ -632,8 +675,8 @@ update_folk = (folks: mut Folk[], w: mut World, towns: Town[], near: vec3, dt: f
             pass
         else if jump_h <= 16.0:
             if not was_shown and want_shown and _folk_in_sight(goal, cam, dir):
-                # Emerging into direct sight: enter from an out-of-sight street point and walk in.
-                entry = _entry_out_of_sight(towns, f.place, goal, cam, dir)
+                # Emerging into direct sight after time has passed.
+                entry = _folk_entry(towns, p, f.place, goal, cam, dir)
                 f.precise = world_point(entry)
             else if not was_shown:
                 f.precise = shown
@@ -668,9 +711,9 @@ update_folk = (folks: mut Folk[], w: mut World, towns: Town[], near: vec3, dt: f
                 f.precise = shown
                 if near_ground: f.precise.y = _folk_ground(towns, f.precise.x, f.precise.z, f.precise.y)
             else if not was_shown:
-                # Hidden on the previous frame (e.g. stepping out of a house): place out of sight.
+                # No remembered threshold after a time skip. Find a local way in.
                 if goal_seen:
-                    entry = _entry_out_of_sight(towns, f.place, goal, cam, dir)
+                    entry = _folk_entry(towns, p, f.place, goal, cam, dir)
                     f.precise = world_point(entry)
                 else:
                     f.precise = shown
@@ -694,6 +737,8 @@ update_folk = (folks: mut Folk[], w: mut World, towns: Town[], near: vec3, dt: f
         actor_render_offsets[f.person]=world_local(f.precise,p.pose.pos)
         if not sight_aware:
             f.shown = want_shown
+            f.indoors = going_in
+            f.door_at = if going_in: house_door(towns, f.place, anchor) else: none
         else if want_shown:
             f.shown = true
         else if let d = door:
@@ -858,7 +903,7 @@ set_folk_drawn_elsewhere = (person: int):
     global folk_drawn_elsewhere
     folk_drawn_elsewhere = person
 
-draw_folk = (folks: Folk[], L: Light, t: f64, kit: InstrumentKit? = none):
+draw_folk = (folks: Folk[], L: Light, t: f64, kit: InstrumentKit? = none, bicycle: Mesh? = none):
     cam = scene_camera()
     origin = render_origin(cam)
     planes = local_frustum_planes(origin)
@@ -905,6 +950,10 @@ draw_folk = (folks: Folk[], L: Light, t: f64, kit: InstrumentKit? = none):
         if folk_working.len() > 0 and standing and folk_working.contains(f.person):
             work = sin(t * 1.7 + f64(f.person))
             pt_arms = vec2(f32(1.0 + 0.45 * work), f32(1.0 - 0.45 * work)); pt_reach = 0.0
+        # Leaving home, the rider can still be on the steps while the simulation
+        # has them well down the street. Keep the frame under the rider throughout.
+        if f.cycling and bicycle != none:
+            draw(obj_sh, bicycle!, obj_params(L, t, rotation_y(turned + PI), anchor = shown.point))
         draw_figure(f.fig,world_vec(shown.point),turned,shown.phase,stride,L,t,wave=f.waving,carrying=folk_lift_carrying(f),cycling=f.cycling,performing=f.performing,offset=world_residual(shown.point)+vec3(0,f32(f.fixture_height),0),posture=f.posture,arms=pt_arms,reach=pt_reach,settle=if f.posture == 6: f.abed else: 1.0,shoulder=shown.shoulder,gaze=gaze)
         if lettered:
             hand = figure_hand(f.fig,world_vec(shown.point),turned,shown.phase,stride,-1.0,f64(la),world_residual(shown.point)+vec3(0,f32(f.fixture_height),0))

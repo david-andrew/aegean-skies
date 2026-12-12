@@ -14,7 +14,7 @@ The list is ranked by how likely a player is to see each one in their first hour
    - Their own house: each "legacy:<place>:scene:home:<k>" venue is laid out from house k (src/life_scene.jo), and each person's home venue is always the same one (src/living_life_seed.jo `choose_life_venue`, by their id among the venues sorted by key). So the house is fixed by the saved world already and nothing new is saved. Children go in at the door of the grown-up who has them.
 2. **Townsfolk coming out in the morning** (src/townsfolk.jo `update_folk`, the emerge branches).
    - Was: anyone coming out of doors in view started from a point 18–42 m off along the street, out of sight, and walked in (`_entry_out_of_sight`).
-   - Now: whoever went in at a door (`Folk.indoors`) comes out of the same door and walks to where their day takes them.
+   - Now: whoever went in at a door (`Folk.indoors`) comes out of the same door and walks to where their day takes them. A bicycle follows the rider’s visible position and heading, including a departure after sleep when the simulation’s street position can be well away from the house.
 3. **The crowd in the original towns** (src/ambient_crowd.jo `ambient_step_presence`).
    - Was: as the hours changed, people appeared in place or vanished in place whenever their spot was out of view. Those walking off vanished as soon as they left the view.
    - Now: within 260 m (`AMB_DOOR_NEAR`) they come out of, and go in at, the door of the nearest house (`_amb_site_door`), watched or not.
@@ -39,15 +39,15 @@ The list is ranked by how likely a player is to see each one in their first hour
     - Was: dropped once the ladder was off-screen or 400 m off.
     - Now: the skipper goes below on his own feet, and 25 s later the boat that brought him is hoisted in on its falls over 8 s, watched or not.
 
+11. **Registry residents going home** (`src/townsfolk.jo`, `src/town_sites.jo`). Their saved home key names a settlement and parcel seed. The last few steps use the fitted door on that parcel, even before the drawing of the district is ready. If it is missing, they try a nearby house in that settlement.
+12. **The hotel's pianos** (`aegean.jo`, `src/band_stage.jo`). Each stand has its own upright. The unused one keeps its keys and closed lid while the players move between the room and the terrace.
+13. **Shelter in a storm** (`src/townsfolk.jo`). If the street route to the public shelter is blocked, look for a house within 30 m with a clear walk from where the person stands. They walk to that door and come out there when the weather clears. This leaves the public shelter journey blocked in the simulation. Someone without a clear walk remains outside and tries again every two seconds.
+14. **Stallholders walking into place** (`src/ambient_crowd.jo`). In a district laid out in view after startup, people walk in. Those with a fixed spot now walk the last metre too. Looking directly at the seller still selects them when the ray just clips a passer-by’s bounding box (`src/world_actions.jo`).
+
 ## Open
 
-11. **Townsfolk of the registry towns going in** (src/townsfolk.jo `folk_door`). Only the original towns' houses give doors; the far people of the others still go in where they stand once out of sight.
-12. **Townsfolk first coming on the scene** (src/townsfolk.jo `sync_folk_person`, the `_entry_out_of_sight` starts).
-    - Someone who arrives in a town without a boat or aircraft that was seen (a far person coming into detail, a world move) starts at an out-of-sight street point and walks in.
-    - Wants: their way in (a road, a door, the quay).
-13. **Townsfolk after a time skip** (src/townsfolk.jo, hidden with a jump over 16 m). Shown again at an out-of-sight point near where the world has them. Close to acceptable.
-15. **Shelterers in a storm.** With no covered fixture near, the town's people wait out a storm standing at its shelter spot in the open (filmed at Porto Vecchio: Sofia Marinou, 25 m from any door). They're never hidden, so it isn't a camera gate, but they should go in somewhere.
-14. **The hotel's piano.** It is not carried, so it moves between the terrace's stand and the room's at the moment the company is all in (or, going out, as they get up).
+- **First appearance and return after a time skip** (`src/townsfolk.jo`). Residents emerging in sight use a door within 8 m if the walk from it is clear. People who slept indoors leave by their own door. Travellers without a witnessed arrival, and locals without a usable door, can still start from an out-of-sight street point. They need an actual route into town.
+- **Strollers rejoining their path** (`src/ambient_crowd.jo`). Their moving target can get ahead of them, so the last 0.9 m of this transition still needs work.
 
 ## LOD (acceptable)
 
