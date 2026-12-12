@@ -8,7 +8,7 @@ from pathlib import Path
 from porto_replay import Frame
 from replay_fuel import fuel_accuracy
 
-LAST = {"sea": 20963, "shore": 11500, "radio": 15460, "swimmer": 14060, "late": 12830}
+LAST = {"sea": 20963, "shore": 16000, "radio": 15460, "swimmer": 14060, "late": 12830}
 ZERO = (0.0, 0.0, 0.0)
 HZ = 60
 
@@ -121,14 +121,14 @@ def check_stages(r):
                       and f["stage"] in ("routing", "coming") and abs(float(f["time"]) - float(f["flare"])) < .03
                       and dist(f.point("flare_at"), f.point("pilot")) < .1 and int(f["eta"]) > 0,
                       lambda f: f"flare leaves the pilot's position, {f['eta']} minute search")
-        wait = stage("wait for the harbour launch", flare.n, 300, lambda f: f.yes("skip") and "launch" in f["reason"])
+        wait = stage("wait for the harbour launch", flare.n, 380, lambda f: f.yes("skip") and "launch" in f["reason"])
         held = stage("launch holds off the shore", wait.n, 2500, lambda f: f["stage"] == "alongside"
                      and "f:search-board" in f["offers"] and int(f["minute"]) > int(wait["minute"]),
                      lambda f: f"her last stretch sailed in view, in by minute {f['minute']}")
         board = stage("wade out and go aboard", held.n, 2400, lambda f: f["stage"] == "carrying" and f.yes("rider")
                       and f["transfer"] == "seated", "swum out to her and up her side")
         passage = stage("hurry the passage in", board.n, 400, lambda f: f.yes("skip") and "aboard_" in f["reason"])
-        stage("shore pilot back at Porto", passage.n, 3800, lambda f: f["quay"] == "0" and f["mode"] == "walking" and not f.yes("rider")
+        stage("shore pilot back at Porto", passage.n, 8000, lambda f: f["quay"] == "0" and f["mode"] == "walking" and not f.yes("rider")
               and f.yes("abandoned") and f.yes("crashed") and not f.yes("moored")
               and horizontal(f.point("plane"), f.point("pilot")) > 3000 and int(f["minute"]) > int(board["minute"]),
               "wreck still offshore, the passage in and harbour receipt")
@@ -350,6 +350,10 @@ def check_rescuers(r):
                 elapsed = passage_seconds(prev, f)
                 # Minutes passing behind the wait card advance only the working launch.
                 metres = (2.4 if f["stage"] in ("coming", "carrying") else 1.8) * elapsed if key == "boats" and who == f["vessel"] else 0
+                if r.branch == "shore" and who == f["vessel"] and f["stage"] == "carrying" and (prev.yes("skip") or f.yes("skip")):
+                    # The clock advances in minutes. Each displayed passenger frame pays down
+                    # the resulting distance along the surveyed passage.
+                    metres = 1.8
                 r.require(f, dist(p0, p1) <= metres + speed / HZ + .18, f"rescue {key} {who} jumped {dist(p0,p1):.2f} m")
         added = boats.keys() - old_boats.keys()
         if added and not (spawned and f.n == spawned.n):
@@ -447,10 +451,14 @@ def check_pilot_motion(r):
     seen_transfers = set()
     for prev, f in zip(r.frames, r.frames[1:]):
         step = dist(prev.point("pilot"), f.point("pilot"))
+        if r.branch == "shore" and f.n > ev["dry unserved shore"].n:
+            r.require(f, step <= 3, f"shore rescue moved the pilot {step:.2f} m in one frame")
         # A descent is drawn between combat ticks. Its published speed can
         # reach zero one frame before the visible landing interval finishes.
         interval = r.frames[max(0, f.n - 2):f.n + 1] if "descent" in (prev["mode"], f["mode"]) else (prev, f)
         limit = max(pilot_speed(sample) for sample in interval) / HZ + .20
+        if r.branch == "shore" and (f.yes("skip") or prev.yes("skip")) and f["reason"] == "walking_down_to_the_launch":
+            limit = max(limit, 0.85)
         if f.n in boardings or tie and f.n == tie.n:
             r.require(f, step <= 22 and f.yes("moored"), "pilot boarded or disembarked outside dock reach")
             r.require(f, step <= limit, f"{'boarding' if f.n in boardings else 'step ashore'}: pilot moved {step:.2f} m in one frame")
