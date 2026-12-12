@@ -104,7 +104,8 @@ she was let up; `AEGEAN_AIRSHIP` also traces her every ten seconds).
   it every 15 m; cruciform fins with rudders and elevators, Orenthia's stripes on her rudders and her
   roundel on her fins; the control car under the bow, windowed round its front; four engine cars on
   struts, pushers, their discs drawn as aircraft's are (`queue_prop_disc`); her roundel and her name,
-  ALCYONE (a working title), on the bow in the game's own lettering. The dope is lit as the towns'
+  ALCYONE (a working title), on the bow: tall block capitals of one solid stroke, as a sign-painter of
+  the period would letter a hull, built from straight strokes and arcs (`airship_letter`). The dope is lit as the towns'
   plaster is (a neutral fill in shade, so she reads silver all round, not blue underneath) and her
   lower panels are painted a little lighter. Her car's and engine cars' windows light after dark; her
   navigation lamps (red port, green starboard, white at the stern) are three times an aircraft's.
@@ -119,3 +120,11 @@ she was let up; `AEGEAN_AIRSHIP` also traces her every ten seconds).
 - **Where she comes down** for the night (a later slice): Kalamos's upper fields, about (-1200, -80),
   76 m up and 1.1 km south of the village, some 14 m of relief over 250 by 60 m running east and
   west. The ground behind Porto Vecchio's harbour rises 20 to 80 m over the same span.
+- **Hearsay** (`src/airship_words.jo`), each in its own time and only where her crossing is set: the
+  Courier announces her four to seven and a half days before she flies; in the last two and a half days
+  the wireless gives it every other bulletin and about half the islands' people talk of it; on the day,
+  while she is on her way, they talk of waiting for her, and those out of doors near her stop and look
+  up at her as she goes over (the eclipse's way of looking up); once she is over the islands, for four
+  days, they talk of having seen her, and the Courier reports it for two. If the two countries are at
+  war when she was to go, the Courier, the wireless and the talk say she is put off, for three days.
+  `tests/airship_words_test.jo`.
