@@ -1,0 +1,145 @@
+# Look outward from the pilot in distance order. Each ray follows connected
+# ground to its last walkable point, then shallow water out to launch depth.
+use 'world.jo'
+use 'objects.jo'
+use 'vessel_types.jo'
+use 'sea_routes.jo'
+use 'water_field.jo'
+use 'water_types.jo'
+
+const BEACH_RAYS = 64
+const BEACH_STRIDE = 4.0
+const BEACH_REACH = 4096.0
+
+struct BeachLanding:
+    shore: vec2
+    water: vec2
+
+struct BeachSurvey:
+    pilot: vec2
+    draft: f64
+    clearance: f64
+    radius = BEACH_STRIDE
+    ray = 0
+    done = false
+    spent: bool[]
+    wading: bool[]
+    shore: vec2[]
+    active = BEACH_RAYS
+    candidate: BeachLanding?
+    turn_ray = -1
+    turn_sample = 0
+    turning_radius = 0.0
+    checking_walk = false
+    walker = vec3(0,0,0)
+    grid_edge = 0
+    sample = 0
+
+begin_beach_survey = (pilot: vec2, spec: VesselSpec) -> BeachSurvey:
+    BeachSurvey(pilot,spec.draft,spec.beam*0.5+2.0,turning_radius=sqrt(spec.length*spec.length+spec.beam*spec.beam)*0.55,
+        spent=[loop i in 0..BEACH_RAYS:false], wading=[loop i in 0..BEACH_RAYS:false],
+        shore=[loop i in 0..BEACH_RAYS:pilot])
+
+# At most budget terrain or hull soundings. A chart connection is a necessary
+# local test; the launch still surveys the full lane from her actual position.
+step_beach_survey = (s: mut BeachSurvey, budget: int, towns: Town[]) -> BeachLanding?:
+    loop work in 0..budget:
+        if let c=s.candidate:
+            if s.turn_ray>=0:
+                angle=TAU*f64(s.turn_sample)/16.0
+                rim=c.water+vec2(f32(sin(angle)),f32(cos(angle)))*f32(s.turning_radius)
+                if not sea_depth_ok(rim,s.draft):
+                    s.turn_ray= -1;s.candidate=none
+                else:
+                    s.turn_sample+=1
+                    if s.turn_sample==16:
+                        s.spent[s.turn_ray]=true;s.active-=1;s.turn_ray= -1
+                continue
+            if s.checking_walk:
+                delta=c.shore-s.walker.xz
+                left=f64(length(delta))
+                if left<0.1:
+                    s.candidate=none
+                    if s.walker.y<=water_level_at(f64(c.water.x),f64(c.water.y))+2.8:return c
+                    continue
+                step=delta*f32(min(1.0,BEACH_STRIDE/left))
+                next=walk_step(towns,s.walker,step)
+                if length(next.xz-(s.walker.xz+step))>0.08:s.candidate=none
+                else:s.walker=next
+                continue
+            dx=s.grid_edge%5-2; dz=s.grid_edge/5-2
+            p=c.water
+            grid=vec2(f32((round(f64(p.x)/SEA_GRID)+f64(dx))*SEA_GRID),f32((round(f64(p.y)/SEA_GRID)+f64(dz))*SEA_GRID))
+            n=max(1,int(ceil(f64(length(grid-p))/7.0)))
+            if length(grid-p)>f32(SEA_GRID*2.2) or not sea_depth_ok(sea_probe_point(grid,p,s.clearance,s.sample,n),s.draft):
+                s.grid_edge+=1;s.sample=0
+                if s.grid_edge>=25:s.candidate=none
+            else:
+                s.sample+=1
+                if s.sample>=(n+1)*3:
+                    s.checking_walk=true
+            continue
+        if s.active==0 or s.radius>BEACH_REACH:
+            s.done=true
+            return none
+        i=s.ray; distance=s.radius
+        s.ray+=1
+        if s.ray==BEACH_RAYS:s.ray=0;s.radius+=BEACH_STRIDE
+        if s.spent[i]:continue
+        angle=TAU*f64(i)/f64(BEACH_RAYS)
+        q=s.pilot+vec2(f32(sin(angle)),f32(cos(angle)))*f32(distance)
+        water=water_at(f64(q.x),f64(q.y))
+        depth=(if water.wet:water.level else:0.0)-surface_height(f64(q.x),f64(q.y))
+        if depth< -0.3 and not s.wading[i]:
+            s.shore[i]=q
+            continue
+        if depth<=s.draft+2.0 and not (depth< -0.3 and s.wading[i]):
+            s.wading[i]=true
+            continue
+        if depth<=s.draft+2.0:
+            s.spent[i]=true;s.active-=1
+        else:
+            s.wading[i]=true;s.turn_ray=i;s.turn_sample=0
+            c=BeachLanding(s.shore[i],q)
+            s.checking_walk=water.wet and water.kind==.river
+            s.walker=vec3(s.pilot.x,f32(walk_height(towns,f64(s.pilot.x),f64(s.pilot.y))),s.pilot.y)
+            s.candidate=c;s.grid_edge=0;s.sample=0
+    none
+
+# The quay, the direct route, and six one-turn detours are checked in order.
+# Only the currently surveyed route is retained.
+struct CoastCrewSurvey:
+    start: vec3
+    goal: vec3
+    walker: vec3
+    points: vec3[]
+    attempt = 0
+    passed_turn = false
+    ready = false
+    done = false
+
+begin_coast_crew = (start:vec3, goal:vec3) -> CoastCrewSurvey:
+    CoastCrewSurvey(start,goal,start,[start])
+
+step_coast_crew = (s:mut CoastCrewSurvey, towns:Town[], budget:int):
+    offsets=[0.0,0.25,-0.25,0.5,-0.5,0.8,-0.8]
+    loop work in 0..budget:
+        if s.done:return
+        mid=s.attempt>0 and not s.passed_turn
+        delta=s.goal.xz-s.start.xz
+        to=if mid:s.start.xz+delta*0.5+vec2(-delta.y,delta.x)*f32(offsets[s.attempt]) else:s.goal.xz
+        gap=to-s.walker.xz
+        left=f64(length(gap))
+        if left<0.1:
+            if mid:s.passed_turn=true
+            else:s.ready=true;s.done=true
+            continue
+        move=gap*f32(min(1.0,BEACH_STRIDE/left))
+        next=walk_step(towns,s.walker,move)
+        if length(next.xz-(s.walker.xz+move))>0.08 or next.y<water_level_at(f64(next.x),f64(next.z))+0.3:
+            s.attempt+=1
+            if s.attempt>=offsets.len():s.done=true
+            else:
+                s.walker=s.start;s.points=[s.start];s.passed_turn=false
+        else:
+            s.walker=next;s.points.push(next)

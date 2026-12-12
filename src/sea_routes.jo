@@ -8,6 +8,7 @@ use 'water_types.jo'
 use 'river_data.jo'
 
 const SEA_GRID = 1500.0
+const BEACH_LANE_SOUNDINGS = 345600
 sea_key = (x: int,z: int) -> int: (x+512)*2048+z+512
 sea_edge_key = (a: int,b: int) -> int: min(a,b)*8388608+max(a,b)
 sea_depth_ok = (at: vec2,draft: f64) -> bool: sea_depth_at_ground(at,draft,place_ground(at))
@@ -116,7 +117,8 @@ sea_pop = (s: mut SeaSearch) -> int:
 
 sea_begin = (s: mut SeaSearch,lane: SeaLane):
     forbidden = s.forbidden
-    s = SeaSearch(lane=lane.id,forbidden=forbidden,grid=if lane.grid>0: lane.grid else: if length(lane.finish-lane.start) > 80000: 6000.0 else: SEA_GRID)
+    gates=s.shore_gates; direction=s.shore_direction
+    s = SeaSearch(lane=lane.id,forbidden=forbidden,shore_gates=gates,shore_direction=direction,grid=if lane.grid>0: lane.grid else: if length(lane.finish-lane.start) > 80000: 6000.0 else: SEA_GRID)
     s.nodes.push(SeaNode(-1,lane.start,0,-1)); s.by_key[-1] = 0
     sea_push(s,f64(length(lane.finish-lane.start)),0)
 
@@ -145,6 +147,12 @@ beach_river_candidate = (lane: SeaLane, attempt: int) -> vec2[]:
 
 sea_neighbor = (s: SeaSearch,lane: SeaLane) -> (int,vec2)?:
     n = s.nodes[s.current]
+    if s.neighbor>=18:
+        q=s.shore_gates[s.neighbor-18]
+        if lane.destination>=0 and n.key!= -1:return none
+        if n.key<= -32 or length(n.at-q)>f32(s.grid*2.2):return none
+        return (-32-(s.neighbor-18),q)
+    if lane.destination<0 and s.shore_gates.len()>0 and n.key<= -32 and s.neighbor!=9:return none
     if s.neighbor == 9:
         if length(n.at-lane.finish) <= f32(s.grid*2.2) or (n.key == -1 and length(lane.start-lane.finish) < 12000): return (-2,lane.finish)
         return none
@@ -225,12 +233,29 @@ step_sea_navigation = (f: mut VesselFleet,budget: int = 64) -> int:
     if index < 0: return 0
     lane = f.lanes[index]; s = f.search; f.search = SeaSearch()
     if lane.status == .queued:
-        if lane.beach_rescue: lane.candidate=beach_river_candidate(lane,0)
+        if lane.beach_rescue and lane.grid==0.0 and lane.candidate.len()==0: lane.candidate=beach_river_candidate(lane,0)
         lane.status=if lane.candidate.len()>1:.validating else:.searching
+    limit=if lane.beach_rescue:min(budget,BEACH_LANE_SOUNDINGS-lane.rescue_soundings) else:budget
     used = 0; work = 0
-    loop used < budget and work < budget*8:
+    loop used < limit and work < limit*8:
         work += 1
         if lane.status == .searching:
+            # Sound short approaches from the open-water side into the beach.
+            # Only approaches navigable along all three hull tracks become nodes.
+            if lane.beach_rescue and lane.grid==0.0 and s.shore_direction<48:
+                ring=s.shore_direction/16
+                angle=f64(s.shore_direction%16)*TAU/16.0
+                radius=[20.0,60.0,180.0][ring]
+                beach=if lane.destination<0:lane.finish else:lane.start
+                q=beach+vec2(f32(sin(angle)),f32(cos(angle)))*f32(radius)
+                ns=max(1,int(ceil(f64(length(beach-q))/7.0)))
+                probe=if lane.destination<0:sea_probe_point(q,beach,lane.clearance,s.shore_sample,ns) else:sea_probe_point(beach,q,lane.clearance,s.shore_sample,ns)
+                wet=sea_depth_ok(probe,lane.draft)
+                s.shore_sample+=1;used+=1
+                if not wet or s.shore_sample>=(ns+1)*3:
+                    if wet:s.shore_gates.push(q)
+                    s.shore_sample=0;s.shore_direction+=1
+                continue
             if s.current < 0:
                 if s.open.len() == 0 or s.expanded >= SEA_NODE_LIMIT:
                     lane.status = .blocked; lane.reason = "No navigable water corridor within the route budget."; break
@@ -247,7 +272,12 @@ step_sea_navigation = (f: mut VesselFleet,budget: int = 64) -> int:
                     lane.status = .validating; lane.checked_segment = 0; lane.checked_sample = 0
                     continue
                 s.current = next; s.neighbor = 0; s.sample = 0
-            if s.neighbor >= 18: s.current = -1; continue
+            if s.neighbor>=18:
+                n=s.nodes[s.current]
+                local=if lane.destination>=0:n.key== -1 else:length(n.at-lane.finish)<=f32(s.grid*2.2+180.0)
+                if not local or s.neighbor>=18+s.shore_gates.len():
+                    s.current= -1
+                    continue
             candidate = sea_neighbor(s,lane)
             if candidate == none: s.neighbor += 1; s.sample = 0; continue
             key,q = candidate!; n = s.nodes[s.current]
@@ -286,6 +316,8 @@ step_sea_navigation = (f: mut VesselFleet,budget: int = 64) -> int:
             wet = sea_depth_ok(probe,lane.draft) and sea_harbor_lane_ok(probe,lane)
             used += 1; lane.checked_sample += 1
             if not wet:
+                if lane.retrace:
+                    lane.status=.blocked;lane.reason="The return corridor failed a sounding.";break
                 if s.path_nodes.len()==0:
                     near_berth=if lane.destination>=0:k>=lane.candidate.len()-3 else:k<2
                     if near_berth and s.river_attempt<16:
@@ -301,6 +333,10 @@ step_sea_navigation = (f: mut VesselFleet,budget: int = 64) -> int:
                 sea_begin(s,lane); lane.status = .searching
             else if lane.checked_sample >= (steps+1)*3: lane.checked_segment += 1; lane.checked_sample = 0
         else: break
+    if lane.beach_rescue:
+        lane.rescue_soundings+=used
+        if lane.rescue_soundings>=BEACH_LANE_SOUNDINGS and lane.status!=.ready:
+            lane.status=.blocked;lane.reason="Beach approach exhausted its sounding budget."
     f.lanes[index] = lane
     f.search = if lane.status == .ready or lane.status == .blocked: SeaSearch() else: s
     used
