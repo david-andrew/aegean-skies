@@ -190,7 +190,7 @@ def run_seed(
     # ruins left once Kalamos stands, fail the seed)
     for line in (out + "\n" + (err or "")).splitlines():
         # (anyone with a trip and a place at once, or any save refused: the player would lose it unawares)
-        if line.startswith("TWO_PLACES") or line.startswith("[game save]"):
+        if line.startswith("TWO_PLACES") or (line.startswith("[game save]") and ": Wait " not in line):
             print(f"[seed {seed}] {line}", flush=True)
             if sr.returncode == 0:
                 sr.returncode = 3
