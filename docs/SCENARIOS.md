@@ -257,6 +257,25 @@ world's own time (`src/quake.jo`), set from the debug menu's Place page or by `A
   `AEGEAN_WIRE_HOUR=<minute>`, `AEGEAN_WIRE_ASKS="miller,nurse,bread,fire"` (already seen to),
   `AEGEAN_WIRE_TRACE=1`.
 
+### The night of it
+
+In an ordinary game, the night the quake comes (`src/quake.jo`, `src/town_shelter.jo` `quake_night_out`;
+the scene in aegean.jo under "the night of the quake"). It comes whether or not the pilot is by.
+
+- **Twenty to ten:** a small shock. The lamps swing and the town goes out to its square with its
+  bedding for the night (their day says so; the beds are brought out where he isn't looking). Asleep
+  in a spare room in Kalamos, his host wakes him and he goes out with them; a skip in Kalamos stops
+  for it, and again a minute before the quake.
+- **Twenty to two:** in Kalamos, eight seconds of shaking (the camera only; he can't be hurt), the
+  lamps out, each house going down in its own dust and what is left of them put in under it
+  (`QN_HOLD`). A while after, Miss Mavrou strikes a match, lights a lantern and calls the names; the
+  fires are got going later. From the air or the water by it, its lights go out and the dust stands
+  up in the dark. Ashore at another harbour, two seconds of trembling and the lamps swinging. Asleep
+  elsewhere, or passing the hours, nothing.
+- **Sound:** none yet. Where a rumble and crockery would go is `quake_sound`.
+- **Tests:** `tests/quake_test.jo`; `tools/quake_night.sh` plays it from the spare room and the square,
+  and at Porto Vecchio (`QN_AT=square|island|air`; `QN_SHOTS`, `QN_CLIP` for stills and a clip).
+
 ### Kalamos put up again
 
 The weeks after the shock in an ordinary game (`src/rebuild.jo`; the meshes in `src/town_rebuild.jo`; the
