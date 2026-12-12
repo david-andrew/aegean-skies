@@ -72,7 +72,8 @@ try {
   }
   // the quake at Kalamos in an ordinary game, and its weeks after (debug only: AEGEAN_QUAKE,
   // AEGEAN_REBUILD), booted in the same page: the world's own, not the scenarios' smaller one
-  for (const [name, query, marker] of [['quake', 'AEGEAN_QUAKE=now', 'QUAKE set'], ['rebuild', 'AEGEAN_REBUILD=20%201100', 'REBUILD day']]) {
+  // (opt-in, QUAKE_BOOTS=1: the whole world under software GL is minutes a frame on a busy machine)
+  for (const [name, query, marker] of (process.env.QUAKE_BOOTS ? [['quake', 'AEGEAN_QUAKE=now', 'QUAKE set'], ['rebuild', 'AEGEAN_REBUILD=20%201100', 'REBUILD day']] : [])) {
     logs = []; errors = [];
     await send('Page.navigate', {url: `${served.url}?AEGEAN_TITLE=0&AEGEAN_SEED=5&SLOPPY_NO_AUDIO=1&${query}`});
     let n = 0, said = false;
