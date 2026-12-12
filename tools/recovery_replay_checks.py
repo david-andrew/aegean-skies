@@ -8,7 +8,7 @@ from pathlib import Path
 from porto_replay import Frame
 from replay_fuel import fuel_accuracy
 
-LAST = {"sea": 18850, "shore": 5700, "radio": 15460, "swimmer": 14060, "late": 10710}
+LAST = {"sea": 20963, "shore": 10200, "radio": 15460, "swimmer": 14060, "late": 12830}
 ZERO = (0.0, 0.0, 0.0)
 HZ = 60
 
@@ -125,8 +125,10 @@ def check_stages(r):
         held = stage("launch holds off the shore", wait.n, 2500, lambda f: f["stage"] == "alongside"
                      and "f:search-board" in f["offers"] and int(f["minute"]) > int(wait["minute"]),
                      lambda f: f"her last stretch sailed in view, in by minute {f['minute']}")
-        board = stage("wade out and go aboard", held.n, 200, lambda f: f.yes("skip") and "taken_in" in f["reason"])
-        stage("shore pilot back at Porto", board.n, 130, lambda f: f["quay"] == "0" and f["mode"] == "walking"
+        board = stage("wade out and go aboard", held.n, 2400, lambda f: f["stage"] == "carrying" and f.yes("rider")
+                      and f["transfer"] == "seated", "swum out to her and up her side")
+        passage = stage("hurry the passage in", board.n, 400, lambda f: f.yes("skip") and "aboard_" in f["reason"])
+        stage("shore pilot back at Porto", passage.n, 2600, lambda f: f["quay"] == "0" and f["mode"] == "walking"
               and f.yes("abandoned") and f.yes("crashed") and not f.yes("moored")
               and horizontal(f.point("plane"), f.point("pilot")) > 3000 and int(f["minute"]) > int(board["minute"]),
               "wreck still offshore, the passage in and harbour receipt")
@@ -190,8 +192,9 @@ def check_stages(r):
     if r.branch == "late":
         r.require(beside, float(beside["time"]) - float(underway["time"]) < 46,
                   "the stopped fishing boat missed its pickup window")
-    passage = stage("passage to Porto", aboard.n, 330, lambda f: f.yes("skip") and "taken_to_" in f["reason"])
-    home = stage("pilot ashore, wreck at sea", passage.n, 120, lambda f: f["mode"] == "walking" and f["quay"] == "0"
+    # (aboard, the passage hurried on: her way in, minute by minute, the last of it sailed in view)
+    passage = stage("passage to Porto", aboard.n, 330, lambda f: f.yes("skip") and "aboard_" in f["reason"])
+    home = stage("pilot ashore, wreck at sea", passage.n, 2600, lambda f: f["mode"] == "walking" and f["quay"] == "0"
                  and f.yes("abandoned") and f.yes("crashed") and f["money"] == opening["money"]
                  and horizontal(f.point("plane"), f.point("pilot")) > 3000
                  and int(f["minute"]) >= int(passage["minute"]) + int(passage["total"]),
@@ -346,7 +349,7 @@ def check_rescuers(r):
                 speed = max(dist(v0, ZERO), dist(v1, ZERO))
                 elapsed = passage_seconds(prev, f)
                 # Minutes passing behind the wait card advance only the working launch.
-                metres = (2.4 if f["stage"] == "coming" else 1.8) * elapsed if key == "boats" and who == f["vessel"] else 0
+                metres = (2.4 if f["stage"] in ("coming", "carrying") else 1.8) * elapsed if key == "boats" and who == f["vessel"] else 0
                 r.require(f, dist(p0, p1) <= metres + speed / HZ + .18, f"rescue {key} {who} jumped {dist(p0,p1):.2f} m")
         added = boats.keys() - old_boats.keys()
         if added and not (spawned and f.n == spawned.n):
@@ -373,7 +376,7 @@ def check_rescuers(r):
 
 def passage_seconds(prev, f):
     # (a skipped wait for the harbour launch, a salvage or a search, advances her along her way)
-    if f.yes("skip") and (f["salvage"] == "0" or f["by"] == "search") and f["stage"] in ("coming", "towing"):
+    if f.yes("skip") and (f["salvage"] == "0" or f["by"] in ("search", "launch")) and f["stage"] in ("coming", "towing", "carrying"):
         return max(0, int(f["minute"]) - int(prev["minute"])) * 60
     return 0
 
@@ -464,10 +467,11 @@ def check_pilot_motion(r):
                       "unexpected movement after the submerged bailout")
             r.seam(f, "swimmer snaps to waterline", step > limit, f"pilot moved vertically {f.point('pilot')[1]-prev.point('pilot')[1]:+.2f} m in one frame")
         elif ashore and f.n == ashore.n:
-            r.require(f, prev.yes("skip") and f["quay"] == "0" and dist(f.point("pilot"), opening.point("pilot")) < 20,
-                      "unexpected pilot arrival")
-            label = "shore search without a visible pickup" if r.branch == "shore" else "pilot passage cut to quay"
-            r.seam(f, label, step > limit, f"pilot moved {step:.1f} m to Porto on the labelled clock skip")
+            # (in alongside the landing aboard her: he steps from her deck onto the quay, within the
+            # reach a boarding at a dock has; no cut)
+            r.require(f, not prev.yes("skip") and f["quay"] == "0" and dist(f.point("pilot"), opening.point("pilot")) < 20
+                      and step <= 22, f"pilot arrival: moved {step:.1f} m")
+            r.log("PASS", f, "pilot steps ashore from the boat", f"{step:.1f} m from her deck to the quay")
         elif prev.yes("rider") and f.yes("rider") and prev["transfer"] != f["transfer"]:
             change = (prev["transfer"], f["transfer"])
             r.require(f, change in {("drop", "swim"), ("swim", "climb"), ("climb", "seated")}
@@ -475,6 +479,10 @@ def check_pilot_motion(r):
                       f"unexpected rescue boarding displacement {step:.2f} m")
             r.seam(f, f"pilot height at {change[0]} to {change[1]}", step > limit, f"body origin stepped {step:.2f} m")
             seen_transfers.add(change)
+        elif step > limit and prev.yes("rider") and f.yes("rider") and f["transfer"] == "seated" and f["vessel"] in vehicles(f["boats"]):
+            # (seated aboard the boat as her passage in is hurried on: he goes where she goes, and is
+            # on her when the card lifts)
+            r.require(f, horizontal(f.point("pilot"), vehicles(f["boats"])[f["vessel"]][0]) < 8, f"aboard pilot moved {step:.1f} m away from the boat")
         else:
             r.require(f, step <= limit, f"{prev['mode']} to {f['mode']} pilot moved {step:.2f} m against {limit:.2f} m")
     if r.branch in ("sea", "late", "radio", "swimmer"):
