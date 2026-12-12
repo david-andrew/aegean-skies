@@ -5732,12 +5732,16 @@ rain_move_step = (dt: f64):
     global rain_move, living_world
     if not hotel.ok: return
     w = living_world
-    near = f64(length(scene_camera() - hotel.origin)) < 70.0
+    near = f64(length(scene_camera() - hotel.origin)) < HOTEL_SEEN
     if rain_move.stage == 0:
-        if bar_room.level != 0 or not near or not leisure_open(w, hotel_place): return
-        if room_level(live_hour(), weather_here.rain, weather_here.storm, 0) != 2: return
+        if not near or not bar_room.settled: return
+        seated = leisure.sitting == "hotel" or leisure.sitting == "bar" or leisure.sitting == "guest"
+        going_in = bar_room.level == 0 and leisure_open(w, hotel_place) and room_level(live_hour(), weather_here.rain, weather_here.storm, 0) == 2
+        # (the rain over: back out the way they came, the band carrying its instruments out again)
+        going_out = bar_room.level == 2 and not seated and room_level(live_hour(), weather_here.rain, weather_here.storm, 2) == 0
+        if not going_in and not going_out: return
         # (rain: who is sat on the terrace gets up to go in; the band's next breath)
-        rain_move = RainMove(stage = 1, since = t, began = t)
+        rain_move = RainMove(stage = 1, since = t, began = t, out = going_out)
         rain_move.tables = [-1, -1, -1, -1]
         back = inverse(hotel.frame)
         loop k in 0..folks.len():
@@ -5747,9 +5751,11 @@ rain_move_step = (dt: f64):
             q = transform_point(back, f.pos)
             if f64(q.z) < 21.6 or f64(q.z) > 31.4 or abs(f64(q.x)) > 15.3 or f64(q.y) > 4.0: continue
             if let sh = room_shift_of(q):
-                rain_move.movers.push(f.person); rain_move.starts.push(f.pos)
-                rain_move.goals.push(f.pos + (hotel.frame * vec4(sh, 0)).xyz)
+                inside = f.pos + (hotel.frame * vec4(sh, 0)).xyz
+                rain_move.movers.push(f.person); rain_move.starts.push(if rain_move.out: inside else: f.pos)
+                rain_move.goals.push(if rain_move.out: f.pos else: inside)
                 rain_move.delays.push(random(0.3, 3.5))
+                if rain_move.out: continue
                 loop tk in 0..4:
                     if rain_move.tables[tk] < 0 and length(f.pos.xz - patron_spots(tk).table.xz) < 1.7 and diners_can_take_settings(tk):
                         rain_move.tables[tk] = f.person
@@ -5772,6 +5778,8 @@ rain_move_step = (dt: f64):
             if bp.playing and rain_move.pause_s >= 0.0:
                 if band_hold(living_world, living_world.tick, int(rain_move.resume_s * f64(BAR_TICKS_PER_SECOND))): rain_move.band_walk = true
             rain_move.stage = 2; rain_move.since = t
+            # (going out: the places the terrace's again as they get up, so each is drawn on the way)
+            if rain_move.out: room_settle(hotel, 0)
             print("RAIN band stopped {rain_move.band_walk} at {bp.seconds:.1}")
     if rain_move.stage == 2:
         longest = if rain_move.band_walk: RAIN_BAND_WALK else: 0.0
@@ -5784,7 +5792,10 @@ rain_move_step = (dt: f64):
                 if sp.role < 0 or sp.number < 0 or sp.number >= bs.numbers.len(): continue
                 a = bs.numbers[sp.number].spots[sp.role]
                 longest = max(longest, 1.5 + f64(sp.role) * 0.8 + _door_len(a, a + bshift) / RAIN_WALK + 1.0)
-        if t - rain_move.since >= longest and t - rain_move.began >= diners:
+        if t - rain_move.since >= longest and t - rain_move.began >= diners and rain_move.out:
+            rain_move.stage = 3; rain_move.since = t; rain_move.counted = 0
+            print("RAIN all out")
+        else if t - rain_move.since >= longest and t - rain_move.began >= diners:
             seated_out = leisure.sitting == "hotel" or leisure.sitting == "guest"
             house_diners_arrived()
             room_settle(hotel, 2, seated_out)
@@ -5902,6 +5913,8 @@ draw_band_going_in = (figs: Figure[], has: bool[], L: Light):
         if sp.role < 0 or sp.role >= figs.len() or not has[sp.role] or sp.number < 0 or sp.number >= b.numbers.len(): continue
         a = b.numbers[sp.number].spots[sp.role] + (hotel.built.stage - hotel.built.stage)
         goal = a + shift
+        if rain_move.out:
+            goal = a; a = a + shift
         total = _door_len(a, goal)
         d = clamp((since - 1.5 - f64(sp.role) * 0.8) * RAIN_WALK, 0.0, total)
         p = _door_path(a, goal, d)
@@ -11723,18 +11736,34 @@ quay_full = (place: int) -> bool:
     berths > 0
 
 # a place on the water the pilot would see a buoy put out at: near enough, and on the screen
-buoy_watched = (at: vec3) -> bool:
-    if f64(length(at - scene_camera())) >= 900.0: return false
-    if let p = world_to_screen(at):
-        edge = f64(screen_width()) * 0.1
-        return f64(p.x) > -edge and f64(p.x) < f64(screen_width()) + edge and f64(p.y) > -edge and f64(p.y) < f64(screen_height()) + edge
-    false
-
 buoys_to_come = false               # (a full quay's, not yet out only because the pilot is looking)
+
+# The launch out with a buoy for a full quay, and back: where to, and from which steps.
+buoy_run = launches.LaunchRide()
+buoy_run_for: OffshoreMooring[] = []
+buoy_run_steps = vec3(0, 0, 0)
+buoy_run_step = (dt: f64):
+    global buoy_run, buoys_near, buoys_at, buoys_to_come
+    if not buoy_run.active: return
+    buoy_run.t += dt
+    if buoy_run.t < buoy_run.duration: return
+    if buoy_run.outward:
+        # (let go over the side: there now, for anyone)
+        buoys_near = buoy_run_for; buoys_at = buoy_run.place; buoys_to_come = false
+        place = buoy_run.place
+        buoy_run = launches.launch_ride(place, buoy_run_steps, buoy_run_for[0].at, false)
+        buoy_run.passenger = false
+    else: buoy_run = launches.LaunchRide()
+draw_buoy_run = (L: Light, t: f64):
+    if not buoy_run.active or f64(length(buoy_run.to - scene_camera())) > 4000.0: return
+    launches.draw_launch(launch_view, buoy_run, L, t)
+    if buoy_run.outward:
+        at = launches.launch_pose(buoy_run).0
+        launches.draw_buoy(launch_view, at + vec3(0, 0.55, 0), L, t)
 
 # the buoys about (once in a while: a harbour's are found once, then kept)
 refresh_buoys = ():
-    global buoys_near, buoys_at, buoys_to_come, offshore
+    global buoys_near, buoys_at, buoys_to_come, offshore, buoy_run, buoy_run_for, buoy_run_steps
     if not pc.state.moored: offshore = none
     at = if me.mode == .aboard: pc.state.position else: me.pos
     h = nearest_harbour(at.xz, 2500.0)
@@ -11743,20 +11772,22 @@ refresh_buoys = ():
         # are for her too, or a full harbour leaves her pilot no way ashore. Found while still too
         # far off to be seen, or out of view, and there till she has left the harbour)
         if h >= 0 and h == buoys_at: return
+        # (one being taken out to lay just now)
+        if h >= 0 and buoy_run.active and buoy_run.place == h: return
         buoys_near = []; buoys_at = -1; buoys_to_come = false
         if h < 0 or me.mode != .aboard or pc.state.moored or not quay_full(h): return
-        # (those he would see come are left for when he looks away: one is enough to lie to; and those
-        # the launch can't fetch him from, for the aircraft at the quay, are no use)
+        # (the harbour's launch takes one out from its steps and lays it, seen or not: one is enough to
+        # lie to; and those the launch can't fetch him from, for the aircraft at the quay, are no use)
         steps = launch_steps(h)
-        laid: OffshoreMooring[]
+        best = 1e18
         loop m in offshore_moorings(h, swing_radius(pc.kind)):
-            reached = false
             loop d in steps:
-                if not reached and launch_way_clear(h, d, m.at): reached = true
-            if reached and buoy_watched(m.at): buoys_to_come = true
-            else if reached: laid.push(m)
-        if laid.len() == 0: return
-        buoys_near = laid; buoys_at = h
+                if launch_way_clear(h, d, m.at) and f64(length(m.at.xz - d.xz)) < best:
+                    best = f64(length(m.at.xz - d.xz)); buoy_run_for = [m]; buoy_run_steps = d
+        if best > 1e17: return
+        buoy_run = launches.launch_ride(h, buoy_run_steps, buoy_run_for[0].at, true)
+        buoy_run.passenger = false
+        buoys_to_come = true
         return
     if h == buoys_at: return
     buoys_at = h
@@ -15669,10 +15700,14 @@ tender_boat_pose = (x: TenderTransfer) -> (vec3, f64, f64):
         return tender_row_pose(x.out, if x.stage == .rowing_out: t-x.since else: 1e9, false)
     tender_row_pose(x.back, if x.stage == .rowing_back: t-x.since else: 1e9, true)
 
+const TENDER_HOIST_AT = 25.0        # s after he's up the ladder that they hoist the boat in
+const TENDER_HOIST_LONG = 8.0
+const TENDER_HOIST_UP = 4.6         # m, to the ship's rail
 tender_boat_model = (x: TenderTransfer, origin: vec3) -> mat4:
     pose = tender_boat_pose(x)
     v = Vessel(kind=.rowboat,position=pose.0,yaw=pose.1,status=.underway,speed=pose.2)
-    vessel_pose(v,t,wind_now_vec().xz,origin)
+    lift = if x.stage == .ladder_idle: smoothstep(TENDER_HOIST_AT, TENDER_HOIST_AT + TENDER_HOIST_LONG, t - x.since) * TENDER_HOIST_UP else: 0.0
+    translation(vec3(0, f32(lift), 0)) * vessel_pose(v,t,wind_now_vec().xz,origin)
 
 tender_holds_plane = () -> bool:
     x = tender_xfer
@@ -15720,8 +15755,9 @@ tender_xfer_step = ():
     x = tender_xfer
     if x.stage == .none: return
     if x.stage == .ladder_idle:
-        at = if tender_has_boat(x): tender_boat_pose(x).0 else: x.ladder.1
-        if not tender_way_on and (hud_point(at+vec3(0,1,0)) == none or f64(length(at-scene_camera())) > 400.0): tender_xfer = TenderTransfer()
+        # (he's aboard and gone below; the boat that brought him hoisted in on its falls after, seen
+        # or not, and that's the end of it)
+        if not tender_way_on and (not tender_has_boat(x) or t - x.since >= TENDER_HOIST_AT + TENDER_HOIST_LONG): tender_xfer = TenderTransfer()
         return
     if rider.stage != .away:
         tender_xfer = TenderTransfer()
@@ -19878,6 +19914,7 @@ update_frame = (dt: f64, saves: bool = true):
     cast_off_line()
     rope_coil_step(dt)
     if frame_number() % 30 == 7: refresh_buoys()
+    buoy_run_step(dt)
     if launch_capture != "": launch_capture_step()
     launch_errand_step(dt)
     if berth_capture: berth_capture_step()
@@ -20595,6 +20632,7 @@ draw_world = (L: Light):
         launches.draw_lighter(launch_view, lighter, L, t)
         # (the Ierax's brow across to the aircraft alongside, while the rescued go up it)
         loop m in buoys_near: launches.draw_buoy(launch_view, m.at, L, t)
+        draw_buoy_run(L, t)
         # (the Ierax's trot of mooring buoys astern of her, past the booms)
         if f64(length(scene_camera() - TENDER_AT)) < 4000.0:
             loop k in 0..TENDER_SLOTS:
