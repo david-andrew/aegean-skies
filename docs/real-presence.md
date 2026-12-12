@@ -46,6 +46,7 @@ The list is ranked by how likely a player is to see each one in their first hour
     - Someone who arrives in a town without a boat or aircraft that was seen (a far person coming into detail, a world move) starts at an out-of-sight street point and walks in.
     - Wants: their way in (a road, a door, the quay).
 13. **Townsfolk after a time skip** (src/townsfolk.jo, hidden with a jump over 16 m). Shown again at an out-of-sight point near where the world has them. Close to acceptable.
+15. **Shelterers in a storm.** With no covered fixture near, the town's people wait out a storm standing at its shelter spot in the open (filmed at Porto Vecchio: Sofia Marinou, 25 m from any door). They're never hidden, so it isn't a camera gate, but they should go in somewhere.
 14. **The hotel's piano.** It is not carried, so it moves between the terrace's stand and the room's at the moment the company is all in (or, going out, as they get up).
 
 ## LOD (acceptable)
