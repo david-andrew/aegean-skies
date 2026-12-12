@@ -132,6 +132,7 @@ class SeedResult:
     stats: dict[str, str] = field(default_factory=dict)
     hand: dict[str, str] = field(default_factory=dict)
     wire: dict[str, str] = field(default_factory=dict)
+    airship: dict[str, str] = field(default_factory=dict)
     world: dict[str, str] = field(default_factory=dict)
     found: dict[str, dict[str, dict]] = field(default_factory=dict)  # kind -> channel -> event
     days: list[dict[str, str]] = field(default_factory=list)
@@ -223,6 +224,8 @@ def run_seed(
             sr.hand = parse_kv(line)
         elif line.startswith("WANDER_WIRE "):
             sr.wire = parse_kv(line)
+        elif line.startswith("WANDER_AIRSHIP "):
+            sr.airship = parse_kv(line)
     return sr
 
 
@@ -594,6 +597,7 @@ def main() -> int:
                         "events": r.events,
                         "hand": r.hand,
                         "wire": r.wire,
+                        "airship": r.airship,
                         "days_count": len(r.days),
                     }
                     for r in results
@@ -615,6 +619,13 @@ def main() -> int:
                 md += "\n\n## The last wire\n\n| seed | first | answer | list | by | at | hours | nurse | paper |\n|---|---|---|---|---|---|---|---|---|\n"
                 for s, v in wires:
                     md += f"| {s} | {v.get('mood')} | {v.get('pick', '')} | {v.get('where')} | {v.get('kept')} | {v.get('at')} | {v.get('hours')} | {v.get('nurse')} | {v.get('paper', '').replace('_', ' ')} |\n"
+            # (the airship's crossing, where the world had one: she must reach Kalyrassa, and nobody of the
+            # world's own be left on the upper fields)
+            ships = [(r.seed, r.airship) for r in results if r.airship]
+            if ships:
+                md += "\n\n## The airship\n\n| seed | stage | arrived | part | carrier | caique | on field | day |\n|---|---|---|---|---|---|---|---|\n"
+                for s_, v in ships:
+                    md += f"| {s_} | {v.get('stage')} | {v.get('arrived')} | {v.get('job')} | {v.get('carrier')} | {v.get('caique')} | {v.get('on_field')} | {v.get('day')} |\n"
             (args.out / "summary.md").write_text(md + "\n")
 
         if args.smoke:
@@ -638,6 +649,17 @@ def main() -> int:
                 sys.stderr.write("SMOKE FAILURES:\n" + "\n".join(f"  - {e}" for e in errs) + "\n")
                 return 1
             print("\nWANDERER SMOKE PASS")
+        # (the airship, wherever a run went far enough for her to have gone on to Kalyrassa)
+        bad = []
+        for r in results:
+            v = r.airship
+            if not v or int(r.stats.get("days", "0")) < 4: continue
+            if v.get("arrived") != "true": bad.append(f"seed {r.seed}: the airship {v.get('stage')} at the end, not at Kalyrassa")
+            if v.get("on_field", "0") != "0": bad.append(f"seed {r.seed}: {v.get('on_field')} of the world's people left on the upper fields")
+            if v.get("caique") not in ("-1", "-2", "arrived", "done"): bad.append(f"seed {r.seed}: the caique's trip {v.get('caique')}")
+        if bad:
+            sys.stderr.write("AIRSHIP FAILURES:\n" + "\n".join(f"  - {e}" for e in bad) + "\n")
+            return 1
         return 0
     finally:
         if tmp_ctx is not None:

@@ -336,3 +336,18 @@ itself it is a debug-only piece for now: nothing in an ordinary game starts one.
   for the free camera there once it has loaded (any scenario; its own hour kept), to see the caiques
   (near `-7189 -1151` and `-7646 -1911`); the eruption's own `AEGEAN_ERUPTION=<days>` with
   `AEGEAN_VIEW_AT` for the island from anywhere.
+
+## The airship
+
+The afternoon the Orenthian airship is due over the islands (`build_airship` in src/scenarios.jo; her
+crossing and her night at Kalamos are in docs/AIR_LIFE.md). Debug-only, as she is.
+
+- **Opening:** 13:45, aboard the Gull at a free berth in Porto Vecchio, the afternoon mail for Kalamos
+  posted and taken; the waterfront's talk is all of her ("today"). Her crossing (the night version) is set
+  so the squall takes her a little over two minutes on: she is out of sight to the east at first, in sight
+  from the dock a little before it, and the way to Kalamos crosses her line, so whoever is up meets her
+  lame and turning for Kalamos. A prepared opening (`airship-opening-v1`) is baked with the others.
+- **No dead end:** the mail is ordinary; the part for her engine is an ordinary, refusable job, and a
+  caique goes for it if nobody flies it; she goes on to Kalyrassa either way.
+- **Tests:** `tests/airship_situation_test.jo`, `tests/airship_night_test.jo`, `tests/airship_words_test.jo`.
+- **Captures:** `AEGEAN_SCENARIO=airship AEGEAN_TITLE=0`, with `AEGEAN_AIRSHIP_TRACE=1` for where she is.
