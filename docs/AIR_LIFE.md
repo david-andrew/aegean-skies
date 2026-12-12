@@ -83,7 +83,8 @@ quiet laptop under its bench lock. The implementation report records measured re
 Orenthia's airship flies a goodwill and mail crossing from her shed behind Orenthessa to Kalyrassa
 aerodrome, over the islands on the way (`src/airship.jo`; the plan is in the scratch notes). Nothing
 in an ordinary game sets her crossing yet: she is brought in from the debug menu's Place page ("The
-Orenthian airship": leaves in 3 h, over us now, moored, put off by the war, none) or by
+Orenthian airship": due in 3 h, over us in a minute, moored, put off by the war, none;
+`AEGEAN_CAPTURE_PANEL=place-airship` shows the row) or by
 `AEGEAN_AIRSHIP` (`due [hours]`, `over [seconds]`, `arrived`, `put_off`, `none`, or the minutes since
 she was let up; `AEGEAN_AIRSHIP` also traces her every ten seconds).
 
@@ -97,9 +98,22 @@ she was let up; `AEGEAN_AIRSHIP` also traces her every ten seconds).
   crossing is stepped once a second from the entry alone, about 52 minutes of play (some thirteen hours
   of the world's day), so where she is at any tick is read off one track: the same through a skip, a
   save and a load (`tests/airship_test.jo`).
-- **Her look** is a plain stand-in for now (an envelope 230 by 36 m with four fins and a gondola, about
-  2,400 triangles, the ordinary object shader), drawn within 40 km. On the laptop's GPU it costs at
-  most about 0.3 ms at 600 m and nothing at 3 km; close by she hides more than she costs.
+- **Her look** (`src/airship_look.jo`): a rigid airship as they were built about 1929, from the era's
+  shape and parts and none of any real ship's. A cigar 230 by 35 m, the nose blunt and the tail drawn
+  fine; a hull of 24 flat panels round, as the frame held the cover, with the main rings faint through
+  it every 15 m; cruciform fins with rudders and elevators, Orenthia's stripes on her rudders and her
+  roundel on her fins; the control car under the bow, windowed round its front; four engine cars on
+  struts, pushers, their discs drawn as aircraft's are (`queue_prop_disc`); her roundel and her name,
+  ALCYONE (a working title), on the bow in the game's own lettering. The dope is lit as the towns'
+  plaster is (a neutral fill in shade, so she reads silver all round, not blue underneath) and her
+  lower panels are painted a little lighter. Her car's and engine cars' windows light after dark; her
+  navigation lamps (red port, green starboard, white at the stern) are three times an aircraft's.
+  About 4,200 triangles near; beyond 2.5 km a 530-triangle mesh, a bright sliver at 3 km
+  (`AEGEAN_AIRSHIP_LOOK=far` shows it at any distance). `tests/airship_look_test.jo`.
+- **Her shadow** is a stamp in the cloud shadow map (`cloud_shadow_bodies`, an ellipse at her height),
+  so it falls where the clouds' do and as softly (35-73 m texels), and nothing is added to the sea's or
+  the ground's shaders. The map's spare channel holds her underside's height, so it falls only below
+  her and not on her own belly.
 - **Sound:** none yet. `airship_drone` in aegean.jo is how loud her four engines would be where the
   camera is (0 to 1); nothing plays it until a drone is approved.
 - **Where she comes down** for the night (a later slice): Kalamos's upper fields, about (-1200, -80),
