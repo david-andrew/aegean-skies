@@ -5,6 +5,7 @@ use 'settlements.jo'
 use 'geography.jo'
 use 'water_field.jo'
 use 'water_types.jo'
+use 'river_data.jo'
 
 const SEA_GRID = 1500.0
 sea_key = (x: int,z: int) -> int: (x+512)*2048+z+512
@@ -78,13 +79,13 @@ vessel_berth = (place: int,kind: VesselKind) -> (vec2,bool)?:
         if safe(q): return (q,true)
     none
 
-request_sea_lane = (f: mut VesselFleet,origin: int,destination: int,start: vec2,finish: vec2,draft: f64,clearance: f64,anchorage: bool = false,grid: f64 = 0.0) -> int:
+request_sea_lane = (f: mut VesselFleet,origin: int,destination: int,start: vec2,finish: vec2,draft: f64,clearance: f64,anchorage: bool = false,grid: f64 = 0.0, beach_rescue: bool = false) -> int:
     if draft <= 0 or clearance < 0 or length(start-finish) < 1.0: return -1
     loop lane in f.lanes:
-        if lane.origin == origin and lane.destination == destination and lane.start == start and lane.finish == finish and lane.draft == draft and lane.clearance == clearance and lane.anchorage == anchorage and lane.grid==grid: return lane.id
+        if lane.origin == origin and lane.destination == destination and lane.start == start and lane.finish == finish and lane.draft == draft and lane.clearance == clearance and lane.anchorage == anchorage and lane.grid==grid and lane.beach_rescue==beach_rescue: return lane.id
     if f.lanes.len() >= SEA_LANE_LIMIT: return -1
     id = f.next_lane; f.next_lane += 1
-    f.lanes.push(SeaLane(id,origin,destination,start,finish,draft,clearance,anchorage=anchorage,grid=grid))
+    f.lanes.push(SeaLane(id,origin,destination,start,finish,draft,clearance,anchorage=anchorage,grid=grid,beach_rescue=beach_rescue))
     id
 
 request_harbor_lane = (f: mut VesselFleet,origin: int,destination: int,kind: VesselKind) -> int:
@@ -118,6 +119,29 @@ sea_begin = (s: mut SeaSearch,lane: SeaLane):
     s = SeaSearch(lane=lane.id,forbidden=forbidden,grid=if lane.grid>0: lane.grid else: if length(lane.finish-lane.start) > 80000: 6000.0 else: SEA_GRID)
     s.nodes.push(SeaNode(-1,lane.start,0,-1)); s.by_key[-1] = 0
     sea_push(s,f64(length(lane.finish-lane.start)),0)
+
+# A river narrower than the ocean lattice still has an authored channel.
+# Survey these reaches with the same draft, beam and 7 m spacing as ocean lanes.
+# At a quay, try a short departure leg to clear the pier before turning upriver.
+beach_river_candidate = (lane: SeaLane, attempt: int) -> vec2[]:
+    returning=lane.destination>=0
+    berth=if returning:lane.finish else:lane.start
+    beach=if returning:lane.start else:lane.finish
+    a=water_at(f64(berth.x),f64(berth.y))
+    b=water_at(f64(beach.x),f64(beach.y))
+    if a.kind!=.river or b.kind!=.river or a.id!=b.id or a.segment<0 or b.segment<0: return []
+    points=[berth]
+    if attempt>0:
+        angle=f64(attempt-1)*TAU/16.0
+        points.push(berth+vec2(f32(sin(angle)),f32(cos(angle)))*40.0)
+    direction=if a.segment<b.segment:1 else:-1
+    loop j in 0..abs(b.segment-a.segment):
+        k=a.segment+j*direction+(if direction>0:1 else:0)
+        q=RIVER_NODES[k].xy
+        if length(points[points.len()-1]-q)>0.1:points.push(q)
+    if length(points[points.len()-1]-beach)>0.1:points.push(beach)
+    if returning:points.reverse()
+    points
 
 sea_neighbor = (s: SeaSearch,lane: SeaLane) -> (int,vec2)?:
     n = s.nodes[s.current]
@@ -200,7 +224,9 @@ step_sea_navigation = (f: mut VesselFleet,budget: int = 64) -> int:
     index = sea_lane_index(f,f.search.lane)
     if index < 0: return 0
     lane = f.lanes[index]; s = f.search; f.search = SeaSearch()
-    if lane.status == .queued: lane.status = .searching
+    if lane.status == .queued:
+        if lane.beach_rescue: lane.candidate=beach_river_candidate(lane,0)
+        lane.status=if lane.candidate.len()>1:.validating else:.searching
     used = 0; work = 0
     loop used < budget and work < budget*8:
         work += 1
@@ -260,6 +286,15 @@ step_sea_navigation = (f: mut VesselFleet,budget: int = 64) -> int:
             wet = sea_depth_ok(probe,lane.draft) and sea_harbor_lane_ok(probe,lane)
             used += 1; lane.checked_sample += 1
             if not wet:
+                if s.path_nodes.len()==0:
+                    near_berth=if lane.destination>=0:k>=lane.candidate.len()-3 else:k<2
+                    if near_berth and s.river_attempt<16:
+                        s.river_attempt+=1
+                        lane.candidate=beach_river_candidate(lane,s.river_attempt)
+                        lane.checked_segment=0;lane.checked_sample=0
+                    else:
+                        lane.candidate=[];lane.status=.searching
+                    continue
                 s.forbidden[sea_edge_key(s.path_nodes[k],s.path_nodes[k+1])] = true
                 lane.retries += 1; lane.candidate = []
                 if lane.retries >= 64: lane.status = .blocked; lane.reason = "Fine depth checks rejected the available corridors."; break
