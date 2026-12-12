@@ -145,8 +145,11 @@ she was let up; `AEGEAN_AIRSHIP` also traces her every ten seconds).
   magneto in a crate, Porto Vecchio to Kalamos: the core harbours' jobs want someone at a core harbour
   to post them, and Kalyrassa has nobody the world knows by name); any of the island's couriers may
   take it as with any job. At seven the morning after, if it has come she is let up at half past seven;
-  if not, a fisherman's caique (Porto Vecchio's, or Kalamos's going over for it, once one is home from
-  the morning's fishing) goes for it and she is let up the morning after. Let up, she flies back onto
+  if not, the job is called off and its crate goes into the keeping of a Porto Vecchio fisherman aboard his
+  caique (as soon as one is home from the morning's fishing), who lands it at Kalamos; it is carried up
+  to her, and she is let up the morning after her engineer has it (with no boat in two days her crew make
+  do on three engines). All of it runs in the world's minute rules (src/living_sim.jo), so a skip and play
+  come out the same. Let up, she flies back onto
   her own cached track, lined up on it, and takes it up where she would have been, the little she
   misses it by closed over a minute, on to Kalyrassa. Every stage, the bag, the fetcher and each hand's
   walk are pure functions of the entry (`till`: when she is let up, 0 until the morning decides it;
