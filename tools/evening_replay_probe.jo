@@ -1,5 +1,6 @@
 # Observe the ordinary game after update and draw for the evening/night replay.
-# All player actions come through SLOPPY_INPUT; this probe is strictly read-only.
+# All player actions come through the ordinary input queue: the tapes (SLOPPY_INPUT), and the tracks and
+# the dusk landing this probe plays into the same queue from what it sees. It never writes to the game.
 build:
     name = "Aegean evening replay"
     js = "../src/web_compat.js"
@@ -7,6 +8,7 @@ build:
 import '../aegean.jo' as game
 import '../src/fuel_plan.jo' as petrol
 use '../src/flight.jo'
+use '../src/pilot.jo'
 use '../src/controller.jo'
 use '../src/world_point.jo'
 use '../src/room_walk.jo'
@@ -233,9 +235,127 @@ standup_watch = ():
         print("EVENING_STANDUP drink on the table at {frame_number()}: standing up at {standup_at}")
         standup_play(standup_at)
 
+# The dusk landing's end, flown from what she is doing rather than from fixed frames (as
+# tools/hand_replay.jo flies its own): once the tape has her down on the water outside Porto Vecchio
+# (let down, straight on, if she floats on over the harbour), power off and the water brake held, run
+# on in, in to berth 0 on A and D, the line thrown once she lies by it, out onto the quay once she is
+# made fast alongside; then the walk to the terrace and the order (tools/evening_replay_ashore.input),
+# timed from stepping ashore. A world a little different about the harbour that moves her touchdown
+# by some tens of metres no longer leaves her short of the berth or past it.
+enum Dusk: tape, landing, slowing, taxi, line, alongside, done
+dusk = Dusk.tape
+dusk_since = 0
+dusk_line_at = -1
+dusk_ahead = vec3(0,0,0)
+last_stick = vec2(0,0)
+turn_sign = 1.0
+turn_err_was = 10.0
+turn_check_at = 0
+DUSK_KEYS: {str:Key} = {"escape":.escape,"shift":.shift,"s":.s,"d":.d,"w":.w,"f":.f,"b":.b,"n7":.n7}
+
+dusk_say = (text: str): print("EVENING_DUSK f={frame_number()} {text}")
+dusk_to = (stage: Dusk):
+    global dusk, dusk_since
+    dusk = stage; dusk_since = frame_number()
+    dusk_say("{stage} at {coords(game.pc.state.position)} {length(game.pc.state.velocity):.1f} m/s")
+key_event = (frame: int, key: Key, down: bool): __script.push((frame,int(key),down,vec2(f32(frame),0)))
+press = (frame: int, key: Key, duration: int=2):
+    key_event(frame,key,true); key_event(frame+duration,key,false)
+stick_axis = (v: f64) -> f64:
+    if abs(v)<0.006: return 0.0
+    sign(v)*(0.12+0.88*pow(min(abs(v),1.0),1/1.6))
+move_stick = (n: int, x: f64, y: f64):
+    global last_stick
+    stick=vec2(f32(round(x*100)/100),f32(round(y*100)/100))
+    if stick==last_stick: return
+    last_stick=stick
+    __script.push((n+1,-400,false,stick))
+throttle = (n: int, target: f64):
+    change=clamp(target,-1.0,1.0)-game.pc.throttle
+    if abs(change)>=0.032:
+        press(n+1,if change>0: Key.shift else: Key.z,min(13,max(1,int(round(abs(change)*100)))))
+steer = (n: int, target: vec3, altitude: f64, look: f64, grade: f64):
+    f=game.pc
+    delta=target-f.state.position
+    course=atan2(f64(delta.x),-f64(delta.z))
+    climb=atan2(clamp(altitude-f64(f.state.position.y),-look*grade,look*grade),look)
+    view=if f.screen_ready: normalize(f.screen_view) else: aim_dir(f)
+    up=if f.screen_ready: normalize(f.screen_up) else: vec3(0,1,0)
+    right=normalize(cross(view,up)); up=normalize(cross(right,view))
+    yaw=clamp(angle_delta(course,f.aim_heading),-0.30,0.30)
+    pitch=clamp(climb-f.aim_climb,-0.08,0.08)
+    h=f.aim_heading; a=f.aim_climb
+    tangent=vec3(f32(cos(h)),0,f32(sin(h)))*f32(yaw)+vec3(f32(-sin(h)*sin(a)),f32(cos(a)),f32(cos(h)*sin(a)))*f32(pitch)
+    move_stick(n,stick_axis(f64(dot(tangent,right))/0.36),stick_axis(f64(dot(tangent,up))/0.36))
+# (taxiing toward `target` at about `speed` m/s on A and D, the stick centred)
+taxi_to = (n: int, target: vec3, speed: f64):
+    global turn_sign, turn_err_was, turn_check_at
+    st = game.pc.state
+    move_stick(n, 0.0, 0.0)
+    delta = target - st.position
+    err = angle_delta(atan2(f64(delta.x), -f64(delta.z)), heading(st))
+    if n >= turn_check_at:
+        if abs(err) > 0.25 and abs(err) > turn_err_was + 0.05: turn_sign = -turn_sign
+        turn_err_was = abs(err); turn_check_at = n + 60
+    if abs(err) > 0.12: press(n + 1, if err * turn_sign > 0.0: Key.d else: Key.a, 8)
+    v = f64(length(st.velocity))
+    throttle(n, if v < speed - 0.6: 0.3 else: if v > speed + 1.0: 0.0 else: 0.1)
+ashore_play = (from: int):
+    loop raw in split(str_from_bytes(embed("evening_replay_ashore.input")),"\n"):
+        row = trim(raw)
+        if row == "" or row.starts_with("#"): continue
+        loop token in split(row):
+            pair = split(token,":")
+            edge = pair[1]; name = edge[0..edge.len()-1]
+            assert(name in DUSK_KEYS,"unknown key {name} in the ashore track")
+            f = from+(to_int(pair[0]) ?? 0)
+            __script.push((f,int(DUSK_KEYS[name]),edge.ends_with("+"),vec2(f32(f),0)))
+
+dusk_fly = ():
+    global dusk_line_at, dusk_ahead
+    n = frame_number()
+    if dusk == .done or game.title.open or game.me.mode != .aboard and dusk != .alongside: return
+    st = game.pc.state
+    berth = game.living_world.harbors[0].docks[0]
+    d = f64(length((berth - st.position).xz))
+    v = f64(length(st.velocity))
+    match dusk:
+        .tape:
+            # (the tape's dusk leg and descent flown: she is down on the water outside Porto Vecchio)
+            if game.live_hour() < 17.0 or n < 7300: return
+            if not st.on_water and f64(st.position.y) > 30.0: dusk_ahead = st.position + normalize(vec3(st.velocity.x, 0, st.velocity.z) + vec3(0.001, 0, 0)) * 3000.0
+            if st.on_water and n > 7600: dusk_to(.slowing)
+            # (floating on low over the harbour, not yet down: let down, straight on)
+            else if not st.on_water and d < 420.0 and f64(st.position.y) < 20.0: dusk_to(.landing)
+        .landing:
+            if n % 10 == 0: throttle(n, -1.0); steer(n, dusk_ahead, -3.0, 300.0, 0.05)
+            if st.on_water: dusk_to(.slowing)
+        .slowing:
+            if n == dusk_since + 1: key_event(n + 1, Key.space, true)
+            if n % 10 == 0:
+                throttle(n, 0.0); steer(n, dusk_ahead, -20.0, 400.0, 0.05)
+                # (the brake let go while the berth is still well off, to run on in to it)
+                if st.on_water and v < max(8.0, d * 0.15):
+                    key_event(n + 1, Key.space, false); dusk_to(.taxi)
+        .taxi:
+            if n % 10 == 0:
+                taxi_to(n, berth, if d > 150.0: 10.0 else: if d > 50.0: 6.0 else: if d > 16.0: 3.0 else: 0.0)
+                if d < 14.0 and v < 3.0: dusk_to(.line)
+        .line:
+            # (the line thrown, and thrown again if nobody takes it)
+            if st.moored and game.rope.tied: dusk_to(.alongside)
+            else if (n - dusk_since) % 240 == 1: press(n + 1, Key.f)
+        .alongside:
+            # (hauled in and made fast alongside; then out of the cockpit and across onto the quay)
+            if n - dusk_since == 355:
+                press(n + 1, Key.f); ashore_play(n + 1)
+                dusk_to(.done)
+        _: pass
+
 update = (dt: f64):
     base_update(dt)
     standup_watch()
+    dusk_fly()
 
 draw = ():
     if capture_preload >= 0 and capture_ranges.len() > 0:

@@ -655,6 +655,11 @@ def main() -> int:
             v = r.airship
             if not v or int(r.stats.get("days", "0")) < 4: continue
             if v.get("arrived") != "true": bad.append(f"seed {r.seed}: the airship {v.get('stage')} at the end, not at Kalyrassa")
+            if v.get("what") == "night":
+                if v.get("kept") != "fitted" or v.get("crate", "-1") == "-1":
+                    bad.append(f"seed {r.seed}: no confirmed airship part handover ({v.get('custody')})")
+                if v.get("caique") == "-2" and v.get("job") != "delivered":
+                    bad.append(f"seed {r.seed}: no courier receipt ({v.get('custody')})")
             if v.get("on_field", "0") != "0": bad.append(f"seed {r.seed}: {v.get('on_field')} of the world's people left on the upper fields")
             if v.get("caique") not in ("-1", "-2", "arrived", "done"): bad.append(f"seed {r.seed}: the caique's trip {v.get('caique')}")
         if bad:

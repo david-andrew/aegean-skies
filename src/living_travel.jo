@@ -1,7 +1,10 @@
 use 'world_point.jo'
 use 'living_types.jo'
+use 'harbour_launch_types.jo'
 use 'living_portage.jo'
+from 'aircraft_sales.jo' import sale_list
 use 'living_money.jo'
+import 'living_refuel.jo' as fuel_pier
 use 'living_geometry.jo'
 use 'living_events.jo'
 use 'living_delivery.jo'
@@ -58,6 +61,9 @@ travel_ready = (w: World, actor: int, destination: int) -> bool:
     if actor in w.fares or w.people[actor].carriage >= 0 or w.people[actor].carrying >= 0: return false
     if c < 0 or origin < 0 or origin == destination or w.people[actor].trip >= 0: return false
     if w.aircraft[c].place != origin: return false
+    # (an aircraft lying at the buoy is out of reach from the quay: the harbour launch takes her pilot
+    # out to her only to bring her in to a berth, src/living_travel.jo buoy_return_minute)
+    if actor != w.player and w.aircraft[c].dock < 0: return false
     loop id in w.aircraft[c].job_manifests:
         if w.jobs[id].state == .claimed and w.jobs[id].loaded and w.jobs[id].destination == origin and (not w.jobs[id].collected or job_cargo_outstanding(w.jobs[id])>0): return false
         if w.jobs[id].return_place == origin and job_cargo_outstanding(w.jobs[id])>0 and not w.jobs[id].collected: return false
@@ -103,6 +109,7 @@ launch_route = (w: mut World, actor: int, destination: int, route: vec3[], reaso
     if physical_departure:
         if actor != w.player or w.aircraft[c].move_owner != .scene: return -1
     else:
+        if actor != w.player and w.aircraft[c].dock < 0: return -1
         if w.places[origin].harbor_closed or w.aircraft[c].hull < 350 or w.aircraft[c].engine < 350 or w.people[actor].injured_until > w.minute: return -1
         if w.aircraft[c].repair_obligation >= 0 or w.aircraft[c].state == .ditched or w.aircraft[c].state == .wrecked: return -1
         needed = route_fuel(route,w.aircraft[c].kind)
@@ -182,6 +189,10 @@ commit_arrival = (w: mut World, trip: int, place: int, dock: int, revision: int,
     if not w.trips[trip].harbor_move:
         arrival_exchange(w,actor,place)
         living_costs(w,actor)
+    else if c >= 0 and dock >= 0:
+        # Owners who spent the classified round out on the buoy can put
+        # up their notice when they have a real berth to advertise again.
+        _ = sale_list(w,c)
     true
 
 advance_trips = (w: mut World, target_tick: int):
@@ -193,6 +204,8 @@ advance_trips = (w: mut World, target_tick: int):
         if w.trips[id].encounter >= 0 and not w.encounters[w.trips[id].encounter].resolved:
             w.trips[id].last_tick = target_tick
             continue
+        # (she waits at the buoy while the harbour launch takes her pilot out to her)
+        if w.trips[id].launch_until > w.trips[id].last_tick: w.trips[id].last_tick = min(target_tick, w.trips[id].launch_until)
         remaining = target_tick - w.trips[id].last_tick
         if remaining <= 0: continue
         w.aircraft[c].previous_pos = w.aircraft[c].pose.pos
@@ -203,8 +216,8 @@ advance_trips = (w: mut World, target_tick: int):
             dt = min(remaining,duration-w.trips[id].segment_elapsed_ticks)
             # (a taxi on the water, the departure's or the one in to the berth after the scene let her
             # go down, burns the taxi's 20 ml/s, not the flight's flow for the taxi's slow time)
-            taxiing = s == 0 and w.trips[id].departure_taxi and w.trips[id].departed_tick >= 0
-            rate = if w.trips[id].harbor_move: 20 else: if taxiing or (s == 0 and w.trips[id].water_taxi): 20 else: AIRFRAMES[int(w.aircraft[c].kind)].burn_ml_sec
+            taxiing = w.trips[id].harbor_move or (s == 0 and (w.trips[id].water_taxi or (w.trips[id].departure_taxi and w.trips[id].departed_tick >= 0)))
+            rate = if taxiing: 20 else: AIRFRAMES[int(w.aircraft[c].kind)].burn_ml_sec
             raw = dt * rate + w.aircraft[c].burn_remainder
             fuel = raw / 60
             if fuel > w.aircraft[c].fuel_ml:
@@ -239,10 +252,9 @@ advance_trips = (w: mut World, target_tick: int):
             dock = w.trips[id].claimed_dock
             # (a claim made for another harbour, before a diversion round the weather, is no claim here)
             if dock >= w.harbors[dest].docks.len(): dock = -1
-            if dock >= 0:
-                loop other in w.aircraft:
-                    if other.id != c and other.place == dest and other.dock == dock: dock = -1
-            if dock < 0 and not w.trips[id].harbor_move: dock = free_dock(w,dest,c)
+            if dock >= 0 and dock_claimed(w,dest,dock,c): dock = -1
+            w.trips[id].claimed_dock = dock
+            if dock < 0: dock = if w.trips[id].harbor_move: buoy_berth(w,dest,c,id) else: free_dock(w,dest,c)
             if w.places[dest].harbor_closed or (dock < 0 and not w.trips[id].harbor_move and w.trips[id].hold_until_minute == 0):
                 w.trips[id].state = .holding
                 w.aircraft[c].pose.vel = vec3(0,0,0); w.aircraft[c].pose.throttle = 0
@@ -255,11 +267,18 @@ advance_trips = (w: mut World, target_tick: int):
                     w.trips[id].segment = 0; w.trips[id].segment_mm = 0; w.trips[id].segment_elapsed_ticks = 0
                     duration = max(120,int(ceil(f64(length(target-w.aircraft[c].pose.pos))/6.0))*120)
                     w.trips[id].segment_ticks = [duration]
+                    w.trips[id].water_taxi = true
+                    w.aircraft[c].state = .taxi
                     w.trips[id].last_tick = target_tick
                     w.trips[id].eta_tick = target_tick+duration
                     w.trips[id].claimed_dock = dock
                     w.trips[id].state = .active
-                else: commit_arrival(w,id,dest,dock,w.aircraft[c].revision)
+                else if dock >= 0: commit_arrival(w,id,dest,dock,w.aircraft[c].revision)
+                else:
+                    # (at the buoy with no berth: she lies there, her pilot aboard, till one is free; no
+                    # arrival that leaves him on the quay and her out at the buoy)
+                    hold_at_buoy(w,id)
+                    w.aircraft[c].pose.vel = vec3(0,0,0); w.aircraft[c].pose.throttle = 0
             w.tick = old_tick; w.minute = old_minute
     live: int[]
     loop id in w.active_trips:
@@ -329,32 +348,154 @@ start_harbor_move = (w: mut World, actor: int, dock: int) -> int:
     target=if dock>=0: w.harbors[place].docks[dock] else: w.harbors[place].buoy
     ticks=max(120,int(ceil(f64(length(target-c.pose.pos))/3.0*60.0)))
     if c.fuel_ml<(ticks*20+59)/60: return -1
+    if w.places[place].harbor_closed: return -1
+    if c.dock < 0 and launch_busy(w, place): return -1
     id=w.next_trip; w.next_trip += 1
     reason=Reason(purpose=.mooring,actor=actor,origin=place,destination=place)
-    w.trips[id]=Trip(id=id,actor=actor,craft=craft,mode=.aircraft,state=.active,origin=place,destination=place,reason=reason,route=[c.pose.pos,target],segment_ticks=[ticks],cruise_mm_per_sec=3000,departed_tick=w.tick,last_tick=w.tick,eta_tick=w.tick+ticks,origin_dock=c.dock,claimed_dock=dock,harbor_move=true)
+    # (lying at the buoy, her pilot ashore: the harbour launch takes him out to her first)
+    launch = 0
+    if c.dock < 0:
+        ride = pilot_passage(w, place, id, p.pose.pos, c.pose.pos)
+        w.places[place].pilot_launch = ride
+        launch = ride.back_at - w.tick
+    w.trips[id]=Trip(id=id,actor=actor,craft=craft,mode=.aircraft,state=.active,origin=place,destination=place,reason=reason,route=[c.pose.pos,target],segment_ticks=[ticks],cruise_mm_per_sec=3000,departed_tick=w.tick,last_tick=w.tick,eta_tick=w.tick+launch+ticks,origin_dock=c.dock,claimed_dock=dock,harbor_move=true)
+    if launch > 0: w.trips[id].launch_until = w.tick+launch
     w.active_trips.push(id); w.places[place].residents.remove(actor)
     w.people[actor].place= -1; w.people[actor].trip=id; w.people[actor].state=.traveling
-    w.people[actor].action=Action(activity=.travel,purpose=.mooring,reason=reason,end_minute=ceil_minutes_from_ticks(w.tick+ticks))
+    w.people[actor].action=Action(activity=.travel,purpose=.mooring,reason=reason,end_minute=ceil_minutes_from_ticks(w.tick+launch+ticks))
     w.aircraft[craft].operator=actor; w.aircraft[craft].place= -1; w.aircraft[craft].dock= -1
     w.aircraft[craft].trip=id; w.aircraft[craft].state=.taxi; w.aircraft[craft].revision += 1
     id
+
+# The service launch lies across the pier from the fishing boats. On a beach it
+# shares the sheltered landing.
+pilot_landing = (h: HarborGeometry) -> (vec3, vec3):
+    step, dock = boat_landing(h)
+    tangent = vec3(-h.out.z, 0, h.out.x)
+    if length((dock - step).xz) < 4.0:
+        other = dock - tangent * (2.0 * dot(dock - h.center, tangent))
+        if terrain.height(other.x, other.z) < -0.8:
+            return (step - tangent * (2.0 * dot(step - h.center, tangent)), other)
+    (step, dock)
+
+launch_busy = (w: World, place: int) -> bool:
+    if let r = w.places[place].pilot_launch: return w.tick < r.home_at
+    false
+
+pilot_passage = (w: World, place: int, id: int, foot: vec3, craft: vec3) -> HarbourPassage:
+    h = w.harbors[place]
+    step, dock = pilot_landing(h)
+    side = vec3(-h.out.z, 0, h.out.x)
+    at = craft + side * (if dot(side, dock - craft) < 0: -3.5 else: 3.5)
+    at.y = 0
+    walk = cargo_walk_route(w, place, foot, step)
+    # Already on the same pier, no need to walk back to shore first.
+    if abs(dot(foot - h.center, side)) <= 4.0 and abs(dot(step - h.center, side)) <= 4.0: walk = [foot, step]
+    metres = 0.0
+    loop j in 1..walk.len(): metres += f64(length(walk[j] - walk[j-1]))
+    walked = w.tick + max(1, int(ceil(metres * 60.0 / 1.65)))
+    cast = walked + PILOT_STEP_TICKS
+    ride = int(ceil(launch_crossing_seconds(f64(length((at - dock).xz))) * 60.0))
+    back = cast + ride + PILOT_CLIMB_TICKS
+    HarbourPassage(id, walk, dock, at, walked, cast, cast + ride, back, back + ride)
+
+# Count the hour from making fast, including when the scene has been
+# waiting on a pilot or a clear way out. Rechecking must not restart it.
+hold_at_buoy = (w: mut World, id: int):
+    if w.trips[id].harbor_move and w.trips[id].origin_dock >= 0 and w.trips[id].hold_until_minute == 0:
+        w.trips[id].hold_until_minute = w.minute + 60
+    w.trips[id].state = .holding
+
+# A berth for one lying at the buoy, her pilot aboard: free, and nobody else waiting at this harbour
+# for one; a berth service that gave its berth up waits its hour first (no taking straight back the
+# berth it freed). -1: none yet.
+buoy_berth = (w: World, place: int, craft: int, trip: int) -> int:
+    t0 = w.trips[trip]
+    if t0.harbor_move and t0.origin_dock >= 0 and (t0.hold_until_minute == 0 or w.minute < t0.hold_until_minute): return -1
+    loop id in w.active_trips:
+        t = w.trips[id]
+        if id != trip and t.destination == place and t.state == .holding and not t.harbor_move: return -1
+    free_dock(w,place,craft)
+
+# Aircraft lying at the buoy with their pilots ashore (a full harbour when the world began, an aircraft
+# brought in at the end of a tow): when a berth is free and nobody is waiting for it, by day, the
+# pilot is taken out by the harbour launch and brings her in.
+buoy_return_minute = (w: mut World):
+    loop mut place in w.places:
+        if let r = place.pilot_launch:
+            if w.tick >= r.home_at: place.pilot_launch = none
+    hour = local_minute(w.minute) / 60
+    if hour < 6 or hour >= 21: return
+    loop c in w.aircraft:
+        if c.place < 0 or c.dock >= 0 or c.trip >= 0 or c.state != .moored or c.owner <= 0 or c.owner == w.player or c.move_owner == .scene: continue
+        p = w.people[c.owner]
+        if p.craft != c.id or p.place != c.place or p.trip >= 0 or p.carriage >= 0 or p.carrying >= 0 or p.injured_until > w.minute: continue
+        if p.state == .resting or p.state == .injured or p.far_home >= 0: continue
+        waiting = false
+        loop id in w.active_trips:
+            if w.trips[id].destination == c.place and w.trips[id].state == .holding and not w.trips[id].harbor_move: waiting = true
+        if waiting: continue
+        dock = free_dock(w,c.place,c.id)
+        if dock >= 0: _ = start_harbor_move(w,c.owner,dock)
 
 # Loading berths are working space. When a real queue needs one, an idle NPC vacates it by
 # taxiing to the buoy. Never move the player's craft, an active load, a repair or a scene lease.
 harbor_berths_minute = (w: mut World):
     loop place in 0..w.places.len():
         if w.places[place].harbor_closed or free_dock(w,place)>=0: continue
+        # At a change of watch give the longest-serving crew a turn ashore.
+        # Regular arrivals and cargo always come first. One exchange per watch
+        # avoids continuously burning the pilots' fuel to reshuffle the quay.
+        relief = -1
+        watch = local_minute(w.minute)
         waiting=false
+        loop id in w.active_trips:
+            t = w.trips[id]
+            if t.destination != place or t.state != .holding or t.claimed_dock >= 0: continue
+            if not t.harbor_move:
+                waiting = true
+                continue
+            if watch < 360 or watch > 1200 or watch % 180 != 0 or t.hold_until_minute > w.minute: continue
+            if relief < 0 or t.departed_tick < w.trips[relief].departed_tick: relief = id
         loop c in w.aircraft:
-            if c.trip>=0:
-                t=w.trips[c.trip]
-                if t.destination==place and t.state==.holding: waiting=true
             if c.place!=place or c.dock>=0: continue
             loop id in c.job_manifests:
                 if not job_terminal(w.jobs[id].state) or w.jobs[id].return_place==place: waiting=true
-        if not waiting: continue
+        if not waiting and relief < 0: continue
+        # A viewing needs its promised berth. Prefer an unlisted aircraft with
+        # enough fuel to go out and come back without stranding her pilot.
+        donor = -1; spare = -1; purchase = 0; advertised = false
         loop c in w.aircraft:
             if c.place!=place or c.dock<0 or c.owner==w.player or c.operator==w.player or c.move_owner==.scene or c.job_manifests.len()>0 or c.passengers.len()>0: continue
+            if c.owner < 0 or c.repair_obligation >= 0 or c.state != .moored or c.engine < 350 or c.hull < 350: continue
             p=w.people[c.owner]
-            if p.carriage>=0 or p.carrying>=0 or p.local_work_escrow>=0 or p.action.purpose==.repair: continue
-            if start_harbor_move(w,c.owner,-1)>=0: break
+            if p.craft != c.id or p.place != place or p.trip >= 0 or p.carriage>=0 or p.carrying>=0 or p.local_work_escrow>=0 or p.action.purpose==.repair or p.injured_until > w.minute: continue
+            if p.action.activity == .patrol: continue
+            listed = false; viewing = false
+            loop ad in w.aircraft_sales.listings:
+                if ad.craft == c.id:
+                    listed = true
+                    viewing = ad.id == w.aircraft_sales.appointment
+            if viewing or (listed and not waiting): continue
+            # She may come back to a different berth. Budget for the longest
+            # return, and keep a flight reserve when merely changing watches.
+            h = w.harbors[place]
+            back = 0.0
+            loop berth in h.docks: back = max(back, f64(length(berth - h.buoy)))
+            metres = f64(length(c.pose.pos - h.buoy)) + back
+            reserve = c.fuel_ml - int(ceil(metres * 20.0 / 3.0)) - 2
+            if not waiting: reserve -= 5000
+            if donor >= 0 and (if listed == advertised: reserve <= spare else: listed): continue
+            short = 0
+            if reserve < 0:
+                pier = fuel_pier.fuel_pier_at(w,c.pose.pos) ?? continue
+                short = ((9-reserve)/10)*10
+                if pier.core != place or fuel_pier.fuel_quote(w,pier,c.owner,short).ml != short: continue
+            donor = c.id; spare = reserve; purchase = short; advertised = listed
+        if donor >= 0:
+            c = w.aircraft[donor]
+            if purchase > 0:
+                pier = fuel_pier.fuel_pier_at(w,c.pose.pos) ?? continue
+                if fuel_pier.buy_tank_fuel(w,pier,c.owner,purchase).ml != purchase: continue
+            if start_harbor_move(w,c.owner,-1)>=0 and not waiting:
+                w.trips[relief].claimed_dock = c.dock

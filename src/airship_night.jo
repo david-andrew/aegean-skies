@@ -38,7 +38,12 @@ airship_night_settle = (w: mut World):
         if c.word != "flying": continue
         n = airship_night(c.moves, c.fx, c.fz, c.till)
         # (the message read out: the part posted at Porto Vecchio)
-        if c.job < 0 and w.tick >= n.t_read: w.changes[i].job = _airship_post_part(w)
+        if c.job < 0 and w.tick >= n.t_read:
+            w.changes[i].job = _airship_post_part(w)
+            # (and which crate it is: the poster's own sealed parcel the job took up, followed by its id
+            # from then on, through a claim, a lapse and the caique)
+            loop id, lot in w.cargo:
+                if lot.job == w.changes[i].job and w.changes[i].job >= 0: w.changes[i].pair = id
         if c.till > 0: continue
         check = airship_next_local(n.t_held, AIRSHIP_CHECK_MINUTE)
         if w.tick < check: continue
@@ -55,30 +60,60 @@ airship_night_settle = (w: mut World):
             if job in w.jobs and w.jobs[job].state == .open: _ = jobs.expire_job(w, job, true)
             w.changes[i].kept = "waiting"
         if w.changes[i].kept == "waiting":
-            trip = _airship_caique(w, job)
+            trip = _airship_caique(w, w.changes[i])
             if trip >= 0: w.changes[i].sent = trip; w.changes[i].kept = "caique"
         # (landed at Kalamos: carried up to her, and her engineer has it)
         if w.changes[i].kept == "caique":
             t = w.changes[i].sent
-            if t in w.trips and _airship_landed(w, w.trips[t]):
-                _airship_hand_over(w, job, w.trips[t].actor)
+            if t in w.trips and _airship_landed(w, w.trips[t]) and _airship_hand_over(w, w.changes[i].pair, w.trips[t].actor):
                 w.changes[i].kept = "fitted"; w.changes[i].lift = w.tick + AIRSHIP_WALK_UP * TICKS_PER_MINUTE
                 w.changes[i].till = airship_next_local(w.changes[i].lift, AIRSHIP_LIFT_MINUTE)
+            else if t in w.trips and (w.trips[t].state == .failed or w.trips[t].state == .arrived):
+                # A tow back to Porto before reaching Kalamos leaves the same
+                # crate with its skipper. Unload it before another boat tries.
+                k = w.trips[t].actor; crate = w.changes[i].pair
+                if w.people[k].place == AIRSHIP_PART_FROM and crate in w.cargo and w.cargo[crate].where == .boat and w.cargo[crate].person == k:
+                    w.cargo[crate].where = .quay; w.cargo[crate].person = -1
+                    w.cargo[crate].pos = w.people[k].pose.pos
+                w.changes[i].sent = -1; w.changes[i].kept = "waiting"
         # (no boat in two days: her crew make do on three engines)
-        if w.changes[i].till <= 0 and w.minute >= check / TICKS_PER_MINUTE + AIRSHIP_MAKE_DO:
+        if w.changes[i].kept == "waiting" and w.minute >= check / TICKS_PER_MINUTE + AIRSHIP_MAKE_DO:
             w.changes[i].till = airship_next_local(w.tick, AIRSHIP_LIFT_MINUTE)
 
-# The crate for the part: the job's own lot (sealed parcels keep their job on them till handed over).
-_airship_crate = (w: World, job: int) -> int:
+# The crate for the part: the lot the job took up (`pair`), once it lies at Porto Vecchio again, its claim
+# lapsed or called off (still in a courier's hold or on its way back to its sender: waited for); or, if that
+# lot was split or merged away, or went down with a courier's aircraft (in her wreck's salvage, wherever
+# that is), one of the poster's sealed parcels still at Porto Vecchio, taken up again for it. -1: none to be
+# had yet.
+_airship_crate = (w: mut World, c: WorldChange) -> int:
+    if c.pair in w.cargo and w.cargo[c.pair].store != .aftermath:
+        return if _airship_at_porto(w, w.cargo[c.pair]): c.pair else: -1
+    poster = if c.job in w.jobs: w.jobs[c.job].poster else: -1
     loop id, lot in w.cargo:
-        if lot.job == job or (lot.good < 0 and lot.grams == 9000 and lot.place == AIRSHIP_PART_FROM and lot.owner >= 0 and w.people[lot.owner].home == AIRSHIP_PART_FROM): return id
+        if lot.job == c.job and c.job >= 0 and _airship_at_porto(w, lot): return id
+    loop id, lot in w.cargo:
+        if poster >= 0 and lot.owner == poster and lot.good < 0 and lot.job < 0 and _airship_at_porto(w, lot):
+            return if lot.quantity > 1: cargo_split(w, id, 1) else: id
     -1
+
+# (at Porto Vecchio for a fisherman there to take aboard: on the quay, in a store or back in its sender's
+# hands there; not in an aircraft's hold, a boat or a wreck's salvage)
+_airship_at_porto = (w: World, lot: CargoLot) -> bool:
+    if lot.place != AIRSHIP_PART_FROM or lot.store == .aftermath: return false
+    if lot.where == .person: return lot.person == lot.owner and lot.person >= 0 and w.people[lot.person].place == AIRSHIP_PART_FROM
+    lot.where == .warehouse or lot.where == .quay
 
 # Whether the caique is lying off Kalamos's harbour with it (her watch spot), or past it on her way home.
 _airship_landed = (w: World, t: Trip) -> bool:
     h = w.harbors[AIRSHIP_PART_TO]
     off = h.center + vec3(h.out.x, 0, h.out.z) * 140.0
-    f64(length((w.people[t.actor].pose.pos - off).xz)) < 80.0 or t.state == .arrived
+    # begin_watching lays two consecutive waypoints at the destination.
+    # A long step can carry the boat past both. Merely ending a trip at
+    # Porto is no evidence that the boat reached Kalamos.
+    if t.mode != .boat or t.state == .failed: return false
+    loop j in 1..min(t.segment+1,t.route.len()-1):
+        if t.route[j] == off and t.route[j+1] == off: return true
+    false
 
 _airship_post_part = (w: mut World) -> int:
     poster = -1; recipient = -1
@@ -93,8 +128,8 @@ _airship_post_part = (w: mut World) -> int:
 # A caique for the part: a fisherman or a sailor of Porto Vecchio, home and free, out to Kalamos's harbour
 # with the crate in his keeping and home again (src/living_boats.jo begin_watching: his own boat, by the
 # water). -1: nobody could go yet.
-_airship_caique = (w: mut World, job: int) -> int:
-    crate = _airship_crate(w, job)
+_airship_caique = (w: mut World, c: WorldChange) -> int:
+    crate = _airship_crate(w, c)
     if crate < 0: return -1
     clock = local_minute(w.minute)
     h = w.harbors[AIRSHIP_PART_TO]
@@ -105,17 +140,24 @@ _airship_caique = (w: mut World, job: int) -> int:
             if p.far_home >= 0 or p.trip >= 0 or p.home != AIRSHIP_PART_FROM or p.place != AIRSHIP_PART_FROM or p.occupation != trade: continue
             id = boats.begin_watching(w, k, off, clock, min(clock + 180, 1380))
             if id >= 0:
-                # (the crate into his keeping, aboard)
+                # (the crate into his keeping, aboard; the ledger follows it by its id)
+                set_pair(w, crate)
                 w.cargo[crate].where = .boat; w.cargo[crate].person = k; w.cargo[crate].job = -1
                 w.cargo[crate].pos = w.people[k].pose.pos
                 return id
     -1
 
 # Landed and carried up to her: out of the world's goods (it is her engineer's now, fitted to her engine).
-_airship_hand_over = (w: mut World, job: int, by: int):
-    loop id, lot in w.cargo:
-        if lot.where == .boat and lot.person == by and lot.good < 0 and lot.grams == 9000:
-            # (used up, as goods are: its source's books show it consumed)
-            w.cargo_sources[lot.source].consumed += lot.quantity
-            cargo_remove(w, id)
-            return
+_airship_hand_over = (w: mut World, crate: int, fisher: int) -> bool:
+    if not (crate in w.cargo): return false
+    lot = w.cargo[crate]
+    if lot.where != .boat or lot.person != fisher: return false
+    # (used up, as goods are: its source's books show it consumed)
+    w.cargo_sources[lot.source].consumed += lot.quantity
+    cargo_remove(w, crate)
+    true
+
+# (the ledger's note of which crate is hers)
+set_pair = (w: mut World, crate: int):
+    loop i in 0..w.changes.len():
+        if w.changes[i].kind == .airship and w.changes[i].ended < 0: w.changes[i].pair = crate
