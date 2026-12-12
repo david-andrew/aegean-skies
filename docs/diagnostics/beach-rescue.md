@@ -98,3 +98,10 @@ The original ten problem targets use the dispatch harbour chosen by the live cal
 | 79 | 452 | 14,256 |
 
 On desktop-msi-redfox, the same 256 calls at 64 soundings used 152,059,489 inclusive Callgrind instructions after the routing change, averaging 593,982 per call against 1,709,493 on the base. The separate shore survey for sample 1 used 827,214,702 instructions across 442 calls at 64 checks, averaging 1,871,526 per call. These measurements exclude process startup and rendering. The shore and sea measurements describe separate phases. They are averages, rather than a worst-case frame cost.
+
+| Live sample | Pilots at a dock | Median dispatch frames | Maximum dispatch frames | Maximum sea soundings during dispatch | Largest step per frame |
+|---|---:|---:|---:|---:|---:|
+| Original seed 12345 | 80/80 | 288.5 | 7,133 | 226,840 | 2.259 m |
+| Fresh seed 81719 | 200/200 | 391.5 | 8,816 | 281,684 | 2.264 m |
+
+The sample bound is 300,000 simulated frames for the complete rescue, including sailing and disembarkation. The largest complete rescue in these samples took 65,716 frames at the fixture’s quarter-second timestep. Actual play uses its normal timestep.
