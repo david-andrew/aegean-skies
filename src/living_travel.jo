@@ -1,5 +1,9 @@
 use 'world_point.jo'
 use 'living_types.jo'
+use 'living_guard.jo'
+use 'living_transaction.jo'
+import 'newsreel_calendar.jo' as filming
+from 'living_life.jo' import FILM_VILLAIN, FILM_PATROL
 use 'harbour_launch_types.jo'
 use 'living_portage.jo'
 from 'aircraft_sales.jo' import sale_list
@@ -438,6 +442,21 @@ buoy_return_minute = (w: mut World):
         dock = free_dock(w,c.place,c.id)
         if dock >= 0: _ = start_harbor_move(w,c.owner,dock)
 
+# Local commitments that require the aircraft at a berth. A pilot who
+# gave up a berth before the call still has to wait out the hour and taxi in.
+berth_due = (w: World, actor: int) -> bool:
+    if actor == FILM_PATROL:
+        f = w.factions[0]
+        return f.bounty_event >= 0 and not f.bounty_claimed and f.last_patrol_day < 0
+    if actor != FILM_VILLAIN or not w.far.populated: return false
+    # The film unit sends a hand down with fuel the afternoon before.
+    day = day_index(w.minute)
+    visit = filming.newsreel_visit_of(w,day)
+    if visit < 0: return false
+    first = filming.newsreel_visit_day(w,visit)
+    clock = local_minute(w.minute)
+    (day == first-1 and clock >= 12*60) or day == first or (day == first+1 and clock < 12*60)
+
 # Loading berths are working space. When a real queue needs one, an idle NPC vacates it by
 # taxiing to the buoy. Never move the player's craft, an active load, a repair or a scene lease.
 harbor_berths_minute = (w: mut World):
@@ -446,37 +465,44 @@ harbor_berths_minute = (w: mut World):
         # At a change of watch give the longest-serving crew a turn ashore.
         # Regular arrivals and cargo always come first. One exchange per watch
         # avoids continuously burning the pilots' fuel to reshuffle the quay.
-        relief = -1
+        relief = -1; urgent = false; overdue = false
         watch = local_minute(w.minute)
         waiting=false
         loop id in w.active_trips:
             t = w.trips[id]
             if t.destination != place or t.state != .holding or t.claimed_dock >= 0: continue
+            if t.hold_until_minute > 0 and w.minute >= t.hold_until_minute + 1440: overdue = true
             if not t.harbor_move:
                 waiting = true
                 continue
-            if watch < 360 or watch > 1200 or watch % 180 != 0 or t.hold_until_minute > w.minute: continue
-            if relief < 0 or t.departed_tick < w.trips[relief].departed_tick: relief = id
+            if t.hold_until_minute > w.minute: continue
+            due = berth_due(w,t.actor)
+            if not due and (urgent or watch < 360 or watch > 1200 or watch % 180 != 0): continue
+            if relief < 0 or (due and not urgent) or t.departed_tick < w.trips[relief].departed_tick:
+                relief = id; urgent = due
         loop c in w.aircraft:
             if c.place!=place or c.dock>=0: continue
             loop id in c.job_manifests:
                 if not job_terminal(w.jobs[id].state) or w.jobs[id].return_place==place: waiting=true
         if not waiting and relief < 0: continue
+        # After a full day the crew must get a turn even if the relief
+        # boat can afford only the round trip, without a flight reserve.
         # A viewing needs its promised berth. Prefer an unlisted aircraft with
         # enough fuel to go out and come back without stranding her pilot.
-        donor = -1; spare = -1; purchase = 0; advertised = false
+        donor = -1; spare = -1; purchase = 0; advertised = false; allowance = 0
+        authority = w.factions[0].account
         loop c in w.aircraft:
             if c.place!=place or c.dock<0 or c.owner==w.player or c.operator==w.player or c.move_owner==.scene or c.job_manifests.len()>0 or c.passengers.len()>0: continue
             if c.owner < 0 or c.repair_obligation >= 0 or c.state != .moored or c.engine < 350 or c.hull < 350: continue
             p=w.people[c.owner]
             if p.craft != c.id or p.place != place or p.trip >= 0 or p.carriage>=0 or p.carrying>=0 or p.local_work_escrow>=0 or p.action.purpose==.repair or p.injured_until > w.minute: continue
-            if p.action.activity == .patrol: continue
+            if p.action.activity == .patrol or berth_due(w,c.owner): continue
             listed = false; viewing = false
             loop ad in w.aircraft_sales.listings:
                 if ad.craft == c.id:
                     listed = true
                     viewing = ad.id == w.aircraft_sales.appointment
-            if viewing or (listed and not waiting): continue
+            if viewing or (listed and not waiting and not urgent and not overdue): continue
             # She may come back to a different berth. Budget for the longest
             # return, and keep a flight reserve when merely changing watches.
             h = w.harbors[place]
@@ -484,18 +510,32 @@ harbor_berths_minute = (w: mut World):
             loop berth in h.docks: back = max(back, f64(length(berth - h.buoy)))
             metres = f64(length(c.pose.pos - h.buoy)) + back
             reserve = c.fuel_ml - int(ceil(metres * 20.0 / 3.0)) - 2
-            if not waiting: reserve -= 5000
-            if donor >= 0 and (if listed == advertised: reserve <= spare else: listed): continue
-            short = 0
+            if not waiting and not urgent and not overdue: reserve -= 5000
+            short = 0; grant = 0
             if reserve < 0:
                 pier = fuel_pier.fuel_pier_at(w,c.pose.pos) ?? continue
                 short = ((9-reserve)/10)*10
-                if pier.core != place or fuel_pier.fuel_quote(w,pier,c.owner,short).ml != short: continue
-            donor = c.id; spare = reserve; purchase = short; advertised = listed
+                if pier.core != place: continue
+                q = fuel_pier.fuel_quote(w,pier,c.owner,short)
+                if q.ml != short:
+                    # As a last resort the harbour pays the missing fare for
+                    # two taxi legs. No outside money, fuel or flight reserve.
+                    grant = q.cents - q.cash
+                    if not overdue or place == 5 or grant <= 0 or w.accounts[authority].cents < grant: continue
+            if donor >= 0:
+                if grant > allowance: continue
+                if grant == allowance and (if listed == advertised: reserve <= spare else: listed): continue
+            donor = c.id; spare = reserve; purchase = short; advertised = listed; allowance = grant
         if donor >= 0:
             c = w.aircraft[donor]
             if purchase > 0:
                 pier = fuel_pier.fuel_pier_at(w,c.pose.pos) ?? continue
-                if fuel_pier.buy_tank_fuel(w,pier,c.owner,purchase).ml != purchase: continue
+                wallet = w.people[c.owner].account
+                if allowance > 0 and not transfer(w,authority,wallet,allowance,.fuel,donor): continue
+                if fuel_pier.buy_tank_fuel(w,pier,c.owner,purchase).ml != purchase:
+                    if allowance > 0 and not transfer(w,wallet,authority,allowance,.refund,donor):
+                        living_fault("living_travel.harbour_refund",guard_context(w)+" craft={donor}")
+                        return
+                    continue
             if start_harbor_move(w,c.owner,-1)>=0 and not waiting:
                 w.trips[relief].claimed_dock = c.dock
