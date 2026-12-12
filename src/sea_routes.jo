@@ -80,13 +80,13 @@ vessel_berth = (place: int,kind: VesselKind) -> (vec2,bool)?:
         if safe(q): return (q,true)
     none
 
-request_sea_lane = (f: mut VesselFleet,origin: int,destination: int,start: vec2,finish: vec2,draft: f64,clearance: f64,anchorage: bool = false,grid: f64 = 0.0, beach_rescue: bool = false) -> int:
+request_sea_lane = (f: mut VesselFleet,origin: int,destination: int,start: vec2,finish: vec2,draft: f64,clearance: f64,anchorage: bool = false,grid: f64 = 0.0, beach_rescue: bool = false, retrace: bool = false) -> int:
     if draft <= 0 or clearance < 0 or length(start-finish) < 1.0: return -1
     loop lane in f.lanes:
-        if lane.origin == origin and lane.destination == destination and lane.start == start and lane.finish == finish and lane.draft == draft and lane.clearance == clearance and lane.anchorage == anchorage and lane.grid==grid and lane.beach_rescue==beach_rescue: return lane.id
+        if lane.origin == origin and lane.destination == destination and lane.start == start and lane.finish == finish and lane.draft == draft and lane.clearance == clearance and lane.anchorage == anchorage and lane.grid==grid and lane.beach_rescue==beach_rescue and lane.retrace==retrace: return lane.id
     if f.lanes.len() >= SEA_LANE_LIMIT: return -1
     id = f.next_lane; f.next_lane += 1
-    f.lanes.push(SeaLane(id,origin,destination,start,finish,draft,clearance,anchorage=anchorage,grid=grid,beach_rescue=beach_rescue))
+    f.lanes.push(SeaLane(id,origin,destination,start,finish,draft,clearance,anchorage=anchorage,grid=grid,beach_rescue=beach_rescue,retrace=retrace))
     id
 
 request_harbor_lane = (f: mut VesselFleet,origin: int,destination: int,kind: VesselKind) -> int:
@@ -115,10 +115,45 @@ sea_pop = (s: mut SeaSearch) -> int:
     s.open[at] = last
     result
 
+# Follow the authored drainage downstream. Each tributary ends on an earlier
+# parent node. A disconnected canal or lake needs its own navigable chart.
+beach_channel = (water:WaterSample) -> vec2[]:
+    if not water.wet or water.kind!=.river or water.segment<0 or water.segment>=CANAL_BEGIN:return []
+    at=water.segment
+    points:vec2[]
+    loop at>=0:
+        last=RIVER_BREAKS[0]
+        loop boundary in RIVER_BREAKS:
+            if boundary>=at:last=boundary;break
+        loop i in at+1..last+1:points.push(RIVER_NODES[i].xy)
+        if last==RIVER_MAIN_COUNT-1:return points
+        parent= -1
+        loop i in 0..at:
+            if not RIVER_BREAKS.contains(i) and length(RIVER_NODES[i].xy-RIVER_NODES[last].xy)<1.0:parent=i;break
+        at=parent
+    []
+
+const SEA_CHANNEL_KEY = -1000
+
+sea_remaining = (s:SeaSearch,lane:SeaLane,q:vec2,key:int) -> f64:
+    if s.channel.len()>0 and not s.channel_outbound and key>SEA_CHANNEL_KEY and key!= -2:
+        mouth=s.channel[s.channel.len()-1]
+        return f64(length(q-mouth)+length(mouth-lane.finish))
+    f64(length(lane.finish-q))
+
 sea_begin = (s: mut SeaSearch,lane: SeaLane):
     forbidden = s.forbidden
     gates=s.shore_gates; direction=s.shore_direction
     s = SeaSearch(lane=lane.id,forbidden=forbidden,shore_gates=gates,shore_direction=direction,grid=if lane.grid>0: lane.grid else: if length(lane.finish-lane.start) > 80000: 6000.0 else: SEA_GRID)
+    if lane.beach_rescue and not lane.retrace and lane.grid==0:
+        start=water_at(f64(lane.start.x),f64(lane.start.y))
+        end=water_at(f64(lane.finish.x),f64(lane.finish.y))
+        from_river=start.wet and start.kind==.river
+        to_river=end.wet and end.kind==.river
+        if from_river!=to_river:
+            s.channel_outbound=from_river
+            s.channel=beach_channel(if from_river:start else:end)
+            if s.channel.len()>0:s.shore_direction=48
     s.nodes.push(SeaNode(-1,lane.start,0,-1)); s.by_key[-1] = 0
     sea_push(s,f64(length(lane.finish-lane.start)),0)
 
@@ -147,6 +182,22 @@ beach_river_candidate = (lane: SeaLane, attempt: int) -> vec2[]:
 
 sea_neighbor = (s: SeaSearch,lane: SeaLane) -> (int,vec2)?:
     n = s.nodes[s.current]
+    if s.channel.len()>0:
+        last=s.channel.len()-1
+        # Slot 18 is the directed channel edge. At the mouth the usual
+        # lattice neighbours join it to the offshore chart.
+        if s.neighbor==18:
+            if n.key<=SEA_CHANNEL_KEY:
+                i=SEA_CHANNEL_KEY-n.key+(if s.channel_outbound:1 else:-1)
+                if i<0:return (-2,lane.finish)
+                if i<=last:return (SEA_CHANNEL_KEY-i,s.channel[i])
+            else if s.channel_outbound and n.key== -1:return (SEA_CHANNEL_KEY,s.channel[0])
+            else if not s.channel_outbound and length(n.at-s.channel[last])<=f32(s.grid*2.2):
+                return (SEA_CHANNEL_KEY-last,s.channel[last])
+            return none
+        if n.key<=SEA_CHANNEL_KEY and not (s.channel_outbound and n.key==SEA_CHANNEL_KEY-last):return none
+        if s.channel_outbound and n.key== -1:return none
+        if not s.channel_outbound and s.neighbor==9:return none
     if s.neighbor>=18:
         q=s.shore_gates[s.neighbor-18]
         if lane.destination>=0 and n.key!= -1:return none
@@ -234,7 +285,7 @@ step_sea_navigation = (f: mut VesselFleet,budget: int = 64) -> int:
     lane = f.lanes[index]; s = f.search; f.search = SeaSearch()
     if lane.status == .queued:
         if lane.beach_rescue and lane.grid==0.0 and lane.candidate.len()==0: lane.candidate=beach_river_candidate(lane,0)
-        lane.status=if lane.candidate.len()>1:.validating else:.searching
+        lane.status=if lane.beach_rescue and lane.candidate.len()>1:.validating else:.searching
     limit=if lane.beach_rescue:min(budget,BEACH_LANE_SOUNDINGS-lane.rescue_soundings) else:budget
     used = 0; work = 0
     loop used < limit and work < limit*8:
@@ -275,7 +326,7 @@ step_sea_navigation = (f: mut VesselFleet,budget: int = 64) -> int:
             if s.neighbor>=18:
                 n=s.nodes[s.current]
                 local=if lane.destination>=0:n.key== -1 else:length(n.at-lane.finish)<=f32(s.grid*2.2+180.0)
-                if not local or s.neighbor>=18+s.shore_gates.len():
+                if (s.channel.len()>0 and s.neighbor>18) or (s.channel.len()==0 and (not local or s.neighbor>=18+s.shore_gates.len())):
                     s.current= -1
                     continue
             candidate = sea_neighbor(s,lane)
@@ -299,10 +350,10 @@ step_sea_navigation = (f: mut VesselFleet,budget: int = 64) -> int:
                     lane.status = .blocked; lane.reason = "Sea route node capacity reached."; break
                 existing = s.nodes.len(); s.by_key[key] = existing
                 s.nodes.push(SeaNode(key,q,cost,s.current))
-                sea_push(s,cost+f64(length(lane.finish-q))*1.2,existing)
+                sea_push(s,cost+sea_remaining(s,lane,q,key)*1.2,existing)
             else if cost < s.nodes[existing].cost:
                 s.nodes[existing].cost = cost; s.nodes[existing].parent = s.current
-                sea_push(s,cost+f64(length(lane.finish-q))*1.2,existing)
+                sea_push(s,cost+sea_remaining(s,lane,q,key)*1.2,existing)
             s.neighbor += 1; s.sample = 0
         else if lane.status == .validating:
             k = lane.checked_segment
