@@ -169,7 +169,6 @@ struct DistrictStep:
     width: f64 = 0.0
     paved: bool = false
     verts: Vertex3D[]
-    under: bool = false  # (a path laid on its own bed: see PAVE_BED)
 
 struct DistrictJob:
     district: TownDistrict
@@ -181,12 +180,6 @@ struct DistrictJob:
     cursor: PaveCursor = PaveCursor()
     paths: Vertex3D[]
     active: bool = false
-    path_start: int = -1
-
-# A way laid on a bed: the same paving again a few centimetres under it. Where the paving's
-# refined triangles meet a neighbour halved one time fewer, the hairline between them shows the
-# bed, the paving's own colour, instead of dark ground; drawn after, it costs only its vertices.
-const PAVE_BED: f32 = 0.04
 
 district_pave = (a: vec2,b: vec2,width: f64,paved: bool) -> DistrictStep: DistrictStep(0,a,b,width,paved)
 
@@ -308,15 +301,8 @@ district_job_advance = (job: mut DistrictJob,until: f64) -> bool:
     loop job.step < job.steps.len():
         kind = job.steps[job.step].kind
         if kind == 0:
-            if job.path_start < 0: job.path_start = job.paths.len()
             if not town_path_part(job.paths,job.steps[job.step].a,job.steps[job.step].b,job.steps[job.step].width,job.steps[job.step].paved,vec3(0,0,0),job.cursor,until): return false
             job.cursor = PaveCursor()
-            if job.steps[job.step].under:
-                end = job.paths.len()
-                loop k in job.path_start..end:
-                    v = job.paths[k]; v.pos.y -= PAVE_BED
-                    job.paths.push(v)
-            job.path_start = -1
         else if kind == 1: job.paths.extend(job.steps[job.step].verts)
         else if kind == 2: port_mesh_structures(job.paths,s,true)
         else: port_mesh_furniture(job.paths,s)
@@ -469,7 +455,7 @@ legacy_detail_job = (tw: Town,index: int) -> DistrictJob:
     solids: TownSite[]
     loop kind in 0..props.len():
         loop inst in props[kind]: solids.extend(walk_prop_sites(kind,inst.model[3].xz,yaw,f64(length(inst.model[0].xyz))))
-    loop lane in legacy_ways(tw,solids): steps.push(DistrictStep(0,lane.a,lane.b,lane.width,true,under=true))
+    loop way in legacy_ways(tw,solids): steps.push(DistrictStep(1,verts=worn_way(way,2.2,tw.quays[0])))
     DistrictJob(TownDistrict(key=index,props=props),stage=2,steps=steps,active=true)
 
 # The way ashore in an original town, paved like its lanes: from the foot of the main quay to
@@ -477,8 +463,8 @@ legacy_detail_job = (tw: Town,index: int) -> DistrictJob:
 # nearest door instead (the hotel's, up the way src/town_exclusions.jo already keeps clear).
 # Straight where that is clear of every house, else by the shortest one-bend way round; no way
 # at all where neither is.
-legacy_ways = (tw: Town,solids: TownSite[] = []) -> TownLane[]:
-    result: TownLane[]
+legacy_ways = (tw: Town,solids: TownSite[] = []) -> vec2[][]:
+    result: vec2[][]
     sites = if tw.laid.len()>0: tw.laid else: tw.sites
     if tw.quays.len()==0 or sites.len()==0: return result
     root = tw.quays[0].a
@@ -491,25 +477,139 @@ legacy_ways = (tw: Town,solids: TownSite[] = []) -> TownLane[]:
             if length(h.xz-tw.center.xz) < length(near-tw.center.xz): near = h.xz
         loop s in sites:
             if not s.chapel and length(s.at.xz-near) < 0.5: targets.push(site_entry(s).outside)
-    loop t in targets: result.extend(legacy_way(sites+solids,root,t))
+    loop t in targets:
+        way = legacy_way(sites+solids,root,t)
+        if way.len() >= 2: result.push(way)
     result
 
-legacy_way = (sites: TownSite[],a: vec2,b: vec2) -> TownLane[]:
+# The way's line: [a,b], or [a,bend,b] round whatever stands between; [] where neither is clear.
+legacy_way = (sites: TownSite[],a: vec2,b: vec2) -> vec2[]:
     width = 2.2
     if length(b-a) < 2.0: return []
-    if lane_clear(sites,a,b,width): return [TownLane(a,b,width)]
+    if lane_clear(sites,a,b,width): return [a,b]
     d = b-a; n = normalize(vec2(-d.y,d.x))
-    best: TownLane[] = []; best_len: f32 = 1e9
+    best: vec2[] = []; best_len: f32 = 1e9
     loop t in [0.3,0.5,0.7]:
         loop side in [-4.0,4.0,-8.0,8.0,-12.0,12.0,-16.0,16.0]:
             p = a+d*f32(t)+n*f32(side)
             if not lane_clear(sites,a,p,width) or not lane_clear(sites,p,b,width): continue
             len = length(p-a)+length(b-p)
             if len >= best_len: continue
-            # (each leg runs on half a width past the bend, so the corner is paved whole)
-            best = [TownLane(a,p+normalize(p-a)*f32(width*0.5),width),TownLane(p-normalize(b-p)*f32(width*0.5),b,width)]
-            best_len = len
+            best = [a,p,b]; best_len = len
     best
+
+# A way ashore laid as a worn path rather than a sheet: stone down the middle to a ragged edge,
+# an edge stone gone here and there, and a margin of trodden earth (the dirt tracks' colour)
+# running out into the grass at either side and past either end. One strip along the whole line,
+# mitred at a bend, so nothing overlaps; the earth a few centimetres under the stone shows in any
+# chink between them. Its wander comes from a hash of where the way runs, never from random(),
+# and is fixed when the town is built: it can't change as the camera comes or goes.
+const WAY_ROW = 0.7
+const WAY_STONE: f32 = 0.12
+const WAY_EARTH: f32 = 0.08
+
+_way_hash = (a: int,b: int) -> int:
+    h = u64(a)*u64(0x9E3779B97F4A7C15)+u64(b)*u64(0xBF58476D1CE4E5B9)
+    h = (h xor (h >> 31))*u64(0x94D049BB133111EB)
+    int((h xor (h >> 29)) & u64(0x7FFFFFFF))
+_way_noise = (seed: int,lane: int,j: int) -> f64: f64(_way_hash(seed*8+lane,j+4096)%1000)/999.0
+# (smooth over three rows, so the edge wanders rather than zigzags)
+_way_wander = (seed: int,lane: int,j: int) -> f64:
+    c = int(floor(f64(j)/3.0)); f = f64(j)/3.0-f64(c)
+    f = f*f*(3.0-2.0*f)
+    _way_noise(seed,lane,c)*(1.0-f)+_way_noise(seed,lane,c+1)*f
+
+# (shaded with the ground's own normal at each corner, as the ground is, so no facets show)
+_way_normal = (p: vec2) -> vec3:
+    dx = place_ground(p+vec2(0.5,0))-place_ground(p-vec2(0.5,0))
+    dz = place_ground(p+vec2(0,0.5))-place_ground(p-vec2(0,0.5))
+    normalize(vec3(f32(-dx),1,f32(-dz)))
+
+_way_tri = (vs: mut Vertex3D[],v: Vertex3D[]):
+    if cross(v[1].pos-v[0].pos,v[2].pos-v[0].pos).y < 0.0: vs.push(v[0]); vs.push(v[2]); vs.push(v[1])
+    else: vs.push(v[0]); vs.push(v[1]); vs.push(v[2])
+
+# One layer: rows of points across the way, laid on the ground `lift` up, joined row to row.
+_way_layer = (vs: mut Vertex3D[],rows: vec2[][],lift: f32,cols: vec4[][],uv: vec2):
+    laid: Vertex3D[][]
+    loop r in 0..rows.len():
+        laid.push([loop k in 0..rows[r].len(): Vertex3D(vec3(rows[r][k].x,f32(place_ground(rows[r][k]))+lift,rows[r][k].y),_way_normal(rows[r][k]),uv,cols[r][k])])
+    loop r in 0..laid.len()-1:
+        loop k in 0..laid[r].len()-1:
+            _way_tri(vs,[laid[r][k],laid[r][k+1],laid[r+1][k]])
+            _way_tri(vs,[laid[r][k+1],laid[r+1][k+1],laid[r+1][k]])
+
+worn_way = (line: vec2[],width: f64,quay: Quay? = none) -> Vertex3D[]:
+    vs: Vertex3D[]
+    if line.len() < 2: return vs
+    points = line
+    # (the quay's root is under the ground where the shore rises over its deck: the way starts out
+    # on the deck instead, under its coping, and comes ashore along it, so stone meets stone)
+    if let q = quay:
+        along = normalize(q.b-q.a)
+        t = 0.0
+        loop t < 12.0 and place_ground(q.a+along*f32(t))+f64(WAY_STONE) > QUAY_TOP: t += 0.25
+        if t > 0.0: points = [q.a+along*f32(t+0.5)]+line
+    tip = points[points.len()-1]
+    seed = _way_hash(int(floor(f64(tip.x)*4.0)),int(floor(f64(tip.y)*4.0)))
+    # the rows' centres and their across vectors (longer at the bend, so the strip keeps its width)
+    centres: vec2[]
+    across: vec2[]
+    first = normalize(points[1]-points[0])
+    last = normalize(tip-points[points.len()-2])
+    loop i in 0..points.len()-1:
+        a = points[i]; b = points[i+1]
+        d = normalize(b-a); n = vec2(-d.y,d.x)
+        steps = max(1,int(ceil(f64(length(b-a))/WAY_ROW)))
+        from = if i == 0: 0 else: 1
+        loop k in from..steps+1:
+            m = n
+            if k == steps and i+2 < points.len():
+                d2 = normalize(points[i+2]-b); h = normalize(n+vec2(-d2.y,d2.x))
+                m = h/max(dot(h,n),0.7)
+            centres.push(a+(b-a)*f32(f64(k)/f64(steps))); across.push(m)
+    count = centres.len()
+    half = width*0.5
+    stone_rows: vec2[][]
+    stone_cols: vec4[][]
+    earth_rows: vec2[][]
+    earth_cols: vec4[][]
+    # (the stone the lanes' own; the margin their dirt tracks' brown, darker in the chinks at the
+    # stones' edge and dustier out where it gives way to the grass)
+    stone = rgb(0.76,0.72,0.64)
+    earth = rgb(0.64,0.51,0.33)
+    dust = mix(stone,earth,0.45)
+    trodden = mix(stone,earth,0.7)*0.9
+    # (the earth runs on past either end: under the quay's foot at one, to the step at the other)
+    loop j in -1..count+1:
+        k = min(max(j,0),count-1)
+        c = centres[k]; m = across[k]
+        if j < 0: c = c-first*f32(0.45+0.35*_way_noise(seed,6,j))
+        if j >= count: c = c+last*f32(0.3+0.3*_way_noise(seed,6,j))
+        sides: f64[] = []
+        loop side in 0..2:
+            lane = side*3
+            edge = half+0.20*(_way_wander(seed,lane,j)-0.5)+0.10*(_way_noise(seed,lane+1,j)-0.5)
+            if _way_noise(seed,lane+2,j) > 0.84: edge -= 0.22
+            sides.push(max(edge,half-0.35))
+        # (none at all for stretches, the grass up to the stones; elsewhere a trodden patch)
+        wl = smoothstep(0.4,1.0,_way_wander(seed,7,j)); wr = smoothstep(0.4,1.0,_way_wander(seed,8,j))
+        earth_l = sides[0]+wl*(0.8+0.15*_way_noise(seed,1,j))
+        earth_r = sides[1]+wr*(0.8+0.15*_way_noise(seed,4,j))
+        if j < 0 or j >= count:
+            earth_l = earth_l*0.55; earth_r = earth_r*0.55
+        offsets = [-earth_l,-sides[0]+0.25,0.0,sides[1]-0.25,earth_r]
+        earth_rows.push([loop o in offsets: c+m*f32(o)])
+        tone = f32(0.93+0.10*_way_noise(seed,9,j))
+        inner = vec4(trodden.xyz*tone,1); outer = vec4(dust.xyz*tone,1)
+        earth_cols.push([outer,inner,inner,inner,outer])
+        if j < 0 or j >= count: continue
+        across_stone = [-sides[0],-sides[0]*0.5,0.0,sides[1]*0.5,sides[1]]
+        stone_rows.push([loop o in across_stone: c+m*f32(o)])
+        stone_cols.push([loop o in across_stone: stone])
+    _way_layer(vs,earth_rows,WAY_EARTH,earth_cols,vec2(0,0))
+    _way_layer(vs,stone_rows,WAY_STONE,stone_cols,vec2(183,0))
+    vs
 
 legacy_detail_finish = (tw: Town,index: int,job: DistrictJob) -> TownDistrict:
     yaw = atan2(f64(tw.out.x),f64(tw.out.y))
