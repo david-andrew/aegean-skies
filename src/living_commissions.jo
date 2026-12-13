@@ -67,7 +67,7 @@ _post_far_commission = (w: mut World, origin: int, destination: int, good: int, 
         if old.origin==origin and (old.phase==.awaiting_resale or (old.phase==.open and w.minute<=commission_claim_until(old))): return -1
     source=w.far.districts[origin]; dest=w.far.districts[destination]
     if let bid=request:
-        if not received_supply_request(w,origin,bid) or bid.origin!=destination or bid.supply_good!=good or qty>bid.supply_qty or source.prices[good]>bid.supply_bid: return -1
+        if not received_supply_request(w,origin,bid) or bid.origin!=destination or bid.supply_good!=good or qty>bid.supply_qty or source.prices[good]>bid.supply_bid or not supply_invoice_open(w,bid): return -1
     distance=f64(length(w.place_contexts[origin].center-w.place_contexts[destination].center))
     let reward=if request!=none and sponsor<0: request!.supply_reward else: if reward>0: reward else: max(180,int(ceil(distance*0.065)))
     funder=if sponsor>=0: w.far.treasury[sponsor] else: dest.market_account
@@ -108,22 +108,55 @@ post_far_commission = (w: mut World, origin: int, destination: int, good: int, q
     failed=guard_failed(scope); guard_finish(w,scope)
     if failed: -1 else: result
 
-claim_far_commission = (w: mut World, id: int, actor: int = 0, loader: CarriageChoice = .player, board_place: int = -1) -> bool:
+claim_far_commission = (w: mut World, id: int, actor: int = 0, loader: CarriageChoice = .player, board_place: int = -1, core_board: vec3? = none) -> bool:
     if not (id in w.far.commissions) or actor<0 or actor>=w.people.len(): return false
     c=w.far.commissions[id]
     if c.phase!=.open or w.minute>commission_claim_until(c): return false
     at=person_world_position(w,actor)
     if board_place>=0:
         if c.origin!=board_place or c.kind!=.freight or not (board_place in w.place_contexts): return false
-        present=false
-        loop venue in w.place_contexts[board_place].venues:
-            if venue.key=="port:{board_place}:board" and length(at-venue.pos)<NOTICE_BOARD_REACH: present=true; break
-        if not present: return false
+        # The six detailed boards are published by the scene, the others
+        # by their port venues. Recheck reach at signing, after reading.
+        board=if w.far.districts[board_place].core>=0: core_board else: basket_board(w,board_place)
+        if board==none or length(at-board!)>=NOTICE_BOARD_REACH: return false
     else if length(at-c.pos)>40.0: return false
     loop _, old in w.far.commissions:
         if old.carrier==actor and old.phase!=.delivered and old.phase!=.expired and old.phase!=.cancelled: return false
     if w.people[actor].carrying>=0 or w.people[actor].carriage>=0: return false
     w.far.commissions[id].carrier=actor; w.far.commissions[id].loader=int(loader)
+    w.far.commissions[id].phase=.claimed
+    true
+
+# A self-carried freight load stays in the same partition through pickup,
+# loading, landing and sale. Recompute reach when acting on a queued card.
+struct FreightAction:
+    id: int
+    verb: str
+    words: str
+
+freight_action = (w: World, actor: int) -> FreightAction?:
+    if actor<0 or actor>=w.people.len(): return none
+    p=w.people[actor]; at=person_world_position(w,actor)
+    loop id,c in w.far.commissions:
+        if c.carrier!=actor or c.kind!=.freight or c.doorstep!=none or c.porter>=0 or c.loader!=int(CarriageChoice.player): continue
+        load=w.goods[c.good].key
+        if c.phase==.claimed and length(at-c.pos)<=3 and not person_has_load(w,actor): return FreightAction(id,"pickup","collect the {load} for {life_place_name(w,c.destination)}")
+        if c.phase==.carrying or c.phase==.collecting:
+            if length(at-far_counter(w,c.destination))<=3: return FreightAction(id,"deliver","hand over the {load} at the counter")
+            if p.craft>=0 and length(at-w.aircraft[p.craft].pose.pos)<=18 and far_mooring(w,p.craft,c.origin)>=0:
+                if craft_grams(w,p.craft)+commission_mass(w,c)<=AIRFRAMES[int(w.aircraft[p.craft].kind)].cargo_grams:
+                    return FreightAction(id,"stow","put the {load} into the hold")
+                return FreightAction(id,"down","put down the {load} (hold full)")
+            return FreightAction(id,"down","set down the {load} here")
+        if c.phase==.aboard and c.craft==p.craft and length(at-w.aircraft[c.craft].pose.pos)<=18 and far_mooring(w,c.craft,c.destination)>=0:
+            return FreightAction(id,"pickup","take the {load} ashore to the counter")
+    none
+
+# The pilot keeps the contract. The goods can only be retrieved here.
+set_down_freight = (w: mut World, id: int, actor: int) -> bool:
+    step=freight_action(w,actor) ?? return false
+    if step.id!=id or step.verb!="down": return false
+    w.far.commissions[id].pos=person_world_position(w,actor)
     w.far.commissions[id].phase=.claimed
     true
 
@@ -163,6 +196,7 @@ collect_far_commission = (w: mut World, id: int, actor: int = 0) -> bool:
     else:
         if not far_market_accepts(w,c.destination,c.cargo): return false
         far_put_market(w,c.destination,c.cargo)
+        if c.good>=0 and c.provenance.request_report>=0: w.far.districts[c.destination].last_pilot_delivery[c.good]=w.minute
     if let paper=c.paper:
         delivered=paper; delivered.learned_minute=w.minute
         far_store_report(w,c.destination,delivered)
@@ -227,9 +261,10 @@ far_commissions_minute = (w: mut World):
             cents=max(0,w.accounts[c.escrow].cents-c.porter_fee)
             if cents>0: transfer(w,c.escrow,c.funder,cents,.refund,id)
             w.far.commissions[id].failed_minute=w.minute
-        if c.doorstep!=none and c.phase==.claimed and overdue:
-            # The shopper never collected. The purchased stock still sits at the
-            # counter and the household can resell it on the ordinary terms.
+        # An uncollected load is still at the selling counter. A load put
+        # down elsewhere stays there, even after the freight fee lapses.
+        uncollected=c.kind==.freight and c.porter<0 and c.loader==int(CarriageChoice.player) and c.pos==far_counter(w,c.origin)
+        if (c.doorstep!=none or uncollected) and c.phase==.claimed and overdue:
             w.far.commissions[id].carrier= -1; w.far.commissions[id].phase=.awaiting_resale
         # A full warehouse or temporary lack of cash is a blocked resale, not a one-shot
         # permanent freeze. The buyer retains title until a real purchase can take place.
