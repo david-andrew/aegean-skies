@@ -1,0 +1,176 @@
+# Equivalence and cost checks for clipped sight_clear_of_buildings against the unclipped march.
+use '../src/world.jo'
+use '../src/geography.jo'
+use '../src/settlements.jo'
+use '../src/objects.jo'
+use '../src/town_sites.jo'
+use '../src/walk_shapes.jo'
+use '../src/airfields.jo'
+use '../src/thermal_sites.jo'
+use '../src/access_bridges.jo'
+
+# Reference unclipped implementation (exact original step and end exclusions).
+_sight_clear_ref = (towns: Town[], eye: vec3, head: vec3) -> bool:
+    d = head - eye
+    n = f64(length(d))
+    if n < 2.0: return true
+    s = 0.8
+    loop s < n - 0.8:
+        p = eye + d * f32(s / n)
+        if f64(length(town_avoid_buildings(towns, p.xz, f64(p.y)) - p.xz)) > 0.2: return false
+        s += 1.2
+    true
+
+_rng_state: u64 = u64(0x9E3779B97F4A7C15)
+_rng_u = () -> f64:
+    global _rng_state
+    x = _rng_state
+    x = x xor (x << 13)
+    x = x xor (x >> 7)
+    x = x xor (x << 17)
+    _rng_state = x
+    f64(x & u64(0xFFFFFF)) / f64(0x1000000)
+
+_check_same = (towns: Town[], eye: vec3, head: vec3, label: str) -> bool:
+    want = _sight_clear_ref(towns, eye, head)
+    got = sight_clear_of_buildings(towns, eye, head)
+    assert(got == want, "{label}: got {got}, want {want} (eye={eye}, head={head})")
+    got
+
+test "clipped sight_clear_of_buildings matches unclipped march on edge cases, multi-town rays, and random lines":
+    assert(load_land(embed('../assets/terrain.bin')))
+    assert(load_geography(embed('../assets/world.bin')))
+    geography_enabled = true
+    init_settlements(false, true); finish_settlement_registry()
+    towns = [loop s in SETTLEMENTS: build_town(s)]
+    assert(towns.len() >= 2)
+
+    checked = 0; blocked_cnt = 0; clear_cnt = 0
+
+    # 1. Very short and boundary rays (< 2 m, 2.0 m, 2.5 m).
+    tw0 = towns[0]
+    if tw0.sites.len() > 0:
+        st0 = tw0.sites[0]
+        base = vec3(st0.at.x, st0.at.y + 1.5, st0.at.z)
+        loop dist in [0.5, 1.5, 1.99, 2.01, 2.5, 3.2]:
+            r = _check_same(towns, base, base + vec3(f32(dist), 0, 0), "short_{dist}")
+            checked += 1; if r: clear_cnt += 1 else: blocked_cnt += 1
+
+    # 2. Near walls, across houses, roof edge, and above roofs across legacy towns.
+    loop ti in 0..min(towns.len(), 3):
+        tw = towns[ti]
+        tested = 0
+        loop st in tw.sites:
+            if tested >= 15 or st.floors < 1 or st.height < 3.5: continue
+            tested += 1
+            r = f32(max(st.width, st.depth) * 0.5)
+            # Through house at eye height
+            a = vec3(st.at.x + r + 5.0, st.at.y + 1.8, st.at.z)
+            b = vec3(st.at.x - r - 4.0, st.at.y + 1.6, st.at.z)
+            res = _check_same(towns, a, b, "wall_through_{ti}_{tested}")
+            checked += 1; if res: clear_cnt += 1 else: blocked_cnt += 1
+            # Standing right beside the wall (inside 0.8 m end exclusion)
+            near_a = vec3(st.at.x + r + 0.15, st.at.y + 1.6, st.at.z)
+            near_b = vec3(st.at.x + r + 4.0, st.at.y + 1.6, st.at.z)
+            res = _check_same(towns, near_a, near_b, "near_wall_{ti}_{tested}")
+            checked += 1; if res: clear_cnt += 1 else: blocked_cnt += 1
+            # Grazing the roof height and clearly above the roof
+            loop dy in [st.height - 0.1, st.height + 0.02, st.height + 0.2, st.height + 10.0]:
+                ra = vec3(st.at.x + r + 5.0, st.at.y + f32(dy), st.at.z)
+                rb = vec3(st.at.x - r - 4.0, st.at.y + f32(dy), st.at.z)
+                res = _check_same(towns, ra, rb, "roof_{ti}_{tested}_{dy}")
+                checked += 1; if res: clear_cnt += 1 else: blocked_cnt += 1
+
+    # 3. Line crossing TWO towns (legacy towns[0] -> towns[1], extended past both centers).
+    c0 = towns[0].center; c1 = towns[1].center
+    dir01 = normalize(vec3(c1.x - c0.x, 0.0, c1.z - c0.z))
+    loop y in [1.5, 4.0, 12.0, 40.0]:
+        p_start = vec3(c0.x, f32(y), c0.z) - dir01 * 500.0
+        p_end = vec3(c1.x, f32(y), c1.z) + dir01 * 500.0
+        res = _check_same(towns, p_start, p_end, "two_towns_y{y}")
+        checked += 1; if res: clear_cnt += 1 else: blocked_cnt += 1
+
+    # 4. Published solid (walk_publish) in open water.
+    pub_site = TownSite(vec3(6000.0, 0.0, 6000.0), 0.0, 12.0, 12.0, 8.0, 0)
+    walk_publish("sight_clear_test_solid", [pub_site])
+    res_pub_blk = _check_same(towns, vec3(5980.0, 2.0, 6000.0), vec3(6020.0, 2.0, 6000.0), "pub_blocked")
+    assert(not res_pub_blk, "published solid should block sight")
+    res_pub_over = _check_same(towns, vec3(5980.0, 12.0, 6000.0), vec3(6020.0, 12.0, 6000.0), "pub_over")
+    assert(res_pub_over, "line above published solid should be clear")
+    walk_publish("sight_clear_test_solid", [])
+    checked += 2; blocked_cnt += 1; clear_cnt += 1
+
+    # 5. Far settlement (Kalyrassa) low and high rays, plus airfield, thermal site, access bridge, and blocks-only Town.
+    kal = world_settlements[settlement_by_id[10001]]
+    loop y in [3.0, 15.0, 100.0]:
+        ka = vec3(kal.center.x - 450.0, f32(y), kal.center.z - 200.0)
+        kb = vec3(kal.center.x + 450.0, f32(y), kal.center.z + 200.0)
+        res = _check_same(towns, ka, kb, "kalyrassa_y{y}")
+        checked += 1; if res: clear_cnt += 1 else: blocked_cnt += 1
+    af = AIRFIELDS[0]
+    af_y = place_ground(af.center) + 2.0
+    res_af = _check_same(towns, vec3(af.center.x - 300.0, f32(af_y), af.center.y - 200.0), vec3(af.center.x + 300.0, f32(af_y), af.center.y + 50.0), "airfield")
+    checked += 1; if res_af: clear_cnt += 1 else: blocked_cnt += 1
+    ts = THERMAL_SITES[0]
+    res_ts = _check_same(towns, ts.center + vec3(-35.0, 1.0, 0.0), ts.center + vec3(35.0, 1.0, 0.0), "thermal")
+    checked += 1; if res_ts: clear_cnt += 1 else: blocked_cnt += 1
+    br = ACCESS_BRIDGES[0]
+    br_mid = (br.a + br.b) * 0.5
+    res_br = _check_same(towns, br_mid + vec3(-20.0, 0.2, -20.0), br_mid + vec3(20.0, 0.2, 20.0), "bridge")
+    checked += 1; if res_br: clear_cnt += 1 else: blocked_cnt += 1
+    blk_towns = [Town(name = "BlocksOnly", center = vec3(25000.0, 0.0, 25000.0), blocks = [vec3(25000.0, 25000.0, 5.0)])]
+    res_blk1 = _check_same(blk_towns, vec3(24980.0, 50.0, 25000.0), vec3(25020.0, 50.0, 25000.0), "blocks_hit")
+    res_blk2 = _check_same(blk_towns, vec3(24980.0, 50.0, 25020.0), vec3(25020.0, 50.0, 25020.0), "blocks_miss")
+    assert(not res_blk1 and res_blk2, "blocks-only town should block through block and clear beside it")
+    checked += 2; blocked_cnt += 1; clear_cnt += 1
+
+    # 6. Random rays across towns[0], towns[1], Kalyrassa, and mixed 300 m - 5 km spans.
+    loop i in 0..160:
+        mode = i % 4
+        anchor = if mode == 0: towns[0].center else: if mode == 1: towns[1].center else: if mode == 2: kal.center else: vec3(0, 0, 0)
+        span = if mode == 3: 3000.0 else: 350.0
+        a = vec3(anchor.x + f32((_rng_u() - 0.5) * 2.0 * span), f32(0.5 + _rng_u() * 30.0), anchor.z + f32((_rng_u() - 0.5) * 2.0 * span))
+        b = vec3(anchor.x + f32((_rng_u() - 0.5) * 2.0 * span), f32(0.5 + _rng_u() * 30.0), anchor.z + f32((_rng_u() - 0.5) * 2.0 * span))
+        res = _check_same(towns, a, b, "rand_{i}_m{mode}")
+        checked += 1; if res: clear_cnt += 1 else: blocked_cnt += 1
+
+    print("sight_clear equivalence: {checked} rays matched ({blocked_cnt} blocked, {clear_cnt} clear)")
+    assert(blocked_cnt >= 20 and clear_cnt >= 40, "expected both blocked ({blocked_cnt}) and clear ({clear_cnt}) cases")
+
+test "145 km over open sea stays clear and costs only a few town checks (zero march steps)":
+    assert(load_land(embed('../assets/terrain.bin')))
+    assert(load_geography(embed('../assets/world.bin')))
+    geography_enabled = true
+    init_settlements(false, true); finish_settlement_registry()
+    towns = [loop s in SETTLEMENTS: build_town(s)]
+
+    # 145 km line over open sea (south-east of the archipelago, well clear of settlements)
+    sea_eye = vec3(40000.0, 100.0, 40000.0)
+    sea_head = vec3(142530.0, 1.5, 142530.0)
+    dist = f64(length(sea_head - sea_eye))
+    assert(dist > 144000.0 and dist < 146000.0)
+    got_sea = sight_clear_of_buildings(towns, sea_eye, sea_head)
+    sea_steps = sight_last_steps
+    sea_checks = sight_last_town_checks
+    want_sea = _sight_clear_ref(towns, sea_eye, sea_head)
+    assert(got_sea == true and want_sea == true, "145 km over open sea must remain clear (got={got_sea}, want={want_sea})")
+    assert(sea_steps == 0, "145 km over open sea should take 0 march steps, got {sea_steps}")
+    assert(sea_checks <= towns.len() + 20, "145 km over open sea should only check a few towns, got {sea_checks}")
+
+    # 145 km Kalyrassa capital-pass ray -> legacy harbor with two distant walk_publish batches active
+    # (matching live gameplay where both hotel-ancora and Kalyrassa crowd/groves are published).
+    kal_eye = vec3(-117586.0, 100.0, -85120.0)
+    leg_head = towns[0].center + vec3(0.0, 1.5, 0.0)
+    walk_publish("sight_test_legacy", [TownSite(towns[0].center + vec3(20.0, 0.0, 20.0), 0.0, 10.0, 10.0, 8.0, 0)])
+    walk_publish("sight_test_kalyrassa", [TownSite(vec3(-117600.0, 4.0, -85100.0), 0.0, 10.0, 10.0, 8.0, 0)])
+    kal_dist = f64(length(leg_head - kal_eye))
+    assert(kal_dist > 140000.0)
+    got_kal = sight_clear_of_buildings(towns, kal_eye, leg_head)
+    kal_steps = sight_last_steps
+    kal_checks = sight_last_town_checks
+    want_kal = _sight_clear_ref(towns, kal_eye, leg_head)
+    walk_publish("sight_test_legacy", [])
+    walk_publish("sight_test_kalyrassa", [])
+    assert(got_kal == want_kal, "Kalyrassa 145 km ray mismatch: got={got_kal}, want={want_kal}")
+    assert(kal_steps < 3000, "Kalyrassa 145 km ray should step only inside crossed towns even with distant published batches, got {kal_steps} steps")
+    print("145 km sea: clear={got_sea} steps={sea_steps} town_checks={sea_checks}; 145 km Kalyrassa->legacy: clear={got_kal} steps={kal_steps} town_checks={kal_checks}")

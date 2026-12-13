@@ -8,6 +8,7 @@ use 'stairways.jo'
 use 'landing_stairs.jo'
 use 'access_bridges.jo'
 use 'working_land_contact.jo'
+use 'settlement_purpose.jo'
 use 'world_point.jo'
 use 'world_point.jo'
 use 'depth_space.jo'
@@ -981,11 +982,13 @@ struct Town:
     site_ids: int[] = []
     joined: Quay[] = []             # (quays built on along its waterfront since: a hotel's deck, town_joined)
     laid: TownSite[] = []           # (a town with houses fallen: its sites as it was laid out, whose streets it still has)
+    site_max_y: f64 = 1e30          # max building roof height over sites, for exact vertical sight clipping
 
-_build_town_site_grid = (sites: TownSite[]) -> (int, int, int, int, int[], int[], int[]):
-    if sites.len() == 0: return (0, 0, 0, 0, [], [], [])
+_build_town_site_grid = (sites: TownSite[]) -> (int, int, int, int, int[], int[], int[], f64):
+    if sites.len() == 0: return (0, 0, 0, 0, [], [], [], 1e30)
     min_gx = 1000000000; max_gx = -1000000000
     min_gz = 1000000000; max_gz = -1000000000
+    max_y = -1e30
     loop i in 0..sites.len():
         s = sites[i]
         radius = max(s.width, s.depth) + (if s.rural == 2: 24.0 else: 4.0)
@@ -997,6 +1000,8 @@ _build_town_site_grid = (sites: TownSite[]) -> (int, int, int, int, int[], int[]
         if x1 > max_gx: max_gx = x1
         if z0 < min_gz: min_gz = z0
         if z1 > max_gz: max_gz = z1
+        top = f64(s.at.y) + s.height + 0.05
+        if top > max_y: max_y = top
     gnx = max_gx - min_gx + 1
     gnz = max_gz - min_gz + 1
     head = fill(-1, gnx * gnz)
@@ -1018,7 +1023,7 @@ _build_town_site_grid = (sites: TownSite[]) -> (int, int, int, int, int[], int[]
                 ids.push(i)
                 next.push(head[cell])
                 head[cell] = e
-    (min_gx, min_gz, gnx, gnz, head, next, ids)
+    (min_gx, min_gz, gnx, gnz, head, next, ids, max_y)
 
 struct Quay:
     a: vec2
@@ -1308,8 +1313,9 @@ build_town = (s: Settlement, fallen: int[] = [], joined: Quay[] = []) -> Town:
     # one draw, as it always was)
     standing = if fallen.len() == 0: sites else: [loop site in sites: if not fallen.contains(site.seed): site]
     loop site in standing: family_house(vs, site)
-    sgx0, sgz0, sgnx, sgnz, shead, snext, sids = _build_town_site_grid(standing)
+    sgx0, sgz0, sgnx, sgnz, shead, snext, sids, smaxy = _build_town_site_grid(standing)
     tw = Town(s.name, vec3(coast.x, f32(QUAY_TOP), coast.y), out, docks, houses, quays, blocks, town_mesh(vs), boats, town_mesh(if s.kind == .hotel: vs else: far_vs),chapels,standing,stairs,sgx0,sgz0,sgnx,sgnz,shead,snext,sids)
+    tw.site_max_y = smaxy
     board_spot = town_board_spot(tw)
     store_spot = town_store_spot(tw, tw.center - vec3(out.x, 0, out.y) * 8.0 + vec3(tangent.x, 0, tangent.y) + vec3(0, f32(QUAY_TOP) - tw.center.y, 0))
     register_legacy_town_excl(s.name, coast, out, [loop q in quays: q.a], [loop q in quays: q.b], [loop q in quays: f64(q.width)], stairs, houses, sites, docks, board_spot.xz, store_spot.xz)
@@ -1330,6 +1336,7 @@ town_fallen = (tw: mut Town, s: Settlement, fallen: int[]):
     tw.site_gx0 = b.site_gx0; tw.site_gz0 = b.site_gz0; tw.site_gnx = b.site_gnx; tw.site_gnz = b.site_gnz
     if fallen.len() == 0: tw.laid = []
     tw.site_head = b.site_head; tw.site_next = b.site_next; tw.site_ids = b.site_ids
+    tw.site_max_y = b.site_max_y
 
 # Quays built on along a town's waterfront (a hotel's deck and walks): walked on, and its own
 # quays' bollards left off where their edges run on into them, its mesh made again for that.
@@ -2078,20 +2085,174 @@ _town_avoid_town = (tw: Town, np0: vec2, height: f64) -> vec2:
             if l < b.z + 0.35 and l > 0.001: np = vec2(b.x, b.y) + d / l * (b.z + 0.35)
     np
 
+sight_last_steps = 0
+sight_last_town_checks = 0
+
+_sight_clip_circle = (ox: f64, oz: f64, ux: f64, uz: f64, horiz2: f64, lo: f64, hi: f64, cx: f64, cz: f64, r: f64) -> (f64, f64):
+    fx = ox - cx; fz = oz - cz
+    r2 = r * r
+    if horiz2 <= 1e-18:
+        if fx * fx + fz * fz <= r2: return (lo, hi)
+        return (1.0, 0.0)
+    t_mid = -(fx * ux + fz * uz) / horiz2
+    mx = fx + ux * t_mid; mz = fz + uz * t_mid
+    d2 = mx * mx + mz * mz
+    if d2 > r2: return (1.0, 0.0)
+    half = sqrt((r2 - d2) / horiz2)
+    s0 = max(lo, t_mid - half)
+    s1 = min(hi, t_mid + half)
+    if s0 > s1: return (1.0, 0.0)
+    (s0, s1)
+
+_sight_clip_aabb = (ox: f64, oz: f64, ux: f64, uz: f64, lo: f64, hi: f64, min_x: f64, max_x: f64, min_z: f64, max_z: f64) -> (f64, f64):
+    s0 = lo; s1 = hi
+    if abs(ux) <= 1e-18:
+        if ox < min_x or ox > max_x: return (1.0, 0.0)
+    else:
+        inv_x = 1.0 / ux
+        t1 = (min_x - ox) * inv_x; t2 = (max_x - ox) * inv_x
+        s0 = max(s0, min(t1, t2)); s1 = min(s1, max(t1, t2))
+        if s0 > s1: return (1.0, 0.0)
+    if abs(uz) <= 1e-18:
+        if oz < min_z or oz > max_z: return (1.0, 0.0)
+    else:
+        inv_z = 1.0 / uz
+        t1 = (min_z - oz) * inv_z; t2 = (max_z - oz) * inv_z
+        s0 = max(s0, min(t1, t2)); s1 = min(s1, max(t1, t2))
+        if s0 > s1: return (1.0, 0.0)
+    (s0, s1)
+
+_sight_clip_max_y = (oy: f64, uy: f64, lo: f64, hi: f64, max_y: f64) -> (f64, f64):
+    if max_y >= 1e20: return (lo, hi)
+    if abs(uy) <= 1e-18:
+        if oy < max_y: return (lo, hi)
+        return (1.0, 0.0)
+    t = (max_y - oy) / uy
+    if uy > 0.0:
+        s1 = min(hi, t)
+        if lo > s1: return (1.0, 0.0)
+        return (lo, s1)
+    s0 = max(lo, t)
+    if s0 > hi: return (1.0, 0.0)
+    (s0, hi)
+
 # Whether a house stands between the eye and a point (someone's head, for their name or their
 # words over them): along the line, a step at a time, none of it inside a building. Its ends are
-# left out, a stride each, so one standing by a wall is still seen. Beyond world-HUD reach no
-# label, bubble or note cue is shown, so do not march across the archipelago.
+# left out, a stride each, so one standing by a wall is still seen. Only stretches that intersect
+# a town or building-exclusion volume are stepped; open water and empty air are skipped exactly.
 sight_clear_of_buildings = (towns: Town[], eye: vec3, head: vec3) -> bool:
+    global sight_last_steps, sight_last_town_checks
+    sight_last_steps = 0; sight_last_town_checks = 0
     d = head - eye
     n = f64(length(d))
     if n < 2.0: return true
-    if n > 250.0: return false
-    s = 0.8
-    loop s < n - 0.8:
-        p = eye + d * f32(s / n)
-        if f64(length(town_avoid_buildings(towns, p.xz, f64(p.y)) - p.xz)) > 0.2: return false
-        s += 1.2
+    lo = 0.8; hi = n - 0.8
+    ox = f64(eye.x); oy = f64(eye.y); oz = f64(eye.z)
+    ux = f64(d.x) / n; uy = f64(d.y) / n; uz = f64(d.z) / n
+    horiz2 = ux * ux + uz * uz
+    spans: (f64, f64)[] = []
+    # 1. Legacy towns (400 m circle around center, tightened to built site-grid AABB + roof height).
+    loop ti in 0..towns.len():
+        tw = towns[ti]
+        sight_last_town_checks += 1
+        if tw.sites.len() == 0 and tw.blocks.len() == 0: continue
+        a0, a1 = _sight_clip_circle(ox, oz, ux, uz, horiz2, lo, hi, f64(tw.center.x), f64(tw.center.z), 400.1)
+        if a0 > a1: continue
+        if tw.sites.len() > 0 and tw.site_gnx > 0:
+            a0, a1 = _sight_clip_aabb(ox, oz, ux, uz, a0, a1, f64(tw.site_gx0) * 16.0 - 0.1, f64(tw.site_gx0 + tw.site_gnx) * 16.0 + 0.1, f64(tw.site_gz0) * 16.0 - 0.1, f64(tw.site_gz0 + tw.site_gnz) * 16.0 + 0.1)
+            if a0 > a1: continue
+            a0, a1 = _sight_clip_max_y(oy, uy, a0, a1, tw.site_max_y + 0.05)
+            if a0 > a1: continue
+        spans.push((a0, a1))
+    # 2. Published solids (one local AABB + roof height per walk_publish batch, never a merged archipelago box).
+    loop b in walk_published_boxes:
+        a0, a1 = _sight_clip_aabb(ox, oz, ux, uz, lo, hi, b.min_x - 0.1, b.max_x + 0.1, b.min_z - 0.1, b.max_z + 0.1)
+        if a0 <= a1:
+            a0, a1 = _sight_clip_max_y(oy, uy, a0, a1, b.max_y + 0.05)
+            if a0 <= a1: spans.push((a0, a1))
+    # 3. Outside legacy reserve: far settlements (via 16 km geography_bin DDA), working facilities,
+    #    thermal sites, airfields, and access bridges.
+    x0 = ox + ux * lo; z0 = oz + uz * lo
+    x1 = ox + ux * hi; z1 = oz + uz * hi
+    far_edge = LEGACY_RESERVE - 1000.0
+    outside_far = max(abs(x0), abs(x1)) >= far_edge or max(abs(z0), abs(z1)) >= far_edge
+    if outside_far and world_settlements.len() > 0:
+        bx = int(floor(x0 / 16000.0)); bz = int(floor(z0 / 16000.0))
+        bx_end = int(floor(x1 / 16000.0)); bz_end = int(floor(z1 / 16000.0))
+        dx_b = x1 - x0; dz_b = z1 - z0
+        sx = if bx_end > bx: 1 else: if bx_end < bx: -1 else: 0
+        sz = if bz_end > bz: 1 else: if bz_end < bz: -1 else: 0
+        t_delta_x = if sx != 0 and abs(dx_b) > 1e-9: 16000.0 / abs(dx_b) else: 1e30
+        t_delta_z = if sz != 0 and abs(dz_b) > 1e-9: 16000.0 / abs(dz_b) else: 1e30
+        next_x = if sx > 0: f64(bx + 1) * 16000.0 else: f64(bx) * 16000.0
+        next_z = if sz > 0: f64(bz + 1) * 16000.0 else: f64(bz) * 16000.0
+        t_max_x = if sx != 0 and abs(dx_b) > 1e-9: abs(next_x - x0) / abs(dx_b) else: 1e30
+        t_max_z = if sz != 0 and abs(dz_b) > 1e-9: abs(next_z - z0) / abs(dz_b) else: 1e30
+        max_cells = abs(bx_end - bx) + abs(bz_end - bz) + 2
+        seen_s: {int: bool} = {}
+        step_b = 0
+        loop step_b < max_cells:
+            step_b += 1
+            key = (bx + 32) * 128 + bz + 32
+            if key in settlement_bins:
+                loop index in settlement_bins[key]:
+                    if index in seen_s: continue
+                    seen_s[index] = true
+                    sight_last_town_checks += 1
+                    st = world_settlements[index]
+                    if st.legacy >= 0: continue
+                    if st.id != CANAL_CITY_ID:
+                        a0, a1 = _sight_clip_circle(ox, oz, ux, uz, horiz2, lo, hi, f64(st.center.x), f64(st.center.z), st.radius + 140.0)
+                        if a0 <= a1: spans.push((a0, a1))
+                    if geography_enabled:
+                        w0, w1 = _sight_clip_circle(ox, oz, ux, uz, horiz2, lo, hi, f64(st.center.x), f64(st.center.z), st.radius + 312.0)
+                        if w0 <= w1:
+                            if let facility = working_facility(st):
+                                f0, f1 = _sight_clip_circle(ox, oz, ux, uz, horiz2, w0, w1, f64(facility.at.x), f64(facility.at.z), 12.5)
+                                if f0 <= f1: spans.push((f0, f1))
+            if bx == bx_end and bz == bz_end: break
+            if t_max_x < t_max_z and bx != bx_end:
+                bx += sx; t_max_x += t_delta_x
+            else if bz != bz_end:
+                bz += sz; t_max_z += t_delta_z
+            else:
+                bx += sx; t_max_x += t_delta_x
+    if geography_enabled and (max(abs(x0), abs(x1)) >= LEGACY_RESERVE or max(abs(z0), abs(z1)) >= LEGACY_RESERVE):
+        loop site in THERMAL_SITES:
+            a0, a1 = _sight_clip_circle(ox, oz, ux, uz, horiz2, lo, hi, f64(site.center.x), f64(site.center.z), 40.5)
+            if a0 <= a1: spans.push((a0, a1))
+        loop f in AIRFIELDS:
+            a0, a1 = _sight_clip_circle(ox, oz, ux, uz, horiz2, lo, hi, f64(f.center.x), f64(f.center.y), f.half_length + 400.5)
+            if a0 <= a1: spans.push((a0, a1))
+        loop bridge in ACCESS_BRIDGES:
+            mid = (bridge.a.xz + bridge.b.xz) * 0.5
+            br = f64(length(bridge.b.xz - bridge.a.xz)) * 0.5 + bridge.width * 0.5 + 1.0
+            a0, a1 = _sight_clip_circle(ox, oz, ux, uz, horiz2, lo, hi, f64(mid.x), f64(mid.y), br)
+            if a0 <= a1:
+                a0, a1 = _sight_clip_max_y(oy, uy, a0, a1, max(f64(bridge.a.y), f64(bridge.b.y)) + bridge.rise + 1.35)
+                if a0 <= a1: spans.push((a0, a1))
+    if spans.len() == 0: return true
+    loop i in 1..spans.len():
+        cur = spans[i]
+        j = i - 1
+        loop j >= 0 and spans[j].0 > cur.0:
+            spans[j + 1] = spans[j]
+            j -= 1
+        spans[j + 1] = cur
+    k_next = 0
+    loop span in spans:
+        k0 = max(k_next, int(floor((span.0 - 0.8) / 1.2)))
+        k1 = int(ceil((span.1 - 0.8) / 1.2))
+        if k0 < 0: k0 = 0
+        k = k0
+        loop k <= k1:
+            s = 0.8 + f64(k) * 1.2
+            if s >= hi: break
+            sight_last_steps += 1
+            p = eye + d * f32(s / n)
+            if f64(length(town_avoid_buildings(towns, p.xz, f64(p.y)) - p.xz)) > 0.2: return false
+            k += 1
+        if k > k_next: k_next = k
     true
 
 town_avoid_buildings = (towns: Town[],at: vec2,height: f64) -> vec2:
