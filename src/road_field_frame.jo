@@ -10,6 +10,7 @@
 use 'settlements.jo'
 use 'settlement_access.jo'
 use 'canopy.jo'
+use 'build_slice.jo'
 
 const ROAD_CORRIDOR_N = 512
 const ROAD_CORRIDOR_SPAN = 8192.0
@@ -141,40 +142,91 @@ road_corridor_tex: Texture = Texture()
 road_corridor_rect = vec4(0,0,0,0)    # origin.x, origin.z, cell_m, N
 road_corridor_stamp = -999999
 
+_rc_img: Image = image(1,1)
+_rc_best_d2: f32[] = []
+_rc_job_active = false
+_rc_job_stage = 0
+_rc_job_origin = vec2(0,0)
+_rc_job_stamp = -999999
+_rc_job_clear_i = 0
+_rc_job_ids: int[] = []
+_rc_job_road = 0
+_rc_job_seg = 0
+
 _rf_pack16 = (v: f32) -> (u8,u8):
     q = int(round(clamp(f64(v),0.0,1.0)*65535.0))
     (u8((q >> 8) & 255),u8(q & 255))
 
-_build_road_corridor_image = (origin: vec2) -> Image:
+_rc_job_start = (origin: vec2):
+    global _rc_img,_rc_best_d2,_rc_job_active,_rc_job_stage,_rc_job_origin,_rc_job_stamp,_rc_job_clear_i,_rc_job_ids,_rc_job_road,_rc_job_seg
     n = ROAD_CORRIDOR_N
     cell = f32(ROAD_CORRIDOR_SPAN/f64(n))
-    img = image(n,n*2)
-    loop i in 0..img.pixels.len(): img.pixels[i] = u8(0)
-    if settlement_roads.len() == 0: return img
-    _rf_ensure_cache()
-    ids: {int:bool} = {}
-    pad = f64(ROAD_CORRIDOR_MAX+cell)
-    loop bz in int(floor((f64(origin.y)-pad)/2048.0))..int(floor((f64(origin.y)+ROAD_CORRIDOR_SPAN+pad)/2048.0))+1:
-        loop bx in int(floor((f64(origin.x)-pad)/2048.0))..int(floor((f64(origin.x)+ROAD_CORRIDOR_SPAN+pad)/2048.0))+1:
-            slot = _rf_bin_idx.get((bx+256)*512+bz+256,-1)
-            if slot < 0: continue
-            loop bi in 0.._rf_bin_store[slot].len():
-                ids[_rf_bin_store[slot][bi]] = true
-    if ids.len() == 0: return img
-    # Best squared distance per cell; only cells inside road-segment AABBs are touched.
+    if _rc_img.width != n or _rc_img.height != n*2:
+        _rc_img = image(n,n*2)
+    nn = n * n
+    if _rc_best_d2.len() != nn:
+        reach = ROAD_CORRIDOR_MAX+cell*0.85
+        reach2 = reach*reach
+        _rc_best_d2 = [loop _ in 0..nn: reach2]
+    _rc_job_active = true
+    _rc_job_stage = 0
+    _rc_job_origin = origin
+    _rc_job_stamp = access_catalog_stamp
+    _rc_job_clear_i = 0
+    _rc_job_ids = []
+    _rc_job_road = 0
+    _rc_job_seg = 0
+
+_rc_job_advance = (until: f64) -> bool:
+    global _rc_img,_rc_best_d2,_rc_job_active,_rc_job_stage,_rc_job_clear_i,_rc_job_ids,_rc_job_road,_rc_job_seg
+    n = ROAD_CORRIDOR_N
+    nn = n * n
+    cell = f32(ROAD_CORRIDOR_SPAN/f64(n))
     reach = ROAD_CORRIDOR_MAX+cell*0.85
     reach2 = reach*reach
-    best_d2: f32[] = [loop _ in 0..n*n: reach2]
-    ordered = ids.keys(); ordered.sort()
+    if _rc_job_stage == 0:
+        # Clear previous texels and distance grid in slices so live frames never spike 30+ ms.
+        loop _rc_job_clear_i < nn:
+            end_i = min(_rc_job_clear_i + 16384, nn)
+            loop cidx in _rc_job_clear_i..end_i:
+                _rc_best_d2[cidx] = reach2
+                o0 = cidx * 4
+                _rc_img.pixels[o0] = u8(0); _rc_img.pixels[o0+1] = u8(0); _rc_img.pixels[o0+2] = u8(0); _rc_img.pixels[o0+3] = u8(0)
+                o1 = (cidx + nn) * 4
+                _rc_img.pixels[o1] = u8(0); _rc_img.pixels[o1+1] = u8(0); _rc_img.pixels[o1+2] = u8(0); _rc_img.pixels[o1+3] = u8(0)
+            _rc_job_clear_i = end_i
+            if until < 1e18 and time() > until: return false
+        _rc_job_stage = 1
+        if settlement_roads.len() == 0:
+            _rc_job_active = false
+            return true
+        _rf_ensure_cache()
+        ids: {int:bool} = {}
+        pad = f64(ROAD_CORRIDOR_MAX+cell)
+        origin = _rc_job_origin
+        loop bz in int(floor((f64(origin.y)-pad)/2048.0))..int(floor((f64(origin.y)+ROAD_CORRIDOR_SPAN+pad)/2048.0))+1:
+            loop bx in int(floor((f64(origin.x)-pad)/2048.0))..int(floor((f64(origin.x)+ROAD_CORRIDOR_SPAN+pad)/2048.0))+1:
+                slot = _rf_bin_idx.get((bx+256)*512+bz+256,-1)
+                if slot < 0: continue
+                loop bi in 0.._rf_bin_store[slot].len():
+                    ids[_rf_bin_store[slot][bi]] = true
+        _rc_job_ids = ids.keys(); _rc_job_ids.sort()
+        if _rc_job_ids.len() == 0:
+            _rc_job_active = false
+            return true
+        if until < 1e18 and time() > until: return false
+    origin = _rc_job_origin
     inv_cell: f32 = 1.0 / cell
     ox0 = origin.x + 0.5 * cell
     oz0 = origin.y + 0.5 * cell
-    nn = n * n
-    loop id in ordered:
+    loop _rc_job_road < _rc_job_ids.len():
+        id = _rc_job_ids[_rc_job_road]
         pn = settlement_roads[id].points.len()
         rh_byte = u8(int(round(clamp(f64(_rf_hash[id]),0.0,1.0)*255.0)))
         flag_byte = u8(if settlement_roads[id].width > 2.5: 255 else: 128)
-        loop k in 0..pn-1:
+        loop _rc_job_seg < pn-1:
+            k = _rc_job_seg
+            _rc_job_seg += 1
             pa = settlement_roads[id].points[k].xz; pb = settlement_roads[id].points[k+1].xz
             dx = pb.x - pa.x; dy = pb.y - pa.y
             dd = dx*dx + dy*dy
@@ -205,8 +257,8 @@ _build_road_corridor_image = (origin: vec2) -> Image:
                     vy = py - dy*u
                     d2 = vx*vx + vy*vy
                     cidx = row_idx+ix
-                    if d2 >= best_d2[cidx]: continue
-                    best_d2[cidx] = d2
+                    if d2 >= _rc_best_d2[cidx]: continue
+                    _rc_best_d2[cidx] = d2
                     dist = sqrt(d2)
                     tm = mix(ta,tb,u)
                     tl = length(tm)
@@ -219,28 +271,53 @@ _build_road_corridor_image = (origin: vec2) -> Image:
                     ah,al = _rf_pack16(arc_s/ROAD_CORRIDOR_WRAP)
                     th,tl_b = _rf_pack16(ang)
                     o0 = cidx*4
-                    img.pixels[o0] = sh; img.pixels[o0+1] = sl; img.pixels[o0+2] = ah; img.pixels[o0+3] = al
+                    _rc_img.pixels[o0] = sh; _rc_img.pixels[o0+1] = sl; _rc_img.pixels[o0+2] = ah; _rc_img.pixels[o0+3] = al
                     o1 = (cidx+nn)*4
-                    img.pixels[o1] = th; img.pixels[o1+1] = tl_b; img.pixels[o1+2] = rh_byte; img.pixels[o1+3] = flag_byte
-    img
+                    _rc_img.pixels[o1] = th; _rc_img.pixels[o1+1] = tl_b; _rc_img.pixels[o1+2] = rh_byte; _rc_img.pixels[o1+3] = flag_byte
+            if until < 1e18 and (k & 7) == 7 and time() > until: return false
+        _rc_job_road += 1
+        _rc_job_seg = 0
+        if until < 1e18 and time() > until: return false
+    _rc_job_active = false
+    true
 
-# Rebuild the GPU road-corridor texture only when focus shifts 512 m or the road catalogue changes.
+# Rebuild the GPU road-corridor texture with hysteresis centered on the 7.17 km field map
+# (leaving +/-400 m symmetric margin inside the 8.19 km corridor). While the live texture still
+# covers the whole field map, live frames time-slice the rebuild to <=1.5 ms/frame.
 prepare_road_corridor = (focus: vec2):
-    global road_corridor_tex,road_corridor_rect,road_corridor_stamp
+    global road_corridor_tex,road_corridor_rect,road_corridor_stamp,_rc_job_active
     if __soft: return
     if road_corridor_tex.id == 0:
         road_corridor_tex = texture(image(1,2),false)
-    center = vec2(f32(floor(f64(focus.x)/512.0)*512.0),f32(floor(f64(focus.y)/512.0)*512.0))
-    origin = center-vec2(f32(ROAD_CORRIDOR_SPAN*0.5),f32(ROAD_CORRIDOR_SPAN*0.5))
-    if road_corridor_rect.xy == origin and road_corridor_stamp == access_catalog_stamp and road_corridor_rect.z > 0.0: return
-    img = _build_road_corridor_image(origin)
-    if road_corridor_rect.z <= 0.0:
-        free_texture(road_corridor_tex)
-        road_corridor_tex = texture(img,false)
-    else:
-        update_texture(road_corridor_tex,img)
-    road_corridor_rect = vec4(origin.x,origin.y,f32(ROAD_CORRIDOR_SPAN/f64(ROAD_CORRIDOR_N)),f32(ROAD_CORRIDOR_N))
-    road_corridor_stamp = access_catalog_stamp
+    # field_map blocks cover [focus - 3808, focus + 3584], centred at focus - 112 m.
+    fm_cx = f64(focus.x) - 112.0
+    fm_cz = f64(focus.y) - 112.0
+    target_cx = round(fm_cx / 16.0) * 16.0
+    target_cz = round(fm_cz / 16.0) * 16.0
+    target_origin = vec2(f32(target_cx - ROAD_CORRIDOR_SPAN * 0.5), f32(target_cz - ROAD_CORRIDOR_SPAN * 0.5))
+    has_live = road_corridor_rect.z > 0.0 and road_corridor_stamp == access_catalog_stamp
+    cur_cx = f64(road_corridor_rect.x) + ROAD_CORRIDOR_SPAN * 0.5
+    cur_cz = f64(road_corridor_rect.y) + ROAD_CORRIDOR_SPAN * 0.5
+    drift = if has_live: max(abs(fm_cx - cur_cx), abs(fm_cz - cur_cz)) else: 1e9
+    if has_live and drift <= 240.0 and not _rc_job_active: return
+    if not has_live or drift > 360.0 or fixed_step_run or build_slice_at < 0.0:
+        if not _rc_job_active or _rc_job_stamp != access_catalog_stamp or max(abs(fm_cx - (f64(_rc_job_origin.x) + ROAD_CORRIDOR_SPAN * 0.5)), abs(fm_cz - (f64(_rc_job_origin.y) + ROAD_CORRIDOR_SPAN * 0.5))) > 360.0:
+            _rc_job_start(target_origin)
+        _ = _rc_job_advance(1e30)
+        if road_corridor_rect.z <= 0.0:
+            free_texture(road_corridor_tex)
+            road_corridor_tex = texture(_rc_img,false)
+        else:
+            update_texture(road_corridor_tex,_rc_img)
+        road_corridor_rect = vec4(_rc_job_origin.x,_rc_job_origin.y,f32(ROAD_CORRIDOR_SPAN/f64(ROAD_CORRIDOR_N)),f32(ROAD_CORRIDOR_N))
+        road_corridor_stamp = _rc_job_stamp
+        return
+    if not _rc_job_active or _rc_job_stamp != access_catalog_stamp:
+        _rc_job_start(target_origin)
+    if _rc_job_advance(time() + min(build_slice(0.0015), 0.0015)):
+        update_texture(road_corridor_tex,_rc_img)
+        road_corridor_rect = vec4(_rc_job_origin.x,_rc_job_origin.y,f32(ROAD_CORRIDOR_SPAN/f64(ROAD_CORRIDOR_N)),f32(ROAD_CORRIDOR_N))
+        road_corridor_stamp = _rc_job_stamp
 
 road_corridor_texture = () -> Texture:
     global road_corridor_tex
