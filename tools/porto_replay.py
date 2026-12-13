@@ -258,6 +258,10 @@ def await_receipt(receipt: Receipt, ashore: Frame) -> None:
     picked_up = receipt.reach("Maria takes the lot", lambda f: f["rcarrying"] == lot_id,
                               f"the original lot {lot_id} is in Maria's hands",
                               after=accepted.n, within=2400)
+    if offer := next((f for f in receipt.frames if f.yes("offered_ride")), None):
+        receipt.record("FAIL", "ride offer", offer, "Maria is still on the cargo job")
+    if stale := next((f for f in receipt.frames if f.n >= picked_up.n and f.yes("fetching")), None):
+        receipt.record("FAIL", "acknowledgement", stale, "Maria still promises to fetch a lot she collected")
     paid = receipt.reach("receipt", lambda f: f["state"] == "delivered" and f.yes("collected")
                          and f["received"] == f["quantity"] and int(f["paid"]) == REWARD and f["escrow"] == "0",
                          lambda f: f"Maria received {int(f['received']) / 1000:g} packages; paid {f['paid']} lepta once",
