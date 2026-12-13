@@ -19,6 +19,7 @@ use 'traffic.jo'
 import 'living_types.jo' as lt
 import 'living_geometry.jo' as geo
 import 'living_boats.jo' as workboats
+import 'living_services.jo' as services
 import 'living_adrift.jo' as adrift
 import 'harbour_launch.jo' as launches
 import 'living_travel.jo' as travel
@@ -70,6 +71,64 @@ boat_trip_rider_phase = (w: lt.World, trip: lt.Trip, extra_ticks: f64 = 0.0) -> 
         return (2, true)
     (1, true)
 
+# Project the pilot from the same trip clock as the boat. The two short climbs
+# live inside its mooring dwells so they survive a checkpoint without a timer.
+struct FerryRide:
+    trip = -1
+    vessel = -1
+    seated = false
+    climbing = false
+    ashore = false
+    feet = vec3(0,0,0)
+    yaw = 0.0
+    passage_minutes = 0
+
+pilot_ferry = (w: lt.World) -> int:
+    id = w.people[w.player].trip
+    if id>=0 and id in w.trips and w.trips[id].mode==.ferry: id else: -1
+
+# Leave the open water early enough to see the approach and the actual landing.
+# A hold or detour can only shorten the distance made good while time passes.
+ferry_open_minutes = (w: lt.World, trip: lt.Trip, stage: (int,f64,f64)) -> int:
+    gate = trip.boat_arrival_gate
+    if gate<0:
+        loop b in w.public_boats:
+            if b.trip==trip.id: gate = b.delivery_segment-2; break
+    if stage.0<=trip.ferry_boarding_segment+1 or stage.0>=gate: return 0
+    left = stage.2-stage.1
+    loop s in stage.0+1..gate: left += f64(trip.segment_ticks[s])
+    max(0,int(left)/lt.TICKS_PER_MINUTE-2)
+
+pilot_ferry_pose = (w: lt.World, vessels: VesselFleet, steps: vec3[], id: int, extra: f64) -> FerryRide:
+    trip = w.trips[id]
+    vid = ferry_id(trip.origin)
+    k = vessel_index(vessels,vid)
+    ride = FerryRide(trip=id,vessel=vid,feet=w.people[w.player].pose.pos)
+    if k<0 or steps.len()<=max(trip.origin,trip.destination): return ride
+    v = vessels.ships[k]
+    phase, alongside = boat_trip_rider_phase(w,trip,extra)
+    stage = workboats.boat_trip_stage(w,trip,extra)
+    shore = steps[if phase==2: trip.destination else: trip.origin]
+    # Other passengers fill the benches from the stern. Reserve the last seat.
+    at, yaw = boat_rider_seat_local(.motor_caique,services.FERRY_SEATS-1)
+    seat = v.position+transform_dir(rotation_y(v.yaw),at)
+    # Give the boat time to finish turning alongside before the step across.
+    u = clamp((stage.1/60.0-2.0)/BOAT_STEP_SECONDS,0.0,1.0)
+    if phase==0 and not alongside: u = 0.0
+    if phase==2:
+        if stage.0>=0 and stage.0+1<trip.route.len() and length(trip.route[stage.0+1]-trip.route[stage.0])>0.5: u = 1.0
+        u = 1.0-u
+    if phase==1 or u>=1.0:
+        ride.seated = true; ride.feet = seat; ride.yaw = v.yaw+yaw-PI
+        ride.passage_minutes = ferry_open_minutes(w,trip,stage)
+    else:
+        d = if phase==0: seat-shore else: shore-seat
+        ride.yaw = atan2(f64(d.x),f64(d.z))
+        ride.climbing = u>0.0
+        ride.ashore = phase==2 and not ride.climbing
+        ride.feet = rider_climb_point(shore,seat,u)
+    ride
+
 # Update walking, stepping aboard, riding seated, and stepping ashore for active boat/ferry Folk.
 update_boat_riders = (folks: mut Folk[], w: lt.World, vessels: VesselFleet, towns: Town[], dt: f64, extra_ticks: f64 = 0.0, snap: bool = false):
     # Count slots per vessel so multiple passengers on the same boat take distinct seats.
@@ -82,8 +141,9 @@ update_boat_riders = (folks: mut Folk[], w: lt.World, vessels: VesselFleet, town
             continue
         trip = w.trips[trip_id]
         vid = WORKBOAT_ID_BASE + trip_id
+        if trip.mode==.ferry and vessel_index(vessels,ferry_id(trip.origin))>=0: vid = ferry_id(trip.origin)
         slot = if let cur = vessel_slots.get(vid): cur else: 0
-        vessel_slots[vid] = slot + 1
+        vessel_slots[vid] = slot + (if trip.mode==.ferry: services.ferry_seats(w,f.person) else: 1)
         f.boat_trip = trip_id; f.boat_vessel = vid
         if adrift.adrift_index(w, trip_id) >= 0:
             f.boat_riding = true; f.boat_step = 3; f.shown = false
@@ -193,7 +253,7 @@ draw_boat_riders = (folks: Folk[], vessels: VesselFleet, vessel_view: VesselView
     origin = render_origin(cam)
     planes = local_frustum_planes(origin)
     loop v in vessels.ships:
-        if not v.external or v.source_trip < 0 or v.kind != .motor_caique or v.status == .sunk: continue
+        if not v.external or (v.source_trip < 0 and not station_ferry(v.id)) or v.kind != .motor_caique or v.status == .sunk: continue
         if f64(length(v.position - cam)) > BOAT_RIDER_DRAW_DIST: continue
         if not sphere_in_frustum(v.position + vec3(0, 1.5, 0), 4.0, origin, planes): continue
         if let hull = vessel_view.poses.get(v.id):

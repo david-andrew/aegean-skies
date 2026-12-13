@@ -19,6 +19,25 @@ const WORKBOAT_ID_BASE = 700000000
 struct VesselBindings:
     combat: int[]
     workboats: int[]
+    public_ferries = false
+    stationed = false
+    steps: vec3[]
+
+# Dedicated harbour bodies keep their identity (including damage) between trips.
+ferry_id = (origin: int) -> int: WORKBOAT_ID_BASE-1-origin
+station_ferry = (id: int) -> bool: id>=ferry_id(5) and id<WORKBOAT_ID_BASE
+
+station_ferries = (f: mut VesselFleet, w: lt.World) -> bool:
+    complete = true
+    loop place in 0..min(6,w.harbors.len()):
+        id = ferry_id(place)
+        if vessel_index(f,id)>=0: continue
+        h = w.harbors[place]
+        at = boat_geo.ferry_mooring(h)
+        d = boat_geo.boat_landing(h,true).1-at
+        owner = w.places[place].market_owner
+        if not spawn_vessel(f,Vessel(id=id,kind=.motor_caique,owner=owner,side=100+max(0,w.people[owner].faction),position=at,yaw=atan2(f64(d.x),f64(d.z)),status=.anchored,external=true)): complete = false
+    complete
 
 # Continuous workboat pose at the stage shared with its passengers.
 workboat_trip_pose = (trip: lt.Trip, fallback: lt.Pose, held: bool, waiting: bool, stage: (int,f64,f64)) -> (WorldPoint,vec3):
@@ -56,6 +75,9 @@ advance_workboat_vessels = (f: mut VesselFleet,dt: f64):
         f.ships[k] = v
 
 sync_workboat_vessels = (f: mut VesselFleet,binding: mut VesselBindings,w: mut lt.World,dt: f64,hidden_trip: int = -1,extra_ticks: f64 = 0.0,hazards: VesselAirHazard[] = []):
+    if binding.public_ferries and not binding.stationed:
+        binding.steps = [loop h in w.harbors: boat_geo.boat_landing(h,true).0]
+        binding.stationed = station_ferries(f,w)
     seen: int[]
     loop marker in workboats.query_boats(w):
         # Bind real fishing boats and paid passenger ferries; skip aircraft tows.
@@ -63,7 +85,8 @@ sync_workboat_vessels = (f: mut VesselFleet,binding: mut VesselBindings,w: mut l
         if marker.reason.purpose != .fishing and not is_ferry: continue
         # (a boat stood in for by the scene, src/adrift_help.jo: not drawn twice)
         if marker.trip == hidden_trip: continue
-        id = WORKBOAT_ID_BASE+marker.trip; seen.push(id)
+        id = if is_ferry and binding.public_ferries: ferry_id(w.trips[marker.trip].origin) else: WORKBOAT_ID_BASE+marker.trip
+        seen.push(id)
         k = vessel_index(f,id)
         fresh = k < 0
         if fresh:
@@ -79,6 +102,7 @@ sync_workboat_vessels = (f: mut VesselFleet,binding: mut VesselBindings,w: mut l
                 actor = w.trips[marker.trip].actor
                 w.people[actor].move_owner = .scene
             continue
+        v.source_trip = marker.trip
         v.crew = if marker.person >= 0: [marker.person] else: []
         # (adrift with its mast gone: drawn dismasted, src/living_adrift.jo)
         v.broken_mast = false
@@ -138,6 +162,17 @@ sync_workboat_vessels = (f: mut VesselFleet,binding: mut VesselBindings,w: mut l
                 if h_idx >= 0 and h_idx < w.harbors.len():
                     ho = w.harbors[h_idx].out
                     target_yaw = atan2(f64(ho.x),f64(ho.z))
+        # Turn before reaching the pier. A 13.5 m hull swung at its centre
+        # after stopping would sweep the bow and stern across the quay.
+        if is_ferry and v.speed>0.05:
+            if let landing = berths.boat_berth_for_leg(w,trip,st_seg):
+                gap = f64(length((v.position-landing).xz))
+                if gap<15.0:
+                    port = if st_seg<=trip.ferry_boarding_segment+1: trip.origin else: trip.destination
+                    out = w.harbors[port].out
+                    alongside = atan2(f64(out.x),f64(out.z))
+                    turn = atan2(sin(target_yaw-alongside),cos(target_yaw-alongside))
+                    target_yaw = alongside+turn*smoothstep(3.0,15.0,gap)
         # (on a line astern of the help, nosed after it: src/adrift_help.jo)
         loop a in w.adrift:
             if a.trip == marker.trip and a.yaw > -10.0 and a.state != .home:
@@ -154,7 +189,15 @@ sync_workboat_vessels = (f: mut VesselFleet,binding: mut VesselBindings,w: mut l
             k = vessel_index(f,id)
             # A completed trip transfers its normal body back to the living owner.
             # A damaged/stranded body waits for that owner's durable outcome commit.
-            if k >= 0 and f.ships[k].health >= 1.0: retire_vessel(f,id)
+            if k >= 0 and station_ferry(id):
+                if f.ships[k].status==.underway or f.ships[k].status==.anchored:
+                    v = f.ships[k]
+                    v.status = .anchored; v.velocity = vec3(0,0,0); v.speed = 0.0
+                    v.position = boat_geo.ferry_mooring(w.harbors[ferry_id(0)-id])
+                    v.precise = world_point(v.position); v.published = v.position; v.precise_ready = true
+                    v.source_trip = -1; v.crew = []
+                    f.ships[k] = v
+            else if k >= 0 and f.ships[k].health >= 1.0: retire_vessel(f,id)
     binding.workboats = seen
 
 publish_vessel_targets = (f: VesselFleet,b: mut Battle,binding: mut VesselBindings,observer: vec3):
