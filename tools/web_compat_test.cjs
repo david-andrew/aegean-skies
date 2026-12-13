@@ -117,3 +117,172 @@ down(); up(310); assert.equal(sample(), 0);
 down(); finger('touchstart', 1, 16, 2); up(2); assert.equal(sample(), 0);
 down(); on.touchcancel(); up(); assert.equal(sample(), 0);
 down(); up(); on.blur(); assert.equal(sample(), 0);
+
+// Resilient WASM module loader (retry, visibility/online gating, Range resume, permanent errors).
+const {createWasmLoader} = require('../src/web_compat.js');
+(async () => {
+  const payload = new Uint8Array(1000);
+  for (let i = 0; i < payload.length; i++) payload[i] = (i * 37 + 11) & 255;
+  const makeResp = (status, bytes, headers = {}, abortAt = -1) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    statusText: status === 200 ? 'OK' : status === 206 ? 'Partial Content' : 'Err',
+    headers: { get: (k) => headers[k.toLowerCase()] ?? null },
+    arrayBuffer: async () => {
+      if (abortAt >= 0) throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    },
+    body: {
+      getReader() {
+        let pos = 0;
+        return {
+          async read() {
+            if (abortAt >= 0 && pos >= abortAt) {
+              throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+            }
+            if (pos >= bytes.length) return { done: true, value: undefined };
+            const step = abortAt >= 0 ? Math.min(bytes.length, abortAt) : Math.min(bytes.length, pos + 150);
+            const end = Math.max(pos + 1, Math.min(bytes.length, step));
+            const chunk = bytes.subarray(pos, end);
+            pos = end;
+            return { done: false, value: chunk };
+          }
+        };
+      }
+    }
+  });
+
+  // 1. Healthy streaming: 1 fetch, zero retries, no status noise.
+  {
+    let fetches = 0; const statuses = [];
+    const loader = createWasmLoader('index.wasm?v=1', {
+      fetch: async () => { fetches++; return makeResp(200, payload); },
+      compileStreaming: async (p) => { const r = await p; return { streamed: (await r.arrayBuffer()).byteLength }; },
+      compile: async () => { throw new Error('should not fall back'); },
+      waitReady: async () => {},
+      onStatus: (s) => statuses.push(s),
+    });
+    const mod = await loader.load();
+    assert.equal(fetches, 1);
+    assert.equal(mod.streamed, payload.length);
+    assert.equal(statuses.length, 0);
+  }
+
+  // 2. Transient AbortError on attempt 1 -> waits for visible/online -> retries gzipped streaming -> succeeds.
+  {
+    let fetches = 0, waited = 0; const statuses = [];
+    let online = false;
+    const loader = createWasmLoader('index.wasm?v=2', {
+      fetch: async () => { fetches++; return makeResp(200, payload); },
+      compileStreaming: async (p) => {
+        await p;
+        if (fetches === 1) throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+        return { ok: true };
+      },
+      isOnline: () => online,
+      waitReady: async () => { waited++; online = true; },
+      onStatus: (s) => statuses.push(s.phase),
+    });
+    const mod = await loader.load();
+    assert.equal(fetches, 2);
+    assert.equal(waited, 1);
+    assert.equal(mod.ok, true);
+    assert.deepEqual(statuses, ['offline', 'retrying']);
+  }
+
+  // 3. Repeated aborts fall back to resumable Range requests across multiple mid-stream drops.
+  {
+    const ranges = [];
+    let req = 0, compiled = null;
+    const loader = createWasmLoader('index.wasm?v=3', {
+      fetch: async (_url, init) => {
+        req++;
+        const rng = init?.headers?.Range || null;
+        ranges.push(rng);
+        if (!rng) return makeResp(200, payload);
+        const start = Number(rng.match(/bytes=(\d+)-/)[1]);
+        const slice = payload.subarray(start);
+        // Drop mid-stream at +250 bytes on req 3, +350 bytes on req 4, finish on req 5!
+        const abortAt = req === 3 ? 250 : req === 4 ? 350 : -1;
+        return makeResp(206, slice, { 'content-range': `bytes ${start}-${payload.length - 1}/${payload.length}` }, abortAt);
+      },
+      compileStreaming: async (p) => {
+        await p;
+        throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+      },
+      compile: async (bytes) => { compiled = new Uint8Array(bytes); return { compiled: bytes.byteLength }; },
+      waitReady: async () => {},
+    });
+    const mod = await loader.load();
+    assert.equal(mod.compiled, payload.length);
+    assert.deepEqual(ranges, [null, null, 'bytes=0-', 'bytes=250-', 'bytes=600-']);
+    assert.deepEqual(compiled, payload);
+  }
+
+  // 4. Permanent errors (CompileError, HTTP 404) reject immediately without retrying.
+  {
+    let fetches = 0;
+    const loader404 = createWasmLoader('missing.wasm', {
+      fetch: async () => { fetches++; return makeResp(404, new Uint8Array(0)); },
+      compileStreaming: async (p) => { await p; },
+      waitReady: async () => { throw new Error('must not retry 404'); },
+    });
+    await assert.rejects(() => loader404.load(), /404/);
+    assert.equal(fetches, 1);
+
+    let ceFetches = 0;
+    const loaderCE = createWasmLoader('bad.wasm', {
+      fetch: async () => { ceFetches++; return makeResp(200, payload); },
+      compileStreaming: async (p) => { await p; throw new WebAssembly.CompileError('corrupt wasm'); },
+      waitReady: async () => { throw new Error('must not retry CompileError'); },
+    });
+    await assert.rejects(() => loaderCE.load(), WebAssembly.CompileError);
+    assert.equal(ceFetches, 1);
+  }
+
+  // 5. Partial Range progress survives exhausted retries and resumes on manual Retry click.
+  {
+    let req = 0, allowFinish = false, compiled = null;
+    const loader = createWasmLoader('index.wasm?v=5', {
+      maxStreamAttempts: 1,
+      maxStalled: 2,
+      fetch: async (_u, init) => {
+        req++;
+        const rng = init?.headers?.Range || null;
+        if (!rng) return makeResp(200, payload);
+        const start = Number(rng.match(/bytes=(\d+)-/)[1]);
+        if (!allowFinish) {
+          if (start === 0) return makeResp(206, payload, { 'content-range': `bytes 0-${payload.length - 1}/${payload.length}` }, 400);
+          throw new TypeError('Failed to fetch');
+        }
+        return makeResp(206, payload.subarray(start), { 'content-range': `bytes ${start}-${payload.length - 1}/${payload.length}` }, -1);
+      },
+      compileStreaming: async (p) => { await p; throw new TypeError('Failed to fetch'); },
+      compile: async (b) => { compiled = new Uint8Array(b); return { ok: true }; },
+      waitReady: async () => {},
+    });
+    await assert.rejects(() => loader.load(), /Failed to fetch/);
+    assert.equal(loader.state.offset, 400);
+    allowFinish = true;
+    const mod = await loader.load();
+    assert.equal(mod.ok, true);
+    assert.deepEqual(compiled, payload);
+  }
+
+  // 6. Server ignoring Range (returns 200) cleanly completes without corrupting buffer.
+  {
+    let compiled = null;
+    const loader = createWasmLoader('index.wasm?v=6', {
+      maxStreamAttempts: 1,
+      fetch: async () => makeResp(200, payload, { 'content-length': String(payload.length) }),
+      compileStreaming: async (p) => { await p; throw new TypeError('Failed to fetch'); },
+      compile: async (b) => { compiled = new Uint8Array(b); return { ok: true }; },
+      waitReady: async () => {},
+    });
+    const mod = await loader.load();
+    assert.equal(mod.ok, true);
+    assert.deepEqual(compiled, payload);
+  }
+
+  console.log('Resilient WASM module loader tests passed');
+})().catch((e) => { console.error(e); process.exit(1); });

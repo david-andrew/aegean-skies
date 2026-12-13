@@ -194,7 +194,175 @@
       return tap ? 1 : 0;
     };
   }
-  root.AegeanWeb = { watchQuickTaps, specializeUniforms, chooseTier, QUALITY_MODES, QUALITY_MAX_PIXELS, cappedSize, resolutionPlan, livingStoreEncode, livingStoreDecode, installLivingStorage };
+  // Resilient WASM module loader for `--wasm-file` builds.
+  // Tries fast gzipped streaming twice (waiting for tab visibility + network online between
+  // attempts), then falls back to resumable HTTP Range requests (Chromium sends Accept-Encoding:
+  // identity whenever Range is set, so 206 Content-Range offsets are raw WASM bytes even behind
+  // gzip CDNs). Partial progress is retained across manual retries.
+  function createWasmLoader(src, opts = {}) {
+    const fetchImpl = opts.fetch || ((u, i) => fetch(u, i));
+    const compileStreaming = opts.compileStreaming !== undefined ? opts.compileStreaming
+      : (typeof WebAssembly !== "undefined" && typeof WebAssembly.compileStreaming === "function"
+        ? (p) => WebAssembly.compileStreaming(p) : null);
+    const compile = opts.compile || ((b) => WebAssembly.compile(b));
+    const isVisible = opts.isVisible || (() => typeof document === "undefined" || document.visibilityState !== "hidden");
+    const isOnline = opts.isOnline || (() => typeof navigator === "undefined" || navigator.onLine !== false);
+    const isFileProtocol = opts.isFileProtocol || (() => typeof location !== "undefined" && location.protocol === "file:");
+    const onStatus = typeof opts.onStatus === "function" ? opts.onStatus : () => {};
+    const maxStreamAttempts = opts.maxStreamAttempts ?? 2;
+    const maxRangeRequests = opts.maxRangeRequests ?? 24;
+    const maxStalled = opts.maxStalled ?? 6;
+    const baseDelayMs = opts.baseDelayMs ?? 1000;
+    const maxDelayMs = opts.maxDelayMs ?? 8000;
+    const waitReady = opts.waitReady || ((delayMs) => new Promise((resolve) => {
+      if (!isVisible() || !isOnline()) {
+        const wake = () => {
+          if (!isVisible() || !isOnline()) return;
+          if (typeof document !== "undefined") document.removeEventListener("visibilitychange", wake);
+          if (typeof window !== "undefined") window.removeEventListener("online", wake);
+          setTimeout(resolve, Math.min(delayMs, baseDelayMs));
+        };
+        if (typeof document !== "undefined") document.addEventListener("visibilitychange", wake);
+        if (typeof window !== "undefined") window.addEventListener("online", wake);
+        return;
+      }
+      setTimeout(resolve, delayMs);
+    }));
+    const isPermanent = (e) => {
+      if (!e) return false;
+      if (e.permanent) return true;
+      if (typeof WebAssembly !== "undefined" && e instanceof WebAssembly.CompileError) return true;
+      if (e.httpStatus && e.httpStatus >= 400 && e.httpStatus < 500 && e.httpStatus !== 408 && e.httpStatus !== 429) return true;
+      return false;
+    };
+    const checkOk = (r) => {
+      if (!r.ok && r.status !== 206) {
+        const err = new Error("could not load " + src + ": " + r.status + " " + r.statusText);
+        err.httpStatus = r.status;
+        throw err;
+      }
+      return r;
+    };
+    const streamOnce = () => {
+      const p = Promise.resolve().then(() => fetchImpl(src)).then(checkOk);
+      if (compileStreaming) {
+        return compileStreaming(p).catch((e) => {
+          if (isPermanent(e)) throw e;
+          if (e instanceof TypeError && /mime|application\/wasm/i.test(String(e.message))) {
+            return Promise.resolve().then(() => fetchImpl(src)).then(checkOk)
+              .then((r) => r.arrayBuffer()).then((b) => compile(b));
+          }
+          throw e;
+        });
+      }
+      return p.then((r) => r.arrayBuffer()).then((b) => compile(b));
+    };
+    const state = { buf: null, total: 0, offset: 0, streamAttempts: 0 };
+    const reportWait = (e, attempt) => {
+      onStatus({
+        phase: !isOnline() ? "offline" : !isVisible() ? "paused" : "retrying",
+        attempt, loaded: state.offset, total: state.total, error: e
+      });
+    };
+    const rangeDownload = async () => {
+      let stalled = 0, reqs = 0;
+      while (reqs < maxRangeRequests && stalled < maxStalled) {
+        reqs++;
+        const prevOffset = state.offset;
+        try {
+          onStatus({ phase: state.offset > 0 ? "resuming" : "retrying", loaded: state.offset, total: state.total });
+          const r = checkOk(await fetchImpl(src, { headers: { Range: "bytes=" + state.offset + "-" } }));
+          if (r.status === 206) {
+            const cr = (r.headers && typeof r.headers.get === "function" ? r.headers.get("content-range") : "") || "";
+            const m = cr.match(/^bytes\s+(\d+)-(\d+)\/(\d+)$/i);
+            if (!m || Number(m[1]) !== state.offset || (state.total && Number(m[3]) !== state.total)) {
+              state.buf = null; state.total = 0; state.offset = 0;
+              throw new Error("unexpected content-range: " + cr);
+            }
+            state.total = Number(m[3]);
+            if (!state.buf) state.buf = new Uint8Array(state.total);
+          } else {
+            const cl = Number((r.headers && typeof r.headers.get === "function" ? r.headers.get("content-length") : 0) || 0);
+            state.buf = cl > 0 ? new Uint8Array(cl) : null;
+            state.total = cl;
+            state.offset = 0;
+          }
+          if (!r.body || typeof r.body.getReader !== "function") {
+            const ab = await r.arrayBuffer();
+            const u8 = new Uint8Array(ab);
+            if (r.status === 206 && state.buf) {
+              state.buf.set(u8, state.offset);
+              state.offset += u8.byteLength;
+            } else {
+              state.buf = u8; state.offset = u8.byteLength;
+              if (!state.total) state.total = u8.byteLength;
+            }
+            onStatus({ phase: "downloading", loaded: state.offset, total: state.total });
+          } else {
+            const reader = r.body.getReader();
+            const chunks = state.buf ? null : [];
+            while (true) {
+              const step = await reader.read();
+              if (step.done) break;
+              const chunk = step.value instanceof Uint8Array ? step.value : new Uint8Array(step.value);
+              if (state.buf) {
+                if (state.offset + chunk.byteLength > state.buf.byteLength) {
+                  const next = new Uint8Array(state.offset + chunk.byteLength);
+                  next.set(state.buf.subarray(0, state.offset));
+                  state.buf = next;
+                }
+                state.buf.set(chunk, state.offset);
+              } else {
+                chunks.push(chunk);
+              }
+              state.offset += chunk.byteLength;
+              onStatus({ phase: "downloading", loaded: state.offset, total: state.total });
+            }
+            if (!state.buf) {
+              state.buf = new Uint8Array(state.offset);
+              let pos = 0;
+              for (const c of chunks) { state.buf.set(c, pos); pos += c.byteLength; }
+            }
+          }
+          if (state.total > 0 && state.offset < state.total) {
+            throw new Error("truncated response (" + state.offset + "/" + state.total + ")");
+          }
+          const bytes = state.buf;
+          state.buf = null; state.offset = 0; state.total = 0;
+          return await compile(bytes);
+        } catch (e) {
+          if (isPermanent(e)) throw e;
+          stalled = state.offset > prevOffset ? 0 : stalled + 1;
+          if (reqs >= maxRangeRequests || stalled >= maxStalled) throw e;
+          reportWait(e, reqs);
+          const delay = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, Math.max(0, stalled - 1)));
+          await waitReady(delay);
+        }
+      }
+      throw new Error("could not finish downloading " + src);
+    };
+    const load = async () => {
+      if (isFileProtocol()) {
+        const err = new Error("this page loads its program from " + src.split("?")[0] + " beside it, which a browser does not let a page opened from disk do: put both on a web server (or, to try it, python3 -m http.server in their folder, then http://localhost:8000/), or build it without --wasm-file to have one page that works from disk");
+        err.permanent = true;
+        throw err;
+      }
+      while (state.streamAttempts < maxStreamAttempts && state.offset === 0) {
+        state.streamAttempts++;
+        try {
+          if (state.streamAttempts > 1) onStatus({ phase: "retrying", attempt: state.streamAttempts, loaded: 0, total: 0 });
+          return await streamOnce();
+        } catch (e) {
+          if (isPermanent(e)) throw e;
+          reportWait(e, state.streamAttempts);
+          await waitReady(Math.min(maxDelayMs, baseDelayMs * state.streamAttempts));
+        }
+      }
+      return await rangeDownload();
+    };
+    return { load, state, isPermanent };
+  }
+  root.AegeanWeb = { watchQuickTaps, specializeUniforms, chooseTier, QUALITY_MODES, QUALITY_MAX_PIXELS, cappedSize, resolutionPlan, livingStoreEncode, livingStoreDecode, installLivingStorage, createWasmLoader };
   if (typeof module !== "undefined") module.exports = root.AegeanWeb;
   if (typeof Storage !== "undefined") installLivingStorage(Storage.prototype);
   if (typeof WebGL2RenderingContext === "undefined") return;
@@ -687,59 +855,141 @@
     card.querySelector(".fill").setAttribute("stroke-dashoffset", String(251.3 * (1 - f)));
   };
   const wanted = title !== undefined ? title !== "0" : !staged;
-  if (!wanted || typeof document === "undefined" || document.title !== "Aegean Skies" || !document.body) return;
-  // The loading propeller (above), small and centred on the dusk, no words; a faint ring round it
-  // fills as the game reports its preparation. Every layer its own element, so the compositor
-  // turns and fades it alone. All drawn here, no image file.
-  const P = root.AegeanLoadingProp, rows = P.table();
-  const pct = (s) => (100 * s / P.STOPS).toFixed(3) + "%";
-  const frames = (name, f) => "@keyframes " + name + "{" + rows.map((r, s) => pct(s) + "{" + f(r) + "}").join("") + "}";
-  const blade = "M0,-3 C5,-6 7,-22 2,-33 C1,-35 -1,-35 -2,-33 C-7,-22 -5,-6 0,-3 Z";
-  const at = (r, a) => (r * Math.sin(a)).toFixed(2) + "," + (-r * Math.cos(a)).toFixed(2);
-  const arcPaths = (v) => P.arcs(v).map(([r, a0, a1]) => '<path d="M' + at(r, a0) + 'A' + r.toFixed(2) + ',' + r.toFixed(2) + ' 0 0 1 ' + at(r, a1) + '"/>').join("");
-  const layer = (cls, inner) => '<div class="' + cls + '"><svg viewBox="-44 -44 88 88">' + inner + '</svg></div>';
-  card = document.createElement("div");
-  card.id = "aegean-loading";
-  card.setAttribute("role", "progressbar");
-  card.setAttribute("aria-label", "Loading");
-  const ease = " " + P.CYCLE + "s linear infinite";
-  card.innerHTML = '<style>#aegean-loading{position:fixed;inset:0;z-index:5;background:#131a26;display:flex;align-items:center;' +
-    'justify-content:center}#aegean-loading .stage{position:relative;width:88px;height:88px}' +
-    '#aegean-loading .stage>div,#aegean-loading .stage>svg,#aegean-loading .band>div{position:absolute;inset:0;width:88px;height:88px;will-change:transform,opacity}' +
-    '#aegean-loading svg{width:88px;height:88px;overflow:visible;display:block}#aegean-loading .fill{transition:stroke-dashoffset .3s linear}' +
-    '#aegean-loading .blades{animation:aegean-blade-turn' + ease + ',aegean-blade-show' + ease + '}' +
-    '#aegean-loading .disc{animation:aegean-disc' + ease + '}' +
-    '#aegean-loading .rim{animation:aegean-rim' + ease + '}' +
-    '#aegean-loading .band{animation:aegean-band-turn' + ease + '}' +
-    '#aegean-loading .v{animation:aegean-flip .25s step-end infinite}' +
-    '#aegean-loading .v1{animation-delay:-.1667s}#aegean-loading .v2{animation-delay:-.0833s}' +
-    '@keyframes aegean-flip{0%{opacity:1}33.333%{opacity:0}100%{opacity:0}}' +
-    frames("aegean-blade-turn", r => "transform:rotate(" + r.blade.toFixed(2) + "deg)") +
-    frames("aegean-blade-show", r => "opacity:" + r.blades.toFixed(3)) +
-    frames("aegean-disc", r => "opacity:" + r.disc.toFixed(3)) +
-    frames("aegean-band-turn", r => "transform:rotate(" + r.band.toFixed(2) + "deg);opacity:" + r.arcs.toFixed(3)) +
-    frames("aegean-rim", r => "transform:rotate(" + r.rim.toFixed(2) + "deg);opacity:" + r.disc.toFixed(3)) +
-    '</style><div class="stage">' +
-    '<svg viewBox="-44 -44 88 88"><circle r="40" fill="none" stroke="rgba(217,212,196,.10)" stroke-width="1.5"/>' +
-    '<circle class="fill" r="40" fill="none" stroke="rgba(199,158,82,.55)" stroke-width="1.5" stroke-dasharray="251.3" ' +
-    'stroke-dashoffset="251.3" transform="rotate(-90)"/></svg>' +
-    layer("disc", '<circle r="' + P.R + '" fill="rgba(217,212,196,.16)"/><circle r="' + (P.R - 0.8) + '" fill="none" stroke="rgba(217,212,196,.32)" stroke-width="1.1"/>') +
-    layer("rim", '<g fill="none" stroke="rgba(250,244,228,.9)" stroke-width="1.8" stroke-linecap="round">' + P.RIM.map(([a0, a1]) => '<path d="M' + at(P.R - 0.8, a0) + 'A' + (P.R - 0.8) + ',' + (P.R - 0.8) + ' 0 0 1 ' + at(P.R - 0.8, a1) + '"/>').join("") + '</g>') +
-    '<div class="band">' + [0, 1, 2].map(v => layer("v v" + v, '<g fill="none" stroke="rgba(240,232,210,.92)" stroke-width="1.4" stroke-linecap="round">' + arcPaths(v) + '</g>')).join("") + '</div>' +
-    layer("blades", '<g fill="#c79e52" opacity=".85"><path d="' + blade + '"/><path d="' + blade + '" transform="rotate(180)"/></g>') +
-    '<svg viewBox="-44 -44 88 88"><circle r="' + P.HUB + '" fill="#8a6a35"/></svg></div>';
-  document.body.appendChild(card);
+  let noteEl = null, retryBtn = null;
+  if (wanted && typeof document !== "undefined" && document.title === "Aegean Skies" && document.body) {
+    // The loading propeller (above), small and centred on the dusk, no words while healthy; a faint
+    // ring round it fills as the game reports its preparation. Every layer its own element, so the
+    // compositor turns and fades it alone. On a dropped or slow connection a calm status line and
+    // retry control appear beneath the propeller instead of dropping to a raw error log.
+    const P = root.AegeanLoadingProp, rows = P.table();
+    const pct = (s) => (100 * s / P.STOPS).toFixed(3) + "%";
+    const frames = (name, f) => "@keyframes " + name + "{" + rows.map((r, s) => pct(s) + "{" + f(r) + "}").join("") + "}";
+    const blade = "M0,-3 C5,-6 7,-22 2,-33 C1,-35 -1,-35 -2,-33 C-7,-22 -5,-6 0,-3 Z";
+    const at = (r, a) => (r * Math.sin(a)).toFixed(2) + "," + (-r * Math.cos(a)).toFixed(2);
+    const arcPaths = (v) => P.arcs(v).map(([r, a0, a1]) => '<path d="M' + at(r, a0) + 'A' + r.toFixed(2) + ',' + r.toFixed(2) + ' 0 0 1 ' + at(r, a1) + '"/>').join("");
+    const layer = (cls, inner) => '<div class="' + cls + '"><svg viewBox="-44 -44 88 88">' + inner + '</svg></div>';
+    card = document.createElement("div");
+    card.id = "aegean-loading";
+    card.setAttribute("role", "progressbar");
+    card.setAttribute("aria-label", "Loading");
+    const ease = " " + P.CYCLE + "s linear infinite";
+    card.innerHTML = '<style>#aegean-loading{position:fixed;inset:0;z-index:5;background:#131a26;display:flex;flex-direction:column;align-items:center;' +
+      'justify-content:center;gap:18px;font:400 14px/1.4 system-ui,-apple-system,sans-serif;color:rgba(240,232,210,.78);text-align:center;padding:24px}' +
+      '#aegean-loading .stage{position:relative;width:88px;height:88px;flex:0 0 auto}' +
+      '#aegean-loading .stage>div,#aegean-loading .stage>svg,#aegean-loading .band>div{position:absolute;inset:0;width:88px;height:88px;will-change:transform,opacity}' +
+      '#aegean-loading svg{width:88px;height:88px;overflow:visible;display:block}#aegean-loading .fill{transition:stroke-dashoffset .3s linear}' +
+      '#aegean-loading .note{min-height:20px;max-width:300px;font-size:13px;letter-spacing:.01em;color:rgba(240,232,210,.72);opacity:0;transition:opacity .25s ease}' +
+      '#aegean-loading .note.show{opacity:1}' +
+      '#aegean-loading .retry{display:none;margin-top:2px;padding:9px 22px;border-radius:999px;border:1px solid rgba(199,158,82,.65);' +
+      'background:rgba(199,158,82,.14);color:#f4ead2;font:500 14px/1.2 system-ui,-apple-system,sans-serif;cursor:pointer;-webkit-tap-highlight-color:transparent}' +
+      '#aegean-loading .retry:active{background:rgba(199,158,82,.28)}#aegean-loading .retry.show{display:inline-block}' +
+      '#aegean-loading .blades{animation:aegean-blade-turn' + ease + ',aegean-blade-show' + ease + '}' +
+      '#aegean-loading .disc{animation:aegean-disc' + ease + '}' +
+      '#aegean-loading .rim{animation:aegean-rim' + ease + '}' +
+      '#aegean-loading .band{animation:aegean-band-turn' + ease + '}' +
+      '#aegean-loading .v{animation:aegean-flip .25s step-end infinite}' +
+      '#aegean-loading .v1{animation-delay:-.1667s}#aegean-loading .v2{animation-delay:-.0833s}' +
+      '@keyframes aegean-flip{0%{opacity:1}33.333%{opacity:0}100%{opacity:0}}' +
+      frames("aegean-blade-turn", r => "transform:rotate(" + r.blade.toFixed(2) + "deg)") +
+      frames("aegean-blade-show", r => "opacity:" + r.blades.toFixed(3)) +
+      frames("aegean-disc", r => "opacity:" + r.disc.toFixed(3)) +
+      frames("aegean-band-turn", r => "transform:rotate(" + r.band.toFixed(2) + "deg);opacity:" + r.arcs.toFixed(3)) +
+      frames("aegean-rim", r => "transform:rotate(" + r.rim.toFixed(2) + "deg);opacity:" + r.disc.toFixed(3)) +
+      '</style><div class="stage">' +
+      '<svg viewBox="-44 -44 88 88"><circle r="40" fill="none" stroke="rgba(217,212,196,.10)" stroke-width="1.5"/>' +
+      '<circle class="fill" r="40" fill="none" stroke="rgba(199,158,82,.55)" stroke-width="1.5" stroke-dasharray="251.3" ' +
+      'stroke-dashoffset="251.3" transform="rotate(-90)"/></svg>' +
+      layer("disc", '<circle r="' + P.R + '" fill="rgba(217,212,196,.16)"/><circle r="' + (P.R - 0.8) + '" fill="none" stroke="rgba(217,212,196,.32)" stroke-width="1.1"/>') +
+      layer("rim", '<g fill="none" stroke="rgba(250,244,228,.9)" stroke-width="1.8" stroke-linecap="round">' + P.RIM.map(([a0, a1]) => '<path d="M' + at(P.R - 0.8, a0) + 'A' + (P.R - 0.8) + ',' + (P.R - 0.8) + ' 0 0 1 ' + at(P.R - 0.8, a1) + '"/>').join("") + '</g>') +
+      '<div class="band">' + [0, 1, 2].map(v => layer("v v" + v, '<g fill="none" stroke="rgba(240,232,210,.92)" stroke-width="1.4" stroke-linecap="round">' + arcPaths(v) + '</g>')).join("") + '</div>' +
+      layer("blades", '<g fill="#c79e52" opacity=".85"><path d="' + blade + '"/><path d="' + blade + '" transform="rotate(180)"/></g>') +
+      '<svg viewBox="-44 -44 88 88"><circle r="' + P.HUB + '" fill="#8a6a35"/></svg></div>' +
+      '<div class="note" aria-live="polite"></div><button type="button" class="retry">Try again</button>';
+    document.body.appendChild(card);
+    noteEl = card.querySelector(".note");
+    retryBtn = card.querySelector(".retry");
+  }
+  const setNote = (text, showRetry) => {
+    if (!card || !noteEl) return;
+    noteEl.textContent = text || "";
+    noteEl.classList.toggle("show", Boolean(text));
+    if (retryBtn) retryBtn.classList.toggle("show", Boolean(showRetry));
+  };
+  let moduleStarted = false;
+  let loadErrorHandled = false;
+  const drop = () => { if (card) { card.remove(); card = null; noteEl = null; retryBtn = null; } };
+  const log = typeof document !== "undefined" ? document.getElementById("log") : null;
+  const reportFatal = (e) => {
+    const text = sloppy.errorText(e);
+    if (log) { log.style.display = "block"; log.textContent += "error: " + text + "\n"; }
+    window.dispatchEvent(new CustomEvent("sloppy:error", { detail: text }));
+  };
+  // Take ownership of `--wasm-file` loading before Sloppy's boot.js runs, adding visibility/online-
+  // gated retries, resumable Range downloads, and a calm in-page retry prompt on failure.
+  const wasmEl = typeof document !== "undefined" ? document.getElementById("sloppy-wasm") : null;
+  const wasmSrc = wasmEl && wasmEl.getAttribute("data-src");
+  if (wasmEl && wasmSrc && root.AegeanWeb && typeof root.AegeanWeb.createWasmLoader === "function") {
+    wasmEl.remove();
+    window.addEventListener("error", (ev) => reportFatal(ev.error || ev.message));
+    const pageLoaded = document.readyState === "complete"
+      ? Promise.resolve()
+      : new Promise((resolve) => window.addEventListener("load", resolve, { once: true }));
+    const pctText = (s) => s.total > 0 ? " (" + Math.min(99, Math.round(100 * s.loaded / s.total)) + "%)" : "";
+    const loader = root.AegeanWeb.createWasmLoader(wasmSrc, {
+      onStatus: (s) => {
+        if (!card) return;
+        if (s.phase === "offline") setNote("Waiting for connection\u2026" + pctText(s), false);
+        else if (s.phase === "paused") setNote("Resuming download\u2026" + pctText(s), false);
+        else if (s.phase === "resuming") setNote("Resuming download\u2026" + pctText(s), false);
+        else if (s.phase === "retrying") setNote("Connection interrupted \u2014 retrying\u2026" + pctText(s), false);
+        else if (s.phase === "downloading" && s.total > 0) setNote("Downloading\u2026" + pctText(s), false);
+      }
+    });
+    const startLoad = () => {
+      loadErrorHandled = false;
+      const modPromise = loader.load();
+      modPromise.catch(() => {});
+      pageLoaded.then(() => modPromise).then((mod) => {
+        setNote("", false);
+        moduleStarted = true;
+        const r = sloppy.run(mod);
+        if (r && r.catch) r.catch(reportFatal);
+      }, (e) => {
+        if (card && !loader.isPermanent(e)) {
+          loadErrorHandled = true;
+          console.error("Aegean Skies load failed:", sloppy.errorText(e));
+          setNote("Could not finish loading the game. Check your connection and try again.", true);
+          return;
+        }
+        reportFatal(e);
+      });
+    };
+    if (retryBtn) {
+      retryBtn.addEventListener("click", () => {
+        setNote("Retrying\u2026", false);
+        startLoad();
+      });
+    }
+    startLoad();
+  }
   // A program that fails to start, or panics, says so with a `sloppy:error` event (Sloppy 0.36.1;
   // the text in its detail) and shows the page's log (#log): take the card away then, which would
   // otherwise cover the error for good, leaving the propeller turning on nothing. (An exit() with
   // a failing code only shows the log, with no event: watched for too.)
-  const drop = () => { if (card) { card.remove(); card = null; } };
-  window.addEventListener("sloppy:error", drop);
-  const log = document.getElementById("log");
+  window.addEventListener("sloppy:error", (ev) => {
+    if (!moduleStarted && card && !loadErrorHandled && /AbortError|Failed to fetch|NetworkError|Load failed/i.test(String(ev.detail || ""))) {
+      loadErrorHandled = true;
+      if (log) log.style.display = "none";
+      setNote("Could not finish loading the game. Check your connection and try again.", true);
+      if (retryBtn && !wasmSrc) retryBtn.addEventListener("click", () => location.reload(), { once: true });
+      return;
+    }
+    drop();
+  });
   if (log && typeof MutationObserver !== "undefined") {
     const watch = new MutationObserver(() => {
       if (!card) { watch.disconnect(); return; }
-      if (log.style.display === "block") { drop(); watch.disconnect(); }
+      if (log.style.display === "block" && !loadErrorHandled) { drop(); watch.disconnect(); }
     });
     watch.observe(log, {attributes: true, attributeFilter: ["style"]});
   }
