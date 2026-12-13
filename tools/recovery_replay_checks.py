@@ -316,6 +316,7 @@ def check_condition(r, prev, f):
         r.require(f, all(b <= a + .000002 for a, b in zip(old, new))
                   and all(float(f[k]) + .00002 >= float(prev[k]) for k in ("engine", "hull"))
                   and (not prev.yes("crashed") or f.yes("crashed")), "damage improved without a completed repair")
+    r.require(f, f["overlap"] == "-1", f"player shares a berth with aircraft {f['overlap']}")
     if prev.yes("abandoned") and not f.yes("abandoned"):
         r.require(f, f["parts"] == prev["parts"] and f["ml"] == prev["ml"], "salvage changed the wreck's condition")
         r.require(f, r.branch == "sea" and f.n == r.events["wreck received by yard"].n,
