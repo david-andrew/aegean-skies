@@ -79,6 +79,9 @@ def main() -> int:
     called = next((r for r in rows if r.get("seek", "-1") != "-1"), None)
     check(called is not None, "the clerk comes over", f"f={called['f']} person {called['seek']}" if called else "nobody")
     told = next((r for r in rows if ":cousin:told:" in r.get("invites", "")), None)
+    if told:
+        check(told["seek"] != "-1" and abs(float(told["seek_dy"])) <= 1.0 and float(told["seek_fd"]) <= 2.7,
+              "clerk within reach", f"across {told['seek_fd']} m, height difference {told['seek_dy']} m")
     letter = next((r["last"].replace("_", " ") for r in rows if r.get("last", "").startswith("Letter_from")), "")
     check(told is not None and letter != "", "handed over and read", f"f={told['f']}: {letter}" if told else "never")
     result = "\n".join(lines) + "\n"
