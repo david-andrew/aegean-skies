@@ -1079,12 +1079,7 @@
   const staged = keys.some(([k]) => k.startsWith("AEGEAN_") && !["AEGEAN_QUALITY", "AEGEAN_TOUCH", "AEGEAN_TITLE"].includes(k));
   sloppy.env.__aegean_staged = () => staged ? 1 : 0;
   let card = null;
-  sloppy.env.__aegean_shown = () => {
-    if (card) { card.remove(); card = null; }
-    if (root.AegeanWeb && root.AegeanWeb.assets && typeof root.AegeanWeb.assets.schedulePrefetch === "function") {
-      root.AegeanWeb.assets.schedulePrefetch();
-    }
-  };
+  sloppy.env.__aegean_shown = () => { if (card) { card.remove(); card = null; } };
   // (while the game prepares the world before its title: which step, and how far, 0..1: the ring fills)
   sloppy.env.__aegean_progress = (stage, fraction) => {
     if (!card) return;
@@ -1175,6 +1170,7 @@
     sloppy.env.aegean_asset_copy = (p, n, dst, cap) => BigInt(assetCache.copy(sloppy.text(p, n), sloppy.bytes(dst, cap)));
     sloppy.env.aegean_asset_release = (p, n) => { assetCache.release(sloppy.text(p, n)); };
     sloppy.env.aegean_asset_prefetch = (p, n) => { assetCache.prefetch(sloppy.text(p, n)); };
+    sloppy.env.aegean_asset_prefetch_start = () => { assetCache.schedulePrefetch(); };
   }
   if (wasmEl && wasmSrc && root.AegeanWeb && typeof root.AegeanWeb.createWasmLoader === "function") {
     wasmEl.remove();
