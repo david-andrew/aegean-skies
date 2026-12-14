@@ -210,7 +210,13 @@
     const maxStalled = opts.maxStalled ?? 6;
     const baseDelayMs = opts.baseDelayMs ?? 1000;
     const maxDelayMs = opts.maxDelayMs ?? 8000;
+    const priority = opts.priority || "";
     const finalize = typeof opts.finalize === "function" ? opts.finalize : (b) => b;
+    const fetchWithOpts = (extra) => {
+      const init = extra ? { ...extra } : {};
+      if (priority) init.priority = priority;
+      return Object.keys(init).length ? fetchImpl(src, init) : fetchImpl(src);
+    };
     const waitReady = opts.waitReady || ((delayMs) => new Promise((resolve) => {
       if (!isVisible() || !isOnline()) {
         const wake = () => {
@@ -242,7 +248,7 @@
     };
     const streamOnce = typeof opts.streamFetch === "function"
       ? () => opts.streamFetch(fetchImpl, checkOk, isPermanent)
-      : () => Promise.resolve().then(() => fetchImpl(src)).then(checkOk)
+      : () => Promise.resolve().then(() => fetchWithOpts()).then(checkOk)
           .then((r) => r.arrayBuffer()).then((b) => finalize(new Uint8Array(b)));
     const state = { buf: null, total: 0, offset: 0, streamAttempts: 0 };
     const reportWait = (e, attempt) => {
@@ -258,7 +264,7 @@
         const prevOffset = state.offset;
         try {
           onStatus({ phase: state.offset > 0 ? "resuming" : "retrying", loaded: state.offset, total: state.total });
-          const r = checkOk(await fetchImpl(src, { headers: { Range: "bytes=" + state.offset + "-" } }));
+          const r = checkOk(await fetchWithOpts({ headers: { Range: "bytes=" + state.offset + "-" } }));
           if (r.status === 206) {
             const cr = (r.headers && typeof r.headers.get === "function" ? r.headers.get("content-range") : "") || "";
             const m = cr.match(/^bytes\s+(\d+)-(\d+)\/(\d+)$/i);
@@ -376,14 +382,43 @@
   function createAssetCache(opts = {}) {
     const version = opts.version || "";
     const loaderOpts = opts.loaderOpts || {};
+    const isVisible = opts.isVisible || loaderOpts.isVisible || (() => typeof document === "undefined" || document.visibilityState !== "hidden");
+    const isOnline = opts.isOnline || loaderOpts.isOnline || (() => typeof navigator === "undefined" || navigator.onLine !== false);
+    const prefetchGapMs = opts.prefetchGapMs ?? 120;
     const entries = new Map();
     const resolveUrl = (path) => version ? path + (path.includes("?") ? "&" : "?") + version : path;
     const isPermanent = createBytesLoader("", loaderOpts).isPermanent;
+    let fgInflight = 0;
+    const prefetchQueue = [];
+    const prefetchQueued = new Set();
+    const prefetchRetries = new Map();
+    const consumed = new Set();
+    let prefetchActive = false;
+    let prefetchRunning = false;
+    let prefetchScheduled = false;
+    let prefetchDone = 0;
+    let wakeWaiter = null;
+    let listenersAttached = false;
+    const wakePrefetch = () => {
+      const w = wakeWaiter;
+      wakeWaiter = null;
+      if (w) w();
+    };
+    const waitWake = () => new Promise((r) => { wakeWaiter = r; });
+    const trackFg = (promise) => {
+      fgInflight++;
+      const done = () => {
+        fgInflight = Math.max(0, fgInflight - 1);
+        if (fgInflight === 0) wakePrefetch();
+      };
+      promise.then(done, done);
+      return promise;
+    };
     const load = (path, extraOpts) => {
       if (!path) return Promise.reject(Object.assign(new Error("empty asset path"), { permanent: true }));
       let entry = entries.get(path);
       if (entry && entry.status === 2 && entry.bytes) return Promise.resolve(entry.bytes);
-      if (entry && entry.status === 1 && entry.promise) return entry.promise;
+      if (entry && entry.status === 1 && entry.promise) return trackFg(entry.promise);
       if (!entry) {
         entry = { status: 0, bytes: null, loader: null, promise: null, error: null };
         entries.set(path, entry);
@@ -408,8 +443,132 @@
         }
         throw e;
       });
-      return entry.promise;
+      return trackFg(entry.promise);
     };
+    const prefetchOne = (path) => {
+      if (consumed.has(path)) return Promise.resolve();
+      let entry = entries.get(path);
+      if (entry && (entry.status === 1 || entry.status === 2 || entry.status === -1)) return Promise.resolve();
+      if (!entry) {
+        entry = { status: 0, bytes: null, loader: null, promise: null, error: null };
+        entries.set(path, entry);
+      }
+      const bgOpts = {
+        ...loaderOpts,
+        priority: "low",
+        maxStreamAttempts: loaderOpts.maxStreamAttempts ?? 2,
+        maxStalled: loaderOpts.maxStalled ?? 3,
+      };
+      entry.loader = createBytesLoader(resolveUrl(path), bgOpts);
+      entry.status = 1;
+      entry.error = null;
+      entry.promise = entry.loader.load().then((bytes) => {
+        if (entries.get(path) === entry) {
+          entry.bytes = bytes;
+          entry.status = 2;
+          entry.promise = null;
+          prefetchDone++;
+        }
+        return bytes;
+      }, (e) => {
+        if (entries.get(path) === entry) {
+          entry.promise = null;
+          if (isPermanent(e)) {
+            entry.error = e;
+            entry.status = -1;
+          } else {
+            entry.status = 0;
+            entry.loader = null;
+            const tries = (prefetchRetries.get(path) || 0) + 1;
+            prefetchRetries.set(path, tries);
+            if (prefetchActive && tries <= 2) prefetchQueue.push(path);
+          }
+        }
+      });
+      return entry.promise.catch(() => {});
+    };
+    const drainPrefetch = async () => {
+      if (prefetchRunning || !prefetchActive) return;
+      prefetchRunning = true;
+      try {
+        while (prefetchActive && prefetchQueue.length > 0) {
+          while (prefetchActive && (fgInflight > 0 || !isVisible() || !isOnline())) {
+            await waitWake();
+          }
+          if (!prefetchActive) break;
+          const path = prefetchQueue.shift();
+          if (consumed.has(path)) continue;
+          const cur = entries.get(path);
+          if (cur && (cur.status === 1 || cur.status === 2 || cur.status === -1)) continue;
+          await prefetchOne(path);
+          if (!prefetchActive || prefetchQueue.length === 0) break;
+          if (prefetchGapMs > 0) await new Promise((r) => setTimeout(r, prefetchGapMs));
+        }
+      } finally {
+        prefetchRunning = false;
+      }
+    };
+    const prefetch = (path) => {
+      if (!path || consumed.has(path) || prefetchQueued.has(path)) return;
+      prefetchQueued.add(path);
+      prefetchQueue.push(path);
+      if (prefetchActive && !prefetchRunning) drainPrefetch();
+    };
+    const startPrefetch = () => {
+      prefetchActive = true;
+      if (!listenersAttached) {
+        listenersAttached = true;
+        if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+          document.addEventListener("visibilitychange", () => { if (isVisible()) wakePrefetch(); });
+        }
+        if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+          window.addEventListener("online", () => { if (isOnline()) wakePrefetch(); });
+        }
+      }
+      wakePrefetch();
+      drainPrefetch();
+    };
+    const stopPrefetch = () => {
+      prefetchActive = false;
+      wakePrefetch();
+    };
+    const schedulePrefetch = (settleOpts = {}) => {
+      if (prefetchScheduled || prefetchActive) return;
+      prefetchScheduled = true;
+      const minDelayMs = settleOpts.minDelayMs ?? 1500;
+      const maxDelayMs = settleOpts.maxDelayMs ?? 4000;
+      const calmTarget = settleOpts.calmFrames ?? 10;
+      const began = Date.now();
+      if (typeof requestAnimationFrame !== "function") {
+        setTimeout(() => { if (prefetchScheduled) startPrefetch(); }, minDelayMs);
+        return;
+      }
+      let calm = 0, last = 0;
+      const tick = (now) => {
+        if (prefetchActive) return;
+        const elapsed = Date.now() - began;
+        if (last > 0) {
+          const dt = now - last;
+          if (isVisible() && dt <= 50) calm++;
+          else calm = 0;
+        }
+        last = now;
+        if ((elapsed >= minDelayMs && calm >= calmTarget) || elapsed >= maxDelayMs) {
+          startPrefetch();
+          return;
+        }
+        requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    };
+    const stats = () => ({
+      active: prefetchActive,
+      running: prefetchRunning,
+      queued: prefetchQueue.length,
+      done: prefetchDone,
+      fgInflight,
+      cached: [...entries.values()].filter((e) => e.status === 2).length,
+    });
     const request = (path) => {
       if (!path) return -1;
       const entry = entries.get(path);
@@ -429,10 +588,11 @@
       return e.bytes.byteLength;
     };
     const release = (path) => {
+      if (path) consumed.add(path);
       const e = entries.get(path);
       if (e) { e.bytes = null; entries.delete(path); }
     };
-    return { load, request, status, size, copy, release, isPermanent, entries };
+    return { load, request, status, size, copy, release, isPermanent, entries, prefetch, startPrefetch, stopPrefetch, schedulePrefetch, notify: wakePrefetch, stats };
   }
   root.AegeanWeb = { watchQuickTaps, specializeUniforms, chooseTier, QUALITY_MODES, QUALITY_MAX_PIXELS, cappedSize, resolutionPlan, livingStoreEncode, livingStoreDecode, installLivingStorage, createBytesLoader, createWasmLoader, createAssetCache };
   if (typeof module !== "undefined") module.exports = root.AegeanWeb;
@@ -919,7 +1079,12 @@
   const staged = keys.some(([k]) => k.startsWith("AEGEAN_") && !["AEGEAN_QUALITY", "AEGEAN_TOUCH", "AEGEAN_TITLE"].includes(k));
   sloppy.env.__aegean_staged = () => staged ? 1 : 0;
   let card = null;
-  sloppy.env.__aegean_shown = () => { if (card) { card.remove(); card = null; } };
+  sloppy.env.__aegean_shown = () => {
+    if (card) { card.remove(); card = null; }
+    if (root.AegeanWeb && root.AegeanWeb.assets && typeof root.AegeanWeb.assets.schedulePrefetch === "function") {
+      root.AegeanWeb.assets.schedulePrefetch();
+    }
+  };
   // (while the game prepares the world before its title: which step, and how far, 0..1: the ring fills)
   sloppy.env.__aegean_progress = (stage, fraction) => {
     if (!card) return;
@@ -1009,6 +1174,7 @@
     sloppy.env.aegean_asset_size = (p, n) => BigInt(assetCache.size(sloppy.text(p, n)));
     sloppy.env.aegean_asset_copy = (p, n, dst, cap) => BigInt(assetCache.copy(sloppy.text(p, n), sloppy.bytes(dst, cap)));
     sloppy.env.aegean_asset_release = (p, n) => { assetCache.release(sloppy.text(p, n)); };
+    sloppy.env.aegean_asset_prefetch = (p, n) => { assetCache.prefetch(sloppy.text(p, n)); };
   }
   if (wasmEl && wasmSrc && root.AegeanWeb && typeof root.AegeanWeb.createWasmLoader === "function") {
     wasmEl.remove();

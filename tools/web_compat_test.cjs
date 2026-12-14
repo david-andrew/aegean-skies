@@ -344,5 +344,91 @@ const {createBytesLoader,createWasmLoader,createAssetCache} = require('../src/we
     assert.deepEqual(direct, payload);
   }
 
+  // 8. Quiet background prefetch: dormant until startPrefetch(), 1-at-a-time low priority,
+  //    pauses while hidden, yields to foreground requests, skips already-cached items.
+  {
+    let visible = true;
+    let inflight = 0, maxBgInflight = 0;
+    const seen = [];
+    const gates = new Map();
+    const waitTick = () => new Promise((r) => setTimeout(r, 15));
+    const cache = createAssetCache({
+      version: 'v=pref1',
+      prefetchGapMs: 0,
+      isVisible: () => visible,
+      loaderOpts: {
+        maxStreamAttempts: 1,
+        waitReady: async () => {},
+        fetch: (url, init) => new Promise((resolve) => {
+          const isLow = init?.priority === 'low';
+          if (isLow) {
+            inflight++;
+            if (inflight > maxBgInflight) maxBgInflight = inflight;
+          }
+          seen.push({ url, priority: init?.priority || null });
+          const finish = () => {
+            if (isLow) inflight--;
+            resolve(makeResp(200, payload));
+          };
+          if (gates.has(url)) gates.get(url)(finish);
+          else setTimeout(finish, 5);
+        }),
+      },
+    });
+    cache.prefetch('lazy/ambience/harbour.ogg');
+    cache.prefetch('lazy/ambience/village.ogg');
+    cache.prefetch('lazy/announcer/announcer-v4.z');
+    cache.prefetch('lazy/music/gymnopedie.z');
+    cache.prefetch('lazy/music/clair-de-lune.z');
+    await waitTick();
+    assert.equal(seen.length, 0, 'prefetch must not start before startPrefetch()');
+
+    // Foreground loads and releases village.ogg before prefetch gets to it: must not be re-fetched.
+    await cache.load('lazy/ambience/village.ogg');
+    cache.release('lazy/ambience/village.ogg');
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].url, 'lazy/ambience/village.ogg?v=pref1');
+    assert.equal(seen[0].priority, null);
+
+    // Hold harbour.ogg so we can hide the tab before announcer starts.
+    let releaseHarbour = null;
+    gates.set('lazy/ambience/harbour.ogg?v=pref1', (fn) => { releaseHarbour = fn; });
+    cache.startPrefetch();
+    await waitTick();
+    assert.equal(seen.length, 2);
+    assert.equal(seen[1].url, 'lazy/ambience/harbour.ogg?v=pref1');
+    assert.equal(seen[1].priority, 'low');
+
+    // Hide the tab before releasing harbour.ogg: prefetch must pause after harbour finishes.
+    visible = false;
+    releaseHarbour();
+    await waitTick();
+    assert.equal(cache.status('lazy/ambience/harbour.ogg'), 2);
+    assert.equal(seen.length, 2, 'prefetch must pause while tab is hidden');
+
+    // Show tab, but start a foreground load at the same time: prefetch must yield until fg finishes.
+    let releaseFg = null;
+    gates.set('lazy/openings/hand-opening-v1.bin?v=pref1', (fn) => { releaseFg = fn; });
+    const fgP = cache.load('lazy/openings/hand-opening-v1.bin');
+    visible = true;
+    cache.notify();
+    await waitTick();
+    assert.equal(seen.length, 3);
+    assert.equal(seen[2].url, 'lazy/openings/hand-opening-v1.bin?v=pref1');
+    assert.equal(seen[2].priority, null);
+    assert.equal(cache.status('lazy/announcer/announcer-v4.z'), 0, 'prefetch must yield while foreground load is active');
+
+    // Finish foreground load: remaining 3 background items drain 1-at-a-time at low priority (village skipped!).
+    releaseFg();
+    await fgP;
+    for (let i = 0; i < 30 && cache.stats().queued > 0 || cache.stats().running; i++) await waitTick();
+    assert.equal(maxBgInflight, 1, 'prefetch must fetch strictly one file at a time');
+    assert.equal(cache.status('lazy/announcer/announcer-v4.z'), 2);
+    assert.equal(cache.status('lazy/music/gymnopedie.z'), 2);
+    assert.equal(cache.status('lazy/music/clair-de-lune.z'), 2);
+    assert.equal(seen.filter((s) => s.url.includes('village.ogg')).length, 1, 'released foreground asset must not be re-prefetched');
+    assert.equal(seen.filter((s) => s.priority === 'low').length, 4);
+  }
+
   console.log('Resilient WASM module loader & lazy asset cache tests passed');
 })().catch((e) => { console.error(e); process.exit(1); });
