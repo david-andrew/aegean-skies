@@ -4,10 +4,8 @@
 // It starts past the title screen (AEGEAN_TITLE=0) unless the query names AEGEAN_TITLE.
 // WEBSHOT_SIZE=390x844 (CSS pixels) with WEBSHOT_DPR=3 and WEBSHOT_TOUCH=1 takes a phone's view:
 // the viewport, a mobile user agent and touch (a WebGL2 compatibility proxy, not a phone).
-import { spawn } from "node:child_process";
-import { writeFileSync, mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { writeFileSync } from "node:fs";
+import { launchBrowser } from "./web_browser.mjs";
 import {openPage} from './web_page.mjs';
 
 const [chrome, page, out, secs = "6", given = ""] = process.argv.slice(2);
@@ -16,8 +14,7 @@ const query = /AEGEAN_TITLE=/i.test(given) ? given : (given ? given + "&" : "?")
 const [width, height] = (process.env.WEBSHOT_SIZE || "1280x720").split("x").map(Number);
 const touch = process.env.WEBSHOT_TOUCH === "1";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const dir = mkdtempSync(join(process.env.WEBSHOT_TMP || tmpdir(), "webshot-"));
-const b = spawn(chrome, ["--no-sandbox", "--enable-unsafe-swiftshader", "--use-angle=swiftshader", "--remote-debugging-port=0", `--user-data-dir=${dir}`, "--window-size=1280,720", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+const b = launchBrowser(chrome, ["--no-sandbox", "--enable-unsafe-swiftshader", "--use-angle=swiftshader", "--remote-debugging-port=0", "--window-size=1280,720", "about:blank"], { profileParent: process.env.WEBSHOT_TMP, profilePrefix: "webshot-" });
 let err = "";
 b.stderr.on("data", (d) => { err += d; });
 const t0 = Date.now();
@@ -50,5 +47,5 @@ try {
   console.log("saved", out);
 } finally {
   await served.close();
-  b.kill();
+  await b.close();
 }

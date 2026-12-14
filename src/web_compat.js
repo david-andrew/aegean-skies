@@ -571,19 +571,21 @@
   // dropped download again itself and tells the page: a `sloppy:loading` event while it does
   // (detail {state: "waiting" (hidden or offline) or "retrying", tries, loaded, total}: the bytes
   // kept by a resumed download), and once it gives up a cancelable `sloppy:error` whose retry()
-  // loads again. A lazily fetched asset's loader (createBytesLoader) says the same with its phases.
+  // goes on from the bytes kept (0.47.1). A lazily fetched asset's loader (createBytesLoader) says
+  // the same with its phases; a scenario's bake that gave up is reported the same way (waitForBake).
+  // While any retry waits for the button, the calm words and the button stay.
   // ui: note(text, showRetry) sets the card's line, drop() takes the card away, shown() whether it
   // is up; isOnline() for tests.
   const LOAD_FAILED = "Could not finish loading the game. Check your connection and try again.";
   function loadingEvents(ui) {
     const isOnline = ui.isOnline || (() => typeof navigator === "undefined" || navigator.onLine !== false);
-    let pending = null;
+    let pending = [];
     const pct = (loaded, total) => total > 0 ? " (" + Math.min(99, Math.floor(100 * loaded / total)) + "%)" : "";
     const status = (state, loaded = 0, total = 0) => {
       if (!ui.shown()) return false;
+      if (pending.length) return true;
       const p = pct(loaded, total);
       if (state === "waiting") ui.note((isOnline() ? "Resuming download…" : "Waiting for connection…") + p, false);
-      else if (state === "downloading") { if (total > 0) ui.note("Downloading…" + p, false); }
       else ui.note((loaded > 0 ? "Connection interrupted — resuming…" : "Connection interrupted — retrying…") + p, false);
       return true;
     };
@@ -592,14 +594,15 @@
       const s = ev.detail || {};
       if (status(s.state, s.loaded, s.total)) ev.preventDefault();
     };
-    // (createBytesLoader's onStatus)
-    const bytes = (s) => status(s.phase === "offline" || s.phase === "paused" ? "waiting" : s.phase === "downloading" ? "downloading" : "retrying", s.loaded, s.total);
+    // (createBytesLoader's onStatus: its waits and retries; its progress while downloading, a
+    // small file beside the module, is left out)
+    const bytes = (s) => s.phase !== "downloading" && status(s.phase === "offline" || s.phase === "paused" ? "waiting" : "retrying", s.loaded, s.total);
     // (a sloppy:error event: one that can be tried again keeps the card, with its button; any other
     // is a real error, shown by #log, so the card goes)
     const error = (ev) => {
       if (ui.shown() && typeof ev.retry === "function") {
         ev.preventDefault();
-        pending = ev.retry;
+        pending.push(ev.retry);
         ui.note(LOAD_FAILED, true);
         return;
       }
@@ -607,45 +610,34 @@
     };
     // (the card's "Try again")
     const tryAgain = () => {
-      if (!pending) return;
-      const retry = pending;
-      pending = null;
+      if (!pending.length) return;
+      const retries = pending;
+      pending = [];
       ui.note("Retrying…", false);
-      retry();
+      for (const retry of retries) retry();
     };
     return { loading, bytes, error, tryAgain };
   }
-  // Sloppy's sloppy.run (given the module, or a promise of it, by boot.js once it has come) made to
-  // call onReady() first, and to wait for opts.bake too: a scenario link (?AEGEAN_SCENARIO=strait
-  // and the other six) starts in that scenario, its opening read from a bake fetched beside
-  // index.wasm (lazy/openings/) as the program starts. bake() starts the fetch and gives a promise
-  // of the bytes, called at once so it comes beside the module. One that fails for good (a 404)
-  // lets the game make the opening itself; one whose download gave up is reported as Sloppy reports
-  // its own module, report(text, retry), and the program starts once a retry brings it.
-  function gateRun(sl, opts = {}) {
-    const onReady = opts.onReady || (() => {});
+  // A scenario link (?AEGEAN_SCENARIO=strait and the other six) starts in that scenario, its opening
+  // read from a bake fetched beside index.wasm (lazy/openings/): bake() starts the fetch, called at
+  // once so the bake comes beside the module, and sl.beforeRun (Sloppy 0.47.1) holds the program's
+  // start until it has. The promise given never fails (beforeRun reports a failed one with no
+  // retry): a bake that fails for good (a 404) lets the game make the opening itself; one whose
+  // download gave up is reported as Sloppy reports its own module, report(text, retry), and the
+  // promise waits on until a retry brings the bake.
+  function waitForBake(sl, bake, opts = {}) {
     const isPermanent = opts.isPermanent || (() => false);
-    let ready = Promise.resolve(null), start = () => {};
-    if (opts.bake) {
-      let resolve = null;
-      ready = new Promise((r) => { resolve = r; });
-      const wait = (p) => p.then(resolve, (e) => {
-        if (isPermanent(e)) { resolve(null); return; }
-        sl.report("could not download the scenario: " + sl.errorText(e), () => wait(opts.bake()));
-      });
-      const first = opts.bake();
-      first.catch(() => {});
-      start = () => wait(first);
-    }
-    let begun = false;
-    const run = sl.run;
-    sl.run = (code) => Promise.resolve(code).then((m) => {
-      if (!begun) { begun = true; onReady(); start(); }
-      return ready.then(() => run(m));
+    let resolve = null;
+    const ready = new Promise((r) => { resolve = r; });
+    const wait = (p) => p.then(resolve, (e) => {
+      if (isPermanent(e)) { resolve(null); return; }
+      sl.report("could not download the scenario: " + sl.errorText(e), () => wait(bake()));
     });
+    wait(bake());
+    sl.beforeRun(ready);
     return ready;
   }
-  root.AegeanWeb = { watchQuickTaps, specializeUniforms, chooseTier, QUALITY_MODES, QUALITY_MAX_PIXELS, cappedSize, resolutionPlan, livingStoreEncode, livingStoreDecode, installLivingStorage, createBytesLoader, createAssetCache, loadingEvents, gateRun, LOAD_FAILED };
+  root.AegeanWeb = { watchQuickTaps, specializeUniforms, chooseTier, QUALITY_MODES, QUALITY_MAX_PIXELS, cappedSize, resolutionPlan, livingStoreEncode, livingStoreDecode, installLivingStorage, createBytesLoader, createAssetCache, loadingEvents, waitForBake, LOAD_FAILED };
   if (typeof module !== "undefined") module.exports = root.AegeanWeb;
   if (typeof Storage !== "undefined") installLivingStorage(Storage.prototype);
   if (typeof WebGL2RenderingContext === "undefined") return;
@@ -1134,6 +1126,7 @@
   // (while the game prepares the world before its title: which step, and how far, 0..1: the ring fills)
   sloppy.env.__aegean_progress = (stage, fraction) => {
     if (!card) return;
+    if (noteEl && noteEl.textContent) setNote("", false);   // (the program runs: any "Retrying…" is over)
     const f = Math.max(0, Math.min(1, Number(fraction)));
     card.querySelector(".fill").setAttribute("stroke-dashoffset", String(251.3 * (1 - f)));
   };
@@ -1236,13 +1229,9 @@
     airship: "lazy/openings/airship-opening-v1.bin",
   };
   const scenarioBake = wasmSrc ? SCENARIO_BAKES[keys.find(([k]) => k === "AEGEAN_SCENARIO")?.[1] || ""] : null;
-  let moduleReady = false;
-  web.gateRun(sloppy, {
-    bake: scenarioBake && typeof sloppy.report === "function"
-      ? () => assetCache.load(scenarioBake, { onStatus: (st) => { if (moduleReady) events.bytes(st); } }) : null,
-    isPermanent: assetCache.isPermanent,
-    onReady: () => { moduleReady = true; setNote("", false); },
-  }).then(() => setNote("", false));
+  if (scenarioBake && typeof sloppy.beforeRun === "function") {
+    web.waitForBake(sloppy, () => assetCache.load(scenarioBake, { onStatus: events.bytes }), { isPermanent: assetCache.isPermanent });
+  }
   // (an exit() with a failing code only shows the log, with no event: watched for too)
   if (log && typeof MutationObserver !== "undefined") {
     const watch = new MutationObserver(() => {

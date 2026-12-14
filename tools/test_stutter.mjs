@@ -2,17 +2,17 @@
 // Usage: node tools/test_stutter.mjs CHROMIUM PAGE.html OUTPUT [TOWN] [fly|stay]
 // Timings: redfox under bench.lock; STUTTER_PROFILE=1 enables attribution only.
 // Default is a 60-second stationary gate, audio running with muted output.
-import {spawn} from 'node:child_process';
-import {readFileSync,writeFileSync,mkdtempSync,rmSync} from 'node:fs';
+import {readFileSync,writeFileSync} from 'node:fs';
+import {launchBrowser} from './web_browser.mjs';
 import {join,resolve} from 'node:path';
 import {openPage} from './web_page.mjs';
 const [chrome,page,out,town='Olythoria',mode='stay']=process.argv.slice(2);
 if(!chrome||!page||!out)throw new Error('Expected CHROMIUM PAGE.html OUTPUT [TOWN] [fly|stay]');
-readFileSync(page);const served=await openPage(page);const profile=mkdtempSync(join(out,'profile-'));let browser,ws;
+readFileSync(page);const served=await openPage(page);let browser,ws;
 const logs=[],errors=[];let stderr='',id=0;const pending=new Map();let complete;
 const done=new Promise(r=>complete=r);let ready;
 const listening=new Promise(r=>ready=r);
-browser=spawn(chrome,['--headless=new','--no-sandbox','--mute-audio','--autoplay-policy=no-user-gesture-required','--allow-file-access-from-files','--use-angle=vulkan','--enable-features=Vulkan','--disable-vulkan-surface','--remote-debugging-port=0',`--user-data-dir=${profile}`,'about:blank'],{env:{...process.env,DISPLAY:undefined,WAYLAND_DISPLAY:undefined},stdio:['ignore','ignore','pipe']});
+browser=launchBrowser(chrome,['--headless=new','--no-sandbox','--mute-audio','--autoplay-policy=no-user-gesture-required','--allow-file-access-from-files','--use-angle=vulkan','--enable-features=Vulkan','--disable-vulkan-surface','--remote-debugging-port=0','about:blank'],{env:{...process.env,DISPLAY:undefined,WAYLAND_DISPLAY:undefined},profileParent:out,profilePrefix:'profile-'});
 browser.on('error',error=>complete({error:String(error)}));
 browser.stderr.on('data',d=>{stderr+=d;if(/DevTools listening on (ws:\S+)/.test(stderr))ready()});
 const timeout=setTimeout(()=>complete({timeout:true}),240000);
@@ -41,4 +41,4 @@ try{
  console.log(JSON.stringify({result,errors,frames:probe.frames.length,warp:probe.warp,finish:probe.finish,linked:probe.links.filter(Boolean).length,programs:probe.links.length}));
  const over=Number(result.end?.match(/over50=(\d+)/)?.[1]??-1);
  if(result.timeout||errors.length||probe.links.some(x=>!x)||over!==0)process.exitCode=1;
-}finally{clearTimeout(timeout);ws?.close();await served.close();const exited=new Promise(r=>browser.once('exit',r));if(browser.exitCode===null){browser.kill();const guard=setTimeout(()=>browser.kill('SIGKILL'),5000);await exited;clearTimeout(guard)}rmSync(profile,{recursive:true,force:true})}
+}finally{clearTimeout(timeout);ws?.close();await served.close();await browser.close()}

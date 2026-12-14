@@ -1,12 +1,11 @@
 // Exercise the compiled full-game save probe in a fresh, persistent browser profile.
 // node tools/run_game_save_web.mjs CHROME PAGE.html SCRATCH [QUERY]
-import {spawn} from 'node:child_process';
-import {mkdirSync,mkdtempSync,writeFileSync} from 'node:fs';
+import {mkdirSync,writeFileSync} from 'node:fs';
+import {launchBrowser} from './web_browser.mjs';
 import {resolve,join} from 'node:path';
 import {openPage} from './web_page.mjs';
 const [chrome,page,scratch,query='']=process.argv.slice(2);mkdirSync(scratch,{recursive:true});const served=await openPage(page);
-const profile=mkdtempSync(join(resolve(scratch),'save-web-'));
-const child=spawn(chrome,['--headless','--no-sandbox','--mute-audio','--enable-unsafe-swiftshader','--use-angle=swiftshader','--remote-debugging-port=0',`--user-data-dir=${profile}`,'--window-size=640,360','about:blank']);
+const child=launchBrowser(chrome,['--headless','--no-sandbox','--mute-audio','--enable-unsafe-swiftshader','--use-angle=swiftshader','--remote-debugging-port=0','--window-size=640,360','about:blank'],{stdio:'pipe',profileParent:resolve(scratch),profilePrefix:'save-web-'});
 const delay=ms=>new Promise(r=>setTimeout(r,ms));let stderr='',ws;child.stderr.on('data',d=>stderr+=d);
 let timer;
 try{
@@ -33,4 +32,4 @@ try{
  const storage=await send('Runtime.evaluate',{expression:'navigator.storage.estimate().then(e=>({indexedDB:e.usage,localStorageKeys:localStorage.length,wasmBytes:sloppy.memory().buffer.byteLength}))',awaitPromise:true,returnByValue:true});
  console.log('WEB_SAVE_STORAGE',JSON.stringify(storage?.result?.value));
  const shot=await send('Page.captureScreenshot',{format:'png'});if(shot?.data)writeFileSync(join(resolve(scratch),'save-web.png'),Buffer.from(shot.data,'base64'));
-}finally{clearTimeout(timer);ws?.close();await served.close();child.kill();await new Promise(r=>child.once('exit',r));}
+}finally{clearTimeout(timer);ws?.close();await served.close();await child.close();}

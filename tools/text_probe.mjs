@@ -3,15 +3,14 @@
 // TEXT_GPU=native: ANGLE/Vulkan on redfox; otherwise SwiftShader compatibility only.
 // TEXT_MOBILE=1: 844x390 CSS, DPR3. TEXT_WIDTH/HEIGHT/DPR override metrics.
 // No actual phone-performance claim.
-import {spawn} from 'node:child_process';
-import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
-import {dirname,join} from 'node:path';
+import {writeFileSync} from 'node:fs';
+import {dirname} from 'node:path';
+import {launchBrowser} from './web_browser.mjs';
 const [chrome,page,out,frames='180',given='']=process.argv.slice(2);
 // (straight into the game, past the title screen, unless the query asks for it: AEGEAN_TITLE=1)
 const query=/AEGEAN_TITLE=/i.test(given)?given:(given?given+'&':'?')+'AEGEAN_TITLE=0';
-const profile=mkdtempSync(join(dirname(out),'text-browser-'));
 const gpu=process.env.TEXT_GPU==='native' ? ['--use-angle=vulkan','--enable-features=Vulkan','--disable-vulkan-surface'] : ['--use-angle=swiftshader','--enable-unsafe-swiftshader'];
-const browser=spawn(chrome,['--headless=new','--no-sandbox','--mute-audio','--allow-file-access-from-files',...gpu,'--remote-debugging-port=0',`--user-data-dir=${profile}`,'about:blank'],{stdio:['ignore','ignore','pipe']});
+const browser=launchBrowser(chrome,['--headless=new','--no-sandbox','--mute-audio','--allow-file-access-from-files',...gpu,'--remote-debugging-port=0','about:blank'],{profileParent:dirname(out),profilePrefix:'text-browser-'});
 let rejectDeadline;
 const deadline=new Promise((_,reject)=>rejectDeadline=reject);
 const timeout=setTimeout(()=>rejectDeadline(Error('Browser probe exceeded 180 seconds')),180000);
@@ -86,4 +85,4 @@ try {
   writeFileSync(out+'-resize.json',JSON.stringify(checks,null,2));
  }
  console.log('Saved '+out);
-} finally {clearTimeout(timeout);ws?.close();if(browser.exitCode===null&&browser.signalCode===null){const exited=new Promise(r=>browser.once('exit',r));browser.kill();await exited;}rmSync(profile,{recursive:true,force:true});}
+} finally {clearTimeout(timeout);ws?.close();await browser.close();}

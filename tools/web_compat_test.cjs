@@ -120,7 +120,7 @@ down(); up(); on.blur(); assert.equal(sample(), 0);
 
 // Lazy asset loader & cache (retry, visibility/online gating, Range resume, permanent errors), and the
 // loading card's wiring to Sloppy 0.47.0's sloppy:loading / sloppy:error events and sloppy.run.
-const {createBytesLoader,createAssetCache,loadingEvents,gateRun,LOAD_FAILED} = require('../src/web_compat.js');
+const {createBytesLoader,createAssetCache,loadingEvents,waitForBake,LOAD_FAILED} = require('../src/web_compat.js');
 (async () => {
   const payload = new Uint8Array(1000);
   for (let i = 0; i < payload.length; i++) payload[i] = (i * 37 + 11) & 255;
@@ -419,8 +419,9 @@ const {createBytesLoader,createAssetCache,loadingEvents,gateRun,LOAD_FAILED} = r
     // an asset loader's phases map onto the same words
     e.bytes({ phase: 'resuming', loaded: 50, total: 200 });
     assert.deepEqual(notes.pop(), ['Connection interrupted \u2014 resuming\u2026 (25%)', false]);
+    // (its progress while downloading is left out)
     e.bytes({ phase: 'downloading', loaded: 100, total: 200 });
-    assert.deepEqual(notes.pop(), ['Downloading\u2026 (50%)', false]);
+    assert.equal(notes.length, 0);
     // a download Sloppy gave up on: the card stays, calm words and Try again; the click calls retry() once
     let retried = 0;
     x = ev('could not download index.wasm: the connection kept failing (TypeError: Failed to fetch)', { retry: () => retried++ });
@@ -432,6 +433,19 @@ const {createBytesLoader,createAssetCache,loadingEvents,gateRun,LOAD_FAILED} = r
     assert.deepEqual(notes.pop(), ['Retrying\u2026', false]);
     e.tryAgain();
     assert.equal(retried, 1);
+    // two give-ups at once (the module and a scenario's bake): the calm words and the button stay
+    // through later sloppy:loading events, and the one click tries both again
+    let bakeRetried = 0;
+    e.error(ev('could not download index.wasm: x', { retry: () => retried++ }));
+    e.error(ev('could not download the scenario: y', { retry: () => bakeRetried++ }));
+    assert.deepEqual(notes.pop(), [LOAD_FAILED, true]);
+    x = ev({ state: 'retrying', tries: 3, loaded: 10, total: 100 });
+    e.loading(x);
+    assert.equal(x.prevented, true);
+    assert.deepEqual(notes.pop(), [LOAD_FAILED, true]);
+    e.tryAgain();
+    assert.deepEqual([retried, bakeRetried], [2, 1]);
+    notes.length = 0;
     // a real error (404, a panic: no retry) is left to #log, and the card goes
     x = ev('could not load index.wasm: 404 Not Found', { retry: null });
     e.error(x);
@@ -448,53 +462,55 @@ const {createBytesLoader,createAssetCache,loadingEvents,gateRun,LOAD_FAILED} = r
     assert.equal(notes.length, 0);
   }
 
-  // 10. sloppy.run waits for a scenario's opening bake, fetched from the start beside the module.
+  // 10. A scenario's opening bake, fetched from the start beside the module, holds the program's
+  //     start through sloppy.beforeRun with a promise that never fails.
   const tick = () => new Promise((r) => setTimeout(r, 0));
+  const fakeSloppy = () => {
+    const sl = { waits: [], reports: [], beforeRun: (p) => sl.waits.push(p), errorText: (e) => String(e), report: (text, retry) => sl.reports.push({ text, retry }) };
+    const state = { done: false };
+    sl.started = () => Promise.all(sl.waits).then(() => { state.done = true; }, (e) => { state.failed = e; });
+    sl.state = state;
+    return sl;
+  };
   {
-    // no bake: run passes the module straight on, calling onReady first
-    const ran = []; let ready = 0;
-    const sl = { run: (m) => { ran.push(m); return 'started'; } };
-    gateRun(sl, { onReady: () => ready++ });
-    assert.equal(await sl.run('mod'), 'started');
-    assert.deepEqual(ran, ['mod']);
-    assert.equal(ready, 1);
-  }
-  {
-    // the bake starts at once; the program starts only once both have come
-    const ran = []; let fetches = 0, finish = null;
-    const sl = { run: (m) => { ran.push(m); } };
-    gateRun(sl, { bake: () => { fetches++; return new Promise((r) => { finish = r; }); } });
+    // the bake starts at once; the program waits until it has come
+    let fetches = 0, finish = null;
+    const sl = fakeSloppy();
+    waitForBake(sl, () => { fetches++; return new Promise((r) => { finish = r; }); });
     assert.equal(fetches, 1);
-    const p = sl.run(Promise.resolve('mod'));
+    assert.equal(sl.waits.length, 1);
+    const run = sl.started();
     await tick();
-    assert.deepEqual(ran, []);
+    assert.equal(sl.state.done, false);
     finish(new Uint8Array(4));
-    await p;
-    assert.deepEqual(ran, ['mod']);
+    await run;
+    assert.equal(sl.state.done, true);
   }
   {
-    // a bake that fails for good (404) lets the game make the opening itself
-    const ran = [];
-    const sl = { run: (m) => { ran.push(m); }, report: () => { throw new Error('must not report a 404'); } };
+    // a bake that fails for good (404) lets the game make the opening itself: no report, no failure
+    const sl = fakeSloppy();
     const err404 = Object.assign(new Error('could not load x: 404'), { httpStatus: 404 });
-    gateRun(sl, { bake: () => Promise.reject(err404), isPermanent: (e) => e.httpStatus === 404 });
-    await sl.run('mod');
-    assert.deepEqual(ran, ['mod']);
+    waitForBake(sl, () => Promise.reject(err404), { isPermanent: (e) => e.httpStatus === 404 });
+    await sl.started();
+    assert.equal(sl.state.done, true);
+    assert.equal(sl.reports.length, 0);
   }
   {
-    // a bake download that gave up is reported with a retry; the program starts once the retry brings it
-    const ran = [], reports = []; let fetches = 0;
-    const sl = { run: (m) => { ran.push(m); }, errorText: (e) => String(e), report: (text, retry) => reports.push({ text, retry }) };
-    gateRun(sl, { bake: () => (++fetches === 1 ? Promise.reject(new TypeError('Failed to fetch')) : Promise.resolve(new Uint8Array(4))), isPermanent: () => false });
-    const p = sl.run('mod');
+    // a bake download that gave up is reported with a retry and the promise waits on (never rejects);
+    // the program starts once the retry brings the bake
+    let fetches = 0;
+    const sl = fakeSloppy();
+    waitForBake(sl, () => (++fetches === 1 ? Promise.reject(new TypeError('Failed to fetch')) : Promise.resolve(new Uint8Array(4))), { isPermanent: () => false });
+    const run = sl.started();
     await tick(); await tick();
-    assert.equal(reports.length, 1);
-    assert.match(reports[0].text, /scenario: TypeError: Failed to fetch/);
-    assert.deepEqual(ran, []);
-    reports[0].retry();
-    await p;
+    assert.equal(sl.reports.length, 1);
+    assert.match(sl.reports[0].text, /scenario: TypeError: Failed to fetch/);
+    assert.equal(sl.state.done, false);
+    assert.equal(sl.state.failed, undefined);
+    sl.reports[0].retry();
+    await run;
     assert.equal(fetches, 2);
-    assert.deepEqual(ran, ['mod']);
+    assert.equal(sl.state.done, true);
   }
 
   console.log('Lazy asset loader, cache and loading-card wiring tests passed');

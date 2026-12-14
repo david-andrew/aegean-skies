@@ -4,9 +4,8 @@
 // then flies a take-off from AEGEAN_CAPTURE_TAKEOFF=pad, steering by the game's trace lines
 // (AEGEAN_TRACE: speed, height, water), and saves a screenshot at each step.
 // usage: node tools/web_gamepad.mjs chrome page.html outdir [WxH]
-import { spawn } from "node:child_process";
-import { writeFileSync, mkdtempSync, mkdirSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync, mkdirSync } from "node:fs";
+import { launchBrowser } from "./web_browser.mjs";
 import { join } from "node:path";
 import { openPage } from "./web_page.mjs";
 
@@ -15,10 +14,9 @@ mkdirSync(outdir, { recursive: true });
 const [width, height] = size.split("x").map(Number);
 const served = await openPage(page);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const dir = mkdtempSync(join(process.env.WEBSHOT_TMP || tmpdir(), "webpad-"));
 // (WEBPAD_GPU=1: the machine's GPU through ANGLE's Vulkan; else SwiftShader, slow but anywhere)
 const gl = process.env.WEBPAD_GPU === "1" ? ["--use-angle=vulkan", "--enable-features=Vulkan", "--ignore-gpu-blocklist"] : ["--enable-unsafe-swiftshader", "--use-angle=swiftshader"];
-const b = spawn(chrome, ["--no-sandbox", ...gl, "--remote-debugging-port=0", `--user-data-dir=${dir}`, `--window-size=${width},${height}`, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+const b = launchBrowser(chrome, ["--no-sandbox", ...gl, "--remote-debugging-port=0", `--window-size=${width},${height}`, "about:blank"], { profileParent: process.env.WEBSHOT_TMP, profilePrefix: "webpad-" });
 let err = "";
 b.stderr.on("data", (d) => { err += d; });
 const t0 = Date.now();
@@ -124,7 +122,7 @@ try {
   ok = phase === 3 && top > 120 && errors === 0;
 } finally {
   await served.close();
-  b.kill();
+  await b.close();
 }
 console.log(ok ? "WEB GAMEPAD OK" : "WEB GAMEPAD FAILED");
 process.exit(ok ? 0 : 1);

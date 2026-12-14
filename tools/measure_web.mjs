@@ -5,9 +5,9 @@
 // WEBSHOT_CPU=4 throttles the browser CPU; frames/textures/programs go to out.png.json.
 // These are proxy measurements, not a claim about actual phone hardware.
 // usage: node tools/measure_web.mjs chrome page.html out.png [seconds] [query]
-import { spawn } from "node:child_process";
-import { writeFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { writeFileSync, readFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { launchBrowser } from "./web_browser.mjs";
 import {openPage} from './web_page.mjs';
 
 const [chrome, page, out, secs = "6", given = ""] = process.argv.slice(2);
@@ -16,11 +16,10 @@ const served = await openPage(page);
 const query = /AEGEAN_TITLE=/i.test(given) ? given : (given ? given + "&" : "?") + "AEGEAN_TITLE=0";
 readFileSync(page); // Fail before opening Chromium when the requested build is missing.
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const dir = mkdtempSync(join(process.env.WEBSHOT_TMP || dirname(out), "webshot-"));
 const gpuFlags = process.env.WEBSHOT_GPU === "native"
   ? ["--use-angle=vulkan", "--enable-features=Vulkan", "--disable-vulkan-surface"]
   : ["--enable-unsafe-swiftshader", "--use-angle=swiftshader"];
-const b = spawn(chrome, ["--headless=new", "--allow-file-access-from-files", "--mute-audio", "--renderer-process-limit=1", "--no-sandbox", ...gpuFlags, "--remote-debugging-port=0", `--user-data-dir=${dir}`, "--window-size=1280,720", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+const b = launchBrowser(chrome, ["--headless=new", "--allow-file-access-from-files", "--mute-audio", "--renderer-process-limit=1", "--no-sandbox", ...gpuFlags, "--remote-debugging-port=0", "--window-size=1280,720", "about:blank"], { profileParent: process.env.WEBSHOT_TMP || dirname(out), profilePrefix: "webshot-" });
 let err = "";
 b.stderr.on("data", (d) => { err += d; });
 const t0 = Date.now();
@@ -99,7 +98,5 @@ try {
   console.log("browser tree RSS KiB", memory(b.pid));
 } finally {
   await served.close();
-  b.kill();
-  await new Promise(r => b.once("exit", r));
-  rmSync(dir,{recursive:true,force:true});
+  await b.close();
 }

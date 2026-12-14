@@ -4,10 +4,8 @@
 // the original four overflowed into the globals at boot (0.46.0 has 8 MiB and a "stack overflow" panic).
 // Headless WebGL2 compatibility proxy (software GL), not phone timing. Node22+, Chromium.
 // node tools/test_web_scenarios.mjs <chromium> <built/index.html> [frames=30]
-import {spawn} from 'node:child_process';
-import {mkdirSync, mkdtempSync, rmSync} from 'node:fs';
-import {tmpdir} from 'node:os';
-import {resolve, join} from 'node:path';
+import {resolve} from 'node:path';
+import {launchBrowser} from './web_browser.mjs';
 import {openPage} from './web_page.mjs';
 
 const [chrome, pageArg, framesArg = '30'] = process.argv.slice(2);
@@ -17,11 +15,9 @@ const SCENARIOS = ['hand', 'strait', 'newsreel', 'canal', 'wire', 'island', 'air
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const served = await openPage(resolve(pageArg));
-const profile = mkdtempSync(join(tmpdir(), 'aegean-scenarios-'));
-mkdirSync(profile, {recursive: true});
 const env = {...process.env}; delete env.DISPLAY; delete env.WAYLAND_DISPLAY;
-const browser = spawn(chrome, ['--headless=new', '--no-sandbox', '--mute-audio', '--enable-unsafe-swiftshader', '--use-angle=swiftshader',
-  '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--window-size=1280,720', 'about:blank'], {env, stdio: ['ignore', 'ignore', 'pipe']});
+const browser = launchBrowser(chrome, ['--headless=new', '--no-sandbox', '--mute-audio', '--enable-unsafe-swiftshader', '--use-angle=swiftshader',
+  '--remote-debugging-port=0', '--window-size=1280,720', 'about:blank'], {env, profilePrefix: 'aegean-scenarios-'});
 let stderr = '', ws, seq = 0;
 browser.stderr.on('data', (d) => { stderr += d; });
 const pending = new Map();
@@ -90,8 +86,7 @@ try {
   }
 } finally {
   try { ws?.close(); } catch {}
-  browser.kill('SIGKILL');
+  await browser.close(0);
   await served.close();
-  rmSync(profile, {recursive: true, force: true});
 }
 process.exit(failed ? 1 : 0);

@@ -4,8 +4,9 @@
 // Build: sloppy build aegean.jo --release --target wasm -o <scratch>/aegean.html
 // Run: node tools/test_web_near.mjs <chromium> <aegean.html> <scratch/output-dir>
 // WEB_NEAR_GPU=native uses headless ANGLE/Vulkan; default is SwiftShader.
-import {spawn, execFileSync} from 'node:child_process';
-import {mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
+import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
+import {launchBrowser} from './web_browser.mjs';
 import {resolve, join} from 'node:path';
 import {openPage} from './web_page.mjs';
 import assert from 'node:assert/strict';
@@ -15,14 +16,13 @@ assert(chrome && pageArg && outArg, 'chromium, built page and scratch output dir
 const page=resolve(pageArg), out=resolve(outArg);
 const served=await openPage(page);
 readFileSync(page); mkdirSync(out,{recursive:true});
-const profile=mkdtempSync(join(out,'chromium-'));
 const gpu=process.env.WEB_NEAR_GPU==='native'
   ? ['--use-angle=vulkan','--enable-features=Vulkan','--disable-vulkan-surface']
   : ['--enable-unsafe-swiftshader','--use-angle=swiftshader'];
 const env={...process.env};delete env.DISPLAY;delete env.WAYLAND_DISPLAY;
-const browser=spawn(chrome,['--headless=new','--no-sandbox','--mute-audio','--allow-file-access-from-files',
-  '--remote-debugging-port=0',`--user-data-dir=${profile}`,'--window-size=1280,720',...gpu,'about:blank'],
-  {env,stdio:['ignore','ignore','pipe']});
+const browser=launchBrowser(chrome,['--headless=new','--no-sandbox','--mute-audio','--allow-file-access-from-files',
+  '--remote-debugging-port=0','--window-size=1280,720',...gpu,'about:blank'],
+  {env,profileParent:out,profilePrefix:'chromium-'});
 let stderr='', ws, seq=0, loaded=false;const pending=new Map(), errors=[];
 browser.stderr.on('data',d=>stderr+=d);
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -169,7 +169,5 @@ print(json.dumps({name:sum(ImageStat.Stat(ImageChops.difference(a.crop(box),b.cr
 } finally {
   await served.close();
   ws?.close();
-  const exited=new Promise(r=>browser.once('exit',r));
-  if(browser.exitCode===null){browser.kill();const guard=setTimeout(()=>browser.kill('SIGKILL'),5000);await exited;clearTimeout(guard);}
-  rmSync(profile,{recursive:true,force:true});
+  await browser.close();
 }

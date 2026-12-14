@@ -1,7 +1,8 @@
 // Headless WebGL2 compatibility proxy, not phone timing. Node22+, Chromium, Pillow.
 // node tools/test_web_clouds.mjs <chromium> <cloud_transparency_test.html> <scratch>
-import {spawn, execFileSync} from 'node:child_process';
-import {mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
+import {mkdirSync, readFileSync, writeFileSync} from 'node:fs';
+import {launchBrowser} from './web_browser.mjs';
 import {resolve, join} from 'node:path';
 import assert from 'node:assert/strict';
 
@@ -9,14 +10,13 @@ const [chrome, pageArg, outArg] = process.argv.slice(2);
 assert(chrome && pageArg && outArg, 'chromium, built page and scratch output directory required');
 const page=resolve(pageArg), out=resolve(outArg);
 readFileSync(page); mkdirSync(out,{recursive:true});
-const profile=mkdtempSync(join(out,'chromium-'));
 const gpu=process.env.WEB_CLOUD_GPU==='native'
   ? ['--use-angle=vulkan','--enable-features=Vulkan','--disable-vulkan-surface']
   : ['--enable-unsafe-swiftshader','--use-angle=swiftshader'];
 const env={...process.env};delete env.DISPLAY;delete env.WAYLAND_DISPLAY;
-const browser=spawn(chrome,['--headless=new','--no-sandbox','--mute-audio','--allow-file-access-from-files',
-  '--remote-debugging-port=0',`--user-data-dir=${profile}`,'--window-size=1200,900',...gpu,'about:blank'],
-  {env,stdio:['ignore','ignore','pipe']});
+const browser=launchBrowser(chrome,['--headless=new','--no-sandbox','--mute-audio','--allow-file-access-from-files',
+  '--remote-debugging-port=0','--window-size=1200,900',...gpu,'about:blank'],
+  {env,profileParent:out,profilePrefix:'chromium-'});
 let stderr='', ws, seq=0, loaded=false;const pending=new Map(), errors=[];
 browser.stderr.on('data',d=>stderr+=d);
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -108,7 +108,5 @@ print(json.dumps({'max_error':max(v[1] for v in im.getextrema()),'mean_error':su
   console.log('PASS: every foreground material visible; background materials cloud-occluded on default and forced log WebGL2 depth');
 } finally {
   ws?.close();
-  const exited=new Promise(r=>browser.once('exit',r));
-  if(browser.exitCode===null){browser.kill();const guard=setTimeout(()=>browser.kill('SIGKILL'),5000);await exited;clearTimeout(guard);}
-  rmSync(profile,{recursive:true,force:true});
+  await browser.close();
 }

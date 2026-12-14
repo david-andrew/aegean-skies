@@ -1,14 +1,14 @@
 // Real IndexedDB transaction/reload/budget probe; no game renderer, server or external package.
 // node tools/test_game_storage.mjs CHROME SCRATCH
-import {spawn} from 'node:child_process';
-import {readFileSync,writeFileSync,mkdirSync,mkdtempSync} from 'node:fs';
+import {readFileSync,writeFileSync,mkdirSync} from 'node:fs';
+import {launchBrowser} from './web_browser.mjs';
 import {resolve,join} from 'node:path';
 const [chrome,scratch]=process.argv.slice(2);if(!chrome||!scratch)throw Error('CHROME SCRATCH required');
-mkdirSync(scratch,{recursive:true});const profile=mkdtempSync(join(resolve(scratch),'idb-profile-'));
+mkdirSync(scratch,{recursive:true});
 const source=readFileSync(new URL('../src/web_compat.js',import.meta.url),'utf8').split('// Game slot storage (independent of graphics).')[1];
 if(!source)throw Error('Missing storage source');
 const file=join(resolve(scratch),'game-storage.html');writeFileSync(file,'<!doctype html><title>Game storage test</title><script>'+source+'</script>');
-const child=spawn(chrome,['--headless','--no-sandbox','--disable-gpu','--mute-audio','--remote-debugging-port=0',`--user-data-dir=${profile}`,'about:blank']);
+const child=launchBrowser(chrome,['--headless','--no-sandbox','--disable-gpu','--mute-audio','--remote-debugging-port=0','about:blank'],{stdio:'pipe',profileParent:resolve(scratch),profilePrefix:'idb-profile-'});
 let stderr='';child.stderr.on('data',d=>stderr+=d);const delay=ms=>new Promise(r=>setTimeout(r,ms));let ws;
 try {
  const start=Date.now();while(!/DevTools listening on (ws:\S+)/.test(stderr)){if(Date.now()-start>15000)throw Error(stderr);await delay(50);}
@@ -70,4 +70,4 @@ try {
  const result=await send('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true});
  if(result.result?.exceptionDetails)throw Error(JSON.stringify(result.result.exceptionDetails));
  const value=result.result?.result?.value;if(!value?.pass)throw Error(JSON.stringify(result));console.log(JSON.stringify(value,null,2));
-}finally{ws?.close();child.kill();await new Promise(r=>child.once('exit',r));}
+}finally{ws?.close();await child.close();}
