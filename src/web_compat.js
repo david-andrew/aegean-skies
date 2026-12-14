@@ -194,8 +194,8 @@
       return tap ? 1 : 0;
     };
   }
-  // Resilient byte loader shared by `--wasm-file` (`index.wasm`) and lazily fetched web assets.
-  // Tries fast gzipped full-body requests first (waiting for tab visibility + network online
+  // Resilient byte loader for lazily fetched web assets (index.wasm itself is Sloppy's: 0.47.0's
+  // boot.js retries and resumes it the same way). Tries fast gzipped full-body requests first (waiting for tab visibility + network online
   // between attempts), then falls back to resumable HTTP Range requests (Chromium sends
   // Accept-Encoding: identity whenever Range is set, so 206 Content-Range offsets are raw bytes
   // even behind gzip CDNs). Partial progress is retained across manual retries.
@@ -211,7 +211,6 @@
     const baseDelayMs = opts.baseDelayMs ?? 1000;
     const maxDelayMs = opts.maxDelayMs ?? 8000;
     const priority = opts.priority || "";
-    const finalize = typeof opts.finalize === "function" ? opts.finalize : (b) => b;
     const fetchWithOpts = (extra) => {
       const init = extra ? { ...extra } : {};
       if (priority) init.priority = priority;
@@ -246,10 +245,8 @@
       }
       return r;
     };
-    const streamOnce = typeof opts.streamFetch === "function"
-      ? () => opts.streamFetch(fetchImpl, checkOk, isPermanent)
-      : () => Promise.resolve().then(() => fetchWithOpts()).then(checkOk)
-          .then((r) => r.arrayBuffer()).then((b) => finalize(new Uint8Array(b)));
+    const streamOnce = () => Promise.resolve().then(() => fetchWithOpts()).then(checkOk)
+      .then((r) => r.arrayBuffer()).then((b) => new Uint8Array(b));
     const state = { buf: null, total: 0, offset: 0, streamAttempts: 0 };
     const reportWait = (e, attempt) => {
       onStatus({
@@ -322,7 +319,7 @@
           }
           const bytes = state.buf;
           state.buf = null; state.offset = 0; state.total = 0;
-          return await finalize(bytes);
+          return bytes;
         } catch (e) {
           if (isPermanent(e)) throw e;
           stalled = state.offset > prevOffset ? 0 : stalled + 1;
@@ -354,30 +351,6 @@
       return await rangeDownload();
     };
     return { load, state, isPermanent };
-  }
-  function createWasmLoader(src, opts = {}) {
-    const compileStreaming = opts.compileStreaming !== undefined ? opts.compileStreaming
-      : (typeof WebAssembly !== "undefined" && typeof WebAssembly.compileStreaming === "function"
-        ? (p) => WebAssembly.compileStreaming(p) : null);
-    const compile = opts.compile || ((b) => WebAssembly.compile(b));
-    return createBytesLoader(src, {
-      ...opts,
-      finalize: compile,
-      streamFetch: (fetchImpl, checkOk, isPermanent) => {
-        const p = Promise.resolve().then(() => fetchImpl(src)).then(checkOk);
-        if (compileStreaming) {
-          return compileStreaming(p).catch((e) => {
-            if (isPermanent(e)) throw e;
-            if (e instanceof TypeError && /mime|application\/wasm/i.test(String(e.message))) {
-              return Promise.resolve().then(() => fetchImpl(src)).then(checkOk)
-                .then((r) => r.arrayBuffer()).then((b) => compile(b));
-            }
-            throw e;
-          });
-        }
-        return p.then((r) => r.arrayBuffer()).then((b) => compile(b));
-      },
-    });
   }
   function createAssetCache(opts = {}) {
     const version = opts.version || "";
@@ -594,7 +567,85 @@
     };
     return { load, request, status, size, copy, release, isPermanent, entries, prefetch, startPrefetch, stopPrefetch, schedulePrefetch, notify: wakePrefetch, stats };
   }
-  root.AegeanWeb = { watchQuickTaps, specializeUniforms, chooseTier, QUALITY_MODES, QUALITY_MAX_PIXELS, cappedSize, resolutionPlan, livingStoreEncode, livingStoreDecode, installLivingStorage, createBytesLoader, createWasmLoader, createAssetCache };
+  // The loading card's words on a bad connection. Sloppy 0.47.0's `--wasm-file` loader tries a
+  // dropped download again itself and tells the page: a `sloppy:loading` event while it does
+  // (detail {state: "waiting" (hidden or offline) or "retrying", tries, loaded, total}: the bytes
+  // kept by a resumed download), and once it gives up a cancelable `sloppy:error` whose retry()
+  // loads again. A lazily fetched asset's loader (createBytesLoader) says the same with its phases.
+  // ui: note(text, showRetry) sets the card's line, drop() takes the card away, shown() whether it
+  // is up; isOnline() for tests.
+  const LOAD_FAILED = "Could not finish loading the game. Check your connection and try again.";
+  function loadingEvents(ui) {
+    const isOnline = ui.isOnline || (() => typeof navigator === "undefined" || navigator.onLine !== false);
+    let pending = null;
+    const pct = (loaded, total) => total > 0 ? " (" + Math.min(99, Math.floor(100 * loaded / total)) + "%)" : "";
+    const status = (state, loaded = 0, total = 0) => {
+      if (!ui.shown()) return false;
+      const p = pct(loaded, total);
+      if (state === "waiting") ui.note((isOnline() ? "Resuming download…" : "Waiting for connection…") + p, false);
+      else if (state === "downloading") { if (total > 0) ui.note("Downloading…" + p, false); }
+      else ui.note((loaded > 0 ? "Connection interrupted — resuming…" : "Connection interrupted — retrying…") + p, false);
+      return true;
+    };
+    // (a sloppy:loading event)
+    const loading = (ev) => {
+      const s = ev.detail || {};
+      if (status(s.state, s.loaded, s.total)) ev.preventDefault();
+    };
+    // (createBytesLoader's onStatus)
+    const bytes = (s) => status(s.phase === "offline" || s.phase === "paused" ? "waiting" : s.phase === "downloading" ? "downloading" : "retrying", s.loaded, s.total);
+    // (a sloppy:error event: one that can be tried again keeps the card, with its button; any other
+    // is a real error, shown by #log, so the card goes)
+    const error = (ev) => {
+      if (ui.shown() && typeof ev.retry === "function") {
+        ev.preventDefault();
+        pending = ev.retry;
+        ui.note(LOAD_FAILED, true);
+        return;
+      }
+      ui.drop();
+    };
+    // (the card's "Try again")
+    const tryAgain = () => {
+      if (!pending) return;
+      const retry = pending;
+      pending = null;
+      ui.note("Retrying…", false);
+      retry();
+    };
+    return { loading, bytes, error, tryAgain };
+  }
+  // Sloppy's sloppy.run (given the module, or a promise of it, by boot.js once it has come) made to
+  // call onReady() first, and to wait for opts.bake too: a scenario link (?AEGEAN_SCENARIO=strait
+  // and the other six) starts in that scenario, its opening read from a bake fetched beside
+  // index.wasm (lazy/openings/) as the program starts. bake() starts the fetch and gives a promise
+  // of the bytes, called at once so it comes beside the module. One that fails for good (a 404)
+  // lets the game make the opening itself; one whose download gave up is reported as Sloppy reports
+  // its own module, report(text, retry), and the program starts once a retry brings it.
+  function gateRun(sl, opts = {}) {
+    const onReady = opts.onReady || (() => {});
+    const isPermanent = opts.isPermanent || (() => false);
+    let ready = Promise.resolve(null), start = () => {};
+    if (opts.bake) {
+      let resolve = null;
+      ready = new Promise((r) => { resolve = r; });
+      const wait = (p) => p.then(resolve, (e) => {
+        if (isPermanent(e)) { resolve(null); return; }
+        sl.report("could not download the scenario: " + sl.errorText(e), () => wait(opts.bake()));
+      });
+      const first = opts.bake();
+      first.catch(() => {});
+      start = () => wait(first);
+    }
+    let begun = false;
+    const run = sl.run;
+    sl.run = (code) => Promise.resolve(code).then((m) => {
+      if (!begun) { begun = true; onReady(); start(); }
+      return ready.then(() => run(m));
+    });
+    return ready;
+  }
+  root.AegeanWeb = { watchQuickTaps, specializeUniforms, chooseTier, QUALITY_MODES, QUALITY_MAX_PIXELS, cappedSize, resolutionPlan, livingStoreEncode, livingStoreDecode, installLivingStorage, createBytesLoader, createAssetCache, loadingEvents, gateRun, LOAD_FAILED };
   if (typeof module !== "undefined") module.exports = root.AegeanWeb;
   if (typeof Storage !== "undefined") installLivingStorage(Storage.prototype);
   if (typeof WebGL2RenderingContext === "undefined") return;
@@ -1147,110 +1198,56 @@
     noteEl.classList.toggle("show", Boolean(text));
     if (retryBtn) retryBtn.classList.toggle("show", Boolean(showRetry));
   };
-  let moduleStarted = false;
-  let loadErrorHandled = false;
   const drop = () => { if (card) { card.remove(); card = null; noteEl = null; retryBtn = null; } };
   const log = typeof document !== "undefined" ? document.getElementById("log") : null;
-  const reportFatal = (e) => {
-    const text = sloppy.errorText(e);
-    if (log) { log.style.display = "block"; log.textContent += "error: " + text + "\n"; }
-    window.dispatchEvent(new CustomEvent("sloppy:error", { detail: text }));
-  };
-  // Take ownership of `--wasm-file` loading before Sloppy's boot.js runs, adding visibility/online-
-  // gated retries, resumable Range downloads, and a calm in-page retry prompt on failure.
+  const web = root.AegeanWeb;
+  // Lazily fetched assets (src/web_assets.jo), named relative to the page and carrying index.wasm's
+  // version (its data-src's query) so a new build never reads an old file from the cache.
   const wasmEl = typeof document !== "undefined" ? document.getElementById("sloppy-wasm") : null;
   const wasmSrc = wasmEl && wasmEl.getAttribute("data-src");
   const wasmVersion = wasmSrc && wasmSrc.includes("?") ? wasmSrc.slice(wasmSrc.indexOf("?") + 1) : "";
-  if (root.AegeanWeb && typeof root.AegeanWeb.createAssetCache === "function") {
-    const assetCache = root.AegeanWeb.createAssetCache({ version: wasmVersion });
-    root.AegeanWeb.assets = assetCache;
-    sloppy.env.aegean_asset_request = (p, n) => BigInt(assetCache.request(sloppy.text(p, n)));
-    sloppy.env.aegean_asset_status = (p, n) => BigInt(assetCache.status(sloppy.text(p, n)));
-    sloppy.env.aegean_asset_size = (p, n) => BigInt(assetCache.size(sloppy.text(p, n)));
-    sloppy.env.aegean_asset_copy = (p, n, dst, cap) => BigInt(assetCache.copy(sloppy.text(p, n), sloppy.bytes(dst, cap)));
-    sloppy.env.aegean_asset_release = (p, n) => { assetCache.release(sloppy.text(p, n)); };
-    sloppy.env.aegean_asset_prefetch = (p, n) => { assetCache.prefetch(sloppy.text(p, n)); };
-    sloppy.env.aegean_asset_prefetch_start = () => { assetCache.schedulePrefetch(); };
-  }
-  if (wasmEl && wasmSrc && root.AegeanWeb && typeof root.AegeanWeb.createWasmLoader === "function") {
-    wasmEl.remove();
-    window.addEventListener("error", (ev) => reportFatal(ev.error || ev.message));
-    const pageLoaded = document.readyState === "complete"
-      ? Promise.resolve()
-      : new Promise((resolve) => window.addEventListener("load", resolve, { once: true }));
-    const pctText = (s) => s.total > 0 ? " (" + Math.min(99, Math.round(100 * s.loaded / s.total)) + "%)" : "";
-    const handleStatus = (s) => {
-      if (!card) return;
-      if (s.phase === "offline") setNote("Waiting for connection\u2026" + pctText(s), false);
-      else if (s.phase === "paused") setNote("Resuming download\u2026" + pctText(s), false);
-      else if (s.phase === "resuming") setNote("Resuming download\u2026" + pctText(s), false);
-      else if (s.phase === "retrying") setNote("Connection interrupted \u2014 retrying\u2026" + pctText(s), false);
-      else if (s.phase === "downloading" && s.total > 0) setNote("Downloading\u2026" + pctText(s), false);
-    };
-    const loader = root.AegeanWeb.createWasmLoader(wasmSrc, { onStatus: handleStatus });
-    const SCENARIO_BAKES = {
-      strait: "lazy/openings/strait-opening-v1.bin",
-      canal: "lazy/openings/canal-opening-v1.bin",
-      hand: "lazy/openings/hand-opening-v1.bin",
-      newsreel: "lazy/openings/newsreel-opening-v1.bin",
-      wire: "lazy/openings/far-opening-wire-v1.bin",
-      island: "lazy/openings/island-opening-v1.bin",
-      airship: "lazy/openings/airship-opening-v1.bin",
-    };
-    const scenarioKey = keys.find(([k]) => k === "AEGEAN_SCENARIO")?.[1] || "";
-    const scenarioBake = SCENARIO_BAKES[scenarioKey] || null;
-    const assetCache = root.AegeanWeb.assets;
-    let compiledMod = null;
-    const startLoad = () => {
-      loadErrorHandled = false;
-      const modPromise = compiledMod ? Promise.resolve(compiledMod) : loader.load().then((m) => (compiledMod = m));
-      const bakePromise = scenarioBake && assetCache
-        ? assetCache.load(scenarioBake, { onStatus: (s) => { if (compiledMod) handleStatus(s); } })
-            .catch((e) => { if (assetCache.isPermanent(e)) return null; throw e; })
-        : Promise.resolve(null);
-      modPromise.catch(() => {});
-      bakePromise.catch(() => {});
-      Promise.all([pageLoaded, modPromise, bakePromise]).then(([, mod]) => {
-        setNote("", false);
-        moduleStarted = true;
-        const r = sloppy.run(mod);
-        if (r && r.catch) r.catch(reportFatal);
-      }, (e) => {
-        if (card && !loader.isPermanent(e)) {
-          loadErrorHandled = true;
-          console.error("Aegean Skies load failed:", sloppy.errorText(e));
-          setNote("Could not finish loading the game. Check your connection and try again.", true);
-          return;
-        }
-        reportFatal(e);
-      });
-    };
-    if (retryBtn) {
-      retryBtn.addEventListener("click", () => {
-        setNote("Retrying\u2026", false);
-        startLoad();
-      });
-    }
-    startLoad();
-  }
-  // A program that fails to start, or panics, says so with a `sloppy:error` event (Sloppy 0.36.1;
-  // the text in its detail) and shows the page's log (#log): take the card away then, which would
-  // otherwise cover the error for good, leaving the propeller turning on nothing. (An exit() with
-  // a failing code only shows the log, with no event: watched for too.)
-  window.addEventListener("sloppy:error", (ev) => {
-    if (!moduleStarted && card && !loadErrorHandled && /AbortError|Failed to fetch|NetworkError|Load failed/i.test(String(ev.detail || ""))) {
-      loadErrorHandled = true;
-      if (log) log.style.display = "none";
-      setNote("Could not finish loading the game. Check your connection and try again.", true);
-      if (retryBtn && !wasmSrc) retryBtn.addEventListener("click", () => location.reload(), { once: true });
-      return;
-    }
-    drop();
-  });
+  const assetCache = web.createAssetCache({ version: wasmVersion });
+  web.assets = assetCache;
+  sloppy.env.aegean_asset_request = (p, n) => BigInt(assetCache.request(sloppy.text(p, n)));
+  sloppy.env.aegean_asset_status = (p, n) => BigInt(assetCache.status(sloppy.text(p, n)));
+  sloppy.env.aegean_asset_size = (p, n) => BigInt(assetCache.size(sloppy.text(p, n)));
+  sloppy.env.aegean_asset_copy = (p, n, dst, cap) => BigInt(assetCache.copy(sloppy.text(p, n), sloppy.bytes(dst, cap)));
+  sloppy.env.aegean_asset_release = (p, n) => { assetCache.release(sloppy.text(p, n)); };
+  sloppy.env.aegean_asset_prefetch = (p, n) => { assetCache.prefetch(sloppy.text(p, n)); };
+  sloppy.env.aegean_asset_prefetch_start = () => { assetCache.schedulePrefetch(); };
+  // Sloppy (0.47.0) loads index.wasm itself, trying a dropped download again and going on from the
+  // byte it stopped at; its sloppy:loading and sloppy:error events drive the card's calm line and
+  // "Try again" (loadingEvents, above). A program that fails to start, or panics, says so with a
+  // sloppy:error that cannot be tried again, and shows the page's log (#log): the card goes then,
+  // which would otherwise cover the error for good, leaving the propeller turning on nothing.
+  const events = web.loadingEvents({ note: setNote, drop, shown: () => Boolean(card) });
+  window.addEventListener("sloppy:loading", events.loading);
+  window.addEventListener("sloppy:error", events.error);
+  if (retryBtn) retryBtn.addEventListener("click", events.tryAgain);
+  // A scenario link's opening bake (aegean.jo scenario_bake_path), fetched beside the module and
+  // awaited before the program starts: aegean.jo loads AEGEAN_SCENARIO as it starts.
+  const SCENARIO_BAKES = {
+    strait: "lazy/openings/strait-opening-v1.bin",
+    canal: "lazy/openings/canal-opening-v1.bin",
+    hand: "lazy/openings/hand-opening-v1.bin",
+    newsreel: "lazy/openings/newsreel-opening-v1.bin",
+    wire: "lazy/openings/far-opening-wire-v1.bin",
+    island: "lazy/openings/island-opening-v1.bin",
+    airship: "lazy/openings/airship-opening-v1.bin",
+  };
+  const scenarioBake = wasmSrc ? SCENARIO_BAKES[keys.find(([k]) => k === "AEGEAN_SCENARIO")?.[1] || ""] : null;
+  let moduleReady = false;
+  web.gateRun(sloppy, {
+    bake: scenarioBake && typeof sloppy.report === "function"
+      ? () => assetCache.load(scenarioBake, { onStatus: (st) => { if (moduleReady) events.bytes(st); } }) : null,
+    isPermanent: assetCache.isPermanent,
+    onReady: () => { moduleReady = true; setNote("", false); },
+  }).then(() => setNote("", false));
+  // (an exit() with a failing code only shows the log, with no event: watched for too)
   if (log && typeof MutationObserver !== "undefined") {
     const watch = new MutationObserver(() => {
       if (!card) { watch.disconnect(); return; }
-      if (log.style.display === "block" && !loadErrorHandled) { drop(); watch.disconnect(); }
+      if (log.style.display === "block") { drop(); watch.disconnect(); }
     });
     watch.observe(log, {attributes: true, attributeFilter: ["style"]});
   }

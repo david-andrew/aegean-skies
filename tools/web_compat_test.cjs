@@ -118,8 +118,9 @@ down(); finger('touchstart', 1, 16, 2); up(2); assert.equal(sample(), 0);
 down(); on.touchcancel(); up(); assert.equal(sample(), 0);
 down(); up(); on.blur(); assert.equal(sample(), 0);
 
-// Resilient WASM module loader & lazy asset cache (retry, visibility/online gating, Range resume, permanent errors).
-const {createBytesLoader,createWasmLoader,createAssetCache} = require('../src/web_compat.js');
+// Lazy asset loader & cache (retry, visibility/online gating, Range resume, permanent errors), and the
+// loading card's wiring to Sloppy 0.47.0's sloppy:loading / sloppy:error events and sloppy.run.
+const {createBytesLoader,createAssetCache,loadingEvents,gateRun,LOAD_FAILED} = require('../src/web_compat.js');
 (async () => {
   const payload = new Uint8Array(1000);
   for (let i = 0; i < payload.length; i++) payload[i] = (i * 37 + 11) & 255;
@@ -152,104 +153,77 @@ const {createBytesLoader,createWasmLoader,createAssetCache} = require('../src/we
     }
   });
 
-  // 1. Healthy streaming: 1 fetch, zero retries, no status noise.
+  // 1. Healthy download: 1 fetch, zero retries, no status noise.
   {
     let fetches = 0; const statuses = [];
-    const loader = createWasmLoader('index.wasm?v=1', {
+    const loader = createBytesLoader('lazy/music/a.z?v=1', {
       fetch: async () => { fetches++; return makeResp(200, payload); },
-      compileStreaming: async (p) => { const r = await p; return { streamed: (await r.arrayBuffer()).byteLength }; },
-      compile: async () => { throw new Error('should not fall back'); },
-      waitReady: async () => {},
+      waitReady: async () => { throw new Error('must not wait'); },
       onStatus: (s) => statuses.push(s),
     });
-    const mod = await loader.load();
+    assert.deepEqual(await loader.load(), payload);
     assert.equal(fetches, 1);
-    assert.equal(mod.streamed, payload.length);
     assert.equal(statuses.length, 0);
   }
 
-  // 2. Transient AbortError on attempt 1 -> waits for visible/online -> retries gzipped streaming -> succeeds.
+  // 2. Transient AbortError on attempt 1 -> waits for visible/online -> retries the full download -> succeeds.
   {
     let fetches = 0, waited = 0; const statuses = [];
     let online = false;
-    const loader = createWasmLoader('index.wasm?v=2', {
-      fetch: async () => { fetches++; return makeResp(200, payload); },
-      compileStreaming: async (p) => {
-        await p;
-        if (fetches === 1) throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
-        return { ok: true };
-      },
+    const loader = createBytesLoader('lazy/music/b.z?v=2', {
+      fetch: async () => { fetches++; return makeResp(200, payload, {}, fetches === 1 ? 0 : -1); },
       isOnline: () => online,
       waitReady: async () => { waited++; online = true; },
       onStatus: (s) => statuses.push(s.phase),
     });
-    const mod = await loader.load();
+    assert.deepEqual(await loader.load(), payload);
     assert.equal(fetches, 2);
     assert.equal(waited, 1);
-    assert.equal(mod.ok, true);
     assert.deepEqual(statuses, ['offline', 'retrying']);
   }
 
   // 3. Repeated aborts fall back to resumable Range requests across multiple mid-stream drops.
   {
     const ranges = [];
-    let req = 0, compiled = null;
-    const loader = createWasmLoader('index.wasm?v=3', {
+    let req = 0;
+    const loader = createBytesLoader('lazy/openings/strait-opening-v1.bin?v=3', {
       fetch: async (_url, init) => {
         req++;
         const rng = init?.headers?.Range || null;
         ranges.push(rng);
-        if (!rng) return makeResp(200, payload);
+        if (!rng) return makeResp(200, payload, {}, 0);
         const start = Number(rng.match(/bytes=(\d+)-/)[1]);
         const slice = payload.subarray(start);
         // Drop mid-stream at +250 bytes on req 3, +350 bytes on req 4, finish on req 5!
         const abortAt = req === 3 ? 250 : req === 4 ? 350 : -1;
         return makeResp(206, slice, { 'content-range': `bytes ${start}-${payload.length - 1}/${payload.length}` }, abortAt);
       },
-      compileStreaming: async (p) => {
-        await p;
-        throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
-      },
-      compile: async (bytes) => { compiled = new Uint8Array(bytes); return { compiled: bytes.byteLength }; },
       waitReady: async () => {},
     });
-    const mod = await loader.load();
-    assert.equal(mod.compiled, payload.length);
+    assert.deepEqual(await loader.load(), payload);
     assert.deepEqual(ranges, [null, null, 'bytes=0-', 'bytes=250-', 'bytes=600-']);
-    assert.deepEqual(compiled, payload);
   }
 
-  // 4. Permanent errors (CompileError, HTTP 404) reject immediately without retrying.
+  // 4. Permanent errors (HTTP 404) reject immediately without retrying.
   {
     let fetches = 0;
-    const loader404 = createWasmLoader('missing.wasm', {
+    const loader404 = createBytesLoader('missing.bin', {
       fetch: async () => { fetches++; return makeResp(404, new Uint8Array(0)); },
-      compileStreaming: async (p) => { await p; },
       waitReady: async () => { throw new Error('must not retry 404'); },
     });
     await assert.rejects(() => loader404.load(), /404/);
     assert.equal(fetches, 1);
-
-    let ceFetches = 0;
-    const loaderCE = createWasmLoader('bad.wasm', {
-      fetch: async () => { ceFetches++; return makeResp(200, payload); },
-      compileStreaming: async (p) => { await p; throw new WebAssembly.CompileError('corrupt wasm'); },
-      waitReady: async () => { throw new Error('must not retry CompileError'); },
-    });
-    await assert.rejects(() => loaderCE.load(), WebAssembly.CompileError);
-    assert.equal(ceFetches, 1);
   }
 
-  // 5. Partial Range progress survives exhausted retries and resumes on manual Retry click.
+  // 5. Partial Range progress survives exhausted retries and resumes on a manual retry.
   {
-    let req = 0, allowFinish = false, compiled = null;
-    const loader = createWasmLoader('index.wasm?v=5', {
+    let allowFinish = false;
+    const loader = createBytesLoader('lazy/openings/hand-opening-v1.bin?v=5', {
       maxStreamAttempts: 1,
       maxStalled: 2,
       fetch: async (_u, init) => {
-        req++;
         const rng = init?.headers?.Range || null;
-        if (!rng) return makeResp(200, payload);
+        if (!rng) throw new TypeError('Failed to fetch');
         const start = Number(rng.match(/bytes=(\d+)-/)[1]);
         if (!allowFinish) {
           if (start === 0) return makeResp(206, payload, { 'content-range': `bytes 0-${payload.length - 1}/${payload.length}` }, 400);
@@ -257,31 +231,23 @@ const {createBytesLoader,createWasmLoader,createAssetCache} = require('../src/we
         }
         return makeResp(206, payload.subarray(start), { 'content-range': `bytes ${start}-${payload.length - 1}/${payload.length}` }, -1);
       },
-      compileStreaming: async (p) => { await p; throw new TypeError('Failed to fetch'); },
-      compile: async (b) => { compiled = new Uint8Array(b); return { ok: true }; },
       waitReady: async () => {},
     });
     await assert.rejects(() => loader.load(), /Failed to fetch/);
     assert.equal(loader.state.offset, 400);
     allowFinish = true;
-    const mod = await loader.load();
-    assert.equal(mod.ok, true);
-    assert.deepEqual(compiled, payload);
+    assert.deepEqual(await loader.load(), payload);
   }
 
   // 6. Server ignoring Range (returns 200) cleanly completes without corrupting buffer.
   {
-    let compiled = null;
-    const loader = createWasmLoader('index.wasm?v=6', {
+    let req = 0;
+    const loader = createBytesLoader('lazy/music/c.z?v=6', {
       maxStreamAttempts: 1,
-      fetch: async () => makeResp(200, payload, { 'content-length': String(payload.length) }),
-      compileStreaming: async (p) => { await p; throw new TypeError('Failed to fetch'); },
-      compile: async (b) => { compiled = new Uint8Array(b); return { ok: true }; },
+      fetch: async () => { req++; return makeResp(200, payload, { 'content-length': String(payload.length) }, req === 1 ? 0 : -1); },
       waitReady: async () => {},
     });
-    const mod = await loader.load();
-    assert.equal(mod.ok, true);
-    assert.deepEqual(compiled, payload);
+    assert.deepEqual(await loader.load(), payload);
   }
 
   // 7. Shared createBytesLoader + createAssetCache: cache-busting ?v=, deduplication, Range resume, release, 404.
@@ -430,5 +396,106 @@ const {createBytesLoader,createWasmLoader,createAssetCache} = require('../src/we
     assert.equal(seen.filter((s) => s.priority === 'low').length, 4);
   }
 
-  console.log('Resilient WASM module loader & lazy asset cache tests passed');
+  // 9. The loading card follows Sloppy's sloppy:loading / sloppy:error events.
+  {
+    const notes = [];
+    let shown = true, dropped = 0, online = true;
+    const ui = { note: (t, r) => notes.push([t, r]), drop: () => { dropped++; shown = false; }, shown: () => shown, isOnline: () => online };
+    const ev = (detail, extra = {}) => ({ detail, prevented: false, preventDefault() { this.prevented = true; }, ...extra });
+    const e = loadingEvents(ui);
+    // retrying before any bytes are kept (tries 1-2), then resumed bytes with a total, then waiting offline
+    let x = ev({ state: 'retrying', tries: 1, loaded: 0, total: 0 });
+    e.loading(x);
+    assert.equal(x.prevented, true);
+    assert.deepEqual(notes.pop(), ['Connection interrupted \u2014 retrying\u2026', false]);
+    e.loading(ev({ state: 'retrying', tries: 4, loaded: 25, total: 100 }));
+    assert.deepEqual(notes.pop(), ['Connection interrupted \u2014 resuming\u2026 (25%)', false]);
+    online = false;
+    e.loading(ev({ state: 'waiting', tries: 5, loaded: 999, total: 1000 }));
+    assert.deepEqual(notes.pop(), ['Waiting for connection\u2026 (99%)', false]);
+    online = true;
+    e.loading(ev({ state: 'waiting', tries: 5, loaded: 0, total: 0 }));
+    assert.deepEqual(notes.pop(), ['Resuming download\u2026', false]);
+    // an asset loader's phases map onto the same words
+    e.bytes({ phase: 'resuming', loaded: 50, total: 200 });
+    assert.deepEqual(notes.pop(), ['Connection interrupted \u2014 resuming\u2026 (25%)', false]);
+    e.bytes({ phase: 'downloading', loaded: 100, total: 200 });
+    assert.deepEqual(notes.pop(), ['Downloading\u2026 (50%)', false]);
+    // a download Sloppy gave up on: the card stays, calm words and Try again; the click calls retry() once
+    let retried = 0;
+    x = ev('could not download index.wasm: the connection kept failing (TypeError: Failed to fetch)', { retry: () => retried++ });
+    e.error(x);
+    assert.equal(x.prevented, true);
+    assert.equal(dropped, 0);
+    assert.deepEqual(notes.pop(), [LOAD_FAILED, true]);
+    e.tryAgain();
+    assert.deepEqual(notes.pop(), ['Retrying\u2026', false]);
+    e.tryAgain();
+    assert.equal(retried, 1);
+    // a real error (404, a panic: no retry) is left to #log, and the card goes
+    x = ev('could not load index.wasm: 404 Not Found', { retry: null });
+    e.error(x);
+    assert.equal(x.prevented, false);
+    assert.equal(dropped, 1);
+    // without the card (a staged capture link), events are left to Sloppy's own #log and "loading…"
+    notes.length = 0;
+    x = ev({ state: 'retrying', tries: 1, loaded: 0, total: 0 });
+    e.loading(x);
+    const x2 = ev('could not download index.wasm: x', { retry: () => {} });
+    e.error(x2);
+    assert.equal(x.prevented, false);
+    assert.equal(x2.prevented, false);
+    assert.equal(notes.length, 0);
+  }
+
+  // 10. sloppy.run waits for a scenario's opening bake, fetched from the start beside the module.
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  {
+    // no bake: run passes the module straight on, calling onReady first
+    const ran = []; let ready = 0;
+    const sl = { run: (m) => { ran.push(m); return 'started'; } };
+    gateRun(sl, { onReady: () => ready++ });
+    assert.equal(await sl.run('mod'), 'started');
+    assert.deepEqual(ran, ['mod']);
+    assert.equal(ready, 1);
+  }
+  {
+    // the bake starts at once; the program starts only once both have come
+    const ran = []; let fetches = 0, finish = null;
+    const sl = { run: (m) => { ran.push(m); } };
+    gateRun(sl, { bake: () => { fetches++; return new Promise((r) => { finish = r; }); } });
+    assert.equal(fetches, 1);
+    const p = sl.run(Promise.resolve('mod'));
+    await tick();
+    assert.deepEqual(ran, []);
+    finish(new Uint8Array(4));
+    await p;
+    assert.deepEqual(ran, ['mod']);
+  }
+  {
+    // a bake that fails for good (404) lets the game make the opening itself
+    const ran = [];
+    const sl = { run: (m) => { ran.push(m); }, report: () => { throw new Error('must not report a 404'); } };
+    const err404 = Object.assign(new Error('could not load x: 404'), { httpStatus: 404 });
+    gateRun(sl, { bake: () => Promise.reject(err404), isPermanent: (e) => e.httpStatus === 404 });
+    await sl.run('mod');
+    assert.deepEqual(ran, ['mod']);
+  }
+  {
+    // a bake download that gave up is reported with a retry; the program starts once the retry brings it
+    const ran = [], reports = []; let fetches = 0;
+    const sl = { run: (m) => { ran.push(m); }, errorText: (e) => String(e), report: (text, retry) => reports.push({ text, retry }) };
+    gateRun(sl, { bake: () => (++fetches === 1 ? Promise.reject(new TypeError('Failed to fetch')) : Promise.resolve(new Uint8Array(4))), isPermanent: () => false });
+    const p = sl.run('mod');
+    await tick(); await tick();
+    assert.equal(reports.length, 1);
+    assert.match(reports[0].text, /scenario: TypeError: Failed to fetch/);
+    assert.deepEqual(ran, []);
+    reports[0].retry();
+    await p;
+    assert.equal(fetches, 2);
+    assert.deepEqual(ran, ['mod']);
+  }
+
+  console.log('Lazy asset loader, cache and loading-card wiring tests passed');
 })().catch((e) => { console.error(e); process.exit(1); });
