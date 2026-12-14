@@ -13,7 +13,7 @@
 // Chromes outlived their tests for 12+ hours. The browser is started in a group of its own
 // (detached), and the whole group is killed on close(), when the tool exits, and on
 // SIGINT/SIGTERM/SIGHUP. A tool killed with SIGKILL runs none of that, so the group also holds a
-// small watchdog (sh) that kills it once the tool's process is gone.
+// small watchdog (sh) that kills it, and removes the profile, once the tool's process is gone.
 import {spawn} from 'node:child_process';
 import {mkdirSync, mkdtempSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -52,8 +52,10 @@ const hook = () => {
 // watchdog is forked twice, so it stays in the group but is not the browser's child: tools that
 // sum the browser's process tree, measure_web.mjs, see the browser alone.)
 const LEADER = `
-watched=$AEGEAN_BROWSER_OWNER
-( ( while kill -0 "$watched" 2>/dev/null; do sleep 1; done; kill -KILL -$$ ) </dev/null >/dev/null 2>&1 & )
+watched=$AEGEAN_BROWSER_OWNER profile=$AEGEAN_BROWSER_PROFILE
+( ( while kill -0 "$watched" 2>/dev/null; do sleep 1; done
+    trap '' TERM; kill -TERM -$$; sleep 1; [ -n "$profile" ] && rm -rf -- "$profile"; kill -KILL -$$
+  ) </dev/null >/dev/null 2>&1 & )
 exec "$@"`;
 
 export function launchBrowser(chrome, args, opts = {}) {
@@ -62,7 +64,7 @@ export function launchBrowser(chrome, args, opts = {}) {
   const profile = mkdtempSync(join(parent, opts.profilePrefix || 'browser-'));
   const flags = [`--user-data-dir=${profile}`, ...args];
   if (!flags.includes('--mute-audio')) flags.unshift('--mute-audio');
-  const env = {...(opts.env || process.env), AEGEAN_BROWSER_OWNER: String(process.pid)};
+  const env = {...(opts.env || process.env), AEGEAN_BROWSER_OWNER: String(process.pid), AEGEAN_BROWSER_PROFILE: profile};
   const proc = spawn('/bin/sh', ['-c', LEADER, 'aegean-browser', chrome, ...flags],
     {env, stdio: opts.stdio || ['ignore', 'ignore', 'pipe'], detached: true});
   proc.profile = profile;
