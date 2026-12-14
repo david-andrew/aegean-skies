@@ -194,17 +194,13 @@
       return tap ? 1 : 0;
     };
   }
-  // Resilient WASM module loader for `--wasm-file` builds.
-  // Tries fast gzipped streaming twice (waiting for tab visibility + network online between
-  // attempts), then falls back to resumable HTTP Range requests (Chromium sends Accept-Encoding:
-  // identity whenever Range is set, so 206 Content-Range offsets are raw WASM bytes even behind
-  // gzip CDNs). Partial progress is retained across manual retries.
-  function createWasmLoader(src, opts = {}) {
+  // Resilient byte loader shared by `--wasm-file` (`index.wasm`) and lazily fetched web assets.
+  // Tries fast gzipped full-body requests first (waiting for tab visibility + network online
+  // between attempts), then falls back to resumable HTTP Range requests (Chromium sends
+  // Accept-Encoding: identity whenever Range is set, so 206 Content-Range offsets are raw bytes
+  // even behind gzip CDNs). Partial progress is retained across manual retries.
+  function createBytesLoader(src, opts = {}) {
     const fetchImpl = opts.fetch || ((u, i) => fetch(u, i));
-    const compileStreaming = opts.compileStreaming !== undefined ? opts.compileStreaming
-      : (typeof WebAssembly !== "undefined" && typeof WebAssembly.compileStreaming === "function"
-        ? (p) => WebAssembly.compileStreaming(p) : null);
-    const compile = opts.compile || ((b) => WebAssembly.compile(b));
     const isVisible = opts.isVisible || (() => typeof document === "undefined" || document.visibilityState !== "hidden");
     const isOnline = opts.isOnline || (() => typeof navigator === "undefined" || navigator.onLine !== false);
     const isFileProtocol = opts.isFileProtocol || (() => typeof location !== "undefined" && location.protocol === "file:");
@@ -214,6 +210,7 @@
     const maxStalled = opts.maxStalled ?? 6;
     const baseDelayMs = opts.baseDelayMs ?? 1000;
     const maxDelayMs = opts.maxDelayMs ?? 8000;
+    const finalize = typeof opts.finalize === "function" ? opts.finalize : (b) => b;
     const waitReady = opts.waitReady || ((delayMs) => new Promise((resolve) => {
       if (!isVisible() || !isOnline()) {
         const wake = () => {
@@ -243,20 +240,10 @@
       }
       return r;
     };
-    const streamOnce = () => {
-      const p = Promise.resolve().then(() => fetchImpl(src)).then(checkOk);
-      if (compileStreaming) {
-        return compileStreaming(p).catch((e) => {
-          if (isPermanent(e)) throw e;
-          if (e instanceof TypeError && /mime|application\/wasm/i.test(String(e.message))) {
-            return Promise.resolve().then(() => fetchImpl(src)).then(checkOk)
-              .then((r) => r.arrayBuffer()).then((b) => compile(b));
-          }
-          throw e;
-        });
-      }
-      return p.then((r) => r.arrayBuffer()).then((b) => compile(b));
-    };
+    const streamOnce = typeof opts.streamFetch === "function"
+      ? () => opts.streamFetch(fetchImpl, checkOk, isPermanent)
+      : () => Promise.resolve().then(() => fetchImpl(src)).then(checkOk)
+          .then((r) => r.arrayBuffer()).then((b) => finalize(new Uint8Array(b)));
     const state = { buf: null, total: 0, offset: 0, streamAttempts: 0 };
     const reportWait = (e, attempt) => {
       onStatus({
@@ -329,7 +316,7 @@
           }
           const bytes = state.buf;
           state.buf = null; state.offset = 0; state.total = 0;
-          return await compile(bytes);
+          return await finalize(bytes);
         } catch (e) {
           if (isPermanent(e)) throw e;
           stalled = state.offset > prevOffset ? 0 : stalled + 1;
@@ -362,7 +349,92 @@
     };
     return { load, state, isPermanent };
   }
-  root.AegeanWeb = { watchQuickTaps, specializeUniforms, chooseTier, QUALITY_MODES, QUALITY_MAX_PIXELS, cappedSize, resolutionPlan, livingStoreEncode, livingStoreDecode, installLivingStorage, createWasmLoader };
+  function createWasmLoader(src, opts = {}) {
+    const compileStreaming = opts.compileStreaming !== undefined ? opts.compileStreaming
+      : (typeof WebAssembly !== "undefined" && typeof WebAssembly.compileStreaming === "function"
+        ? (p) => WebAssembly.compileStreaming(p) : null);
+    const compile = opts.compile || ((b) => WebAssembly.compile(b));
+    return createBytesLoader(src, {
+      ...opts,
+      finalize: compile,
+      streamFetch: (fetchImpl, checkOk, isPermanent) => {
+        const p = Promise.resolve().then(() => fetchImpl(src)).then(checkOk);
+        if (compileStreaming) {
+          return compileStreaming(p).catch((e) => {
+            if (isPermanent(e)) throw e;
+            if (e instanceof TypeError && /mime|application\/wasm/i.test(String(e.message))) {
+              return Promise.resolve().then(() => fetchImpl(src)).then(checkOk)
+                .then((r) => r.arrayBuffer()).then((b) => compile(b));
+            }
+            throw e;
+          });
+        }
+        return p.then((r) => r.arrayBuffer()).then((b) => compile(b));
+      },
+    });
+  }
+  function createAssetCache(opts = {}) {
+    const version = opts.version || "";
+    const loaderOpts = opts.loaderOpts || {};
+    const entries = new Map();
+    const resolveUrl = (path) => version ? path + (path.includes("?") ? "&" : "?") + version : path;
+    const isPermanent = createBytesLoader("", loaderOpts).isPermanent;
+    const load = (path, extraOpts) => {
+      if (!path) return Promise.reject(Object.assign(new Error("empty asset path"), { permanent: true }));
+      let entry = entries.get(path);
+      if (entry && entry.status === 2 && entry.bytes) return Promise.resolve(entry.bytes);
+      if (entry && entry.status === 1 && entry.promise) return entry.promise;
+      if (!entry) {
+        entry = { status: 0, bytes: null, loader: null, promise: null, error: null };
+        entries.set(path, entry);
+      }
+      if (!entry.loader) {
+        entry.loader = createBytesLoader(resolveUrl(path), extraOpts ? { ...loaderOpts, ...extraOpts } : loaderOpts);
+      }
+      entry.status = 1;
+      entry.error = null;
+      entry.promise = entry.loader.load().then((bytes) => {
+        if (entries.get(path) === entry) {
+          entry.bytes = bytes;
+          entry.status = 2;
+          entry.promise = null;
+        }
+        return bytes;
+      }, (e) => {
+        if (entries.get(path) === entry) {
+          entry.error = e;
+          entry.status = -1;
+          entry.promise = null;
+        }
+        throw e;
+      });
+      return entry.promise;
+    };
+    const request = (path) => {
+      if (!path) return -1;
+      const entry = entries.get(path);
+      if (entry && (entry.status === 1 || entry.status === 2 || entry.status === -1)) return entry.status;
+      load(path).catch(() => {});
+      return entries.get(path)?.status ?? 1;
+    };
+    const status = (path) => entries.get(path)?.status ?? 0;
+    const size = (path) => {
+      const e = entries.get(path);
+      return e && e.status === 2 && e.bytes ? e.bytes.byteLength : 0;
+    };
+    const copy = (path, dst) => {
+      const e = entries.get(path);
+      if (!e || e.status !== 2 || !e.bytes || !dst || dst.length !== e.bytes.byteLength) return 0;
+      dst.set(e.bytes);
+      return e.bytes.byteLength;
+    };
+    const release = (path) => {
+      const e = entries.get(path);
+      if (e) { e.bytes = null; entries.delete(path); }
+    };
+    return { load, request, status, size, copy, release, isPermanent, entries };
+  }
+  root.AegeanWeb = { watchQuickTaps, specializeUniforms, chooseTier, QUALITY_MODES, QUALITY_MAX_PIXELS, cappedSize, resolutionPlan, livingStoreEncode, livingStoreDecode, installLivingStorage, createBytesLoader, createWasmLoader, createAssetCache };
   if (typeof module !== "undefined") module.exports = root.AegeanWeb;
   if (typeof Storage !== "undefined") installLivingStorage(Storage.prototype);
   if (typeof WebGL2RenderingContext === "undefined") return;
@@ -928,6 +1000,16 @@
   // gated retries, resumable Range downloads, and a calm in-page retry prompt on failure.
   const wasmEl = typeof document !== "undefined" ? document.getElementById("sloppy-wasm") : null;
   const wasmSrc = wasmEl && wasmEl.getAttribute("data-src");
+  const wasmVersion = wasmSrc && wasmSrc.includes("?") ? wasmSrc.slice(wasmSrc.indexOf("?") + 1) : "";
+  if (root.AegeanWeb && typeof root.AegeanWeb.createAssetCache === "function") {
+    const assetCache = root.AegeanWeb.createAssetCache({ version: wasmVersion });
+    root.AegeanWeb.assets = assetCache;
+    sloppy.env.aegean_asset_request = (p, n) => BigInt(assetCache.request(sloppy.text(p, n)));
+    sloppy.env.aegean_asset_status = (p, n) => BigInt(assetCache.status(sloppy.text(p, n)));
+    sloppy.env.aegean_asset_size = (p, n) => BigInt(assetCache.size(sloppy.text(p, n)));
+    sloppy.env.aegean_asset_copy = (p, n, dst, cap) => BigInt(assetCache.copy(sloppy.text(p, n), sloppy.bytes(dst, cap)));
+    sloppy.env.aegean_asset_release = (p, n) => { assetCache.release(sloppy.text(p, n)); };
+  }
   if (wasmEl && wasmSrc && root.AegeanWeb && typeof root.AegeanWeb.createWasmLoader === "function") {
     wasmEl.remove();
     window.addEventListener("error", (ev) => reportFatal(ev.error || ev.message));
@@ -935,21 +1017,38 @@
       ? Promise.resolve()
       : new Promise((resolve) => window.addEventListener("load", resolve, { once: true }));
     const pctText = (s) => s.total > 0 ? " (" + Math.min(99, Math.round(100 * s.loaded / s.total)) + "%)" : "";
-    const loader = root.AegeanWeb.createWasmLoader(wasmSrc, {
-      onStatus: (s) => {
-        if (!card) return;
-        if (s.phase === "offline") setNote("Waiting for connection\u2026" + pctText(s), false);
-        else if (s.phase === "paused") setNote("Resuming download\u2026" + pctText(s), false);
-        else if (s.phase === "resuming") setNote("Resuming download\u2026" + pctText(s), false);
-        else if (s.phase === "retrying") setNote("Connection interrupted \u2014 retrying\u2026" + pctText(s), false);
-        else if (s.phase === "downloading" && s.total > 0) setNote("Downloading\u2026" + pctText(s), false);
-      }
-    });
+    const handleStatus = (s) => {
+      if (!card) return;
+      if (s.phase === "offline") setNote("Waiting for connection\u2026" + pctText(s), false);
+      else if (s.phase === "paused") setNote("Resuming download\u2026" + pctText(s), false);
+      else if (s.phase === "resuming") setNote("Resuming download\u2026" + pctText(s), false);
+      else if (s.phase === "retrying") setNote("Connection interrupted \u2014 retrying\u2026" + pctText(s), false);
+      else if (s.phase === "downloading" && s.total > 0) setNote("Downloading\u2026" + pctText(s), false);
+    };
+    const loader = root.AegeanWeb.createWasmLoader(wasmSrc, { onStatus: handleStatus });
+    const SCENARIO_BAKES = {
+      strait: "lazy/openings/strait-opening-v1.bin",
+      canal: "lazy/openings/canal-opening-v1.bin",
+      hand: "lazy/openings/hand-opening-v1.bin",
+      newsreel: "lazy/openings/newsreel-opening-v1.bin",
+      wire: "lazy/openings/far-opening-wire-v1.bin",
+      island: "lazy/openings/island-opening-v1.bin",
+      airship: "lazy/openings/airship-opening-v1.bin",
+    };
+    const scenarioKey = keys.find(([k]) => k === "AEGEAN_SCENARIO")?.[1] || "";
+    const scenarioBake = SCENARIO_BAKES[scenarioKey] || null;
+    const assetCache = root.AegeanWeb.assets;
+    let compiledMod = null;
     const startLoad = () => {
       loadErrorHandled = false;
-      const modPromise = loader.load();
+      const modPromise = compiledMod ? Promise.resolve(compiledMod) : loader.load().then((m) => (compiledMod = m));
+      const bakePromise = scenarioBake && assetCache
+        ? assetCache.load(scenarioBake, { onStatus: (s) => { if (compiledMod) handleStatus(s); } })
+            .catch((e) => { if (assetCache.isPermanent(e)) return null; throw e; })
+        : Promise.resolve(null);
       modPromise.catch(() => {});
-      pageLoaded.then(() => modPromise).then((mod) => {
+      bakePromise.catch(() => {});
+      Promise.all([pageLoaded, modPromise, bakePromise]).then(([, mod]) => {
         setNote("", false);
         moduleStarted = true;
         const r = sloppy.run(mod);

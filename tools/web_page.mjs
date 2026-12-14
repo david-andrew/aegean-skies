@@ -10,7 +10,8 @@ import {dirname, basename, join, resolve, normalize, extname, sep} from 'node:pa
 
 const TYPES = {'.html': 'text/html; charset=utf-8', '.wasm': 'application/wasm', '.js': 'text/javascript',
   '.json': 'application/json', '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon',
-  '.webmanifest': 'application/manifest+json', '.bin': 'application/octet-stream', '.css': 'text/css'};
+  '.webmanifest': 'application/manifest+json', '.bin': 'application/octet-stream', '.z': 'application/octet-stream',
+  '.ogg': 'audio/ogg', '.css': 'text/css'};
 
 // true when the page's program is a separate file beside it (`--wasm-file`)
 export const separateModule = (page) =>
@@ -39,8 +40,23 @@ export const openPage = async (page) => {
     if (!info) { res.writeHead(404); res.end(); return; }
     // (cached as GitHub Pages has it: ten minutes, then revalidated by its tag)
     const tag = `"${info.size.toString(16)}-${Math.floor(info.mtimeMs).toString(16)}"`;
-    const head = {'Content-Type': TYPES[extname(path)] ?? 'application/octet-stream', 'Cache-Control': 'max-age=600', 'ETag': tag};
+    const head = {'Content-Type': TYPES[extname(path)] ?? 'application/octet-stream', 'Cache-Control': 'max-age=600', 'ETag': tag, 'Accept-Ranges': 'bytes'};
     if (req.headers['if-none-match'] === tag) { res.writeHead(304, head); res.end(); return; }
+    const rng = req.headers.range;
+    if (rng && info.size > 0) {
+      const m = /^bytes=(\d+)-(\d*)$/.exec(rng);
+      if (m) {
+        const start = Number(m[1]), end = m[2] ? Math.min(info.size - 1, Number(m[2])) : info.size - 1;
+        if (start <= end && start < info.size) {
+          res.writeHead(206, {...head, 'Content-Range': `bytes ${start}-${end}/${info.size}`, 'Content-Length': end - start + 1});
+          createReadStream(path, {start, end}).pipe(res);
+          return;
+        }
+        res.writeHead(416, {...head, 'Content-Range': `bytes */${info.size}`});
+        res.end();
+        return;
+      }
+    }
     res.writeHead(200, {...head, 'Content-Length': info.size});
     createReadStream(path).pipe(res);
   });

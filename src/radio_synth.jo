@@ -7,6 +7,7 @@ use 'radio_station.jo'
 use 'voice_text.jo'
 use 'voice_synth.jo'
 use 'radio_studio.jo'
+use 'web_assets.jo'
 # One mono 16 kHz stream, bounded blocks. No game/global RNG is touched.
 const RADIO_RATE = 16000
 const RADIO_TABLE = 1024
@@ -43,6 +44,8 @@ struct RadioSynth:
     sine: f32[]
     music: MusicSynth = MusicSynth()
     music_ready = false
+    music_pending = -1
+    music_pending_single = false
     sings = false                    # the piece on is a song: her voice over it (src/singer.jo)
     singing = true                   # (false: a song plays as scored, its instrument's tune and no voice: the tools' comparison)
     singer: Singer = Singer()
@@ -87,8 +90,17 @@ make_radio_synth = () -> RadioSynth:
 # Load the announcer once; without its data file (AEGEAN_VOICE_DATA) speech stays off.
 radio_voice_prepare = (s: mut RadioSynth):
     if s.voice_tried: return
+    when TARGET == "wasm":
+        if voice_data_path() == "":
+            st = voice_request_embedded()
+            if st == 1: return
+            if st < 0:
+                s.voice_tried = true
+                return
     s.voice_tried = true
     s.voice_bank = voice_load()
+    when TARGET == "wasm":
+        if voice_data_path() == "": web_asset_release(VOICE_ASSET_PATH)
     if not s.voice_bank.ready: return
     s.voice = make_voice_synth(s.voice_bank)
     # Warm the text stage and the vocoder during loading (first-run costs in the browser), then
@@ -99,7 +111,7 @@ radio_voice_prepare = (s: mut RadioSynth):
     voice_start(s.voice,VoicePlan(),0,0)
 
 radio_synth_prepare = (s: mut RadioSynth):
-    radio_voice_prepare(s)
+    when TARGET != "wasm": radio_voice_prepare(s)
     if s.music_ready: return
     s.music = make_music_synth(); s.music_ready = true
     s.music.events = [MusicEvent(0,1600,60,0,0.6,0.6),MusicEvent(0,1600,60,6,0.6,0.6)]
@@ -161,11 +173,13 @@ radio_piece = (style: RadioStyle, station: int, seconds: f64) -> int: radio_cue(
 # dance programmes the honky-tonk upright.
 # The station's round at this moment (radio_cue).
 radio_music_on_air = (s: mut RadioSynth, seconds: f64):
+    s.music_pending_single = false
     cue = radio_cue(s.style,s.channel,seconds)
     radio_music_load(s,cue.piece,cue.at)
 
 # One piece, this far into it (wrapping round): auditions and the tools.
 radio_music_program = (s: mut RadioSynth, piece: int, seconds: f64):
+    s.music_pending_single = true
     radio_music_load(s,piece,seconds%_piece_seconds(piece))
 
 radio_music_load = (s: mut RadioSynth, piece: int, at: f64):
@@ -174,6 +188,12 @@ radio_music_load = (s: mut RadioSynth, piece: int, at: f64):
     music_set_piano(s.music, s.style != .classical)
     before = s.music.piece
     music_load(s.music,piece)
+    target = clamp(piece,0,MUSIC_PIECES.len()-1)
+    if s.music.piece != target:
+        s.music_pending = target
+        s.sings = false
+        return
+    s.music_pending = -1
     # (a song: her line taken from the freshly loaded score; a piece loaded already has it taken)
     if before != s.music.piece:
         s.sings = s.singing and singer_sings(piece)
@@ -237,6 +257,7 @@ radio_synth_program = (s: mut RadioSynth, style: RadioStyle, seed: int, seconds:
     s.station = StationLevel()
     s.chain.strength = clamp(s.strength,0.0,1.0)
     s.record_mix = 0
+    s.music_pending = -1; s.music_pending_single = false
     if style == .speech: radio_speech_program(s,text,voice,span,seconds)
     else if style != .morse: radio_music_on_air(s,seconds)
 
@@ -261,17 +282,23 @@ radio_render = (s: mut RadioSynth, count: int, strength: f64 = 1.0, detuning: f6
         if not dry: studio_block(s.studio,programme,s.speech_colour)
     else if s.style != .morse:
         if not s.music_ready: radio_music_on_air(s,f64(s.cursor)/f64(RADIO_RATE))
-        # (at a piece's end, the next in the station's round, from its start)
-        loop programme.len() < out.len():
-            if s.music.cursor >= s.music.frames: radio_music_load(s,radio_next_piece(s.style,s.channel,s.music.piece),0.0)
-            part = music_render(s.music,min(out.len()-programme.len(),s.music.frames-s.music.cursor))
-            if part.len() == 0: break
-            if s.sings:
-                # (her voice, against the piece as loud as the piece's own level)
-                voice = singer_render(s.singer,part.len())
-                weight = MUSIC_PIECES[s.music.piece].sung_gain*MUSIC_PIECES[s.music.piece].level
-                loop k in 0..part.len(): part[k] += voice[k]*weight
-            loop v in part: programme.push(v)
+        if s.music_pending >= 0:
+            if s.music_pending_single: radio_music_program(s,s.music_pending,f64(s.cursor)/f64(RADIO_RATE))
+            else: radio_music_on_air(s,f64(s.cursor)/f64(RADIO_RATE))
+        if s.music_pending < 0 and s.music.events.len() > 0:
+            # (at a piece's end, the next in the station's round, from its start)
+            loop programme.len() < out.len():
+                if s.music.cursor >= s.music.frames:
+                    radio_music_load(s,radio_next_piece(s.style,s.channel,s.music.piece),0.0)
+                    if s.music_pending >= 0 or s.music.events.len() == 0: break
+                part = music_render(s.music,min(out.len()-programme.len(),s.music.frames-s.music.cursor))
+                if part.len() == 0: break
+                if s.sings:
+                    # (her voice, against the piece as loud as the piece's own level)
+                    voice = singer_render(s.singer,part.len())
+                    weight = MUSIC_PIECES[s.music.piece].sung_gain*MUSIC_PIECES[s.music.piece].level
+                    loop k in 0..part.len(): part[k] += voice[k]*weight
+                loop v in part: programme.push(v)
         loop programme.len() < out.len(): programme.push(0.0)
     if not dry and levelling and s.style != .morse:station_level_block(s.station,programme)
     loop i in 0..out.len():

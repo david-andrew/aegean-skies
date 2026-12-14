@@ -118,8 +118,8 @@ down(); finger('touchstart', 1, 16, 2); up(2); assert.equal(sample(), 0);
 down(); on.touchcancel(); up(); assert.equal(sample(), 0);
 down(); up(); on.blur(); assert.equal(sample(), 0);
 
-// Resilient WASM module loader (retry, visibility/online gating, Range resume, permanent errors).
-const {createWasmLoader} = require('../src/web_compat.js');
+// Resilient WASM module loader & lazy asset cache (retry, visibility/online gating, Range resume, permanent errors).
+const {createBytesLoader,createWasmLoader,createAssetCache} = require('../src/web_compat.js');
 (async () => {
   const payload = new Uint8Array(1000);
   for (let i = 0; i < payload.length; i++) payload[i] = (i * 37 + 11) & 255;
@@ -284,5 +284,65 @@ const {createWasmLoader} = require('../src/web_compat.js');
     assert.deepEqual(compiled, payload);
   }
 
-  console.log('Resilient WASM module loader tests passed');
+  // 7. Shared createBytesLoader + createAssetCache: cache-busting ?v=, deduplication, Range resume, release, 404.
+  {
+    const urls = [], ranges = [];
+    let req = 0;
+    const cache = createAssetCache({
+      version: 'v=deadbeef',
+      loaderOpts: {
+        maxStreamAttempts: 1,
+        waitReady: async () => {},
+        fetch: async (url, init) => {
+          req++;
+          urls.push(url);
+          const rng = init?.headers?.Range || null;
+          ranges.push(rng);
+          if (url.includes('missing.bin')) return makeResp(404, new Uint8Array(0));
+          if (!rng) return makeResp(200, payload, {}, 0); // abort first full-body attempt
+          const start = Number(rng.match(/bytes=(\d+)-/)[1]);
+          const abortAt = start === 0 ? 300 : -1;
+          return makeResp(206, payload.subarray(start), { 'content-range': `bytes ${start}-${payload.length - 1}/${payload.length}` }, abortAt);
+        },
+      },
+    });
+    assert.equal(cache.status('lazy/openings/hand-opening-v1.bin'), 0);
+    // Deduplicate concurrent requests while in flight.
+    const p1 = cache.load('lazy/openings/hand-opening-v1.bin');
+    assert.equal(cache.request('lazy/openings/hand-opening-v1.bin'), 1);
+    const p2 = cache.load('lazy/openings/hand-opening-v1.bin');
+    assert.equal(p1, p2);
+    const got = await p1;
+    assert.deepEqual(got, payload);
+    assert.equal(cache.status('lazy/openings/hand-opening-v1.bin'), 2);
+    assert.equal(cache.size('lazy/openings/hand-opening-v1.bin'), payload.length);
+    const dst = new Uint8Array(payload.length);
+    assert.equal(cache.copy('lazy/openings/hand-opening-v1.bin', dst), payload.length);
+    assert.deepEqual(dst, payload);
+    assert.deepEqual(urls, [
+      'lazy/openings/hand-opening-v1.bin?v=deadbeef',
+      'lazy/openings/hand-opening-v1.bin?v=deadbeef',
+      'lazy/openings/hand-opening-v1.bin?v=deadbeef',
+    ]);
+    assert.deepEqual(ranges, [null, 'bytes=0-', 'bytes=300-']);
+    cache.release('lazy/openings/hand-opening-v1.bin');
+    assert.equal(cache.status('lazy/openings/hand-opening-v1.bin'), 0);
+    assert.equal(cache.size('lazy/openings/hand-opening-v1.bin'), 0);
+
+    // Permanent 404 fails once and stays -1 without re-fetching on request().
+    const before404 = req;
+    await assert.rejects(() => cache.load('lazy/openings/missing.bin'), /404/);
+    assert.equal(cache.status('lazy/openings/missing.bin'), -1);
+    assert.equal(cache.request('lazy/openings/missing.bin'), -1);
+    assert.equal(req, before404 + 1);
+
+    // Direct createBytesLoader smoke check.
+    const direct = await createBytesLoader('lazy/music/adagietto.z', {
+      fetch: async () => makeResp(200, payload),
+      waitReady: async () => {},
+    }).load();
+    assert.deepEqual(direct, payload);
+  }
+
+  console.log('Resilient WASM module loader & lazy asset cache tests passed');
 })().catch((e) => { console.error(e); process.exit(1); });
