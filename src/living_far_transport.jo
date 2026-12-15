@@ -24,6 +24,9 @@ use 'living_caravan_audit.jo'
 # lies there; one leaving another berth bends back onto the lane over its first. The bend is
 # part of the journey's own pose at each progress, so a ship is in the same place whether
 # anyone watches or not, and the lane's length (so every arrival tick) is unchanged.
+# The economy reckons a ship where its lane has it (FarVehicle.pos: the lane's end in harbour,
+# as before berths); its hull lies that plus far_vehicle_drawn_offset, from the same saved
+# state. Its ledger, its wars and its rescues are therefore those it had before berths.
 const FAR_BERTH_BEND_MM = 150000      # (sea_routes.jo's COASTER_BERTH_BEND)
 const FAR_BERTH_ASTERN_MM = 40000     # (a coaster lying bow in backs out this far before winding)
 const FAR_BERTH_TURN_MM = 140000      # (and has turned onto the lane by here; one coming in
@@ -43,20 +46,36 @@ far_berth_yaw = (w: World, place: int, slot: int) -> f64?:
     b[slot].yaw
 
 # A berth no other ship lies at or has been given (0 when the harbour has no others, or all are taken).
+# (whether `holder` still has berth `b` of `place`: lying in it, or bound for it)
+_berth_held = (w: World, place: int, b: int, holder: int) -> bool:
+    if holder<0 or holder>=w.far.vehicles.len(): return false
+    v=w.far.vehicles[holder]
+    if v.kind!=.ship: return false
+    if v.journey<0: return v.place==place and v.berth==b
+    if not (v.journey in w.far.journeys): return false
+    j=w.far.journeys[v.journey]
+    j.destination==place and j.to_berth==b
+
+# A berth no other ship lies at or has been given (0 when the harbour has no others, or all are
+# taken). Each berth remembers the ship last given it (FarHarbor.holders), which holds it only
+# while its own state still puts it there: nothing else has to be kept in step.
 far_free_berth = (w: World, place: int, vehicle: int) -> int:
     if not (place in w.far.harbors): return 0
     n=w.far.harbors[place].berths.len()
     if n<=1: return 0
-    taken: bool[]
-    loop i in 0..n: taken.push(false)
-    loop v in w.far.vehicles:
-        if v.id!=vehicle and v.kind==.ship and v.journey<0 and v.place==place and v.berth>=0 and v.berth<n: taken[v.berth]=true
-    loop j in w.far.journeys.values():
-        if j.vehicle!=vehicle and j.destination==place and j.to_berth>=0 and j.to_berth<n and w.far.vehicles[j.vehicle].kind==.ship: taken[j.to_berth]=true
+    holders=w.far.harbors[place].holders
     loop i in 0..n:
-        if not taken[i]: return i
+        holder=if i<holders.len(): holders[i] else: -1
+        if holder==vehicle or not _berth_held(w,place,i,holder): return i
     caravan_audit("berth.full")
     0
+
+_hold_berth = (w: mut World, place: int, b: int, vehicle: int):
+    if not (place in w.far.harbors) or b<0 or b>=w.far.harbors[place].berths.len(): return
+    holders=w.far.harbors[place].holders
+    loop holders.len()<=b: holders.push(-1)
+    holders[b]=vehicle
+    w.far.harbors[place].holders=holders
 
 # A coaster is given its berth as it closes the harbour: at the first world minute it is within
 # FAR_BERTH_CHOOSE_MM of the lane's end (a minute's movement is the same whether it is watched
@@ -67,29 +86,57 @@ far_choose_berth = (w: mut World, journey: int):
     if not (journey in w.far.journeys): return
     j=w.far.journeys[journey]
     if j.to_berth>=0: return
-    w.far.journeys[journey].to_berth=if w.far.vehicles[j.vehicle].kind==.ship: far_free_berth(w,j.destination,j.vehicle) else: 0
+    if w.far.vehicles[j.vehicle].kind!=.ship: w.far.journeys[journey].to_berth=0; return
+    b=far_free_berth(w,j.destination,j.vehicle)
+    w.far.journeys[journey].to_berth=b
+    _hold_berth(w,j.destination,b,j.vehicle)
 
-far_choose_berths = (w: mut World):
-    ids=w.far.journeys.keys(); ids.sort()
-    loop id in ids:
-        j=w.far.journeys[id]
-        if j.to_berth>=0 or w.far.vehicles[j.vehicle].kind!=.ship: continue
-        if j.link<0 or j.link>=w.far.links.len() or w.far.links[j.link].length_mm-journey_progress_mm(w,j)>FAR_BERTH_CHOOSE_MM+FAR_BERTH_BEND_MM: continue
-        if far_leg_total_mm(w,j)-far_leg_along_mm(w,j,j.segment,j.progress_mm)<=FAR_BERTH_CHOOSE_MM: far_choose_berth(w,id)
+# (the minute's look for a journey still without a berth: whether it is now close enough. The
+# lane from the end of its present segment is never shorter than the straight line, so most
+# ships at sea are passed over on the link's own points without looking further.)
+_far_berth_due = (w: World, j: FarJourney) -> bool:
+    if j.to_berth>=0 or j.link<0 or j.link>=w.far.links.len(): return false
+    n=w.far.links[j.link].points.len()
+    if n<2: return false
+    s=min(j.segment+1,n-1)
+    next=w.far.links[j.link].points[if j.forward: s else: n-1-s]
+    end=w.far.links[j.link].points[if j.forward: n-1 else: 0]
+    if f64(length((next-end).xz))*1000.0>f64(FAR_BERTH_CHOOSE_MM): return false
+    far_leg_marks(w,j.link,j.forward,j.segment,f64(j.progress_mm),f64(FAR_BERTH_CHOOSE_MM)).1<=f64(FAR_BERTH_CHOOSE_MM)
 
-_leg_span_mm = (w: World, j: FarJourney, segment: int) -> int:
-    pn=w.far.links[j.link].points.len()
-    i0=if j.forward: segment else: pn-1-segment
-    i1=if j.forward: segment+1 else: pn-2-segment
-    int(round(f64(length(w.far.links[j.link].points[i1]-w.far.links[j.link].points[i0]))*1000.0))
+# (whether `at` could be within `mm` of either end of the leg by the lane: a bend is only ever
+# off the lane there, and the lane is never shorter than the straight line)
+far_leg_near_ends = (w: World, link: int, forward: bool, at: vec3, mm: int) -> bool:
+    n=w.far.links[link].points.len()
+    if n==0: return false
+    reach=f64(mm)/1000.0+1.0
+    f64(length((at-w.far.links[link].points[0]).xz))<=reach or f64(length((at-w.far.links[link].points[n-1]).xz))<=reach
 
-far_leg_along_mm = (w: World, j: FarJourney, segment: int, progress: int) -> int:
-    result=progress
-    loop k in 0..min(segment,w.far.links[j.link].points.len()-1): result+=_leg_span_mm(w,j,k)
-    result
+_leg_span_mm = (w: World, link: int, forward: bool, segment: int) -> int:
+    pn=w.far.links[link].points.len()
+    i0=if forward: segment else: pn-1-segment
+    i1=if forward: segment+1 else: pn-2-segment
+    int(round(f64(length(w.far.links[link].points[i1]-w.far.links[link].points[i0]))*1000.0))
 
-far_leg_total_mm = (w: World, j: FarJourney) -> int:
-    far_leg_along_mm(w,j,w.far.links[j.link].points.len()-1,0)
+# How far a journey at `progress` mm into `segment` is from its leg's start and from its end,
+# each exact up to `cap` mm and otherwise some length over it: only the ends of a leg matter
+# here, so a long lane is not walked every minute for every ship on it.
+far_leg_marks = (w: World, link: int, forward: bool, segment: int, progress: f64, cap: f64) -> (f64,f64):
+    n=w.far.links[link].points.len()-1
+    if n<=0: return (0.0,0.0)
+    s=min(segment,n)
+    along=if s>=n: 0.0 else: progress
+    k=0
+    loop k<s and along<=cap:
+        along+=f64(_leg_span_mm(w,link,forward,k)); k+=1
+    left=if s>=n: 0.0 else: max(0.0,f64(_leg_span_mm(w,link,forward,s))-progress)
+    k=n-1
+    loop k>s and left<=cap:
+        left+=f64(_leg_span_mm(w,link,forward,k)); k-=1
+    (along,left)
+
+# (the cap far_berth_bend and far_leg_heading need: both ends exact up to twice the bend)
+const FAR_BERTH_MARKS_MM = 2*FAR_BERTH_BEND_MM
 
 _berth_ease = (x: f64) -> f64:
     t=clamp(x,0.0,1.0); t*t*(3.0-2.0*t)
@@ -98,11 +145,12 @@ _berth_ease_slope = (x: f64) -> f64: if x<=0.0 or x>=1.0: 0.0 else: 6.0*x*(1.0-x
 far_berth_bends = (w: World, j: FarJourney) -> bool:
     (j.from_berth>0 or j.to_berth>0) and w.far.vehicles[j.vehicle].kind==.ship
 
-# The bend's offset from the lane at `along` millimetres of `total`, and its change per metre.
-far_berth_bend = (w: World, j: FarJourney, along: f64, total: f64) -> (vec3,vec3):
+# The bend's offset from the lane `along` mm from the leg's start and `left` mm from its end
+# (far_leg_marks with FAR_BERTH_MARKS_MM), and its change per metre.
+far_berth_bend = (w: World, j: FarJourney, along: f64, left: f64) -> (vec3,vec3):
     if not far_berth_bends(w,j): return (vec3(0,0,0),vec3(0,0,0))
-    span=min(f64(FAR_BERTH_BEND_MM),max(1.0,total*0.5))
-    a=along/span; r=(total-along)/span
+    span=min(f64(FAR_BERTH_BEND_MM),max(1.0,(along+left)*0.5))
+    a=along/span; r=left/span
     o0=far_berth_offset(w,j.origin,j.from_berth); o1=far_berth_offset(w,j.destination,j.to_berth)
     (o0*f32(1.0-_berth_ease(a))+o1*f32(1.0-_berth_ease(r)),o0*f32(-_berth_ease_slope(a)*1000.0/span)+o1*f32(_berth_ease_slope(r)*1000.0/span))
 
@@ -115,7 +163,7 @@ _wrap_angle = (a: f64) -> f64:
 # A coaster's heading on its leg: along its way, except that it leaves a berth it lies in bow
 # first by backing out and winding onto the lane, and comes round to its next berth's heading
 # on the way in. `course` is the way it is going (atan2 of its velocity).
-far_leg_heading = (w: World, j: FarJourney, along: f64, total: f64, course: f64) -> f64:
+far_leg_heading = (w: World, j: FarJourney, along: f64, left: f64, course: f64) -> f64:
     if w.far.vehicles[j.vehicle].kind!=.ship: return course
     heading=course
     if let start=far_berth_yaw(w,j.origin,j.from_berth):
@@ -123,46 +171,60 @@ far_leg_heading = (w: World, j: FarJourney, along: f64, total: f64, course: f64)
         astern=if abs(turn)>1.5707963: f64(FAR_BERTH_ASTERN_MM) else: 0.0
         if along<f64(FAR_BERTH_TURN_MM): heading=start+turn*_berth_ease((along-astern)/(f64(FAR_BERTH_TURN_MM)-astern))
     if let end=far_berth_yaw(w,j.destination,j.to_berth):
-        left=total-along
         if left<f64(FAR_BERTH_TURN_MM): heading=heading+_wrap_angle(end-heading)*_berth_ease(1.0-left/f64(FAR_BERTH_TURN_MM))
     _wrap_angle(heading)
 
-# The end of a ship's own service lane at a harbour, where berth 0 is.
-_far_lane_end = (w: World, v: FarVehicle, place: int) -> vec3?:
-    loop route in [v.route,v.relief_service]:
-        if route<0 or route>=w.far.links.len(): continue
-        l=w.far.links[route]
-        if l.mode==.ship and l.points.len()>0 and (l.a==place or l.b==place): return if l.a==place: l.points[0] else: l.points[l.points.len()-1]
-    if not (place in w.far.harbors) or w.far.harbors[place].berths.len()==0: return none
-    w.far.harbors[place].berths[0].at
+# Where a ship's hull lies relative to FarVehicle.pos, and the change to its velocity: in
+# harbour, its berth's offset from the lanes' end; under way, the bend to or from a berth.
+far_vehicle_drawn_offset = (w: World, v: FarVehicle) -> (vec3,vec3):
+    none_=(vec3(0,0,0),vec3(0,0,0))
+    if v.kind!=.ship: return none_
+    if v.journey<0: return if v.place>=0: (far_berth_offset(w,v.place,v.berth),vec3(0,0,0)) else: none_
+    if not (v.journey in w.far.journeys): return none_
+    j=w.far.journeys[v.journey]
+    if j.link<0 or j.link>=w.far.links.len() or not far_berth_bends(w,j) or not far_leg_near_ends(w,j.link,j.forward,v.pos,FAR_BERTH_BEND_MM): return none_
+    marks=far_leg_marks(w,j.link,j.forward,j.segment,f64(j.progress_mm),f64(FAR_BERTH_MARKS_MM))
+    bend=far_berth_bend(w,j,marks.0,marks.1)
+    (bend.0,if length(v.velocity)>0.001: bend.1*f32(f64(j.speed_mm_sec)/1000.0) else: vec3(0,0,0))
 
-# Coasters in one harbour each lie at a berth of their own. A world's opening puts every ship
-# of a harbour at its lane's end, and saves from before berths kept them there: moor each at a
+far_vehicle_drawn_pos = (w: World, v: FarVehicle) -> vec3:
+    v.pos+far_vehicle_drawn_offset(w,v).0
+
+# Coasters in one harbour each lie at a berth of their own. A world's opening has every ship
+# of a harbour at its lane's end, and saves from before berths kept them there: give each a
 # free berth while the world is made or loaded, before anything is drawn.
 # Ships already apart are left alone.
 far_settle_berths = (w: mut World):
-    places=w.far.harbors.keys(); places.sort()
-    loop place in places:
+    # (one pass over the journeys and one over the ships; FarHarbor.holders made afresh)
+    holders: {int: int[]}
+    loop place in w.far.harbors.keys():
         n=w.far.harbors[place].berths.len()
         if n<=1: continue
-        taken: bool[]
-        loop i in 0..n: taken.push(false)
-        loose: int[]
-        loop j in w.far.journeys.values():
-            if j.destination==place and j.to_berth>=0 and j.to_berth<n and w.far.vehicles[j.vehicle].kind==.ship: taken[j.to_berth]=true
-        loop v in w.far.vehicles:
-            if v.kind!=.ship or v.journey>=0 or v.place!=place: continue
-            if v.berth>=0 and v.berth<n and not taken[v.berth]: taken[v.berth]=true
-            else: loose.push(v.id)
-        loop id in loose:
+        list: int[]
+        loop i in 0..n: list.push(-1)
+        holders[place]=list
+    loop j in w.far.journeys.values():
+        if not (j.destination in holders) or j.to_berth<0 or w.far.vehicles[j.vehicle].kind!=.ship: continue
+        list=holders[j.destination]
+        if j.to_berth<list.len(): list[j.to_berth]=j.vehicle; holders[j.destination]=list
+    loose: {int: int[]}
+    loop v in w.far.vehicles:
+        if v.kind!=.ship or v.journey>=0 or not (v.place in holders): continue
+        list=holders[v.place]
+        if v.berth>=0 and v.berth<list.len() and list[v.berth]<0: list[v.berth]=v.id; holders[v.place]=list
+        else:
+            ids=loose.get(v.place,[]); ids.push(v.id); loose[v.place]=ids
+    places=loose.keys(); places.sort()
+    loop place in places:
+        list=holders[place]
+        loop id in loose[place]:
             free=0
-            loop i in 0..n:
-                if not taken[i]: free=i; break
-            taken[free]=true
-            v=w.far.vehicles[id]
-            if let end=_far_lane_end(w,v,place):
-                w.far.vehicles[id].berth=free
-                w.far.vehicles[id].pos=end+far_berth_offset(w,place,free)
+            loop i in 0..list.len():
+                if list[i]<0: free=i; break
+            list[free]=id
+            w.far.vehicles[id].berth=free
+        holders[place]=list
+    loop place, list in holders: w.far.harbors[place].holders=list
 
 # A paid sale may finance actual extra teams while everyone is still at the counter.
 # Use their space now, within the buyer's original signed quantity/price/deadline;
@@ -440,6 +502,9 @@ _far_land = (w: mut World, id: int, v: FarVehicle):
 # One journey's movement to tick: far_advance_transport's step for each of its journeys.
 far_advance_journey = (w: mut World, id: int, tick: int, only_vehicle: int = -1, scene_owner: bool = false, accepts: (vec3,vec3) -> bool = (p: vec3,v: vec3) -> bool: true):
     j = w.far.journeys[id]
+    # (a berth is chosen by the minute, watched or not, so who watches does not decide it)
+    if not scene_owner and _far_berth_due(w,j) and w.far.vehicles[j.vehicle].kind==.ship:
+        far_choose_berth(w,id); j=w.far.journeys[id]
     # (a watched hull already lying at its lane's end is the minute's to book in, as if unwatched)
     berthed=j.link>=0 and j.link<w.far.links.len() and j.segment>=w.far.links[j.link].points.len()-1
     if (only_vehicle>=0 and j.vehicle!=only_vehicle) or (w.far.vehicles[j.vehicle].scene_owned and not scene_owner and not berthed) or w.far.vehicles[j.vehicle].battle>=0: return
@@ -510,18 +575,21 @@ far_advance_journey = (w: mut World, id: int, tick: int, only_vehicle: int = -1,
     delta=b-a
     velocity=if length(delta)>0.001: normalize(delta)*f32(f64(j.speed_mm_sec)/1000.0) else: vec3(0,0,0)
     predicted=if at_end: a else: mix(a,b,f32(f64(progress)/max(1.0,f64(length(delta))*1000.0)))
-    bend=(vec3(0,0,0),vec3(0,0,0))
-    if j.to_berth<0 and w.far.vehicles[j.vehicle].kind==.ship and (at_end or far_leg_total_mm(w,j)-far_leg_along_mm(w,j,segment,progress)<=FAR_BERTH_BEND_MM):
+    ship=v.kind==.ship
+    near_end=ship and (j.from_berth>0 or j.to_berth!=0) and far_leg_near_ends(w,j.link,j.forward,predicted,FAR_BERTH_BEND_MM)
+    marks=if near_end: far_leg_marks(w,j.link,j.forward,segment,f64(progress),f64(FAR_BERTH_MARKS_MM)) else: (1.0e9,1.0e9)
+    if j.to_berth<0 and ship and marks.1<=f64(FAR_BERTH_BEND_MM):
         far_choose_berth(w,id); j=w.far.journeys[id]
+    # (the hull itself, where the scene must find room for it, lies off the lane on a bend)
+    hull_at=predicted; hull_velocity=velocity
     if far_berth_bends(w,j):
-        total=far_leg_total_mm(w,j)
-        bend=far_berth_bend(w,j,f64(if at_end: total else: far_leg_along_mm(w,j,segment,progress)),f64(total))
-        predicted+=bend.0
-        if not at_end: velocity+=bend.1*f32(f64(j.speed_mm_sec)/1000.0)
-    if not accepts(predicted,velocity):
+        bend=far_berth_bend(w,j,marks.0,marks.1)
+        hull_at+=bend.0
+        if not at_end: hull_velocity+=bend.1*f32(f64(j.speed_mm_sec)/1000.0)
+    if not accepts(hull_at,hull_velocity):
         hold_far_hull(w,j.vehicle,.approach,"The physical hull cannot clear the published approach.")
-        w.far.vehicles[j.vehicle].hold!.obstruction=predicted
-        w.far.vehicles[j.vehicle].hold!.approach_velocity=velocity
+        w.far.vehicles[j.vehicle].hold!.obstruction=hull_at
+        w.far.vehicles[j.vehicle].hold!.approach_velocity=hull_velocity
         return
     w.far.journeys[id].segment = segment; w.far.journeys[id].progress_mm = progress
     if at_end:
@@ -540,7 +608,6 @@ far_advance_journey = (w: mut World, id: int, tick: int, only_vehicle: int = -1,
 
 _far_transport_minute = (w: mut World, checked_economy: bool = false):
     if not far_transport_begin(w,checked_economy): return
-    far_choose_berths(w)
     far_advance_transport(w,w.tick)
     far_crew_meals(w)
     if guard_blocked(): return
