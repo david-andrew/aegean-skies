@@ -4,7 +4,11 @@
 // --user-data-dir=<a fresh profile>, and gives back its ChildProcess (stderr, exitCode, 'exit' as
 // before) with:
 //   .profile   the profile directory: under opts.profileParent if given, else $AEGEAN_SCRATCH if
-//              set, else os.tmpdir(); removed on close
+//              set, else ~/dev/tmp/aegean-browser where ~/dev/tmp exists (the shared desktop's
+//              scratch), else os.tmpdir() (CI); removed on close. Not /tmp on the desktop: inside
+//              the flatpak Chrome /tmp is a small tmpfs under /run/user that every runtime on the
+//              machine shares, and on 2026-12-15 leftover profiles there filled it and broke
+//              other projects' containers.
 //   .close()   stop it (SIGTERM to its whole process group, SIGKILL after opts.graceMs, 5 s) and
 //              remove the profile; safe to call twice
 //
@@ -15,8 +19,8 @@
 // SIGINT/SIGTERM/SIGHUP. A tool killed with SIGKILL runs none of that, so the group also holds a
 // small watchdog (sh) that kills it, and removes the profile, once the tool's process is gone.
 import {spawn} from 'node:child_process';
-import {mkdirSync, mkdtempSync, rmSync} from 'node:fs';
-import {tmpdir} from 'node:os';
+import {existsSync, mkdirSync, mkdtempSync, rmSync} from 'node:fs';
+import {homedir, tmpdir} from 'node:os';
 import {join} from 'node:path';
 
 const live = new Set();
@@ -59,7 +63,8 @@ watched=$AEGEAN_BROWSER_OWNER profile=$AEGEAN_BROWSER_PROFILE
 exec "$@"`;
 
 export function launchBrowser(chrome, args, opts = {}) {
-  const parent = opts.profileParent || process.env.AEGEAN_SCRATCH || tmpdir();
+  const scratch = join(homedir(), 'dev', 'tmp');
+  const parent = opts.profileParent || process.env.AEGEAN_SCRATCH || (existsSync(scratch) ? join(scratch, 'aegean-browser') : tmpdir());
   mkdirSync(parent, {recursive: true});
   const profile = mkdtempSync(join(parent, opts.profilePrefix || 'browser-'));
   const flags = [`--user-data-dir=${profile}`, ...args];
