@@ -12,7 +12,7 @@ use 'living_war_rescue.jo'
 use 'deeds.jo'
 use 'rescue_exchange.jo'
 
-prepare_war_scene = (w: mut World, fleet: VesselFleet, b: mut Battle, observer: vec3):
+prepare_war_scene = (w: mut World, fleet: mut VesselFleet, b: mut Battle, observer: vec3):
     if not b.enabled: return
     b.next_serial=max(b.next_serial,w.war.round_serial)
     loop r in w.war.rounds:
@@ -20,6 +20,14 @@ prepare_war_scene = (w: mut World, fleet: VesselFleet, b: mut Battle, observer: 
         loop old in b.rounds:
             if old.serial==r.serial: exists=true
         if not exists and b.rounds.len()<COMBAT_MAX_ROUNDS: b.rounds.push(Round(r.position,r.velocity,r.owner,r.side,r.damage,age=r.age,tracer=r.tracer,serial=r.serial))
+    # A contact near the pilot is fought out as the world's minute will resolve it with its own
+    # saved roll (advance_war_contacts), watched or not: whether anyone saw a battle changes
+    # nothing in its outcome. The roll is known from the contact's start, so are the hull losses
+    # it books (war_hit_plan): the scene delivers them as hits, each a round fired with real
+    # ballistics to land when its share of the damage is due, and the shots between them go wide.
+    # The minute then finds the hulls as the hits left them. The player's own fire is the
+    # player's, and does what it hits (sync_far_vessels books it).
+    staged: {int: int}
     ids=w.war.contacts.keys(); ids.sort()
     loop id in ids:
         c=w.war.contacts[id]
@@ -28,33 +36,60 @@ prepare_war_scene = (w: mut World, fleet: VesselFleet, b: mut Battle, observer: 
         if ua.vehicle<0 or ub.vehicle<0: continue
         va=w.far.vehicles[ua.vehicle]; vb=w.far.vehicles[ub.vehicle]
         a=vessel_index(fleet,FAR_VESSEL_BASE+va.id); z=vessel_index(fleet,FAR_VESSEL_BASE+vb.id)
-        near=length(c.pos-observer)<6000 and a>=0 and z>=0 and va.kind==.ship and vb.kind==.ship
-        if not near:
-            if c.state==.physical:
-                # Fold with actual damage and the same saved random variate, no second roll.
-                w.war.contacts[id].state=.pending
-                w.war.contacts[id].resolves=max(w.minute+5,c.resolves)
-            continue
-        w.war.contacts[id].state=.physical; w.war.contacts[id].physical_seen=true
-        ships=[fleet.ships[a],fleet.ships[z]]; units=[c.a,c.b]
+        if not (length(c.pos-observer)<6000 and a>=0 and z>=0 and va.kind==.ship and vb.kind==.ship): continue
+        ships=[a,z]; vehicles=[va,vb]
         loop k in 0..2:
-            u=w.war.units[units[k]]; ship=ships[k]; target=ships[1-k]
-            if ship.health<=0.35 or u.stock.qty[8]<3 or w.tick<c.next_shot_tick[k] or b.rounds.len()>=COMBAT_MAX_ROUNDS or w.war.rounds.len()>=128: continue
-            relative=target.position-ship.position
-            if length(relative)>850 or length(relative)<15: continue
-            origin=ship.position+vec3(0,3.5,0)
+            shooter=fleet.ships[ships[k]]; t=ships[1-k]; target=fleet.ships[t]; tv=vehicles[1-k]
+            plan=war_hit_plan(w,c,k)
+            relative=target.position-shooter.position
             range=f64(length(relative)); flight=range/420.0
+            origin=shooter.position+vec3(0,3.5,0)
             aim=target.position+target.velocity*f32(flight)+vec3(0,f32(2.0+4.905*flight*flight),0)
-            # Accuracy follows the same saved force readiness used for abstract odds.
-            precision=f64(war_power(w,units[k]))/f64(max(1,war_power(w,c.a)+war_power(w,c.b)))
-            spread=(1.0-precision)*max(24.0,range*0.04)
             seed=int(c.seed%u64(1000000))
-            aim+=vec3(f32(combat_noise(seed,ship.id,c.shots[k],0)*spread),f32(combat_noise(seed,ship.id,c.shots[k],1)*spread*0.25),f32(combat_noise(seed,ship.id,c.shots[k],2)*spread))
-            if not war_spend(w,units[k],8,3): continue
-            dir=normalize(aim-origin)
-            b.rounds.push(Round(origin,ship.velocity+dir*420.0,ship.id,ship.side,0.075,serial=b.next_serial))
-            b.next_serial+=1
-            w.war.contacts[id].shots[k]+=1; w.war.contacts[id].next_shot_tick[k]=w.tick+45
+            # (the hits already due: what the target has lost to them, shown on its hull as each lands)
+            delivered=0
+            loop i in 0..plan.len():
+                hit=plan[i]
+                if hit.0<=w.tick: delivered+=hit.1
+                # (the round for a hit leaves the gun its flight time before the hit is due)
+                else if hit.0-int(flight*60.0)<=w.tick and not ("{id}:{k}:{i}" in b.show_fired) and b.rounds.len()<COMBAT_MAX_ROUNDS and range>=15:
+                    b.rounds.push(Round(origin,shooter.velocity+normalize(aim-origin)*420.0,shooter.id,shooter.side,0.0,serial= -1))
+                    b.show_fired["{id}:{k}:{i}"]=true
+            staged[tv.id]=delivered
+            want=f64(tv.hull-delivered)/1000.0
+            if fleet.ships[t].health>want+0.0005: damage_vessel(fleet,target.id,fleet.ships[t].health-want,shooter.id)
+            # (and between them the guns' ordinary fire, laid wide of her)
+            key=id*2+k
+            if shooter.health<=0.35 or w.tick<b.show_next.get(key,-1) or b.rounds.len()>=COMBAT_MAX_ROUNDS or range>850 or range<15: continue
+            shot=b.show_count.get(key,0)
+            side=normalize(vec3(-relative.z,0,relative.x))*f32((if combat_noise(seed,shooter.id,shot,0)<0: -1.0 else: 1.0)*(12.0+abs(combat_noise(seed,shooter.id,shot,1))*30.0))
+            wide=aim+side+relative*f32(combat_noise(seed,shooter.id,shot,2)*0.04)
+            b.rounds.push(Round(origin,shooter.velocity+normalize(wide-origin)*420.0,shooter.id,shooter.side,0.0,serial= -1))
+            b.show_count[key]=shot+1; b.show_next[key]=w.tick+45
+    set_far_staged_loss(staged)
+
+# The hits of contact `c` side `k` (0: c.a firing on c.b) lands, as (tick, hull points), from its
+# saved roll: the loser loses 650 and the winner 150 (as far as their hulls go), as the world's
+# minute books it at c.resolves. Spread over the contact, the last a world minute before it
+# resolves; whichever hull they leave at 350 or under is disabled only by the last of them.
+const WAR_HIT = 50
+war_hit_plan = (w: World, c: WarContact, k: int) -> (int,int)[]:
+    winner=if int(mix64(c.seed)%u64(1000000))<c.probability: 0 else: 1
+    target=w.far.vehicles[w.war.units[if k==0: c.b else: c.a].vehicle]
+    total=min(if k==winner: 650 else: 150,max(0,target.hull))
+    if total<=0: return []
+    n=(total+WAR_HIT-1)/WAR_HIT
+    start=c.started*TICKS_PER_MINUTE+120; finish=c.resolves*TICKS_PER_MINUTE-TICKS_PER_MINUTE
+    # (the winner's hits run to the end; the loser's, while it still can, in the first half)
+    if k!=winner: finish=start+(finish-start)/2
+    seed=int(c.seed%u64(1000000))
+    result: (int,int)[]
+    loop i in 0..n:
+        gap=f64(finish-start)/f64(n+1)
+        at=start+int(gap*f64(i+1)+combat_noise(seed,k,i,3)*gap*0.3)
+        result.push((min(at,finish),if i==n-1: total-WAR_HIT*(n-1) else: WAR_HIT))
+    result
+
 
 # The deeds a battle's outcomes make (src/deeds.jo): an aircraft shot down, by whoever shot it,
 # before everyone near; a pilot who withdrew from the fight. The country is the person's.
@@ -100,22 +135,9 @@ commit_air_outcomes = (w: mut World, b: mut Battle):
 
 commit_war_scene = (w: mut World, fleet: VesselFleet, b: mut Battle):
     commit_air_outcomes(w,b)
-    w.war.round_serial=max(w.war.round_serial,b.next_serial)
     w.war.rounds=[]
     loop r in b.rounds:
-        if r.owner>=FAR_VESSEL_BASE and r.owner<FAR_VESSEL_BASE+2048 and w.war.rounds.len()<128:
+        # (a staged exchange's rounds are the scene's own and are not kept, nor counted)
+        if r.owner>=FAR_VESSEL_BASE and r.owner<FAR_VESSEL_BASE+2048 and r.damage>0.0 and w.war.rounds.len()<128:
             w.war.rounds.push(WarShot(r.position,r.velocity,r.owner,r.side,r.damage,r.age,r.tracer,r.serial))
-    ids=w.war.contacts.keys(); ids.sort()
-    loop id in ids:
-        c=w.war.contacts[id]
-        if c.state!=.physical: continue
-        ua=w.war.units[c.a]; ub=w.war.units[c.b]
-        if ua.vehicle<0 or ub.vehicle<0: continue
-        a=vessel_index(fleet,FAR_VESSEL_BASE+ua.vehicle); z=vessel_index(fleet,FAR_VESSEL_BASE+ub.vehicle)
-        if a<0 or z<0: continue
-        ah=fleet.ships[a].health; bh=fleet.ships[z].health
-        if ah>0.35 and bh>0.35 and w.minute<c.resolves: continue
-        if ah>0.35 and bh>0.35 and c.shots[0]==0 and c.shots[1]==0: continue
-        # Actual physical health decides the result; no abstract hull damage is applied again.
-        winner=if ah>bh: c.a else: if bh>ah: c.b else: if int(mix64(c.seed)%u64(1000000))<c.probability: c.a else: c.b
-        finish_war_contact(w,id,winner,true)
+            w.war.round_serial=max(w.war.round_serial,r.serial+1)

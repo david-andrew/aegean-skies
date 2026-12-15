@@ -61,8 +61,13 @@ household mortality and full supply-chain manufacturing are not modeled.
 The shared clock runs at 60 physical ticks/second and 240 ticks/game minute. Coarse decisions
 run per game minute; frame callbacks step only leased bodies. `far_transport_scene` materializes
 an existing economic ship as an external `Vessel`; the vessel integrator does not move it again.
-The scene adapter advances that ship's saved journey interval with a physical hull guard. Folding
-retains actual pose, damage, progress and last tick. Aircraft use the existing traffic/scene lease.
+Only the world's minute moves a far ship's journey, drawn or not: the scene puts the hull each
+frame where the journey has it at that tick (`far_journey_pose`), so taking a hull, losing one to
+the scene's bound, or no one near leaves every arrival, berth and sailing unchanged
+(`tools/camera_check.py` compares a month of the economy with hulls drawn and with none). A hit
+in the scene is the one way a hull changes its journey: it is brought to the tick of the hit and
+held there. Coasters give way to the player's aircraft and the world's moored ones in the minute
+(`far_air_hazards`), never to traffic only the scene draws. Aircraft use the existing traffic/scene lease.
 Walking, wages, local scene admission and figures exclude people bound to an aircraft or boat.
 
 Published routes are hull-verified; current ship motion follows them. Crossing-traffic policy,
@@ -102,9 +107,18 @@ and an actual nearby capital/port operation, substantial convoy or fleet concent
 privateers and ordinary skirmishes receive none. `war_engagements` and `engagement_name` expose
 that saved decision to the title-card UI; observing a contact never creates or names it.
 
-An actual hostile contact records one ID, seed and outcome. Offscene resolution consumes finite
-ammunition and damages the original hulls. When both ships are present, the combat/vessel
-adapter commits physical hits to those same records. Occupation requires an arrived supplied
+An actual hostile contact records one ID, seed and outcome. The world's minute resolves every
+contact with that saved roll (`advance_war_contacts`), watched or not, consuming finite
+ammunition and booking the losses (650 to the loser's hull, 150 to the winner's) at `resolves`.
+When both hulls are drawn within 6 km of the pilot, `prepare_war_scene` stages the same result:
+`war_hit_plan` spreads each side's booked loss over the contact as 50-point hits from the seed,
+each delivered by a round with real ballistics fired its flight time before the hit is due, with
+the guns' other fire laid wide. The drawn hull shows the hits landed so far; `far_staged_loss`
+keeps the scene's write-back from booking them a second time, so the totals at resolution are the
+seeded ones and the unwatched path books the same. A disabling or sinking comes from the last
+hits. The player's own fire is real damage: the write-back books whatever a drawn hull lost beyond
+its staged hits, and that may change the outcome. Engagement titles, autosave deferral and save
+checkpoints key off a near contact that is not yet resolved. Occupation requires an arrived supplied
 force and ends if it cannot hold the place. Citizenship and private title survive a flag change.
 Displaced households pay actual passage and move their original population and money. Downed
 airmen and disabled crews remain original identities/cohorts, with finite rescue seats and an
@@ -143,8 +157,8 @@ reports, contacts, survivors, missions and ordnance have separate saved limits. 
 sea lanes is offline; force decisions and cohort work are staggered. Tests use strict invariant
 failures. The game opts into logged transaction recovery and retains the last sound state.
 
-`sync_far_vessels` still steps leased motion, commits damage and folds ships leaving view on
-every call. The game requests new admission four times per second with `refresh`; standalone
+`sync_far_vessels` draws leased ships where their journeys are, commits damage and folds ships
+leaving view on every call. The game requests new admission four times per second with `refresh`; standalone
 callers default to a fresh admission scan. This adds no saved cache or second motion owner.
 An explicit vehicle lease looks up its own journey directly, and reverse travel indexes the
 immutable route without copying it. Identical idle poses need no repeated write.

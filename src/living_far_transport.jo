@@ -17,6 +17,8 @@ use 'living_work_types.jo'
 use 'living_work.jo'
 use 'living_caravans.jo'
 use 'living_caravan_audit.jo'
+from 'vessels.jo' import VesselAirHazard, vessel_should_yield
+from 'vessel_types.jo' import vessel_spec
 
 # ---- Coaster berths ----------------------------------------------------------------------
 # A harbour's sea lanes all end at its berth 0. A coaster bound for another of the harbour's
@@ -461,7 +463,7 @@ journey_progress_mm = (w: World, j: FarJourney) -> int:
         result+=int(round(f64(length(w.far.links[j.link].points[i1]-w.far.links[j.link].points[i0]))*1000.0))
     result
 
-far_advance_transport = (w: mut World, tick: int, only_vehicle: int = -1, scene_owner: bool = false, accepts: (vec3,vec3) -> bool = (p: vec3,v: vec3) -> bool: true):
+far_advance_transport = (w: mut World, tick: int, only_vehicle: int = -1):
     ids: int[]
     if only_vehicle>=0:
         # A scene lease already names its one movement owner. Do not sort and inspect
@@ -473,7 +475,7 @@ far_advance_transport = (w: mut World, tick: int, only_vehicle: int = -1, scene_
         ids=w.far.journeys.keys(); ids.sort()
     # Movement only reads scalar vehicle fields; avoid retaining a full cargo/
     # report/order snapshot for every active journey.
-    loop id in ids: far_advance_journey(w,id,tick,only_vehicle,scene_owner,accepts)
+    loop id in ids: far_advance_journey(w,id,tick,only_vehicle)
 
 # The journeys a minute's movement visits, in its order (for a minute spread over frames).
 far_advance_ids = (w: World) -> int[]:
@@ -499,15 +501,30 @@ _far_land = (w: mut World, id: int, v: FarVehicle):
             w.far.vehicles[j.vehicle].route=v.relief_service
             w.far.vehicles[j.vehicle].relief_service= -1
 
+# Aircraft a coaster gives way to: the player's own aircraft on the water or on a take-off or
+# landing run, and the world's moored aircraft (the game sets them each frame; none in a world
+# run without it). Nothing the scene draws is among them, so a ship gives way alike whether
+# anyone watches it or not.
+far_air_hazards: VesselAirHazard[] = []
+set_far_air_hazards = (hazards: VesselAirHazard[]):
+    global far_air_hazards
+    far_air_hazards = hazards
+const FAR_YIELD_TICKS = 120          # (a coaster that gives way waits half a minute, then looks again)
+
+_far_hazard_near = (at: vec3) -> bool:
+    loop h in far_air_hazards:
+        if f64(length((h.pos-at).xz))<400.0: return true
+    false
+
 # One journey's movement to tick: far_advance_transport's step for each of its journeys.
-far_advance_journey = (w: mut World, id: int, tick: int, only_vehicle: int = -1, scene_owner: bool = false, accepts: (vec3,vec3) -> bool = (p: vec3,v: vec3) -> bool: true):
+# Only the world's minute moves a journey. The scene draws a hull where the journey has it
+# (far_transport_scene.jo), so whether a ship is drawn, which ships are, or whether anyone is
+# near changes nothing the economy sees: when it sails, where it is, when it arrives.
+far_advance_journey = (w: mut World, id: int, tick: int, only_vehicle: int = -1):
     j = w.far.journeys[id]
-    # (a berth is chosen by the minute, watched or not, so who watches does not decide it)
-    if not scene_owner and _far_berth_due(w,j) and w.far.vehicles[j.vehicle].kind==.ship:
+    if _far_berth_due(w,j) and w.far.vehicles[j.vehicle].kind==.ship:
         far_choose_berth(w,id); j=w.far.journeys[id]
-    # (a watched hull already lying at its lane's end is the minute's to book in, as if unwatched)
-    berthed=j.link>=0 and j.link<w.far.links.len() and j.segment>=w.far.links[j.link].points.len()-1
-    if (only_vehicle>=0 and j.vehicle!=only_vehicle) or (w.far.vehicles[j.vehicle].scene_owned and not scene_owner and not berthed) or w.far.vehicles[j.vehicle].battle>=0: return
+    if (only_vehicle>=0 and j.vehicle!=only_vehicle) or w.far.vehicles[j.vehicle].battle>=0: return
     v=w.far.vehicles[j.vehicle]
     if v.motion_blocked!="":
         if v.hold==none:
@@ -516,21 +533,17 @@ far_advance_journey = (w: mut World, id: int, tick: int, only_vehicle: int = -1,
             hold_far_hull(w,v.id,kind,v.motion_blocked)
             return
         hold=v.hold!
-        if hold.retry<0 or w.minute<hold.retry or v.hull<=350 or (hold.kind==.approach and not scene_owner): return
-        if let point=hold.obstruction:
-            if not accepts(point,hold.approach_velocity):
-                w.far.vehicles[v.id].hold!.retry=w.minute+60
-                return
+        # (an approach hold is an older save's: the hull then waited for the scene to find it room)
+        if hold.retry<0 or w.minute<hold.retry or v.hull<=350: return
         w.far.vehicles[v.id].hold=none; w.far.vehicles[v.id].motion_blocked=""
-        # No catch-up across the stopped interval. The next step tests the real footprint.
+        # No catch-up across the stopped interval.
         w.far.journeys[id].last_tick=tick
         return
     if v.hull<=0: return
     if tick<=j.hold_until_tick:
         w.far.journeys[id].last_tick=tick; w.far.vehicles[j.vehicle].velocity=vec3(0,0,0)
         return
-    waiting=berthed and not scene_owner and v.scene_owned
-    if tick<=j.last_tick and j.blocked_by<0 and w.war.units.len()==0 and not waiting: return
+    if tick<=j.last_tick and j.blocked_by<0 and w.war.units.len()==0: return
     block=if j.duty==.merchant and w.war.units.len()>0: blockade_unit(w,j.destination) else: -1
     if block<0 and j.duty==.merchant and w.war.units.len()>0: block=blockade_unit(w,j.origin)
     if block>=0:
@@ -540,12 +553,8 @@ far_advance_journey = (w: mut World, id: int, tick: int, only_vehicle: int = -1,
             w.far.vehicles[j.vehicle].velocity=vec3(0,0,0)
             return
     w.far.journeys[id].blocked_by= -1
-    # (a hull the scene brought to its berth between minutes: the minute books it in now)
-    if waiting:
-        w.far.journeys[id].last_tick=max(j.last_tick,tick)
-        _far_land(w,id,v)
-        return
-    elapsed = tick-j.last_tick
+    # (a wait that ended within the minute: the journey moves only from its end)
+    elapsed = tick-max(j.last_tick,j.hold_until_tick)
     if elapsed<=0: return
     w.far.journeys[id].last_tick = tick
     l_idx = j.link
@@ -580,31 +589,22 @@ far_advance_journey = (w: mut World, id: int, tick: int, only_vehicle: int = -1,
     marks=if near_end: far_leg_marks(w,j.link,j.forward,segment,f64(progress),f64(FAR_BERTH_MARKS_MM)) else: (1.0e9,1.0e9)
     if j.to_berth<0 and ship and marks.1<=f64(FAR_BERTH_BEND_MM):
         far_choose_berth(w,id); j=w.far.journeys[id]
-    # (the hull itself, where the scene must find room for it, lies off the lane on a bend)
-    hull_at=predicted; hull_velocity=velocity
-    if far_berth_bends(w,j):
-        bend=far_berth_bend(w,j,marks.0,marks.1)
-        hull_at+=bend.0
-        if not at_end: hull_velocity+=bend.1*f32(f64(j.speed_mm_sec)/1000.0)
-    if not accepts(hull_at,hull_velocity):
-        hold_far_hull(w,j.vehicle,.approach,"The physical hull cannot clear the published approach.")
-        w.far.vehicles[j.vehicle].hold!.obstruction=hull_at
-        w.far.vehicles[j.vehicle].hold!.approach_velocity=hull_velocity
-        return
     w.far.journeys[id].segment = segment; w.far.journeys[id].progress_mm = progress
     if at_end:
         w.far.vehicles[j.vehicle].pos = predicted
-        # The scene moves a watched hull a frame at a time and it reaches its berth between
-        # world minutes; an unwatched one is found there at the next minute. The arrival (the
-        # receipt, the title, the next sailing) is the minute's in both, so the ledger does not
-        # depend on who watched: the hull lies alongside until then.
-        if scene_owner:
-            w.far.vehicles[j.vehicle].velocity = vec3(0,0,0)
-            return
         _far_land(w,id,v)
         return
     w.far.vehicles[j.vehicle].pos = predicted
     w.far.vehicles[j.vehicle].velocity = velocity
+    # Give way where its hull is (on the bend to a berth, off the lane) to aircraft ahead.
+    if ship and far_air_hazards.len()>0 and length(delta.xz)>0.01:
+        hull_at=predicted
+        if far_berth_bends(w,j): hull_at+=far_berth_bend(w,j,marks.0,marks.1).0
+        if _far_hazard_near(hull_at):
+            lane_end=w.far.links[l_idx].points[if j.forward: pn-1 else: 0]
+            if vessel_should_yield(hull_at.xz,normalize(delta.xz),f64(j.speed_mm_sec)/1000.0,vessel_spec(.trehantiri),lane_end.xz,false,far_air_hazards):
+                w.far.journeys[id].hold_until_tick=max(j.hold_until_tick,tick+FAR_YIELD_TICKS)
+                w.far.vehicles[j.vehicle].velocity=vec3(0,0,0)
 
 _far_transport_minute = (w: mut World, checked_economy: bool = false):
     if not far_transport_begin(w,checked_economy): return

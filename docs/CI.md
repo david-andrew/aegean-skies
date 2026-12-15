@@ -35,6 +35,12 @@ patrol and canal cases check the game state, including saves reopened in fresh p
 For a single case, run `PLAYTEST_NO_DRAW=1 tools/playtest.sh <case> [AEGEAN_...]` with its
 fixture from `tests/playtest_loops_test.py`.
 
+`tests/camera_check_test.py` guards the economy against the camera: `tools/camera_check.py` plays
+the patrol tape twice, once with the economy's ships drawn near the pilot (low quality, up to 6
+hulls) and once with none (`AEGEAN_NO_FAR_HULLS`), and requires the same per-minute economy digest
+in both. The shard runs two days; run `python3 tools/camera_check.py --out DIR --days 31` after
+changing how far ships, battles or yields are drawn (about 45 min on two workers).
+
 A new push to the same branch cancels the run before it.
 
 ## The guard
