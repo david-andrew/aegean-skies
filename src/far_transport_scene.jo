@@ -79,24 +79,25 @@ far_scene_ship_candidates = (fleet: VesselFleet, w: World, observer: vec3, max_s
     result
 
 # Continuous pose for an underway far vessel along its link at `w.tick + extra_ticks`,
-# without mutating `w`.
-far_journey_pose = (w: World, v: FarVehicle, extra_ticks: f64 = 0.0) -> (WorldPoint, vec3):
-    if v.journey < 0 or not (v.journey in w.far.journeys) or extra_ticks <= 0.0:
+# without mutating `w`, with its heading (none: keep the hull's own). A coaster bends to and
+# from its own berths (far_berth_bend) and turns there (far_leg_heading) as the journey does.
+far_journey_pose = (w: World, v: FarVehicle, extra_ticks: f64 = 0.0) -> (WorldPoint, vec3, f64?):
+    if v.journey < 0 or not (v.journey in w.far.journeys):
         p = world_point(v.pos); p.y = 0.0
-        return (p, v.velocity)
+        return (p, v.velocity, if v.journey < 0 and v.place >= 0 and v.kind == .ship: far_berth_yaw(w, v.place, v.berth) else: none)
     j = w.far.journeys[v.journey]
-    if j.blocked_by >= 0 or w.tick <= j.hold_until_tick or j.speed_mm_sec <= 0:
+    if j.blocked_by >= 0 or w.tick <= j.hold_until_tick or j.speed_mm_sec <= 0 or extra_ticks <= 0.0:
         p = world_point(v.pos); p.y = 0.0
-        return (p, v.velocity)
+        return (p, v.velocity, far_journey_heading(w, j, j.segment, f64(j.progress_mm), v.velocity))
     l_idx = j.link
     if l_idx < 0 or l_idx >= w.far.links.len():
         p = world_point(v.pos); p.y = 0.0
-        return (p, v.velocity)
+        return (p, v.velocity, none)
     pts = w.far.links[l_idx].points
     pn = pts.len()
     if pn < 2 or j.segment >= pn - 1:
         p = world_point(v.pos); p.y = 0.0
-        return (p, vec3(0, 0, 0))
+        return (p, vec3(0, 0, 0), none)
     extra_mm = max(0.0, extra_ticks * f64(j.speed_mm_sec) / 60.0)
     if j.follow_vehicle >= 0:
         f_journey = w.far.vehicles[j.follow_vehicle].journey
@@ -115,9 +116,9 @@ far_journey_pose = (w: World, v: FarVehicle, extra_ticks: f64 = 0.0) -> (WorldPo
         if progress < span or span < 1.0: break
         progress -= span; segment += 1
     if segment >= pn - 1:
-        end_p = pts[if j.forward: pn - 1 else: 0]
-        p = world_point(end_p); p.y = 0.0
-        return (p, vec3(0, 0, 0))
+        end_p = world_point(pts[if j.forward: pn - 1 else: 0] + far_berth_bend(w, j, 1.0, 1.0).0)
+        end_p.y = 0.0
+        return (end_p, vec3(0, 0, 0), far_berth_yaw(w, j.destination, j.to_berth))
     a = pts[if j.forward: segment else: pn - 1 - segment]
     b = pts[if j.forward: segment + 1 else: pn - 2 - segment]
     delta = b - a
@@ -125,7 +126,19 @@ far_journey_pose = (w: World, v: FarVehicle, extra_ticks: f64 = 0.0) -> (WorldPo
     p = world_lerp(world_point(a), world_point(b), clamp(progress / span, 0.0, 1.0)); p.y = 0.0
     vel = if length(delta) > 0.001: normalize(delta) * f32(f64(j.speed_mm_sec) / 1000.0) else: vec3(0, 0, 0)
     vel.y = 0.0
-    (p, vel)
+    if far_berth_bends(w, j):
+        total = f64(far_leg_total_mm(w, j))
+        bend = far_berth_bend(w, j, f64(far_leg_along_mm(w, j, segment, 0)) + progress, total)
+        p = world_offset(p, bend.0); p.y = 0.0
+        vel += bend.1 * f32(f64(j.speed_mm_sec) / 1000.0); vel.y = 0.0
+    (p, vel, far_journey_heading(w, j, segment, progress, vel))
+
+# (far_leg_heading at a pose of this journey; none for a vehicle that is not a coaster)
+far_journey_heading = (w: World, j: FarJourney, segment: int, progress: f64, vel: vec3) -> f64?:
+    if w.far.vehicles[j.vehicle].kind != .ship or j.link < 0 or j.link >= w.far.links.len(): return none
+    if length(vel.xz) <= 0.01: return none
+    total = f64(far_leg_total_mm(w, j))
+    far_leg_heading(w, j, f64(far_leg_along_mm(w, j, min(segment, w.far.links[j.link].points.len()-1), 0)) + progress, total, atan2(f64(vel.x), f64(vel.z)))
 
 sync_far_vessels = (fleet: mut VesselFleet, w: mut World, observer: vec3, max_ships: int = FAR_NEAR_SHIPS, refresh: bool = true, hidden: int = -1, extra_ticks: f64 = 0.0, hazards: VesselAirHazard[] = []):
     if not w.far.populated: return
@@ -164,6 +177,9 @@ sync_far_vessels = (fleet: mut VesselFleet, w: mut World, observer: vec3, max_sh
                 saved=from_text[Vessel](v.scene_extension)
                 if saved is Vessel and saved.id==body: ship=saved
             if length(v.velocity)>0.01: ship.yaw=atan2(f64(v.velocity.x),f64(v.velocity.z))
+            # (a coaster takes its hull heading where the journey has it: in its berth, the berth's)
+            heading=far_journey_pose(w,v).2
+            if heading!=none: ship.yaw=heading!
             if not vessel_footprint_using(ship,v.pos.xz,ship.yaw,scene_depth_ok): continue
             # The hull is the economic coaster, with account-title ownership and cohort crew.
             # No synthetic Person IDs are inserted into crew; strategic rescue retains cohorts.
@@ -218,11 +234,12 @@ sync_far_vessels = (fleet: mut VesselFleet, w: mut World, observer: vec3, max_sh
                     yaw=if length(velocity)>0.01: atan2(f64(velocity.x),f64(velocity.z)) else: ship.yaw
                     vessel_footprint_using(ship,pos.xz,yaw,scene_depth_ok))
             v=w.far.vehicles[id]
-            pose_p, vel = far_journey_pose(w, v, extra_ticks)
+            pose_p, vel, heading = far_journey_pose(w, v, extra_ticks)
             ship.precise = pose_p; ship.position = world_vec(pose_p); ship.published = ship.position; ship.precise_ready = true
             ship.velocity = vel
             ship.speed = f64(length(vel))
-            if ship.speed > 0.01: ship.yaw = atan2(f64(vel.x), f64(vel.z))
+            if heading != none: ship.yaw = heading!
+            else if ship.speed > 0.01: ship.yaw = atan2(f64(vel.x), f64(vel.z))
             ship.status = if v.journey >= 0 and ship.speed > 0.05: VesselStatus.underway else: .anchored
             ship.external=true
             fleet.ships[k]=ship
