@@ -1,0 +1,235 @@
+# The first box of a laden coaster's consignment, handed over as she comes in. Two of her own
+# crew (FarVehicle.crew; she has no one else aboard to show) do it on her deck: the first comes
+# out of the cabin to the covered hold, slides a board of its cover open, gets the box up and
+# rests it on the coaming on the landing side; the second comes out to the receiving locker on
+# that side and opens it. There they wait, while she is still at sea, however long that is. When
+# the world receives her cargo (_far_arrive: the market's from then on), the second takes the box,
+# sets it down in the locker and shuts the lid; the first closes the hold and both go back in.
+#
+# Everything here follows from her saved state and the tick: when her crew turned to (FarJourney.
+# unload_tick, as she came within FAR_UNLOAD_START_MM of her lane's end) and when, and what, the
+# world received (FarVehicle.landed). Whether anyone is watching changes none of it; it moves no
+# goods and no time. The box is the consignment's first: its voyage, source and portion
+# (far_first_box). An empty call, a load the market will not take and a ship held at sea out of
+# reach show none of it, or nothing finished.
+use 'living_types.jo'
+use 'living_far_types.jo'
+use 'living_far_transport.jo'
+use 'living_far_stock.jo'
+use 'vessel_types.jo'
+
+const UNLOAD_PACE = 1.1             # m/s about the deck
+const UNLOAD_DOOR = vec2(0.0, -3.45)        # the cabin's door (deck-local x, z; bow +z, starboard +x)
+const UNLOAD_BOX_Z = -1.75                  # where the first box lies, under the working board
+const UNLOAD_PRE = 12.0                     # s: both in place, the box up and the locker open
+const UNLOAD_POST = 8.7                     # s: from the handover until both are back inside
+const UNLOAD_BOX_HEIGHT = 0.58
+
+struct UnloadHand:
+    shown = false
+    at: vec3 = vec3(0,0,0)          # their feet, deck-local
+    face = 0.0                      # the way they face, deck-local: (sin, cos)
+    walked = -1.0                   # metres walked (a stride's phase), -1 standing
+    carrying = false
+    reach = 0.0                     # the arms forward: 0 at their sides, 1 held out as under a load
+
+struct FarUnloading:
+    vehicle = -1
+    journey = -1
+    source = -1
+    portion = 0
+    side = 1.0                      # the landing side: +1 starboard, -1 port
+    hands: UnloadHand[] = []        # the first (at the hold) and the second (receiving)
+    box_shown = false
+    box: vec3 = vec3(0,0,0)         # its foot (bottom centre), deck-local
+    board = 0.0                     # the working board slid open, 0..1
+    lid = 0.0                       # the landing side's locker lid open, 0..1
+    received = false                # (after the world's receipt)
+
+# Where a load rides in the hands of one standing at `at` facing `face` (src/folk_lift.jo CARRY_AT).
+unload_carry = (at: vec3, face: f64) -> vec3:
+    at+vec3(f32(sin(face)*0.52),0.87-f32(UNLOAD_BOX_HEIGHT*0.5),f32(cos(face)*0.52))
+
+_deck = (kind: VesselKind) -> f32: f32(vessel_spec(kind).deck)
+
+_ease = (u: f64) -> f64:
+    c = clamp(u,0.0,1.0)
+    c*c*(3.0-2.0*c)
+
+# Between angles a and b by u (0..1), the short way round.
+_angle_mix = (a: f64, b: f64, u: f64) -> f64:
+    d = b-a
+    loop d>PI: d -= 2.0*PI
+    loop d< -PI: d += 2.0*PI
+    a+d*clamp(u,0.0,1.0)
+
+_leg_face = (points: vec2[], i: int) -> f64:
+    atan2(f64(points[i+1].x-points[i].x),f64(points[i+1].y-points[i].y))
+
+const UNLOAD_CORNER = 0.3           # m either side of a corner over which a walker turns
+
+# Along a walk of `points` (deck-local xz) at UNLOAD_PACE, `seconds` after setting out: where, the
+# way they face (turning through each corner, not at it) and metres walked (the last point once done).
+_walk = (points: vec2[], seconds: f64) -> (vec2, f64, f64):
+    left = max(0.0,seconds)*UNLOAD_PACE
+    walked = left
+    n = points.len()-1
+    loop i in 0..n:
+        a = points[i]; b = points[i+1]
+        d = f64(length(b-a))
+        if left<=d or i==n-1:
+            u = if d>0.0001: min(1.0,left/d) else: 1.0
+            at = min(left,d)
+            face = _leg_face(points,i)
+            if i+1<n and at>d-UNLOAD_CORNER: face = _angle_mix(face,_leg_face(points,i+1),0.5*(at-(d-UNLOAD_CORNER))/UNLOAD_CORNER)
+            if i>0 and at<UNLOAD_CORNER: face = _angle_mix(_leg_face(points,i-1),face,0.5+0.5*at/UNLOAD_CORNER)
+            return (mix(a,b,f32(u)),face,walked)
+        left -= d
+    (points[points.len()-1],0.0,walked)
+
+# A value at time t through keys (times ascending), eased between each pair; held beyond the ends.
+_keys = (t: f64, times: f64[], values: f64[]) -> f64:
+    if t<=times[0]: return values[0]
+    loop i in 0..times.len()-1:
+        if t<times[i+1]: return values[i]+(values[i+1]-values[i])*_ease((t-times[i])/max(0.0001,times[i+1]-times[i]))
+    values[values.len()-1]
+
+_walk_seconds = (points: vec2[]) -> f64:
+    d = 0.0
+    loop i in 0..points.len()-1: d += f64(length(points[i+1]-points[i]))
+    d/UNLOAD_PACE
+
+_turn = (a: f64, b: f64, u: f64) -> f64:
+    d = b-a
+    loop d>PI: d -= 2.0*PI
+    loop d< -PI: d += 2.0*PI
+    a+d*_ease(u)
+
+# The side of her deck toward the landing, where she lies or will lie at `place`.
+unload_landing_side = (w: World, place: int, berth: int, at: vec3, course: f64) -> f64:
+    if not (place in w.far.harbors): return 1.0
+    h = w.far.harbors[place]
+    landing = if h.quays.len()>0: h.quays[0] else: if h.docks.len()>0: h.docks[0] else: h.out
+    yaw = course
+    if let lies = far_berth_yaw(w,place,berth): yaw = lies
+    there = at+far_berth_offset(w,place,berth)
+    right = vec2(f32(cos(yaw)),f32(-sin(yaw)))
+    if dot(right,(landing-there).xz)>=0.0: 1.0 else: -1.0
+
+# The hand-over on ship `v` at tick `tick`, or none (nothing of it to see: no laden call coming in
+# or just received, or not a coaster with a hold).
+far_unloading = (w: World, v: FarVehicle, tick: int) -> FarUnloading?:
+    # (two of her own crew do it: a ship with fewer aboard shows none of it)
+    if v.kind!=.ship or v.crew[0]+v.crew[1]+v.crew[2]<2: return none
+    start = -1; finish = -1
+    u = FarUnloading(vehicle = v.id)
+    if v.journey>=0:
+        if not (v.journey in w.far.journeys): return none
+        j = w.far.journeys[v.journey]
+        if j.unload_tick<0 or tick<j.unload_tick or j.good<0 or j.good>=9 or v.cargo.qty[j.good]<=0: return none
+        if not far_market_accepts(w,j.destination,v.cargo): return none
+        box = far_first_box(v.cargo)
+        if box.0<0: return none
+        pn = w.far.links[j.link].points.len()
+        end = w.far.links[j.link].points[if j.forward: pn-1 else: 0]
+        before = w.far.links[j.link].points[if j.forward: max(0,pn-2) else: min(pn-1,1)]
+        u.side = unload_landing_side(w,j.destination,max(0,j.to_berth),end,atan2(f64(end.x-before.x),f64(end.z-before.z)))
+        u.journey = j.id; u.source = box.0; u.portion = box.1
+        start = j.unload_tick
+    else:
+        if v.landed==none or v.place<0: return none
+        l = v.landed!
+        if l.place!=v.place or tick<l.tick: return none
+        # (the hand-over starts at receipt, or once both are ready if she came in sooner)
+        start = if l.turned>=0: min(l.turned,l.tick) else: l.tick-int(UNLOAD_PRE*60.0)
+        finish = max(l.tick,start+int(UNLOAD_PRE*60.0))
+        if tick-finish>int(UNLOAD_POST*60.0)+1: return none
+        u.side = unload_landing_side(w,v.place,v.berth,v.pos,0.0)
+        u.journey = l.journey; u.source = l.source; u.portion = l.portion; u.received = tick>=finish
+    _unload_pose(u,v,f64(tick-start)/60.0,if finish<0 or tick<finish: -1.0 else: f64(tick-finish)/60.0)
+
+# The figures, the box, the board and the lid `seconds` after the crew turned to, and `after`
+# seconds into the hand-over (-1: not yet received).
+_unload_pose = (u: mut FarUnloading, v: FarVehicle, seconds: f64, after: f64) -> FarUnloading:
+    s = f32(u.side); deck = _deck(.trehantiri)
+    door = UNLOAD_DOOR
+    a_stand = vec2(s*1.55,UNLOAD_BOX_Z)
+    a_way = [door,vec2(s*1.55,-2.6),a_stand]
+    b_stand = vec2(s*1.85,TREHANTIRI_LOCKER.z)
+    b_way = [door,vec2(s*2.3,-3.0),vec2(s*2.3,-1.1),b_stand]
+    b_pass = vec2(s*1.55,UNLOAD_BOX_Z+0.52*2.0)       # (facing the first across the box: their hands meet under it)
+    hold_box = vec3(0,deck-0.62,UNLOAD_BOX_Z)
+    rim_up = vec3(s*0.5,deck+TREHANTIRI_COAMING+0.1,UNLOAD_BOX_Z)
+    rim = vec3(s*0.95,deck+TREHANTIRI_COAMING,UNLOAD_BOX_Z)
+    in_locker = vec3(s*TREHANTIRI_LOCKER.x,deck+0.06,TREHANTIRI_LOCKER.z)
+    a = UnloadHand(); b = UnloadHand()
+    # (back to the door when done: the first turns to go at 2.5 s and sets off at 2.9, the second at 3.5 and 3.9)
+    back = [a_stand,vec2(s*1.55,-2.6),door]
+    b_back = [b_stand,vec2(s*2.3,-1.1),vec2(s*2.3,-3.0),door]
+    a_gone = 2.9+_walk_seconds(back)
+    inboard = if u.side>0.0: -PI*0.5 else: PI*0.5
+    outboard = -inboard
+    # The first: out to the hatch, the board open, the box up onto the coaming.
+    a_arrive = _walk_seconds(a_way)
+    if after<0.0 or after<a_gone:
+        a.shown = true
+        p, face, walked = _walk(a_way,seconds)
+        a.at = vec3(p.x,deck,p.y); a.face = face; a.walked = if seconds<a_arrive: walked else: -1.0
+        if seconds>=a_arrive: a.face = _turn(face,inboard,(seconds-a_arrive)/0.4)
+        u.board = _ease((seconds-2.6)/1.0)
+        # (hands to the board, down into the hold, and up with the box, left on it on the coaming)
+        a.reach = _keys(seconds,[2.4,2.7,3.6,3.75,4.25,4.7],[0.0,0.55,0.55,0.25,0.85,0.8])
+        u.box_shown = seconds>=3.7
+        if seconds<4.25: u.box = mix(hold_box,rim_up,f32(_ease((seconds-3.7)/0.55)))
+        else: u.box = mix(rim_up,rim,f32(_ease((seconds-4.25)/0.45)))
+    # The second: out to the locker on the landing side, its lid up, then turned to the hatch.
+    b_out = 5.5
+    if seconds>=b_out and (after<0.0 or after<UNLOAD_POST):
+        b.shown = true
+        bs = seconds-b_out
+        b_arrive = _walk_seconds(b_way)
+        p, face, walked = _walk(b_way,bs)
+        b.at = vec3(p.x,deck,p.y); b.face = face; b.walked = if bs<b_arrive: walked else: -1.0
+        if bs>=b_arrive: b.face = _turn(face,outboard,(bs-b_arrive)/0.3)
+        u.lid = _ease((bs-b_arrive-0.2)/0.8)
+        # (a hand to the lid, then ready for the box)
+        b.reach = _keys(bs-b_arrive,[0.0,0.4,1.0,1.4,1.9],[0.0,0.5,0.5,0.1,0.35])
+        if bs>=b_arrive+1.1: b.face = _turn(outboard,PI,(bs-b_arrive-1.1)/0.5)
+    if after>=0.0:
+        # The hand-over: the first lifts it off the coaming and turns with it, the second steps
+        # up and takes its weight, turns to the locker and sets it in, and shuts the lid.
+        a_face = _turn(inboard,0.0,(after-0.4)/0.6)       # (lifted, then turned with it)
+        b_at = if after<0.9: mix(b_stand,b_pass,f32(_ease(after/0.9))) else: if after<1.35: b_pass else: mix(b_pass,b_stand,f32(_ease((after-1.35)/0.7)))
+        b_face = if after<1.35: PI else: _turn(PI,outboard,(after-1.35)/0.6)
+        if after<a_gone:
+            a.at = vec3(a_stand.x,deck,a_stand.y); a.face = a_face; a.walked = -1.0
+            a.carrying = after>=0.2 and after<1.1
+            # (under it, then letting go, then to the board to slide it shut)
+            a.reach = _keys(after,[0.0,0.2,1.1,1.5,1.75,2.4,2.65],[0.8,1.0,1.0,0.15,0.55,0.55,0.0])
+        if after<UNLOAD_POST:
+            b.at = vec3(b_at.x,deck,b_at.y); b.face = b_face; b.walked = if (after>0.05 and after<0.9) or (after>1.35 and after<2.05): after*UNLOAD_PACE else: -1.0
+            b.carrying = after>=1.1 and after<2.3
+            # (out for it, under it, down into the locker with it, to the lid and back)
+            b.reach = _keys(after,[0.0,0.9,1.1,2.3,2.85,2.95,3.5,3.75],[0.35,0.8,1.0,1.0,0.3,0.5,0.5,0.0])
+        u.lid = 1.0-_ease((after-2.9)/0.6)
+        u.box_shown = after<3.5
+        if after<0.2: u.box = rim
+        else if after<0.5: u.box = mix(rim,unload_carry(a.at,a_face),f32(_ease((after-0.2)/0.3)))
+        else if after<1.1: u.box = unload_carry(a.at,a_face)
+        else if after<2.3: u.box = unload_carry(b.at,b.face)
+        else: u.box = mix(unload_carry(b.at,b.face),in_locker,f32(_ease((after-2.3)/0.55)))
+        # Then the first slides the board back and goes in; so, once the lid is down, does the second.
+        u.board = 1.0-_ease((after-1.5)/1.0)
+        if after>=1.35 and after<2.9: a.face = _turn(0.0,inboard,(after-1.35)/0.3)
+        if after>=2.5 and after<2.9: a.face = _turn(inboard,_leg_face(back,0),(after-2.5)/0.4)
+        if after>=2.9 and after<a_gone:
+            p, face, walked = _walk(back,after-2.9)
+            a.at = vec3(p.x,deck,p.y); a.face = face; a.walked = walked
+            a.shown = after-2.9<_walk_seconds(back)
+        if after>=3.5 and after<3.9: b.face = _turn(outboard,_leg_face(b_back,0),(after-3.5)/0.4)
+        if after>=3.9 and after<UNLOAD_POST:
+            p, face, walked = _walk(b_back,after-3.9)
+            b.at = vec3(p.x,deck,p.y); b.face = face; b.walked = walked
+            b.shown = after-3.9<_walk_seconds(b_back)
+    u.hands = [a,b]
+    u

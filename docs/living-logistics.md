@@ -70,6 +70,13 @@ held there. Coasters give way to the player's aircraft and the world's moored on
 (`far_air_hazards`), never to traffic only the scene draws. Aircraft use the existing traffic/scene lease.
 Walking, wages, local scene admission and figures exclude people bound to an aircraft or boat.
 
+A laden coaster's crew turn to her first box at the minute that finds her within 100 m of her
+lane's end (`FarJourney.unload_tick`), and the receipt records the box (`FarVehicle.landed`: the
+voyage, the tick, the place, its source and portion, and when they turned to). The
+[first box](glossary/README.md#first-box) hand-over on her deck follows from those and the tick
+alone (`src/far_unloading.jo`): a hold at sea extends the wait, an empty call or a refused load
+shows nothing, and drawing it moves no goods.
+
 Published routes are hull-verified; current ship motion follows them. Crossing-traffic policy,
 independent harbor berth spacing, generic far airline services and scene cart models are separate
 work. No second decorative crew or vessel is added when a ship comes into view.

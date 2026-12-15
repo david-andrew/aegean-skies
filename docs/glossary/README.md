@@ -2530,16 +2530,45 @@ On the rivers branch until it lands.
   frame and jumped 15 m every two seconds, like a lagging network game. A stepped hull is drawn
   between the start and end of its current step at the fleet clock's fraction of a step; an
   external hull is carried on at its velocity and eased (0.25 s) toward the world's last pose
-  carried on by that velocity since it arrived, and put there at once on a jump over 25 m. The
-  wave bob, pitch and roll are sampled at render time at the drawn position, so the sway is
-  continuous too.
+  carried on by that velocity since it arrived, and put there at once on a jump over 25 m. A gap
+  over 1.5 m (the world's pose moving on after a blockade or a hold let a coaster go, up to a
+  minute's run of some 13 m) is closed as a ship would close it, not eased out in a quarter second:
+  the drawn hull gathers way at 0.6 m/s² to at most 2 m/s over its own velocity and slows so as to
+  stop on the pose, some ten seconds for 13 m. The world still owns where the ship is; only the
+  drawing converges. The wave bob, pitch and roll are sampled at render time at the drawn
+  position, so the sway is continuous too.
 - **Code:** `src/vessel_motion.jo` (`vessel_render_ships`, `vessel_stepped_pose`), called in
   `prepare_vessel_view` (`src/vessel_view.jo`); `Vessel.previous` set in `vessel_tick`; the
   navigation lights read the drawn ships (`vessel_view.drawn`).
 - **Rules:** only drawing reads drawn poses: saved state, collisions, targets and moorings keep the
   simulated ones. `tests/vessel_motion_test.jo`: at a steady 60 fps no frame's drawn step is more
-  than 1.5 times a neighbour's, for stepped and external hulls, and a long frame moves a hull by its
-  time, not a jump.
+  than 1.5 times a neighbour's, for stepped and external hulls, a long frame moves a hull by its
+  time, not a jump, and a 13 m gap closes with no more than 2 m/s over the hull's speed, no more
+  than 0.6 m/s² of change and no overshoot.
+
+### First box
+
+- **Aliases:** the hand-over, unloading, the first box of fish.
+- **Definition:** a laden coaster's crew handing over the first box of her consignment as she comes
+  in. Two of her own crew (no one else is aboard to show) do it on her deck: the first comes out of
+  the cabin to the covered hold, slides a board of its cover open, gets the box up and rests it on
+  the coaming on the landing side; the second comes out to the receiving locker on that side and
+  opens it. There they wait while she is still at sea, however long. When the world receives her
+  cargo the second takes the box, sets it down in the locker and shuts the lid; the first closes
+  the hold, and both go back in. The box is the consignment's first: its voyage, the lowest source
+  aboard and its portion of a crate (at Kalyrassa on day 10, No. 530's voyage 12448, source 1003,
+  988 thousandths). An empty call, a load the market refuses, a ship with fewer than two crew and
+  one held at sea before her crew turned to show none of it.
+- **Code:** `src/far_unloading.jo` (`far_unloading`, pure in the world and the tick);
+  `FarJourney.unload_tick` set in `far_advance_journey` at the minute that finds her within 100 m
+  of her lane's end (`FAR_UNLOAD_START_MM`); `FarVehicle.landed` (`FarLanded`) set in
+  `_far_arrive` with the receipt; the hold and lockers in `trehantiri_hold`
+  (`src/vessel_models.jo`), the board, lids and box in `trehantiri_fittings` (`src/vessel_view.jo`),
+  the crew in `draw_unloading_crew` (`aegean.jo`).
+- **Rules:** it moves no goods and no time, and whether anyone watches changes nothing the economy
+  sees. Nothing comes or goes but at the cabin door, the box only out of the hold or under the
+  shut lid, and no hand, box, board or lid moves faster from one frame to the next than a person
+  could move it (`tests/far_unloading_test.jo`, across the receipt, a hold and a save).
 
 ### Harbour launch
 
