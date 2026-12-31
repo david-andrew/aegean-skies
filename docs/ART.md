@@ -21,6 +21,11 @@ tone-mapping from the engine), so the palette below is what reaches the screen.
   At dusk the shutters and windows leave broken strokes below each house.
   Rain, speed and a climb above the basin let the ordinary sea take over.
 
+Follow a breaker onto the sand. The leading edge keeps its white crest.
+Holes open behind it and leave the seabed visible through the water.
+The bubbles use the same two moving scales on sand and sea. As they
+become too small to see they merge into the broad shape of the wave.
+
 Harbour reflections use the visible scene and its depth. A hull outside
 the picture or hidden by a quay cannot appear in the water. The reflected
 view fades at the edge of the picture and under steep angles. The open sea,
