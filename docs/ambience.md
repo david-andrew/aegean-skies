@@ -79,7 +79,7 @@ adapter passes the existing saved `day_index`, whose epoch is 09:30 on day zero.
 - Loop amplitudes share a gain budget of 0.055 aboard / 0.65 ashore; hits share 0.035 / 0.42.
   Instruments have a 0.45 peak bound. Musicians use 0.012 per note aboard. A conservative
   file-based comparison of maximum ambient layers against idle engine audio is in the lab.
-- The complete direct/soft instrument bank is 35,653,440 PCM bytes (about 34.0 MiB); notes and
+- The complete direct/soft instrument bank is 35,780,160 PCM bytes (about 34.1 MiB); notes and
   early-reflection copies are additional. Sound arrays are shared between emitter voices.
   No WAV or sample assets add to the download. `SLOPPY_NO_AUDIO=1` skips live sound-bank startup.
 - `Ambience(active=true, playback=false)` allows state/queue evaluation without device calls.
@@ -125,6 +125,14 @@ avoid repeating the same call back to back, and a gull's longer laughing
 phrase has a nine-second gap. This memory belongs to the listener. Off-screen
 animals beyond hearing and muted calls leave it alone.
 
+## Water
+
+Breaking surf, the wake under a float, the spring and falling spray use the
+same water model in `src/water_sound.jo`. The moving body of water, the lip of
+a wave and the spray each rise and fall in their own time. Trapped air rings
+at a range of pitches. The rock face takes a single heavy blow while a second
+lip of foam overtakes the first on the beach.
+
 ## Comparing sound effects
 
 With an existing output folder, run `AV_SAMPLES=/path/to/folder SLOPPY_NO_AUDIO=1 sloppy --release tools/av_samples.jo`.
@@ -133,6 +141,8 @@ thunder distances and the synthesized shore instruments. Listen to the four
 `-run.wav` files to hear each motor under load. They use the actual cockpit
 mixer, including the different response times of the propeller and exhaust.
 `flyby.wav` follows a passing Gull and the sound reflected off the sea.
+Add `AV_EFFECTS=1` to save the individual water, airframe, combat and town
+sounds alongside those takes.
 For a longer flight with cloth, wire, airframe and water, run
 `FLIGHT_AUDIO_DIR=/path/to/folder SLOPPY_NO_AUDIO=1 sloppy --release tools/flight_polish_audio.jo`.
 
