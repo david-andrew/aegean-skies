@@ -34,7 +34,7 @@ period and each cell holds one event at its own hashed moment. Each event plays 
 takes with a little pitch spread. Beds that loop run 3.3-7 s with random, not periodic, swells;
 short textures (cicadas, rain) stay level; crickets and a ship's engine beat by nature.
 `tests/ambience.jo` checks all of this. The bank keeps most instruments at half the rate and the
-muffled copies at a quarter (`ambience_rate_step`, `AMBIENCE_SOFT_STEP`), about 37 MB in all.
+muffled copies at a quarter (`ambience_rate_step`, `AMBIENCE_SOFT_STEP`), about 39 MB in all.
 
 The game builds the bank over its first frames. `ambience_build_step` allows
 3 ms each frame. A take, its level and seam, and the half-rate and muffled
@@ -45,8 +45,8 @@ copies can all be built in pieces. The shore and quay get priority in
 
 There is no animal simulation, air-temperature field or seasonal climate in main. Habitat and
 fixed-summer solar time are explicit proxies for animal presence and daytime heat. Civil dates
-below do not silently change that climate. Crowd murmurs are intentionally indistinct synthesis;
-they do not claim to speak generated dialogue.
+below do not silently change that climate. Crowd murmurs come from the recorded beds in `src/ambience_beds.jo`.
+The game does not give each voice in a crowd its own lines.
 
 ## Calendar shared with daily life
 
@@ -76,7 +76,7 @@ adapter passes the existing saved `day_index`, whose epoch is 09:30 on day zero.
 - Loop amplitudes share a gain budget of 0.055 aboard / 0.65 ashore; hits share 0.035 / 0.42.
   Instruments have a 0.45 peak bound. Musicians use 0.012 per note aboard. A conservative
   file-based comparison of maximum ambient layers against idle engine audio is in the lab.
-- The complete direct/soft instrument bank is 36,802,560 PCM bytes (about 35.1 MiB); notes and
+- The complete direct/soft instrument bank is 38,741,760 PCM bytes (about 36.9 MiB); notes and
   early-reflection copies are additional. Sound arrays are shared between emitter voices.
   No WAV or sample assets add to the download. `SLOPPY_NO_AUDIO=1` skips live sound-bank startup.
 - `Ambience(active=true, playback=false)` allows state/queue evaluation without device calls.
@@ -121,6 +121,10 @@ resonances. One bird keeps its approximate pitch. Two colonies in earshot
 avoid repeating the same call back to back, and a gull's longer laughing
 phrase has a nine-second gap. This memory belongs to the listener. Off-screen
 animals beyond hearing and muted calls leave it alone.
+
+In `src/grove_sound.jo` a bird keeps a phrase shape while it changes
+its pitch and pace. Cicadas overlap during the heat of the day. At night
+a cricket's short runs of wing strokes leave room for a fainter reply.
 
 ## Harbour
 
