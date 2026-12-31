@@ -86,3 +86,6 @@ Use `AEGEAN_TOWN_SHADOW=0` for a direct comparison.
 The people and cargo use a smaller map of their current poses. It shares
 the direction of light and the final colour pass with the buildings. That
 lets the pilot move every frame while most of the street stays cached.
+Both maps store depth alone. Only a surface facing the sun can lose
+direct light. Look along a shaded quay wall at noon to check that
+its own coping leaves no repeated teeth in the stone.

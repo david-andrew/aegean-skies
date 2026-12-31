@@ -51,7 +51,6 @@ struct TownShade:
     depth: Texture
     rays: mat4
     cam: vec3
-    forward: vec3
     ab: vec2
     center: vec2
     shift: vec2
@@ -60,6 +59,9 @@ struct TownShade:
     size: f32
     strength: f32
     scale: f32
+    pixel: vec2
+    light: vec3
+    bounds: vec4               # moving map centre offset and half extent, metres
     near: vec4                 # moving sun view in the same chart: centre, half span, size
 
 struct StreetCorner:
@@ -86,11 +88,19 @@ town_cover = (t: Texture,q: vec2,h: f32,half: f32,size: f32) -> f32:
     hi = mix(town_blocked(t,a+ivec2(0,1),h,bias),town_blocked(t,a+ivec2(1,1),h,bias),f.x)
     mix(lo,hi,f.y)
 
+# The scene stores forward distance. Form one-pixel tangents relative to
+# the middle ray, without subtracting two large positions in world space.
+town_receiver = (rays: mat4,ray: vec3,pixel: vec2,t: f32,tx: f32,ty: f32) -> vec3:
+    dx = ray*(tx-t)+rays[0].xyz*(2.0*pixel.x*tx)
+    dy = ray*(ty-t)+rays[1].xyz*(2.0*pixel.y*ty)
+    normalize(cross(dx,dy))
+
 town_shade_fs = (i: StreetPoint,u: TownShade) -> vec4:
-    raw = sample(u.depth,i.ndc*0.5+vec2(0.5,0.5)).x
+    uv = i.ndc*0.5+vec2(0.5,0.5)
+    raw = sample(u.depth,uv).x
     if not world_has_depth(raw,u.ab): discard()
     ray = (u.rays*vec4(i.ndc,1,0)).xyz
-    t = world_depth_decode(raw,u.ab)/max(dot(ray,u.forward),0.0001)
+    t = world_depth_decode(raw,u.ab)
     if t > 1900.0: discard()
     p = u.cam+ray*t
     p.y += world_drop(ray.xz*t)
@@ -104,24 +114,32 @@ town_shade_fs = (i: StreetPoint,u: TownShade) -> vec4:
     else if u.near.w == 0.0: discard()
     # Both maps describe the same light. Walking deeper into an arcade
     # cannot make the shadow of the arcade any darker.
-    if u.near.w > 0.0:
-        m = (at-u.near.xy)/u.near.z
+    mobile: f32 = 0.0
+    d = at-u.near.xy
+    if u.near.w > 0.0 and cover < 0.999 and abs(d.x-u.bounds.x)<u.bounds.z and abs(d.y-u.bounds.y)<u.bounds.w:
+        m = d/u.near.z
         rim = max(abs(m.x),abs(m.y))
-        # One texel can cover most of a sleeve or a crate side when the
-        # light runs along it. Let the painted shading take over there.
-        # Flat paving and decks have zero rise over a screen pixel.
-        pixel = length(u.rays[1].xyz)*fwidth(i.ndc.y)*t
-        rise = smoothstep(0.28,0.86,fwidth(p.y)/max(pixel,0.0001))
         if rim < 0.96:
-            mobile = town_cover(u.people,m,p.y+rise*0.15,u.near.z,u.near.w)
-            cover = max(cover,mobile*(1.0-0.84*rise)*(1.0-smoothstep(0.64,0.96,rim)))
-    strength = u.strength*cover
+            mobile = town_cover(u.people,m,p.y,u.near.z,u.near.w)*(1.0-smoothstep(0.64,0.96,rim))
+    if max(cover,mobile) < 0.002: discard()
+    # The unlit side already has its blue ambient paint. If it receives
+    # its own shadow the top of a sea wall becomes a row of saw teeth.
+    tx = world_depth_decode(sample(u.depth,uv+vec2(u.pixel.x,0)).x,u.ab)
+    ty = world_depth_decode(sample(u.depth,uv+vec2(0,u.pixel.y)).x,u.ab)
+    normal = town_receiver(u.rays,ray,u.pixel,t,tx,ty)
+    lit = smoothstep(0.0,0.27,dot(normal,u.light))
+    # A whole sleeve can fit in one texel at grazing light. The
+    # figure's own shading takes over on the steepest faces.
+    cover = max(cover,mobile*mix(0.12,1.0,smoothstep(0.26,0.82,normal.y)))
+    strength = u.strength*cover*lit
     vec4(mix(vec3(1,1,1),vec3(0.54,0.64,0.81),strength),1)
 
 town_sun_raw = Shader()
 town_sun_inst = Shader()
 town_shade_sh = Shader()
 town_shade_quad = Mesh()
+# Depth-only targets. As in the built-in shadow pass, their depth is the
+# primary texture. A colour attachment here would never be read.
 town_sun_map = RenderTarget()
 town_sun = TownSun()
 town_sun_blocks: TownBlock[]
@@ -146,6 +164,7 @@ town_moving: TownMoving[]
 town_moving_map = RenderTarget()
 town_moving_sun = TownSun()
 town_moving_eye = vec3(0,0,0)
+town_moving_bounds = vec4(0,0,0,0)
 town_moving_frame = -1
 town_moving_size = () -> int:
     if render_quality.tier == 0: return 256
@@ -260,7 +279,7 @@ town_sun_instances = (geo: Mesh,buf: InstanceBuffer[Instance3D],first: int,count
     if count > 0: town_sun_blocks.push(TownBlock(geo,buf,first,count,offset))
 
 town_moving_pass = ():
-    global town_moving_sun,town_moving_map
+    global town_moving_sun,town_moving_map,town_moving_bounds
     if town_moving_frame != frame_number() or town_moving.len() == 0: return
     zone("people sun map")
     size = town_moving_size()
@@ -271,22 +290,30 @@ town_moving_pass = ():
     # Use the upper face of a shoe, even when its sole is exactly on
     # the paving. The smaller bias keeps its shadow attached at low sun.
     town_moving_sun = TownSun(vec3(a.x,0,a.y),town_sun.slope,half,slope_bias=0.28)
-    visible = false
+    lo = vec2(1000,1000)
+    hi = -lo
     loop b in town_moving:
-        if town_moving_in(b.model[3].xyz,town_moving_sun): visible = true; break
-    if not visible:
+        p = b.model[3].xyz
+        if town_moving_in(p,town_moving_sun):
+            foot = p.xz-a-p.y*town_sun.slope
+            lo = min(lo,foot); hi = max(hi,foot)
+    if hi.x < lo.x:
         town_moving.clear()
         zone_end()
         return
+    # Include the possible reach of a limb and a filter texel. Test the
+    # rectangle before sampling the moving map on a whole wall or street.
+    pad = vec2(1.55,1.55)+abs(town_sun.slope)*2.5
+    town_moving_bounds = vec4((lo+hi)*0.5,(hi-lo)*0.5+pad)
     if town_moving_map.texture.width != size:
         if town_moving_map.fbo != 0: free_render_target(town_moving_map)
-        town_moving_map = render_target(size,size,false,true)
+        town_moving_map = __depth_target(size)
     glBindFramebuffer(GL_FRAMEBUFFER,u32(town_moving_map.fbo))
     glViewport(0,0,i32(size),i32(size))
     reversed = __depth_reversed
     __depth_mode(false)
     depth_write(true); depth_test(.nearer); cull(.none); blend(.none)
-    clear()
+    clear_depth()
     loop b in town_moving:
         if not town_moving_in(b.model[3].xyz,town_moving_sun): continue
         u = town_moving_sun
@@ -305,14 +332,14 @@ town_shadow_mask_pass = ():
     size = town_sun_size()
     if town_sun_map.texture.width != size:
         if town_sun_map.fbo != 0: free_render_target(town_sun_map)
-        town_sun_map = render_target(size,size,false,true)
+        town_sun_map = __depth_target(size)
     glBindFramebuffer(GL_FRAMEBUFFER,u32(town_sun_map.fbo))
     glViewport(0,0,i32(size),i32(size))
     # The scene can use reversed depth. Keep this map at ordinary -1..1 clip z.
     reversed = __depth_reversed
     __depth_mode(false)
     depth_write(true); depth_test(.nearer); cull(.front); blend(.none)
-    clear()
+    clear_depth()
     loop b in town_sun_blocks:
         u = town_sun
         if b.count == 0:
@@ -336,9 +363,14 @@ town_shadow_multiply = (chart: vec3,vp: mat4):
         town_shade_quad = mesh([StreetCorner(vec2(-1,-1)),StreetCorner(vec2(1,-1)),StreetCorner(vec2(-1,1)),StreetCorner(vec2(1,1))],[u32(0),u32(1),u32(2),u32(2),u32(1),u32(3)])
     blend(.multiply)
     rays = render_rays(vp)
-    people = if moving: town_moving_map.depth_texture else: town_sun_map.depth_texture
+    people = if moving: town_moving_map.texture else: town_sun_map.texture
     ctr = town_moving_sun.origin.xz+(render_origin(scene_camera()).xz-chart.xz)
     near = vec4(ctr,town_moving_sun.half,if moving: f32(people.width) else: 0.0)
-    draw(town_shade_sh,town_shade_quad,TownShade(town_sun_map.depth_texture,people,scene_depth(),rays,render_eye(chart),normalize(rays[2].xyz),world_depth_params(),town_sun.origin.xz-chart.xz,town_sun_shift,town_sun.slope,town_sun.half,f32(town_sun_map.texture.width),town_sun_strength,town_sun_scale,near))
+    pixel = vec2(1.0/f32(scene_depth().width),1.0/f32(scene_depth().height))
+    light = normalize(vec3(town_sun.slope.x,1,town_sun.slope.y))
+    u = TownShade(town_sun_map.texture,people,scene_depth(),rays,render_eye(chart),world_depth_params(),
+        town_sun.origin.xz-chart.xz,town_sun_shift,town_sun.slope,town_sun.half,
+        f32(town_sun_map.texture.width),town_sun_strength,town_sun_scale,pixel,light,town_moving_bounds,near)
+    draw(town_shade_sh,town_shade_quad,u)
     blend(.premultiplied)
     zone_end()
