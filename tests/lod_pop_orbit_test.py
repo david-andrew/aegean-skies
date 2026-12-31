@@ -1,5 +1,5 @@
 """Level-of-detail pop and far-land stability check under camera rotation:
-runs tools/lod_pop_check.jo along the close canopy orbit and a 360-degree pan so
+runs tools/lod_pop_check.jo along the close canopy orbit and two 360-degree pans so
 far-land vanishing, height popping, or coarse-ancestor collapse under rotation
 fails CI immediately.
 """
@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ORBITS = {
     'canopy orbit 28m': ('-128440 154 -130050 28 24', '960', '1680'),
     'pan 800m': ('-126000 800 -128000 0 20 -0.10', '720', '1320'),
+    'mainland coast 4000m': ('-85000 4000 -115000 0 20 -0.16', '900', '1500'),
 }
 
 
