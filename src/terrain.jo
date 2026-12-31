@@ -136,10 +136,10 @@ cliff_vertex = (u: GroundParams,uv: vec2,y: f32) -> vec4:
     cliff_vertex_data(sample_lod(u.cliff_map,uv,0.0),y)
 
 # Use the horizontal bearing of the wall and a fixed upward tilt. Compute
-# its diffuse light once at the vertex, including the world's curvature.
+# its diffuse light in the world's curvature.
 cliff_light = (n: vec3,local: vec3,u: GroundParams) -> f32:
     reach = length(n.xz)
-    plane = if reach > 0.2: normalize(vec3(n.x,reach*0.6,n.z)) else: n
+    plane = if reach > 0.2: normalize(vec3(n.x,reach*0.205,n.z)) else: n
     dot(render_normal(plane,local,u.cam),normalize(u.sun_dir))
 
 # A coast vertex's read of a fields or cliff map between its samples (at: in samples, in the
@@ -155,6 +155,15 @@ coast_map = (t: Texture,materials: Texture,at: vec2) -> vec4:
     if at.x <= left: return a
     mix(a,sample_lod(t,vec2(left*3.0+3.5,at.y+0.5)/size,0.0),at.x-left)
 
+coast_wall_normal = (base_normal: vec3,h: vec4,p: vec2) -> vec3:
+    # The two slopes of a coastal cell are known, even where the material
+    # samples at its corners all describe the flat cap or the foreshore.
+    # The wall faces the way the ground drops. Interpolate only across the
+    # diagonal to keep the light attached to the face as the grid refines.
+    fall = mix(vec2(h.x-h.y,h.x-h.z),vec2(h.z-h.w,h.y-h.w),smoothstep(0.85,1.15,p.x+p.y))
+    weight = smoothstep(14.0,36.0,length(fall))
+    mix(base_normal,normalize(vec3(fall.x,14.0,fall.y)),weight)
+
 coast_vs_base = (v: TerrainVertex,inst: CoastInstance,u: GroundParams,with_cloud_shadow: bool) -> GroundOut:
     p = inst.region.xy+v.cell*inst.region.z
     # Filtering the continuous material channels needs two cached reads,
@@ -167,6 +176,7 @@ coast_vs_base = (v: TerrainVertex,inst: CoastInstance,u: GroundParams,with_cloud
     s = TerrainSample(0,normal,vec4(material.z,material.w,ridge,1))
     y = coast_gpu_height(inst,p,u.coast_pattern)
     base_normal = s.normal
+    wall = coast_wall_normal(base_normal,inst.heights,p)
     s.normal = coast_gpu_normal(inst.absolute,p,inst.heights,s.normal,smoothstep(0.0,3.0,coast_mesh_level(inst,p)),u.coast_pattern)
     s.tint.w = 1.0-smoothstep(1700.0,2300.0,y)
     local = vec3(inst.origin.x+p.x*14.0,y,inst.origin.y+p.y*14.0)
@@ -177,7 +187,7 @@ coast_vs_base = (v: TerrainVertex,inst: CoastInstance,u: GroundParams,with_cloud
     sun_lost: f32 = 0.0
     if with_cloud_shadow and y < 0.0 and u.caustic_a.x > 0.005:
         sun_lost = cloud_shadow_vertex(u.cloud_shadow,u.cloud_area,u.cloud_slope,local)
-    GroundOut(u.view_proj*vec4(bent,1),local,base_normal,s.tint,orchard,sun_lost,s.normal,ground_riparian(u,world.xz,y),land=dot(base_normal,u.land_light.xyz),working=working,air=land_air_weights(local,u.cam,u.fog),wall_sun=cliff_light(base_normal,local,u),cliff=cliff_vertex_data(coast_map(u.cliff_map,u.materials,inst.texel+p),y),haze=ground_haze(local,u))
+    GroundOut(u.view_proj*vec4(bent,1),local,base_normal,s.tint,orchard,sun_lost,s.normal,ground_riparian(u,world.xz,y),land=dot(base_normal,u.land_light.xyz),working=working,air=land_air_weights(local,u.cam,u.fog),wall_sun=cliff_light(wall,local,u),cliff=cliff_vertex_data(coast_map(u.cliff_map,u.materials,inst.texel+p),y),haze=ground_haze(local,u))
 
 coast_vs = (v: TerrainVertex,inst: CoastInstance,u: GroundParams) -> GroundOut:
     coast_vs_base(v,inst,u,true)
@@ -409,14 +419,70 @@ ground_vs = (v: TerrainVertex, inst: TerrainInstance, u: GroundParams) -> Ground
 # resolved strata nearby; distant slopes use each pattern's mean, not aliasing.
 ground_band_visibility = (phase: f32) -> f32: 1.0-smoothstep(PI,TAU,fwidth(phase))
 
-# Shared pigment/light evaluation can run at blade vertices. Derivative filters
-# and screen-space paper stay in the terrain fragment entry point.
+# A chalk bluff has two scales. Beds follow a long bend in the rock while
+# the vertical joints cut across them. In the height wash, keep the shift
+# of a whole block separate from the small chips along its lip. The same
+# coordinates work across the seams of a headland and down a sheer wall.
 ground_strata=(i:GroundOut,u:GroundParams)->vec3:
-    world=i.world+u.origin
-    pigment=sample(u.pigment,vec2((world.x+world.z*0.71)/192.0,i.world.y/96.0))
-    fracture=pigment.w-0.5
-    wav=sin(world.x*0.013+world.z*0.009)*2.5+i.tint.y*6.0+fracture*9.0
-    vec3((i.world.y+wav)*0.55,fracture,pigment.x)
+    world = i.world+u.origin
+    p = world.xz
+    h = i.world.y
+    side = vec2(p.x+p.y*0.831,h)
+    layers = sample(u.coast_pattern,side/vec2(340.0,146.0)).xyz-vec3(0.5,0.5,0.5)
+    fault = sample(u.coast_pattern,p/423.0+vec2(h*0.00024,-h*0.00054)).xyz-vec3(0.5,0.5,0.5)
+    fault = vec3(fault.x*0.7+layers.y*0.3,fault.y*0.67+layers.x*0.83,fault.z*0.83+layers.z*0.46)
+    wav = sin(p.x*0.013+p.y*0.009)*3.7+i.tint.y*7.0+fault.x*9.0
+    slip = smoothstep(-0.05,0.04,fault.z+0.42*fault.y)
+    vec3((h+wav+slip*1.8)*0.55,fault.y,fault.z)
+
+# Narrow ledges catch the light only where the bed below them stands
+# proud. Some are split, some run into the next, some lose their lip
+# altogether. Hide the small chips before their projections alias.
+ground_limestone = (world: vec3,strata: vec3,bed_width: f32,footprint: f32,pattern: Texture,detail: int) -> vec3:
+    h = world.y
+    beds = strata.x*0.147
+    bw = bed_width*0.147
+    visible = (1.0-smoothstep(0.22,0.72,bw))*(1.0-smoothstep(2.5,9.0,footprint))
+    chip = vec3(0,0,0)
+    if detail > 0 and visible > 0.0:
+        # Oblique parts of the face get the same chips from either side.
+        chip = (sample(pattern,vec2(world.z-world.x*0.69+h*0.19,h)/vec2(104.0,41.0)).xyz-vec3(0.5,0.5,0.5))*(1.0-smoothstep(0.6,3.2,footprint))
+    f = fract(beds+chip.z*0.14)
+    cut = strata.y+strata.z*0.34+chip.x*0.32
+    plate = smoothstep(-0.05,0.036,strata.z+chip.z*0.46)
+    joint = smoothstep(0.04,0.20,cut+plate*0.057)
+    bite = smoothstep(-0.02,0.11,chip.x+strata.z)*smoothstep(-0.16,0.08,strata.y-chip.z*0.28)
+    cleft = smoothstep(0.09,0.34,chip.y+strata.z*0.58)
+    f = mix(f,fract(f*2.0),smoothstep(0.18,0.8,cleft))
+    under = smoothstep(0.67,0.92,f)*(1.0-smoothstep(0.94,1.0,f))
+    lip = 1.0-smoothstep(0.025,0.15,f)
+    ledge = visible*clamp(0.075+0.80*bite+0.52*cleft,0.0,1.0)
+    # Ivory sun, warm buff beds and a cooler seam underneath. On broken
+    # blocks the dark follows the fracture instead of tracing a contour.
+    stone = mix(vec3(0.89,0.893,0.894),vec3(0.70,0.66,0.642),clamp(0.32+strata.y+chip.z*0.66+(f-0.5)*visible*0.22,0.0,1.0))
+    stone = mix(stone,vec3(0.48,0.51,0.59),joint*0.55)
+    stone = mix(stone,vec3(0.29,0.295,0.36),under*ledge*0.9)
+    stone = mix(stone,vec3(1.0,0.99,0.94),lip*ledge)
+    if detail > 0 and ledge > 0.0:
+        green = smoothstep(0.075,0.23,chip.y+strata.z*0.38-chip.x*0.44)
+        tuft = smoothstep(0.0,0.06,f)*(1.0-smoothstep(0.12,0.28,f))
+        stone = mix(stone,vec3(0.16,0.32,0.20),tuft*green*ledge*smoothstep(5.0,32.0,h))
+    # Broad flakes in a staggered seam, then little fissures under them.
+    flake = smoothstep(0.10,0.18,chip.z*0.65+cut*0.46)
+    stone *= 1.0+visible*(0.21*chip.x-0.14*flake)
+    stone*mix(vec3(0.44,0.52,0.66),vec3(1,1,1),smoothstep(0.5,12.0,h+chip.z*3.5))
+
+# Short runs of retaining wall around planted slopes. The crest and foot
+# dissolve together once there is less than a pixel across a course.
+ground_terrace = (c: vec3,y: f32,slope: f32,veg: f32,orchard: f32,farmed: f32,footprint: f32,wash: f32) -> vec3:
+    resolved = 1.0-smoothstep(0.68,3.6,footprint)
+    strip = smoothstep(0.40,0.59,wash)*(1.0-smoothstep(0.14,0.26,slope))
+    terrace = max(orchard,farmed*0.6)*smoothstep(0.038,0.10,slope)*veg*resolved*strip
+    f = fract(y/6.8+wash*0.34)
+    lip = (1.0-smoothstep(0.07,0.18,f))*smoothstep(0.0,0.045,f)
+    shadow = smoothstep(0.79,0.95,f)*(1.0-smoothstep(0.95,1.0,f))
+    wall = mix(c*(1.0-shadow*0.28),vec3(0.85,0.79,0.63),lip*0.69)
+    mix(c,wall,terrace)
 
 # (in shaders, at the vertices: GroundOut.haze) the land's haze: from height, nearing the sky's own air toward the horizon
 ground_haze = (world: vec3,u: GroundParams) -> vec3:
@@ -426,7 +492,7 @@ ground_haze = (world: vec3,u: GroundParams) -> vec3:
 ground_material_body = (i: GroundOut,u:GroundParams,large_terrain:bool,coastal:bool=false,detail:int=1,wind_study:int=0,surf:bool=false)->vec4:
     if i.world.y < -20.0:return vec4(u.haze*0.2,1)
     strata=vec3(0,0,0)
-    if 1.0-normalize(i.normal).y>0.28:strata=ground_strata(i,u)
+    if 1.0-normalize(i.normal).y > 0.28 or i.cliff.w > 0.0: strata = ground_strata(i,u)
     footprint=max(length(vec3(fwidth(i.world.x),fwidth(i.world.y),fwidth(i.world.z))),0.01)
     normal=if coastal:normalize(i.relief_normal) else:normalize(i.normal)
     ndl=dot(render_normal(normal,i.world,u.cam),normalize(u.sun_dir))
@@ -457,34 +523,9 @@ ground_surface_lit_hi = (i: GroundOut,u: GroundParams,coastal: bool,footprint: f
     dist_eye = length(i.world - u.cam)
     slope = 1.0 - n.y
     stone = vec3(0.84,0.79,0.69)
-    along = world.x+world.z*0.71
-    if slope > 0.28:
-        fracture=strata.y
-        beds = strata.x*0.34
-        bed = floor(beds); f = beds-bed
-        bw = bed_width*0.34
-        tone = fract(sin(bed*12.9898+0.7)*43758.547)
-        visible = 1.0-smoothstep(0.35,0.9,bw)
-        under: f32 = 0.0; lip: f32 = 0.0; held: f32 = 0.0; ledge: f32 = 0.5
-        if visible > 0.0:
-            ledge = sample(u.pigment,world.xz/96.0+vec2(bed*0.37,bed*0.17)).w
-            held = smoothstep(0.3,0.55,fract(sin((bed+1.0)*7.233)*9341.37))*smoothstep(0.35,0.6,ledge)
-            under = smoothstep(0.70,0.95,f)*(1.0-smoothstep(0.97,1.0,f))*held
-            lip = (1.0-smoothstep(0.0,0.09,f))*held
-        stone = mix(vec3(0.93,0.89,0.79),vec3(0.79,0.72,0.59),mix(0.45,tone*0.48+0.22+fracture*0.4,visible))
-        stone = mix(stone,vec3(0.50,0.50,0.62),under*0.46*visible+0.07*(1.0-visible))
-        stone = mix(stone,vec3(1.0,0.97,0.90),lip*0.45*visible)
-        # Broad vertical joints break up the horizontal beds. Keep their
-        # coordinates fixed as the mesh and its interpolated normals change.
-        joint = vnoise(world.xz*0.043+vec2(y*0.003,y*0.001))
-        stain = smoothstep(0.48,0.84,joint+fracture*0.28)*smoothstep(0.28,0.65,slope)
-        stone = mix(stone,vec3(0.47,0.49,0.52),stain*0.69)
-        stone *= 0.92+0.08*smoothstep(0.0,14.0,y)
-        if held*visible > 0.0:
-            clump = fract(ledge*7.3+sin(along*0.7+bed*2.1)*0.5)
-            tuft = smoothstep(0.72,0.86,clump)*(1.0-smoothstep(0.02,0.24,f))*held*visible
-            stone = mix(stone,vec3(0.22,0.34,0.19),tuft*smoothstep(0.2,0.75,1.0-slope+0.3)*0.85)
-    flat_rock = 1.0 - smoothstep(0.3, 0.6, slope)
+    if slope > 0.28 or contact.x > 0.0:
+        stone = ground_limestone(world,strata,bed_width,footprint,u.coast_pattern,1)
+    flat_rock = (1.0-smoothstep(0.3,0.6,slope))*(1.0-contact.x)
     if flat_rock > 0.0 and ((y >= 0.25 and (slope > 0.13 or y < 1.5 or contact.x > 0.0 or i.tint.w < 1.0)) or (y < 0.25 and slope > 0.35)):
         scree = mix(vec3(0.8, 0.77, 0.7), vec3(0.62, 0.6, 0.55), vnoise(world.xz * 0.004) * 0.6 + i.tint.y * 0.4)
         stone = mix(stone, scree, flat_rock)
@@ -574,15 +615,8 @@ ground_surface_lit_hi = (i: GroundOut,u: GroundParams,coastal: bool,footprint: f
         paint = canopy_paint(c,n,world.xz,y,footprint,i.tint.x,stand,dist_eye,normalize(u.sun_dir),u.canopy_light,u.canopy,u.grove)
         c = paint.color
         canopy_bend = paint.bend; canopy_lit = paint.crown; canopy_offset = paint.offset; canopy_shadow = paint.shadow
-        if (i.orchard > 0.01 or (farmed > 0.01 and slope > 0.08)) and slope > 0.04 and footprint < 22.0:
-            terrace_w = max(i.orchard,farmed*smoothstep(0.08,0.18,slope)*0.75)*smoothstep(0.04,0.12,slope)*veg
-            t_nyq = clamp((22.0-footprint)/11.0,0.0,1.0)*terrace_w
-            tf = fract(y/5.2+(canopy.w-0.5)*0.06)
-            riser = (1.0-smoothstep(0.14,0.26,tf))*smoothstep(0.0,0.04,tf)
-            step_shd = smoothstep(0.75,0.94,tf)*(1.0-smoothstep(0.96,1.0,tf))
-            bench = mix(vec3(0.56,0.52,0.32),c,farmed*0.55)
-            t_col = mix(bench*(1.0-step_shd*0.34),vec3(0.86,0.82,0.72),riser*0.88)
-            c = mix(c,t_col,t_nyq*0.76)
+        if (i.orchard > 0.01 or (farmed > 0.01 and slope > 0.08)) and slope > 0.04 and footprint < 3.6:
+            c = ground_terrace(c,y,slope,veg,i.orchard,farmed,footprint,canopy.w)
         beach = (1.0 - smoothstep(0.88, 2.0, y+(patch-0.5)*0.65)) * (1.0 - smoothstep(0.05, 0.18, slope))
         c = mix(c, sand, beach*(1.0-contact.x))
     if y < (if coastal: 0.9 else: 0.6):
@@ -657,6 +691,11 @@ ground_surface_lit_hi = (i: GroundOut,u: GroundParams,coastal: bool,footprint: f
     bare_wall = max(contact.x,smoothstep(0.3,0.55,slope))
     ndl = mix(ndl_known,i.wall_sun,bare_wall*(1.0-veg))
     ndl = mix(ndl,i.land,u.land_light.w)
+    if contact.x > 0.0:
+        # A nearly horizontal normal at the top or foot of a single tall
+        # triangle otherwise sweeps the sun down the whole shaded wall.
+        face_light = if coastal: i.wall_sun else: cliff_light(n,i.world,u)
+        ndl = mix(ndl,face_light+strata.y*0.35,contact.x*(1.0-veg))
     lit = paint_ramp(ndl,max(light_width,if coastal: 0.08 else: 0.015))
     if slope > 0.3:
         bold = smoothstep(-0.1,0.1,ndl+strata.y*0.18)
@@ -677,7 +716,7 @@ ground_surface_lit_hi = (i: GroundOut,u: GroundParams,coastal: bool,footprint: f
 world_ground_body_ws = (i: GroundOut,u: GroundParams) -> vec4:
     if i.world.y < -20.0: return vec4(u.haze*0.2,1)
     strata = vec3(0,0,0)
-    if 1.0-normalize(i.normal).y > 0.28: strata = ground_strata(i,u)
+    if 1.0-normalize(i.normal).y > 0.28 or i.cliff.w > 0.0: strata = ground_strata(i,u)
     footprint = max(length(vec3(fwidth(i.world.x),fwidth(i.world.y),fwidth(i.world.z))),0.01)
     ndl = dot(render_normal(normalize(i.normal),i.world,u.cam),normalize(u.sun_dir))
     contact = vec2(0,0)
@@ -689,7 +728,7 @@ world_ground_body_ws = (i: GroundOut,u: GroundParams) -> vec4:
 
 coast_world_dry_body_ws = (i: GroundOut,u: GroundParams) -> vec4:
     strata = vec3(0,0,0)
-    if 1.0-normalize(i.normal).y > 0.28: strata = ground_strata(i,u)
+    if 1.0-normalize(i.normal).y > 0.28 or i.cliff.w > 0.0: strata = ground_strata(i,u)
     footprint = max(length(vec3(fwidth(i.world.x),fwidth(i.world.y),fwidth(i.world.z))),0.01)
     ndl = dot(render_normal(normalize(i.relief_normal),i.world,u.cam),normalize(u.sun_dir))
     contact = vec2(0,0)
@@ -702,7 +741,7 @@ coast_world_dry_body_ws = (i: GroundOut,u: GroundParams) -> vec4:
 coast_world_body_ws = (i: GroundOut,u: GroundParams) -> vec4:
     if i.world.y < -20.0: return vec4(u.haze*0.2,1)
     strata = vec3(0,0,0)
-    if 1.0-normalize(i.normal).y > 0.28: strata = ground_strata(i,u)
+    if 1.0-normalize(i.normal).y > 0.28 or i.cliff.w > 0.0: strata = ground_strata(i,u)
     footprint = max(length(vec3(fwidth(i.world.x),fwidth(i.world.y),fwidth(i.world.z))),0.01)
     ndl = dot(render_normal(normalize(i.relief_normal),i.world,u.cam),normalize(u.sun_dir))
     contact = vec2(0,0)
@@ -804,47 +843,14 @@ ground_surface=(i:GroundOut,u:GroundParams,large_terrain:bool,coastal:bool,footp
     dist_eye = length(i.world - u.cam)
     slope = 1.0 - n.y                                  # 0 flat, 1 a wall
     stone = vec3(0.84,0.79,0.69)
-    # Flat ground is fully vegetated, sand or scree below; do not shade hidden
-    # limestone strata there. Gentle orchard terraces use an even stone wash.
-    # World coordinates keep tufts stable on curving faces.
-    along = world.x+world.z*0.71
-    if slope > 0.28:
-        # Limestone in stacked beds, as the film paints a cliff: each bed its own cream or warm
-        # grey, its foot a lit lip, and under the lip of the bed above a cool grey-violet shadow;
-        # the ledges come and go along the face, some beds run together (no even stripes). The
-        # oblique fractures (the strata's wave) stagger the bed boundaries.
-        fracture=strata.y
-        beds = strata.x*0.34
-        bed = floor(beds); f = beds-bed
-        bw = bed_width*0.34
-        tone = fract(sin(bed*12.9898+0.7)*43758.547)
-        visible = 1.0-smoothstep(0.35,0.9,bw)
-        under: f32 = 0.0; lip: f32 = 0.0; held: f32 = 0.0; ledge: f32 = 0.5
-        # (the ledges' and tufts' lookups only where the beds are resolved)
-        if visible > 0.0 and canopy_detail > 0:
-            ledge = sample(u.pigment,world.xz/96.0+vec2(bed*0.37,bed*0.17)).w
-            held = smoothstep(0.3,0.55,fract(sin((bed+1.0)*7.233)*9341.37))*smoothstep(0.35,0.6,ledge)
-            under = smoothstep(0.70,0.95,f)*(1.0-smoothstep(0.97,1.0,f))*held
-            lip = (1.0-smoothstep(0.0,0.09,f))*held
-        stone = mix(vec3(0.93,0.89,0.79),vec3(0.79,0.72,0.59),mix(0.45,tone*0.48+0.22+fracture*0.4,visible))
-        stone = mix(stone,vec3(0.50,0.50,0.62),under*0.46*visible+0.07*(1.0-visible))
-        stone = mix(stone,vec3(1.0,0.97,0.90),lip*0.45*visible)
-        # Broad vertical joints break up the horizontal beds. Keep their
-        # coordinates fixed as the mesh and its interpolated normals change.
-        joint = vnoise(world.xz*0.043+vec2(y*0.003,y*0.001))
-        stain = smoothstep(0.48,0.84,joint+fracture*0.28)*smoothstep(0.28,0.65,slope)
-        stone = mix(stone,vec3(0.47,0.49,0.52),stain*0.69)
-        stone *= 0.92+0.08*smoothstep(0.0,14.0,y)
-        # (green tufts rooted on the ledges, more of them up toward the top)
-        # (tufts from the ledge's own wash and a wave along it: no further lookup)
-        if held*visible > 0.0 and canopy_detail > 0:
-            clump = fract(ledge*7.3+sin(along*0.7+bed*2.1)*0.5)
-            tuft = smoothstep(0.72,0.86,clump)*(1.0-smoothstep(0.02,0.24,f))*held*visible
-            stone = mix(stone,vec3(0.22,0.34,0.19),tuft*smoothstep(0.2,0.75,1.0-slope+0.3)*0.85)
+    # A station above the cliff or at its foot can be flat in the
+    # elevation map while supporting the full height of a wall.
+    if slope > 0.28 or contact.x > 0.0:
+        stone = ground_limestone(world,strata,bed_width,footprint,u.coast_pattern,canopy_detail)
     if large_terrain:
         # (the strata are cliffs' and steep slopes': on gentler bare ground they would draw the
         # height's contours like wood grain; there the stone is a mottled scree, greyer up high)
-        flat_rock = 1.0 - smoothstep(0.3, 0.6, slope)
+        flat_rock = (1.0-smoothstep(0.3,0.6,slope))*(1.0-contact.x)
         if flat_rock > 0.0 and ((y >= 0.25 and (slope > 0.13 or y < 1.5 or contact.x > 0.0 or i.tint.w < 1.0)) or (y < 0.25 and slope > 0.35)):
             scree = mix(vec3(0.8, 0.77, 0.7), vec3(0.62, 0.6, 0.55), vnoise(world.xz * 0.004) * 0.6 + i.tint.y * 0.4)
             stone = mix(stone, scree, flat_rock)
@@ -990,15 +996,8 @@ ground_surface=(i:GroundOut,u:GroundParams,large_terrain:bool,coastal:bool,footp
         # here. Broad rock/cover transitions above remain per fragment.
         # Hillside agricultural terraces: pale dry-stone retaining risers with a shadowed foot
         # below each wall and a warm cultivated bench above, Nyquist-damped at distance.
-        if (i.orchard > 0.01 or (farmed > 0.01 and slope > 0.08)) and slope > 0.04 and footprint < 22.0:
-            terrace_w = max(i.orchard,farmed*smoothstep(0.08,0.18,slope)*0.75)*smoothstep(0.04,0.12,slope)*veg
-            t_nyq = clamp((22.0-footprint)/11.0,0.0,1.0)*terrace_w
-            tf = fract(y/5.2+(canopy.w-0.5)*0.06)
-            riser = (1.0-smoothstep(0.14,0.26,tf))*smoothstep(0.0,0.04,tf)
-            step_shd = smoothstep(0.75,0.94,tf)*(1.0-smoothstep(0.96,1.0,tf))
-            bench = mix(vec3(0.56,0.52,0.32),c,farmed*0.55)
-            t_col = mix(bench*(1.0-step_shd*0.34),vec3(0.86,0.82,0.72),riser*0.88)
-            c = mix(c,t_col,t_nyq*0.76)
+        if (i.orchard > 0.01 or (farmed > 0.01 and slope > 0.08)) and slope > 0.04 and footprint < 3.6:
+            c = ground_terrace(c,y,slope,veg,i.orchard,farmed,footprint,canopy.w)
         # Erosion clamps inland basins to 1.5 m. End sand below that shelf,
         # with maquis immediately behind it, rather than flooding the basins.
         beach = (1.0 - smoothstep(0.88, 2.0, y+(patch-0.5)*0.65)) * (1.0 - smoothstep(0.05, 0.18, slope))
@@ -1159,6 +1158,11 @@ ground_surface=(i:GroundOut,u:GroundParams,large_terrain:bool,coastal:bool,footp
     # (medium and high: low's ground draws pre-blend u.land_light into u.sun_dir on the CPU
     # so low gets identical sculpted noon mountain relief with zero extra live registers)
     if canopy_detail > 0: ndl = mix(ndl,i.land,u.land_light.w)
+    if contact.x > 0.0:
+        # A nearly horizontal normal at the top or foot of a single tall
+        # triangle otherwise sweeps the sun down the whole shaded wall.
+        face_light = if coastal: i.wall_sun else: cliff_light(n,i.world,u)
+        ndl = mix(ndl,face_light+strata.y*0.35,contact.x*(1.0-veg))
     lit = paint_ramp(ndl,max(light_width,if coastal: 0.08 else: 0.015))
     # (bare rock on a cliff in bold planes, as the film paints it: a crisp terminator, nudged by the
     # beds so a shadow's edge steps along the ledges, instead of light fading softly across each
