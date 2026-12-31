@@ -63,6 +63,9 @@ tone-mapping from the engine), so the palette below is what reaches the screen.
   harbour fittings and trees in the square onto the surfaces beneath them.
   Follow the length of a lamp's shadow over the quay and down onto the sea.
   The blue in the shade weakens under cloud and at the ends of the day.
+- At walking distance, a person's shadow follows each footfall and the
+  load in their arms. Follow a porter from the sun into the shade of a
+  building. Where the two shadows meet, the stone keeps one shade.
 
 The town uses a local depth map looking along the sunlight. It stays aligned
 with the stones as the pilot moves, widening in flight and fading out by
@@ -70,3 +73,7 @@ with the stones as the pilot moves, widening in flight and fading out by
 definition at the pilot's feet. Software rendering, the experimental speed
 stretch and views without the cloud composite keep the painted shading.
 Use `AEGEAN_TOWN_SHADOW=0` for a direct comparison.
+
+The people and cargo use a smaller map of their current poses. It shares
+the direction of light and the final colour pass with the buildings. That
+lets the pilot move every frame while most of the street stays cached.
