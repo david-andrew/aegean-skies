@@ -4745,8 +4745,11 @@ of it. There are no needs meters and no penalties, ever (`docs/leisure.md`).
   rough sea the troughs once ended a swim on sand two metres under still water, where walking
   refused every step; `tests/swim_ashore_test.jo` swims ashore in a 14 m/s wind at several beaches
   and wave phases and walks up the beach and back.
+  The walking camera samples the water under the lens, even with the pilot on dry land.
+  At the bottom of an orbit the lens eases above the swell, keeping the near plane clear.
+  The chosen zoom and pitch remain available when the pilot moves away from the water.
 - **Code:** `src/swimming.jo`; the moon in `src/sea.jo`; `tests/swimming_test.jo`,
-  `tests/swim_ashore_test.jo`.
+  `tests/swim_ashore_test.jo`, `src/render_space.jo` (`follow_waterline`), `tests/follow_waterline_test.jo`.
 - **Capture:** `AEGEAN_LEISURE=swim-dock|swim-beach|swim-wade|swim-night`.
 
 ### Stargazing
