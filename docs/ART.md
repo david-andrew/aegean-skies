@@ -58,3 +58,15 @@ tone-mapping from the engine), so the palette below is what reaches the screen.
 - Distance fades to a pale blue haze, warm gold in the evening. Far land fades in layers: each
   farther ridge a clear step paler and bluer, the valleys holding the air; never a pale flat
   cut-out.
+
+- Around a landing, the sun casts the profiles of roofs, shutters, awnings,
+  harbour fittings and trees in the square onto the surfaces beneath them.
+  Follow the length of a lamp's shadow over the quay and down onto the sea.
+  The blue in the shade weakens under cloud and at the ends of the day.
+
+The town uses a local depth map looking along the sunlight. It stays aligned
+with the stones as the pilot moves, widening in flight and fading out by
+520 m above sea level. The low and phone settings trade reach on foot for
+definition at the pilot's feet. Software rendering, the experimental speed
+stretch and views without the cloud composite keep the painted shading.
+Use `AEGEAN_TOWN_SHADOW=0` for a direct comparison.

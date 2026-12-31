@@ -1,0 +1,239 @@
+# A sun view of the surrounding street. The town keeps the same buildings for
+# many frames. Reuse their depths until the sun moves, the view leaves the
+# guard band or a district changes. No shadow geometry goes into a save.
+use 'render_space.jo'
+use 'depth_space.jo'
+use 'quality.jo'
+use 'cloud_depth.jo'
+use 'look.jo'
+
+struct TownSun:
+    origin: vec3
+    slope: vec2
+    half: f32
+    model: mat4 = mat4()
+
+struct TownBlock:
+    geo: Mesh
+    buf: InstanceBuffer[Instance3D]
+    first: int
+    count: int
+    offset: vec3 = vec3(0,0,0)
+    model: mat4 = mat4()
+
+struct SunPoint:
+    pos: vec4
+    height: f32
+
+# Intercept of the light ray on a horizontal chart. Retain height as
+# depth along the ray, with the highest roof nearest the sun.
+town_cast = (p: vec3,u: TownSun) -> SunPoint:
+    xz = (p.xz-p.y*u.slope)/u.half
+    SunPoint(vec4(xz.x,-xz.y,-p.y/1024.0,1),p.y)
+
+town_cast_vs = (v: Vertex3D,u: TownSun) -> SunPoint:
+    town_cast((render_model(u.model,u.origin)*vec4(v.pos,1)).xyz,u)
+
+town_cast_inst_vs = (v: Vertex3D,inst: Instance3D,u: TownSun) -> SunPoint:
+    town_cast((render_model(inst.model,u.origin)*vec4(v.pos,1)).xyz,u)
+
+town_cast_fs = (i: SunPoint,u: TownSun) -> vec4:
+    # A facade seen edge-on from the sun can rise several metres in a
+    # texel. Bias by its own slope so adjacent samples of a lit surface
+    # never shadow each other, without pulling a bollard off its foot.
+    set_depth(clamp(0.5-(i.height-1.05*fwidth(i.height))/2048.0,0.0,1.0))
+    vec4(0,0,0,1)
+
+struct TownShade:
+    walls: Texture
+    depth: Texture
+    rays: mat4
+    cam: vec3
+    forward: vec3
+    ab: vec2
+    center: vec2
+    shift: vec2
+    slope: vec2
+    half: f32
+    size: f32
+    strength: f32
+    scale: f32
+
+struct StreetCorner:
+    xy: vec2
+struct StreetPoint:
+    pos: vec4
+    ndc: vec2
+
+town_shade_vs = (v: StreetCorner,u: TownShade) -> StreetPoint:
+    StreetPoint(vec4(v.xy,0,1),v.xy)
+
+# Compare before filtering. Averaging depths would stretch an eave to
+# ground level anywhere it shared a texel with open sky.
+town_blocked = (t: Texture,at: ivec2,h: f32,bias: f32) -> f32:
+    y = (0.5-texel(t,at).x)*2048.0
+    smoothstep(0.4*bias,bias,y-h)
+
+town_shade_fs = (i: StreetPoint,u: TownShade) -> vec4:
+    raw = sample(u.depth,i.ndc*0.5+vec2(0.5,0.5)).x
+    if not world_has_depth(raw,u.ab): discard()
+    ray = (u.rays*vec4(i.ndc,1,0)).xyz
+    t = world_depth_decode(raw,u.ab)/max(dot(ray,u.forward),0.0001)
+    if t > 1900.0: discard()
+    p = u.cam+ray*t
+    p.y += world_drop(ray.xz*t)
+    q = (p.xz-p.y*u.slope-u.center)/u.half
+    r = abs(q-u.shift)
+    edge = max(r.x,r.y)*u.scale
+    if edge >= 0.87: discard()
+    xy = (vec2(q.x,-q.y)*0.5+vec2(0.5,0.5))*u.size-vec2(0.5,0.5)
+    a = ivec2(floor(xy))
+    f = fract(xy)
+    bias = 0.035+u.half*0.80/u.size
+    lo = mix(town_blocked(u.walls,a,p.y,bias),town_blocked(u.walls,a+ivec2(1,0),p.y,bias),f.x)
+    hi = mix(town_blocked(u.walls,a+ivec2(0,1),p.y,bias),town_blocked(u.walls,a+ivec2(1,1),p.y,bias),f.x)
+    cover = mix(lo,hi,f.y)
+    strength = u.strength*cover*(1.0-smoothstep(0.59,0.87,edge))
+    vec4(mix(vec3(1,1,1),vec3(0.54,0.64,0.81),strength),1)
+
+town_sun_raw = Shader()
+town_sun_inst = Shader()
+town_shade_sh = Shader()
+town_shade_quad = Mesh()
+town_sun_map = RenderTarget()
+town_sun = TownSun()
+town_sun_blocks: TownBlock[]
+town_sun_dirty = false
+town_sun_ready = -1
+town_sun_revision = 0
+town_sun_building = -1
+town_sun_scale: f32 = 1.0
+town_sun_baked = -1
+town_sun_strength: f32 = 0.0
+town_sun_shift = vec2(0,0)
+town_sun_on = env("AEGEAN_TOWN_SHADOW") != "0"
+
+init_town_shadow = ():
+    global town_sun_raw,town_sun_inst,town_shade_sh
+    if __soft or not town_sun_on: return
+    town_sun_raw = make_shader(shader(town_cast_vs,town_cast_fs))
+    town_sun_inst = make_shader(shader(town_cast_inst_vs,town_cast_fs))
+    town_shade_sh = make_shader(shader(town_shade_vs,town_shade_fs))
+
+town_sun_changed = ():
+    global town_sun_revision
+    town_sun_revision += 1
+
+town_sun_size = () -> int:
+    if render_quality.tier == 0: return 768
+    if render_quality.tier == 1 or render_quality.quarter_clouds: return 1024
+    2048
+
+town_sun_light = (sun_y: f32,red: f32,height: f32) -> f32:
+    smoothstep(0.10,0.27,sun_y)*smoothstep(0.50,1.12,red)*(1.0-smoothstep(330.0,520.0,height))
+
+# The reach varies continuously. Only the sampling density changes in
+# steps, so a climb never switches on a whole ring of new shadows.
+town_sun_radius = (height: f32,size: int) -> f32:
+    near = min(f32(size)/16.0,96.0)
+    min(near+max(height-16.0,0.0)*(2.7+(96.0-near)/100.0),576.0)
+
+town_sun_span = (radius: f32,size: int) -> f32:
+    if radius <= f32(size)/16.0 and size < 1536: return f32(size)/16.0
+    if radius <= 96.0: return 96.0
+    if radius <= 144.0: return 144.0
+    if radius <= 192.0: return 192.0
+    if radius <= 288.0: return 288.0
+    if radius <= 432.0: return 432.0
+    576.0
+
+town_sun_anchor = (at: vec2,half: f32,res: int) -> vec2:
+    # The spans and all three sizes give exact multiples of 1/64 m.
+    # Divide in double precision before snapping at distant towns.
+    texel_m = f64(half)*2.0/f64(res)
+    vec2(f32(floor(f64(at.x)/texel_m)*texel_m),f32(floor(f64(at.y)/texel_m)*texel_m))
+
+# Keep a little look-ahead on the ground and more as we climb out of
+# harbour. The fade follows the camera continuously, including on refresh.
+town_sun_prepare = (L: Light,cam: vec3,building: int) -> bool:
+    global town_sun_building,town_sun_scale
+    global town_sun_blocks,town_sun,town_sun_shift,town_sun_strength,town_sun_ready,town_sun_dirty
+    if not town_sun_on or not __post_active or __soft or cam.y >= 520.0: return false
+    # The experimental speed stretch moves the streets away from their
+    # real positions in the camera, invalidating the static sun view.
+    if scene_warp_b.x > 0.0: return false
+    s = normalize(L.sun_dir)
+    light = town_sun_light(s.y,L.sun.x,cam.y)
+    if light < 0.005: return false
+    slope = s.xz/s.y
+    size = town_sun_size()
+    radius = town_sun_radius(cam.y,size)
+    half = town_sun_span(radius,size)
+    rays = render_rays(render_view_proj(render_origin(cam)))
+    at = cam.xz+normalize(rays[2].xyz).xz*(radius*0.44)
+    refresh = town_sun_baked != town_sun_revision or town_sun_building != building
+    if town_sun_map.texture.width != size or town_sun.half != half: refresh = true
+    if length(town_sun.slope-slope) > 0.004 or length(town_sun.origin.xz-at) > half*0.11: refresh = true
+    if refresh:
+        a = town_sun_anchor(at,half,size)
+        town_sun = TownSun(vec3(a.x,0,a.y),slope,half)
+        town_sun_blocks = []
+    town_sun_shift = (at-town_sun.origin.xz)/half
+    town_sun_ready = frame_number()
+    town_sun_strength = light
+    town_sun_building = building
+    town_sun_scale = half/radius
+    town_sun_dirty = refresh
+    refresh
+
+town_sun_mesh = (geo: Mesh,model: mat4 = mat4()):
+    global town_sun_blocks
+    if geo.count > 0: town_sun_blocks.push(TownBlock(geo=geo,model=model))
+
+town_sun_local = (geo: Mesh,frame: mat4):
+    if town_sun_ready != frame_number() or not town_sun_dirty: return
+    if length(frame[3].xz-town_sun.origin.xz) < town_sun.half*1.45+180.0: town_sun_mesh(geo,frame)
+
+town_sun_instances = (geo: Mesh,buf: InstanceBuffer[Instance3D],first: int,count: int,offset: vec3 = vec3(0,0,0)):
+    global town_sun_blocks
+    if count > 0: town_sun_blocks.push(TownBlock(geo,buf,first,count,offset))
+
+town_shadow_mask_pass = ():
+    global town_sun_baked,town_sun_map
+    if town_sun_ready != frame_number() or not town_sun_dirty: return
+    zone("town sun map")
+    size = town_sun_size()
+    if town_sun_map.texture.width != size:
+        if town_sun_map.fbo != 0: free_render_target(town_sun_map)
+        town_sun_map = render_target(size,size,false,true)
+    glBindFramebuffer(GL_FRAMEBUFFER,u32(town_sun_map.fbo))
+    glViewport(0,0,i32(size),i32(size))
+    # The scene can use reversed depth. Keep this map at ordinary -1..1 clip z.
+    reversed = __depth_reversed
+    __depth_mode(false)
+    depth_write(true); depth_test(.nearer); cull(.front); blend(.none)
+    clear()
+    loop b in town_sun_blocks:
+        u = town_sun
+        if b.count == 0:
+            u.model = b.model
+            draw(town_sun_raw,b.geo,u)
+        else:
+            u.origin -= b.offset
+            draw_instanced(town_sun_inst,b.geo,b.buf,u,b.first,b.count)
+    depth_write(false); depth_test(.off); cull(.none)
+    __depth_mode(reversed)
+    town_sun_baked = town_sun_revision
+    zone_end()
+
+town_shadow_multiply = (chart: vec3,vp: mat4):
+    global town_shade_quad
+    if town_sun_ready != frame_number() or town_sun_blocks.len() == 0: return
+    zone("town shadows")
+    if town_shade_quad.index_count == 0:
+        town_shade_quad = mesh([StreetCorner(vec2(-1,-1)),StreetCorner(vec2(1,-1)),StreetCorner(vec2(-1,1)),StreetCorner(vec2(1,1))],[u32(0),u32(1),u32(2),u32(2),u32(1),u32(3)])
+    blend(.multiply)
+    rays = render_rays(vp)
+    draw(town_shade_sh,town_shade_quad,TownShade(town_sun_map.depth_texture,scene_depth(),rays,render_eye(chart),normalize(rays[2].xyz),world_depth_params(),town_sun.origin.xz-chart.xz,town_sun_shift,town_sun.slope,town_sun.half,f32(town_sun_map.texture.width),town_sun_strength,town_sun_scale))
+    blend(.premultiplied)
+    zone_end()
