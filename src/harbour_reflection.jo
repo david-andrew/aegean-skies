@@ -1,0 +1,163 @@
+# The colours of nearby hulls, quays and houses, broken up by the water.
+# Look back into the scene the pilot sees, before clouds, wakes and glass.
+# A clear miss leaves the sea's own colour and the reflection of the sky.
+use 'render_space.jo'
+use 'depth_space.jo'
+use 'quality.jo'
+
+struct HarbourRay:
+    scene: Texture
+    depth: Texture
+    rays: mat4
+    up: vec4
+    height: f32
+    ab: vec2
+    clock: f32
+    strength: f32
+    steps: int
+
+struct HarbourCorner:
+    ndc: vec2
+struct HarbourPoint:
+    pos: vec4
+    ndc: vec2
+
+harbour_vs = (v: HarbourCorner,u: HarbourRay) -> HarbourPoint:
+    HarbourPoint(vec4(v.ndc,0,1),v.ndc)
+
+# For a point at height h above the water, use f = h/(h + eye height).
+# The line from the reflected eye is straight in the picture even with the
+# camera rolled. Its forward depth is w/(1-f). No inversion of world points.
+harbour_project = (ndc: vec2,sea: f32,up: vec4,height: f32,f: f32) -> vec3:
+    k = 2.0*height*f
+    w = sea+up.w*k
+    vec3((ndc*sea+up.xy*k)/max(0.001,w),w)
+
+harbour_fraction = (sea: f32,z: f32,up_w: f32,height: f32) -> f32:
+    (z-sea)/max(0.001,z+2.0*height*up_w)
+
+harbour_depth = (p: vec2,u: HarbourRay) -> f32:
+    world_depth_decode(sample(u.depth,p*0.5+vec2(0.5,0.5)).x,u.ab)
+
+harbour_fs = (i: HarbourPoint,u: HarbourRay) -> vec4:
+    none_here = vec4(0,0,0,0)
+    ray = (u.rays*vec4(i.ndc,1,0)).xyz
+    if ray.y >= -0.001: return none_here
+    h = u.height
+    z = harbour_depth(i.ndc,u)
+    y = h+ray.y*z
+    if abs(y)>0.16 or z>440.0: return none_here
+    inc = -ray.y/length(ray)
+    if inc>0.66: return none_here
+    strength = (1.0-smoothstep(0.04,0.16,abs(y)))*(1.0-smoothstep(180.0,440.0,z))
+    strength *= u.strength*(1.0-smoothstep(0.07,0.66,inc))
+    if strength < 0.005: return none_here
+
+    # Short, broken ribbons rather than a still mirror. The fine crests
+    # are spaced in angle, so they never close up to a solid line at range.
+    bearing = normalize(ray.xz)
+    across = dot(bearing,vec2(19.0,26.0))
+    fold = sin(inc*187.0+across+u.clock*1.6)
+    detail = sin(inc*397.0+fold*2.4+across*0.3-u.clock*3.2)
+    scatter = (fold+0.7*detail)*0.011
+    level = h/max(0.001,-ray.y+scatter*min(1.0,inc*8.0))
+    if level+2.0*h*u.up.w < 0.12*level: return none_here
+    prev: f32 = 0.0
+    loop k in 0..u.steps:
+        f = f32(k+1)*0.973/f32(u.steps)
+        pt = harbour_project(i.ndc,level,u.up,h,f)
+        edge = max(abs(pt.x),abs(pt.y))
+        if edge>1.0: break
+        there = harbour_depth(pt.xy,u)
+        if there*(1.0-f) <= pt.z:
+            hit = harbour_fraction(level,there,u.up.w,h)
+            if hit>prev-0.045 and hit>0.0:
+                actual = harbour_project(i.ndc,level,u.up,h,hit)
+                d = harbour_depth(actual.xy,u)
+                difference = abs(d-there)
+                span = 0.8+0.055*there
+                above = h+d*h*(2.0*hit-1.0)/max(actual.z,0.001)
+                if above>0.04 and d<720.0 and difference<span*2.0:
+                    a = strength*(1.0-smoothstep(0.94,1.0,edge))*(1.0-smoothstep(span,2.0*span,difference))
+                    a *= smoothstep(0.04,0.27,above)*(1.0-smoothstep(360.0,720.0,d))
+                    tint = sample(u.scene,actual.xy*0.5+vec2(0.5,0.5)).xyz
+                    a *= 0.63+0.11*detail
+                    return vec4(tint*vec3(0.84,0.96,1.0)*a,a)
+        prev = f
+    none_here
+
+struct HarbourLayer:
+    image: Texture
+    depth: Texture
+    ab: vec2
+    rays: mat4
+    up: vec4
+    height: f32
+    clock: f32
+
+harbour_layer_vs = (v: HarbourCorner,u: HarbourLayer) -> HarbourPoint:
+    HarbourPoint(vec4(v.ndc,0,1),v.ndc)
+harbour_layer_fs = (i: HarbourPoint,u: HarbourLayer) -> vec4:
+    ray = (u.rays*vec4(i.ndc,1,0)).xyz
+    if ray.y>=0.0: discard()
+    uv = i.ndc*0.5+vec2(0.5,0.5)
+    y = u.height+world_depth_decode(sample(u.depth,uv).x,u.ab)*ray.y
+    if abs(y)>0.145: discard()
+    d = normalize(ray)
+    phase = dot(d.xz,vec2(36.0,13.0))
+    fine = sin(753.0*d.y+phase-u.clock*4.7)
+    ripple = sin(406.0*d.y+1.81*fine+0.61*phase+u.clock*1.7)
+    vertical = u.up.xy-i.ndc*u.up.w
+    warp = vertical*(ripple*0.0028+fine*0.0014)+vec2(vertical.y,-vertical.x)*0.0009*fine
+    sheet = sample(u.image,uv+warp)
+    sheet*(1.0-smoothstep(0.055,0.145,abs(y)))*(0.84+0.16*ripple)
+
+harbour_on = env("AEGEAN_HARBOUR_REFLECTION")!="0"
+harbour_trace_sh = Shader()
+harbour_layer_sh = Shader()
+harbour_quad = Mesh()
+harbour_rt = RenderTarget()
+harbour_frame = -1
+harbour_clock: f32 = 0.0
+harbour_strength: f32 = 0.0
+harbour_drawn = -1
+
+init_harbour_reflection = ():
+    global harbour_trace_sh,harbour_layer_sh,harbour_quad
+    if not harbour_on or __soft: return
+    harbour_trace_sh = make_shader(shader(harbour_vs,harbour_fs))
+    harbour_layer_sh = make_shader(shader(harbour_layer_vs,harbour_layer_fs))
+    harbour_quad = mesh([HarbourCorner(vec2(-1,-1)),HarbourCorner(vec2(1,-1)),HarbourCorner(vec2(-1,1)),HarbourCorner(vec2(1,1))],[u32(0),u32(1),u32(2),u32(2),u32(1),u32(3)])
+
+harbour_light = (height: f32,speed: f32,shelter: f32,rain: f32) -> f32:
+    smoothstep(0.06,0.8,height)*(1.0-smoothstep(18.0,50.0,height))*(1.0-smoothstep(9.0,32.0,speed))*shelter*(1.0-smoothstep(0.25,0.8,rain))
+
+harbour_water = (t: f64,cam: vec3,velocity: vec3,rain: f32,basin: vec4):
+    global harbour_frame,harbour_clock,harbour_strength
+    if not harbour_on or not __post_active or __soft or basin.w<=0.0 or scene_warp_b.x>0.0: return
+    shelter = 1.0-smoothstep(basin.z,basin.w,length(cam.xz-basin.xy))
+    harbour_strength = harbour_light(cam.y,length(velocity),shelter,rain)
+    harbour_clock = f32(t)
+    harbour_frame = frame_number()
+
+harbour_trace = (chart: vec3,vp: mat4):
+    global harbour_rt,harbour_drawn
+    if harbour_frame!=frame_number() or harbour_strength<0.005 or harbour_trace_sh.prog==0: return
+    zone("harbour reflections")
+    coarse = render_quality.tier==0 or render_quality.quarter_clouds
+    w = max(1,scene_depth().width/(if coarse: 5 else: 4))
+    h = max(1,scene_depth().height/(if coarse: 3 else: 2))
+    if harbour_rt.texture.width!=w or harbour_rt.texture.height!=h:
+        if harbour_rt.fbo!=0: free_render_target(harbour_rt)
+        harbour_rt = render_target(w,h)
+    glBindFramebuffer(GL_FRAMEBUFFER,u32(harbour_rt.fbo))
+    glViewport(0,0,i32(w),i32(h))
+    depth_test(.off); depth_write(false); cull(.none); blend(.none)
+    draw(harbour_trace_sh,harbour_quad,HarbourRay(__scene_rt.texture,scene_depth(),render_rays(vp),vp[1],render_eye(chart).y,world_depth_params(),harbour_clock,harbour_strength,if coarse: 10 else: 16))
+    harbour_drawn=frame_number()
+    zone_end()
+
+harbour_blend = (chart: vec3,vp: mat4):
+    if harbour_drawn!=frame_number(): return
+    blend(.premultiplied)
+    draw(harbour_layer_sh,harbour_quad,HarbourLayer(harbour_rt.texture,scene_depth(),world_depth_params(),render_rays(vp),vp[1],render_eye(chart).y,harbour_clock))

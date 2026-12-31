@@ -17,6 +17,15 @@ tone-mapping from the engine), so the palette below is what reaches the screen.
   drifting, rather than realistic ripples. Far off it lies flat and calm.
 - The sun's glitter is a small, hard sparkle; foam is a lace at the shoreline and a white
   wake behind a hull.
+- In a sheltered port the ripples carry the shapes and colours of the waterfront.
+  At dusk the shutters and windows leave broken strokes below each house.
+  Rain, speed and a climb above the basin let the ordinary sea take over.
+
+Harbour reflections use the visible scene and its depth. A hull outside
+the picture or hidden by a quay cannot appear in the water. The reflected
+view fades at the edge of the picture and under steep angles. The open sea,
+including the fine marks on a low pass, keeps its own shader.
+Use `AEGEAN_HARBOUR_REFLECTION=0` for a comparison.
 
 ## The sky and its clouds
 
