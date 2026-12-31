@@ -1,0 +1,108 @@
+# Two revolutions to a firing order, two blade passages per revolution. Each
+# exhaust stub has its own delay, level and return wave. The same pattern
+# repeats with a little scatter as successive charges burn.
+use 'audio_rng.jo'
+use 'airsound.jo'
+use 'aircraft_catalog.jo'
+
+struct Motor:
+    cylinders: int
+    revs: int
+    uneven: f64
+    pipe: f64
+    twin = false
+
+MOTORS = [Motor(7,28,0.93,0.0018),Motor(8,40,0.43,0.0033),
+    Motor(9,28,0.72,0.0024),Motor(7,32,0.58,0.0020,true)]
+
+# Sum the short events into a ring. A blow at the very end can ring into
+# the first sample without having to dissolve one engine into another.
+motor_firing = (spec: Motor, n: int, cycles: int, open: bool) -> f64[]:
+    count = spec.cylinders
+    period = f64(n) / f64(cycles*count)
+    scatter = spec.uneven*(if open: 0.76 else: 1.0)
+    pipes = [loop k in 0..count: spec.pipe*audio_random(0.65,1.35)]
+    delays = [loop k in 0..count: scatter*audio_random(-0.17,0.17)]
+    levels = [loop k in 0..count: 1.0+scatter*audio_random(-0.69,0.69)]
+    pressure = fill(0.0,n)
+    rise = exp(-1.0/(0.00016*f64(MIX_RATE)))
+    loop k in 0..cycles*count:
+        cyl = k%count
+        strength = levels[cyl] * (1.0+scatter*audio_random(-0.73,0.53))
+        drift = scatter*(0.069*sin(TAU*f64(3*k)/f64(cycles*count))+audio_random(-0.044,0.044))
+        start = int((f64(k)+delays[cyl]+drift)*period) + n
+        # A short compression front, hot gas rushing out, then the rarefaction
+        # returning down the pipe. Strong pulses break up more at the lip.
+        delay = int(pipes[cyl]*f64(MIX_RATE)*audio_random(0.94,1.06))
+        width = (if open: 0.00148 else: 0.00130)*audio_random(0.69,1.34)
+        fall = exp(-1.0/(width*f64(MIX_RATE)))
+        edge = 1.0; tail = 1.0
+        gas = 0.0
+        loop j in 0..int(width*5.0*f64(MIX_RATE)):
+            i = (start+j)%n
+            gas += (audio_random(-1.0,1.0)-gas)*(if open: 0.36 else: 0.42)
+            x = strength*(tail-edge)
+            pressure[i] += x*(1.0+gas*(if open: 2.03 else: 2.35))
+            pressure[(i+delay)%n] -= 0.65*x
+            pressure[(i+2*delay)%n] += 0.21*x
+            edge *= rise; tail *= fall
+    pressure
+
+# The power stroke has a longer, independent repeat. The prop and exhaust
+# stay in gear, but the same wake meets different firings for many seconds.
+motor_take = (voice: EngineVoice, outside: bool, open: bool = false) -> Sound:
+    spec = MOTORS[int(voice)]
+    audio_seed(83+int(voice)+(if open: 439 else: 0))
+    cycles = if open: 37 else: spec.revs/2
+    n = MIX_RATE*2*cycles/spec.revs
+    pulses = motor_firing(spec,n,cycles,open or outside)
+    if spec.twin:
+        other = motor_firing(spec,n,cycles+1,open or outside)
+        loop i in 0..n: pulses[i] = 0.73*pulses[i]+0.62*other[i]
+    air = [loop i in 0..(if open: 0 else: n): audio_random(-1.0,1.0)]
+    bass = Biquad(); bark = Biquad(); intake = Biquad(); top = Biquad()
+    highpass(bass,43.0)
+    bandpass(bark,if voice == .inline: 315.0 else: 174.0,1.05)
+    bandpass(intake,if voice == .inline: 1270.0 else: 805.0,1.15)
+    lowpass(top,if outside: 4550.0 else: if open: 3340.0 else: 3900.0)
+    wake = Biquad(); hub = Biquad(); edge = Biquad()
+    lowpass(wake,415.0)
+    bandpass(hub,2.0*f64(spec.revs),0.83)
+    bandpass(edge,1420.0,0.7)
+    pipe = Biquad(); knock = Biquad()
+    bandpass(pipe,0.5*f64(spec.revs*spec.cylinders),1.6)
+    bandpass(knock,2180.0,3.1)
+    # Turbulence sheds from the tips as the blades pass. The bright edge
+    # carries across the water, less of it reaches the seat behind the cowl.
+    tip = Biquad(); tick = Biquad()
+    bandpass(tip,if voice == .inline: 2680.0 else: 2230.0,1.14)
+    highpass(tick,1370.0)
+    m = fill(0.0,n)
+    warm = MIX_RATE/12
+    loop j in 0..n+warm:
+        i = (j+n-warm)%n
+        blow = filt(bass,pulses[i])
+        report = filt(bark,blow)
+        rasp = filt(intake,blow)
+        v = 0.52*blow+0.39*report+0.62*rasp+0.59*filt(pipe,blow)
+        if not open:
+            v += 0.35*filt(knock,blow)+0.34*filt(tick,blow)
+            # A blade loads up as it crosses the fuselage. Pressure rises
+            # fast then drops past ambient. Vortices buffet the hull in
+            # uneven bursts, including a slower once-a-turn beat.
+            turn = f64(i*spec.revs)/f64(n)
+            blade = turn*2.0
+            u = blade-floor(blade)
+            x = 6.4*(u-0.36)
+            pulse = -x*exp(-x*x)
+            chop = 0.14+exp(-x*x*0.43)
+            weight = if int(blade)%2 == 0: 1.0 else: 0.65
+            gust = filt(wake,air[i])
+            swish = filt(edge,air[i])
+            caught = weight*(pulse*1.46+chop*(gust*2.65+swish*0.43))
+            spray = filt(tip,air[i])*chop*chop*(if outside: 1.12 else: 0.53)
+            prop = caught + filt(hub,caught)*1.06 + spray
+            v = if outside: 1.06*prop+v else: 0.90*prop+0.88*v
+        x = filt(top,v)
+        m[i] = x/(1.0+0.68*abs(x))
+    seamless(m,0,0.11)

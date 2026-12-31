@@ -120,8 +120,15 @@ on the desktop. See `~/dev/tmp/aegean-skies/sound/report.md` for measured checks
 ## Comparing sound effects
 
 With an existing output folder, run `AV_SAMPLES=/path/to/folder SLOPPY_NO_AUDIO=1 sloppy --release tools/av_samples.jo`.
-The tool writes the four cockpit and flyby voices, rain, wind, two thunder distances and
-the synthesized shore instruments. The 15-second departure uses the game mixer at 60 Hz.
+The tool writes the four propeller, exhaust and exterior voices, rain, wind, two
+thunder distances and the synthesized shore instruments. Listen to the four
+`-run.wav` files to hear each motor under load. They use the actual cockpit
+mixer, including the different response times of the propeller and exhaust.
+`flyby.wav` follows a passing Gull and the sound reflected off the sea.
+For a longer flight with cloth, wire, airframe and water, run
+`FLIGHT_AUDIO_DIR=/path/to/folder SLOPPY_NO_AUDIO=1 sloppy --release tools/flight_polish_audio.jo`.
+
+The 15-second departure uses the game mixer at 60 Hz.
 It starts at idle, opens the throttle, builds rain and gusts, plays a close strike at eight
 seconds and eases back on the throttle. The control inputs and strike are scripted for
 repeatability. This is an isolated mixer scene without music, traffic or world ambience.

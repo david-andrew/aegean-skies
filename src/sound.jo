@@ -9,55 +9,10 @@ use 'flight_feedback.jo'
 use 'aircraft_catalog.jo'
 from 'planes.jo' import Craft, aircraft_profile
 
-# Both perspectives hear the same cylinders. Excite the exhaust, cowling and
-# induction resonances with short pressure pulses. Integer cycles, a circular
-# noise bed and a filter pre-roll keep the one-second bank continuous.
-motor_take = (voice: EngineVoice, outside: bool) -> Sound:
-    spec = ENGINE_TIMBRES[int(voice)]
-    audio_seed(83 + int(voice))
-    n = MIX_RATE
-    air = [loop i in 0..n: audio_random(-1.0,1.0)]
-    count = int(spec.firing)
-    strength = [loop k in 0..count: 1.0 + spec.roughness * audio_random(-0.65,0.65)]
-    exhaust = Biquad(); cowl = Biquad(); intake = Biquad(); tip = Biquad()
-    bandpass(exhaust,spec.firing*1.12,1.35)
-    bandpass(cowl,spec.blades*3.4,2.1)
-    bandpass(intake,if voice == .inline: 980.0 else: 640.0,1.4)
-    lowpass(tip,1850.0)
-    wake = Biquad(); hub = Biquad()
-    lowpass(wake,510.0)
-    bandpass(hub,spec.blades,0.8)
-    m = fill(0.0,n)
-    warm = n/10
-    loop j in 0..n+warm:
-        i = (j+n-warm)%n
-        t = f64(i)/f64(n)
-        turn = TAU*t
-        drift = spec.roughness*(0.13*sin(turn*2.0)+0.05*sin(turn*5.0))
-        ph = t*spec.firing + drift
-        f = ph-floor(ph)
-        blow = (1.0-exp(-f*90.0))*exp(-f*spec.pulse_decay)*strength[int(ph)%count]
-        hiss = filt(tip,air[i])
-        pressure = blow*(1.0+spec.roughness*hiss*2.5)
-        body = filt(exhaust,pressure)
-        knock = filt(cowl,pressure)
-        rasp = filt(intake,pressure+0.22*hiss)
-        blade = turn*spec.blades + drift*3.0
-        wash = sin(blade)+0.43*sin(2.0*blade+0.6)+0.21*sin(3.0*blade+1.1)
-        if spec.beating > 0.0:
-            second = blade+turn*spec.beating
-            wash = 0.65*(wash+sin(second)+0.43*sin(2.0*second+0.6))
-        # Air buffets the fuselage in the wake of each blade. One
-        # stronger blade per revolution gives the prop a lower beat.
-        rotation = sin(turn*spec.blades*0.5+drift)
-        chop = 0.5+0.5*cos(blade)
-        buffeting = filt(wake,air[i])*(0.36+chop*chop)*(1.0+0.46*rotation)
-        prop = wash*(0.65+0.23*rotation)+buffeting*6.5+filt(hub,buffeting)*9.0
-        v = if outside: 0.24*prop+body*0.52+knock*0.48+rasp*0.58 else: 0.17*prop+body*0.8+knock*0.64+rasp*0.56
-        m[i] = v/(1.0+0.65*abs(v))
-    seamless(m,0,0.11)
+use 'motor_sound.jo'
 
 engine_loop = (voice: EngineVoice = .radial) -> Sound: motor_take(voice,false)
+exhaust_loop = (voice: EngineVoice) -> Sound: motor_take(voice,false,true)
 engine_outside_loop = (voice: EngineVoice = .radial) -> Sound: motor_take(voice,true)
 
 # a gull's cry: a bright note that falls and breaks, two or three times
@@ -155,10 +110,14 @@ struct Audio:
     crunch: Sound = Sound([])
     pump: Sound = Sound([])
     engine: int = -1
+    exhaust: int = -1
     rpm_note = 0.0
+    motor_time = 0.0
+    motor_load = 0.0
     engine_voice: EngineVoice = .radial
     engine_bank: int = -1            # (a second, detuned loop: many engines beating against each other)
     engine_loops: Sound[]
+    exhaust_loops: Sound[]
     miss: EngineMiss = EngineMiss()  # (a worn engine missing a beat: src/engine_miss.jo)
     wind: int = -1
     water_run: int = -1
@@ -180,9 +139,12 @@ audio_build_step = (b: mut AudioBuild) -> bool:
     a = b.a
     k = b.step
     if k == 0: a.environment_on = b.environment
-    if k < 4: a.engine_loops.push(engine_loop(EngineVoice(k)))
+    if k < 4:
+        a.engine_loops.push(engine_loop(EngineVoice(k)))
+        a.exhaust_loops.push(exhaust_loop(EngineVoice(k)))
     else if k == 4:
         a.engine = play(a.engine_loops[int(a.engine_voice)], 0.0, looping = true)
+        a.exhaust = play(a.exhaust_loops[int(a.engine_voice)], 0.0, looping = true)
         a.wind = play(make_rush(), 0.0, looping = true)
     else if k == 5: a.water_run = play(make_water_run(),0.0,looping=true)
     else if k == 6: a.whistle = play(make_singing(), 0.0, looping = true)
@@ -231,11 +193,15 @@ update_audio = (a: mut Audio, dt: f64, engine_on: bool, throttle: f64, airspeed:
     profile = aircraft_profile(kind)
     if a.engine_voice != profile.voice and a.engine_loops.len() == 4:
         if a.engine >= 0: stop(a.engine)
+        if a.exhaust >= 0: stop(a.exhaust)
         if a.engine_bank >= 0: stop(a.engine_bank)
         a.engine_bank = -1
         a.rpm_note = 0.0
+        a.motor_time = 0.0
+        a.motor_load = 0.0
         a.engine_voice = profile.voice
         a.engine = play(a.engine_loops[int(profile.voice)], 0.0, looping = true)
+        a.exhaust = play(a.exhaust_loops[int(profile.voice)], 0.0, looping = true)
     # (the engine leads: louder than the air at cruise, level with it at the top speed)
     # (louder with the throttle and a little with the speed; its note rising with both: a
     # fixed propeller turns faster in a dive, throttled back or not)
@@ -250,17 +216,27 @@ update_audio = (a: mut Audio, dt: f64, engine_on: bool, throttle: f64, airspeed:
     a.rpm_note += (target-a.rpm_note)*(1.0-exp(-dt*(if target > a.rpm_note: 5.0 else: 3.0)))
     if a.engine >= 0:
         heard = if powered: lv * engine_miss_gain(a.miss) else: 0.0
-        if engine_health < MISS_BELOW or engine_missing(a.miss): fade_volume(a.engine, heard, max(dt, 0.005))
-        else: set_volume(a.engine, heard)
-        set_pitch(a.engine, a.rpm_note * engine_miss_pitch(a.miss))
+        # Opening the throttle hardens the exhaust before the prop spins
+        # up. Pulling it back leaves a fast, relatively quiet prop in a dive.
+        load = if powered: clamp(throttle*(1.0+0.22*feedback.climb),0.0,1.0) else: 0.0
+        a.motor_load += (load-a.motor_load)*(1.0-exp(-dt*14.0))
+        if powered: a.motor_time += dt
+        rough = 0.007+0.036*(1.0-a.motor_load)^2
+        hunt = wander(a.motor_time,3.1,72.2)+0.44*wander(a.motor_time,6.9,28.4)
+        pitch = a.rpm_note*engine_miss_pitch(a.miss)*(1.0+rough*hunt)
+        fade_volume(a.engine,heard*(0.96-0.22*a.motor_load),max(dt,0.005))
+        set_pitch(a.engine,pitch)
+        if a.exhaust >= 0:
+            fade_volume(a.exhaust,heard*(0.26+0.42*a.motor_load),max(dt,0.005))
+            set_pitch(a.exhaust,pitch)
         # (more than two engines: a second loop of the same voice, a little sharp, so the bank of
         # them beats and drifts as real ones out of synchronisation do)
         if profile.engines > 2 and a.engine_bank < 0 and a.engine_loops.len() == 4:
             a.engine_bank = play(a.engine_loops[int(profile.voice)], 0.0, looping = true)
         if a.engine_bank >= 0:
             many = profile.engines > 2
-            set_volume(a.engine_bank, if many and powered: lv * (0.45 + 0.02 * f64(min(profile.engines, 12))) else: 0.0)
-            set_pitch(a.engine_bank, a.rpm_note * 1.019)
+            set_volume(a.engine_bank, if many and powered: heard * (0.45 + 0.02 * f64(min(profile.engines, 12))) else: 0.0)
+            set_pitch(a.engine_bank, pitch * 1.019)
     if a.water_run >= 0:
         set_volume(a.water_run,if engine_on and a.air_on: 0.30*feedback.water else: 0.0)
         set_pitch(a.water_run,0.65+0.65*feedback.water)
@@ -355,7 +331,7 @@ air_level = (a: Audio) -> f64: if a.air_on: 1.0 else: 0.0
 
 # paused: every running sound silent (update_audio and airframe_sounds bring them back)
 hush_audio = (a: mut Audio):
-    loop v in [a.engine, a.engine_bank, a.wind, a.whistle, a.water_run, a.surf, a.flap, a.flap_heavy, a.rumble, a.howl, a.deep, a.gale]:
+    loop v in [a.engine, a.exhaust, a.engine_bank, a.wind, a.whistle, a.water_run, a.surf, a.flap, a.flap_heavy, a.rumble, a.howl, a.deep, a.gale]:
         if v >= 0: set_volume(v, 0.0)
 
 # taking on fuel: a hand pump's strokes at the pier, each a clack of the lever and a gulp of petrol
