@@ -6,6 +6,7 @@ use 'audio_rng.jo'
 use 'engine_miss.jo'
 use 'airsound.jo'
 use 'water_sound.jo'
+use 'resonance.jo'
 use 'flight_feedback.jo'
 use 'aircraft_catalog.jo'
 from 'planes.jo' import Craft, aircraft_profile
@@ -38,38 +39,36 @@ _gull = (seed: int) -> Sound:
             out[(start + i) * 2 + 1] += f32(v)
     Sound(out)
 
-# a burst of noise falling away: a splash (soft, long) or a crunch of timber and metal (hard, short,
-# with knocks in it)
-_burst = (seconds: f64, cut: f64, knocks: f64, seed: int) -> Sound:
-    audio_seed(seed)
-    n = int(seconds * f64(MIX_RATE))
-    out = fill(f32(0), n * 2)
-    a = 0.0
-    loop i in 0..n:
-        u = f64(i) / f64(n)
-        a += (audio_random(-1.0, 1.0) - a) * cut
-        env = (1.0 - u) ^ 2.0 * min(1.0, u * 60.0)
-        knock = if knocks > 0.0: 0.5 + 0.5 * max(0.0, sin(u * knocks * TAU)) ^ 8.0 else: 1.0
-        v = f32(a * env * knock * 1.6)
-        out[i * 2] = v
-        out[i * 2 + 1] = v
-    Sound(out)
-
-# a heavy blow: a deep thump and a short tail of grit (crunch), or a slap and a hiss of water (splash)
-_impact = (crunch: bool, seed: int) -> Sound:
-    audio_seed(seed)
-    n = int((if crunch: 0.7 else: 1.1) * f64(MIX_RATE))
-    out = fill(f32(0), n * 2)
-    lp = 0.0
-    loop i in 0..n:
-        t = f64(i) / f64(MIX_RATE)
-        thump = sin(t * TAU * (if crunch: 55.0 else: 75.0) * (1.0 - t * 0.6)) * exp(-t * (if crunch: 9.0 else: 14.0))
-        lp += (audio_random(-1.0, 1.0) - lp) * (if crunch: 0.25 else: 0.12)
-        grit = lp * exp(-t * (if crunch: 7.0 else: 3.5)) * (if crunch: 0.5 else: 0.7)
-        v = f32((thump * 0.9 + grit) * 0.8)
-        out[i * 2] = v
-        out[i * 2 + 1] = v
-    Sound(out)
+# First the frame takes the weight. Then the joints let go in short,
+# uneven bursts. A loose piece of sheet metal rings on above the debris.
+make_crunch = (seed: int) -> Sound:
+    gen = rng(seed)
+    m = fill(0.0,int(0.87*f64(MIX_RATE)))
+    body = Biquad(); bandpass(body,89.0,0.86)
+    grit = Biquad(); bandpass(grit,1180.0,0.98)
+    snap = Biquad(); bandpass(snap,3190.0,1.16)
+    ribs = [ring_mode(185.0,0.18,0.036),ring_mode(316.1,0.12,0.034),
+        ring_mode(450.0,0.19,0.022),ring_mode(946.8,0.091,0.037),
+        ring_mode(1372.0,0.09,0.048),ring_mode(2479.0,0.029,0.055)]
+    next = 113; fall = 0.0; strain = 0.0; burst = 0.0
+    loop i in 0..m.len():
+        t = f64(i)/f64(MIX_RATE)
+        x = 2.0*next_float(gen)-1.0
+        hit = 0.0
+        if i==next:
+            fall = 0.996+0.0034*next_float(gen)
+            strain = (0.57+0.57*next_float(gen))*exp(-3.61*t)
+            burst = strain
+            hit = strain*(if x>0: 1.0 else: -1.0)
+            next += int((0.006+next_float(gen)^2*(0.054+t*0.23))*f64(MIX_RATE))
+        strain *= fall
+        burst *= 0.996
+        scatter = filt(grit,x)*(strain*1.15+0.37*exp(-4.53*t))+filt(snap,x)*burst
+        weight = filt(body,x)*(0.47*strain+3.71*exp(-7.9*t))
+        pressure = 0.72*sin(TAU*74.0*t*(1.0-0.92*t))*exp(-15.3*t)
+        v = pressure+weight+scatter+ring_sample(ribs,hit+scatter*0.046)
+        m[i] = (v/(1.0+0.91*abs(v)))*smoothstep(0,0.0013,t)*(1.0-smoothstep(0.61,0.86,t))
+    one_shot(m,0.85)
 
 # a gun's report: a sharp crack over a short low bark
 _gunshot = (seed: int) -> Sound:
@@ -171,7 +170,7 @@ audio_build_step = (b: mut AudioBuild) -> bool:
             a.gulls = [_gull(1), _gull(2), _gull(3)]
     else:
         a.splash = make_water_slap()
-        a.crunch = _impact(true, 22)
+        a.crunch = make_crunch(22)
         a.pump = make_pump()
     b.a = a
     b.step += 1
@@ -335,31 +334,45 @@ hush_audio = (a: mut Audio):
     loop v in [a.engine, a.exhaust, a.engine_bank, a.wind, a.whistle, a.water_run, a.surf, a.flap, a.flap_heavy, a.rumble, a.howl, a.deep, a.gale]:
         if v >= 0: set_volume(v, 0.0)
 
-# taking on fuel: a hand pump's strokes at the pier, each a clack of the lever and a gulp of petrol
-# down the hose, for about three seconds
+# The fuel handle works a plunger. The wet part of the stroke follows the
+# clank of the pawl. The check valve taps shut as the lever comes back.
 make_pump = (seconds: f64 = 3.0) -> Sound:
-    audio_seed(31)
-    n = int(seconds * f64(MIX_RATE))
-    out = fill(f32(0), n * 2)
-    lp = 0.0; lp2 = 0.0
-    stroke = 0.62
-    loop i in 0..n:
-        t = f64(i) / f64(MIX_RATE)
-        ph = (t % stroke) / stroke
-        # the gulp: low noise swelling through the stroke, bubbling as it goes
-        lp += (audio_random(-1.0, 1.0) - lp) * 0.05
-        lp2 += (lp - lp2) * 0.2
-        swell = sin(PI * min(1.0, ph / 0.8)) ^ 2.0
-        bubble = 0.6 + 0.4 * sin(t * TAU * (21.0 + 6.0 * sin(t * 3.1)))
-        gulp = lp2 * 3.2 * swell * bubble
-        # the clack: lever and valve at the top of each stroke, a short metallic knock
-        k = ph * stroke
-        clack = (sin(k * TAU * 820.0) * 0.6 + sin(k * TAU * 1370.0) * 0.4) * exp(-k * 55.0) * 0.35
-        fade = min(1.0, t * 8.0) * min(1.0, (seconds - t) * 4.0)
-        v = f32((gulp + clack) * fade * 0.7)
-        out[i * 2] = v
-        out[i * 2 + 1] = v
-    Sound(out)
+    r = rng(31)
+    body = Biquad(); bandpass(body,148.0,1.13)
+    scrape = Biquad(); bandpass(scrape,1190.0,1.91)
+    hose = Biquad(); bandpass(hose,478.0,2.07)
+    metal = [ring_mode(305.0,0.14,0.023),ring_mode(694.0,0.14,0.019),
+        ring_mode(1303.7,0.12,0.018),ring_mode(2011.4,0.086,0.009),
+        ring_mode(2881.0,0.042,0.034)]
+    m = fill(0.0,int(seconds*f64(MIX_RATE)))
+    froth = Bubble(); air = Bubble()
+    start = 0; next = 0; valve = 0; hit = 0; period = 0
+    snap = 0.0; lever = 0.0; weight = 0.0
+    loop i in 0..m.len():
+        if i==next:
+            start = i
+            period = int((0.53+next_float(r)*0.103)*f64(MIX_RATE))
+            next = i+period
+            weight = 0.71+0.28*next_float(r)
+            valve = i+int(f64(period)*(0.54+0.11*next_float(r)))
+            hit = i+int(0.068*f64(MIX_RATE))
+        u = f64(i-start)/f64(period)
+        x = 2.0*next_float(r)-1.0
+        strike = if i==hit: weight else: if i==valve: -weight*0.53 else: 0.0
+        if i==valve+561: strike = 0.21
+        snap = 0.9987*snap+abs(strike)
+        down = smoothstep(0.06,0.19,u)*(1.0-smoothstep(0.31,0.48,u))
+        up = smoothstep(0.47,0.68,u)*(1.0-smoothstep(0.79,1.0,u))
+        flow = smoothstep(0.12,0.38,u)*(1.0-smoothstep(0.53,0.89,u))
+        b = bubble(froth,r,i,705.0,797.0)+bubble(air,r,i,360.0,1367.0)
+        lever += TAU*(548.0+214.0*down-139.0*up+125.0*x)/f64(MIX_RATE)
+        wrist = filt(scrape,x)*(snap+0.23*down+0.14*up)+sin(lever)*0.024*down*down
+        wet = 0.51*filt(hose,x+0.35*b)+0.24*b+1.05*filt(body,x)
+        v = ring_sample(metal,strike+snap*x*0.037)+wrist+wet*flow*weight
+        v /= 1.0+0.86*abs(v)
+        m[i] = v*(1.0-smoothstep(seconds-0.13,seconds,f64(i)/f64(MIX_RATE)))
+    if m.len()>0: m[m.len()-1] = 0
+    one_shot(m,0.57)
 
 pump_sound = (a: Audio):
     if frames(a.pump) > 0: play(a.pump, 0.35)
