@@ -116,3 +116,12 @@ env -u DISPLAY -u WAYLAND_DISPLAY SLOPPY_NO_AUDIO=1 SLOPPY_THREADS=1 SLOPPY_SAVE
 `tools/ambience_cost.jo` is a silent adapter workload through a generated capital. Only enable
 `AMBIENCE_TIMING=1` on the quiet laptop under the shared benchmark lock; use instruction counts
 on the desktop. See `~/dev/tmp/aegean-skies/sound/report.md` for measured checks and limitations.
+
+## Comparing sound effects
+
+With an existing output folder, run `AV_SAMPLES=/path/to/folder SLOPPY_NO_AUDIO=1 sloppy --release tools/av_samples.jo`.
+The tool writes the four cockpit and flyby voices, rain, wind, two thunder distances and
+the synthesized shore instruments. The 15-second departure uses the game mixer at 60 Hz.
+It starts at idle, opens the throttle, builds rain and gusts, plays a close strike at eight
+seconds and eases back on the throttle. The control inputs and strike are scripted for
+repeatability. This is an isolated mixer scene without music, traffic or world ambience.
