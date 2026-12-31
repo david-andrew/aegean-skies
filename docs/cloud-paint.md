@@ -15,7 +15,8 @@ x half-width as 1:
 - **humilis:** flat-based caps, wider than tall, with a few large lumps on top;
 - **fractus:** torn pieces with broken edges and a ragged base;
 - **cluster:** a clump or short street of cells of power-law sizes on one base;
-- **mediocris:** a heaped cell, sometimes with a smaller neighbour;
+- **mediocris** has an off-centre updraught and three uneven shoulders on
+  one foot. Small lobes grow out from the foot to break up its outline.
 - **congestus:** a broad base cell and two to four rising turrets. A turret is
   a column of similar lobes, so a taller tower stacks more lobes rather than
   bigger ones. Side turrets lean on the main column; standing apart, their heads
@@ -45,9 +46,10 @@ The 2048x734 atlas takes 6.0 MB decoded. Below the slices, each form's top-down
 footprint for cloud shadows holds four height slabs, the densest value of each
 slab per column.
 
-Normals are the distance's gradient from four tetrahedral taps about three
-voxels apart. That wide reach gives the lobes' broad shoulders rather than every
-crevice.
+Four tetrahedral samples of the distance field give the surface normal. In
+sunshine the samples span 1.84 voxels along each axis, close enough to pick
+out the smaller shoulders. As the sun drops or a storm approaches the span
+returns to 3.4 voxels for broader shapes.
 
 Rebake with `env -u DISPLAY -u WAYLAND_DISPLAY SLOPPY_THREADS=1 sloppy --release
 tools/bake_clouds.jo`; it takes about 6 s and is included in `tools/bake.jo`.
@@ -85,8 +87,9 @@ distance) at its own proportions.
 Towers: a heaped middle-octave cell carries a tower form, and some small cells
 a small one. `cloud_tall` measures how strongly the air builds towers: the
 towers weather, or afternoon heating over land, weighted by the cell's tone.
-In the growth band the tower rises at its own proportions out of the heaped
-cloud, scaled up from 0.4 while the heaped form wears away inside it.
+The heaped cell spans 70% of the mature tower's width. In the growth band
+the tower rises at its own proportions out of the heaped cloud, scaled up
+from 0.4 while the heaped form wears away inside it.
 `world_clouds` emits both for that band. An eroding tower would turn into a
 skeleton of holes. Below the band only the heaped form shows, above it only
 the tower.
@@ -108,7 +111,10 @@ marches distance steps in metres, refined only near the surface.
   shade, cream, and full white on the lumps turned most to the sun, with narrow
   transitions. Two values as the film paints them: cream lit tops (`paint_light`,
   never mint) and a slate blue-grey shade (`paint_shade` 0.33, 0.43, 0.55) 15-25 L*
-  darker, the lower body in the shade band whatever the light. Far clouds take the
+  darker. In full daylight, skylight on the lower shoulders and the thin
+  outer lip separates them from the flat, dark underside. The outside and
+  inside shaders share this paint so crossing the volume boundary keeps
+  the same colours. Far clouds take the
   air's haze three quarters grey, so a front-lit far tower stays cream and slate
   rather than cyan (a far tower at 600 m: lit L* 67, shade 51). A broad sunward self-shadow, never on sun-facing faces, where it
   reads as a crater. A rim light, and a darker flat base.
