@@ -79,7 +79,7 @@ adapter passes the existing saved `day_index`, whose epoch is 09:30 on day zero.
 - Loop amplitudes share a gain budget of 0.055 aboard / 0.65 ashore; hits share 0.035 / 0.42.
   Instruments have a 0.45 peak bound. Musicians use 0.012 per note aboard. A conservative
   file-based comparison of maximum ambient layers against idle engine audio is in the lab.
-- The complete direct/soft instrument bank is 34,622,400 PCM bytes (about 33.0 MiB); notes and
+- The complete direct/soft instrument bank is 35,653,440 PCM bytes (about 34.0 MiB); notes and
   early-reflection copies are additional. Sound arrays are shared between emitter voices.
   No WAV or sample assets add to the download. `SLOPPY_NO_AUDIO=1` skips live sound-bank startup.
 - `Ambience(active=true, playback=false)` allows state/queue evaluation without device calls.
@@ -116,6 +116,14 @@ env -u DISPLAY -u WAYLAND_DISPLAY SLOPPY_NO_AUDIO=1 SLOPPY_THREADS=1 SLOPPY_SAVE
 `tools/ambience_cost.jo` is a silent adapter workload through a generated capital. Only enable
 `AMBIENCE_TIMING=1` on the quiet laptop under the shared benchmark lock; use instruction counts
 on the desktop. See `~/dev/tmp/aegean-skies/sound/report.md` for measured checks and limitations.
+
+## Animal calls
+
+`src/animal_calls.jo` shapes the vibration and air of each call through three
+resonances. One bird keeps its approximate pitch. Two colonies in earshot
+avoid repeating the same call back to back, and a gull's longer laughing
+phrase has a nine-second gap. This memory belongs to the listener. Off-screen
+animals beyond hearing and muted calls leave it alone.
 
 ## Comparing sound effects
 
