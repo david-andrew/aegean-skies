@@ -68,7 +68,7 @@ adapter passes the existing saved `day_index`, whose epoch is 09:30 on day zero.
   Registry lookup uses spatial bins and at most eight nearby districts. Grass/shore probes and
   occlusion samples are fixed small grids. Population positions are gathered once per scan.
 - Six loop sources maximum, at most one per instrument; each has direct and 850 Hz softened
-  voices. Four one-shots maximum; 24 pending events maximum. Music adds at most three notes.
+  voices. Up to eight one-shots play at once and 32 events can wait. Music adds at most three notes.
   Old loops fade before their slots are reused. No per-frame synthesis or convolution.
 - All sources use positional `play_at` / `move_sound`. Distance reduces loudness; terrain and
   building footprints reduce gain and favour softened audio. This is inexpensive approximate
@@ -157,6 +157,10 @@ The tool writes the four propeller, exhaust and exterior voices, rain, wind, two
 thunder distances and the synthesized shore instruments. Listen to the four
 `-run.wav` files to hear each motor under load. They use the actual cockpit
 mixer, including the different response times of the propeller and exhaust.
+In a worn motor a missed stroke briefly cuts the exhaust. Listen for the
+propeller slowing and recovering through the gap, especially under power.
+For the same takeoff with and without wear, use `AEGEAN_CAPTURE_TAKEOFF=worn`
+or `AEGEAN_CAPTURE_TAKEOFF=1` on a fresh save with `AEGEAN_MISS_TRACE=1`.
 `flyby.wav` follows a passing Gull and the sound reflected off the sea.
 Add `AV_EFFECTS=1` to save the individual water, airframe, combat and town
 sounds alongside those takes.
