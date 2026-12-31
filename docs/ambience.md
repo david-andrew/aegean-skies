@@ -110,6 +110,12 @@ env -u DISPLAY -u WAYLAND_DISPLAY SLOPPY_NO_AUDIO=1 SLOPPY_THREADS=1 SLOPPY_SAVE
   SLOPPY_FRAMES=2405 sloppy --release aegean.jo
 ```
 
+For a clean picture and synchronous stereo, add `AEGEAN_CAPTURE_CLEAN=1`,
+`AEGEAN_FRAMES_ONLY=1` and `AEGEAN_FRAMES="<existing dir> 1 2400 2"` to the
+same run with `SLOPPY_FIXED_STEP=1`. This writes 1,200 pictures at 30 fps
+while the mixer still records all 2,400 steps at 60 Hz. When the first
+picture comes later, trim the WAV by the skipped time.
+
 `tools/ambience_cost.jo` is a silent adapter workload through a generated capital. Only enable
 `AMBIENCE_TIMING=1` on the quiet laptop under the shared benchmark lock; use instruction counts
 on the desktop. See `~/dev/tmp/aegean-skies/sound/report.md` for measured checks and limitations.
