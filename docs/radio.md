@@ -18,10 +18,11 @@ The receiver starts muted. While aboard, with no panel or text field taking inpu
   gamepad or flight stick has a Wireless button to bind on the Gamepad page (unbound at first:
   every button is taken aboard): a tap steps the stations, and while it is held the look stick
   turns the volume (up and down) and tunes (across). The same level is Settings → Sound → Wireless
-  volume, kept with the options. Half way is the level the radio always had; the knob spans
-  20 dB either side of it in even steps of loudness (`radio_volume_gain`), and 0 is silent. At
-  the top, at cruise, the announcer is about 5 dB under the engine rather than 25; moored, the
-  receiver reaches full scale first.
+  volume, kept with the options. Zero is silent. The music and Morse channels keep their
+  original 20 dB either side of centre. Spoken news and weather get a little more gain as
+  the throttle opens. Below halfway the same dial attenuation applies. Above halfway,
+  the receiver spreads the available gain across the rest of the dial so even the last
+  turn counts.
 
 A card names the station, or the volume, for a moment after each change. Every bulletin on the
 older stations is keyed in **Morse**, with its paper slip (Morse subtitles), as it always was. The
@@ -114,8 +115,7 @@ re-export each other's symbols. `src/radio_synth.jo` owns synthesis constants an
   country, news home and style. Useful for dial ticks or a station list.
 
 The receiver is silent on foot and on pause. Typing/chart/notebook/dialogue suppress keyboard
-radio shortcuts. Audio gain is below the engine and improves as throttle falls; changing the
-radio never changes the engine mix. Mixer stop/volume changes take effect at the next mixer
+radio shortcuts. Changing the wireless level leaves the engine mix alone. Mixer stop/volume changes take effect at the next mixer
 buffer, subject to the audio device's existing latency.
 
 ## World information and future war work
@@ -150,7 +150,7 @@ raised-voice spectrum. It is a classical vocoder voice built WORLD-style, not a 
 a neural model:
 
 * **Text** (`src/voice_text.jo`): words, numbers and clock times ("nine thirty", "nineteen hundred
-  hours") become ARPAbet phones from a 2,921-word lexicon (CMUdict for the game's own vocabulary
+  hours") become ARPAbet phones from a 3,803-word lexicon (CMUdict for the game's own vocabulary
   plus the world's place names), with letter-to-sound rules and a stress guess for invented
   names; function words take their weak forms and unstressed vowels their reduced symbols.
   Long phrases take a short breath before a conjunction.
@@ -197,20 +197,17 @@ Chromium); rendering 0.63 ms per 50 ms block native (p99 0.7) and 0.77 ms in Chr
 a whole bulletin costs 79-102 ms native and 97-124 ms in Chromium spread over its 7-8 s. The
 embedded file adds 303 KB to the program.
 
-**Broadcast colour, heavier for a bulletin.** The announcer's studio and receiver run at
-`RADIO_SPEECH_WEAR` (0.45; `make_studio(wear)`, `make_radio_chain(seed, seconds, wear)`; 0 is the
-original settings exactly): the microphone's band narrows (290-3400 Hz toward 530-2400 Hz) and
-the receiver's high-pass rises (150 toward 350 Hz) while its treble filters close (4300 Hz toward
-3650, speaker 4500 toward 3850); the carbon granule is driven harder and the transmitter's
-compression bites sooner and harder (threshold 0.06 toward 0.035, ratio from 4:1 toward 40:1, more
-make-up gain), the receiver's gain control reaches further, and the cabinet and mid-band
-resonances are stronger (more mid-band emphasis), so the voice itself sounds as if heard through
-a set; hiss, receiver noise and crackle are heavier at any reception, there is a little more
-saturation, and the slow fade dips the level and treble. Nothing new is added; each
-term scales one that exists. A speech recognizer's word accuracy on eight lines through the radio
-(strength 0.8), for the noise-only version of this chain: wear 0 60%, 0.25 50%, 0.35 49%, 0.5 43%,
-0.7 38%, 1.0 41%; with the spectrum squeeze above at 0.5, 41% (a harsh, noisy proxy; one line of
-eight went to nothing, the others held; the ear is the judge, and the constant is one number).
+**Listening through the receiver.** The two spoken stations share the studio and
+receiver wear setting (`RADIO_SPEECH_WEAR`, 0.13). They keep the cabinet resonance,
+carbon microphone and reception noise. A lighter touch on the transmitter compression
+and microphone filters lets the ends of words through. The fitted voice gets mild
+formant emphasis (`RADIO_SPEECH_FOCUS`, 0.145). A bank supplied with
+`AEGEAN_VOICE_DATA` keeps its own calibration.
+
+Use `VOICE_STATION=13` or `14` with `tools/voicelab.jo` to hear the same processing
+on a set of lines. Check again with the motor running in the game. At half volume in
+cruise, listen for numbers, cargo names and directions. A weak or poorly tuned station
+should still fade into the noise. Changing the throttle never cleans up a weak signal.
 
 ## Backlog: finding the stations (a design note, not built)
 
