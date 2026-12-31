@@ -26,7 +26,7 @@ A clock rewind, load jump or large listener teleport also discards queued ambien
 | Wind / insects / owl | Actual resident tree-stand bounds, plane-tree landmarks, olive ecology and the shared `grass_cover` query. Summer afternoon sun/low rain favours cicadas; dry, calm nights favour crickets and occasional owls. |
 | Dogs / goats / donkeys | Stable ambient habitat locations: inhabited quays, elevated farm/hill/hamlet sites, and occupied farms during daylight. These are ambient off-screen fauna, not new saved animal actors or livestock counts. Rain suppresses goats; calls are sparse deterministic events at uneven moments, each a take of its own with a little pitch spread. |
 | Ships | Actual vessel pose, kind, status and speed. Powered ships thump underway; sailboats luff according to apparent wind/head-to-wind. Steam whistles follow observed departures/arrivals, never first discovery. Sunk/stopped craft have no propulsion sound. |
-| Rain / thunder | Saved spatial weather. Roof rain uses actual nearby houses/parcels; sea rain uses an open-water surface tile. Rain is silent above cloud base. Thunder follows the existing storm-ID/23-second lightning phase, once per double flash, delayed by source distance / 343 m/s. |
+| Rain / thunder | Saved spatial weather. Drops excite nearby roofs, the open sea and the airframe differently. Each visible lightning strike schedules a peal with its own distance delay. On shore the sound travels at 343 m/s. In flight the delay uses the same 3.3× speed scale as the aircraft. Pauses, waits and changes of save clear pending peals. |
 
 No ambience repeats on a beat. Single events (hammering, creaks, slaps, waves, animals, birds)
 come at uneven moments from `ambience_due`: time is cut into cells of the event's mean
@@ -79,7 +79,7 @@ adapter passes the existing saved `day_index`, whose epoch is 09:30 on day zero.
 - Loop amplitudes share a gain budget of 0.055 aboard / 0.65 ashore; hits share 0.035 / 0.42.
   Instruments have a 0.45 peak bound. Musicians use 0.012 per note aboard. A conservative
   file-based comparison of maximum ambient layers against idle engine audio is in the lab.
-- The complete direct/soft instrument bank is 33,753,600 PCM bytes (about 32.2 MiB); notes and
+- The complete direct/soft instrument bank is 34,622,400 PCM bytes (about 33.0 MiB); notes and
   early-reflection copies are additional. Sound arrays are shared between emitter voices.
   No WAV or sample assets add to the download. `SLOPPY_NO_AUDIO=1` skips live sound-bank startup.
 - `Ambience(active=true, playback=false)` allows state/queue evaluation without device calls.
