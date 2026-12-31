@@ -2335,14 +2335,14 @@ build_depth_texture = () -> Texture:
 # Reuse completed depth pixels to find bays enclosed on several sides. This
 # adds no terrain queries or GPU samples; the otherwise unused green channel
 # is published together with depth, never while a near map is half-built.
-coast_shelter = (img: mut Image, first: int = 0, rows: int = 1000000):
+coast_shelter = (img: mut Image, first: int = 0, rows: int = 1000000, reach: int = 6):
     loop j in first..min(first+rows,img.height):
         loop i in 0..img.width:
             c = img.get(i,j)
             if c.x > 0.35: continue
             enclosed: f32 = 0.0
-            loop d in [vec2(6,0),vec2(-6,0),vec2(0,6),vec2(0,-6)]:
-                q = img.get(clamp(i+int(d.x),0,img.width-1),clamp(j+int(d.y),0,img.height-1)).x
+            loop d in [(reach,0),(-reach,0),(0,reach),(0,-reach)]:
+                q = img.get(clamp(i+d.0,0,img.width-1),clamp(j+d.1,0,img.height-1)).x
                 enclosed += 1.0-smoothstep(0.005,0.06,q)
             c.y = smoothstep(0.8,2.7,enclosed)
             img.set(i,j,c)
@@ -2386,9 +2386,41 @@ nearby_depth: Texture
 nearby_spare: Texture
 nearby_area = vec4(0,0,6000,0)
 nearby_pending = vec2(0,0)
+nearby_last_eye = vec2(0,0)
 nearby_row = -1
 nearby_shelter_row = 0
 nearby_image: Image
+
+# On loading a distant save the 1 km chart can put an entire beach in deep water
+# for 144 draws. Sound a small, complete chart under the eye on arrival. It takes
+# the normal chart's place in the same sampler until the full window is ready.
+# In continuous flight the last full window already covers the next one.
+const ARRIVAL_DEPTH_N = 64
+arrival_depth: Texture
+arrival_area = vec4(0,0,0,0)
+
+arrival_soundings = (eye: vec3):
+    global arrival_depth,arrival_area
+    # In the harbour, match the exact centres of the final 23.4375 m soundings.
+    # Higher up, cover a wider prospect with the same number of determinations.
+    stride = if eye.y < 230.0: 1 else: if eye.y < 530.0: 2 else: 4
+    step = NEAR_DEPTH_EXTENT/f64(NEAR_DEPTH_N)*f64(stride)
+    center = floor(eye.xz/f32(step)+vec2(0.5,0.5))*f32(step)
+    extent = step*f64(ARRIVAL_DEPTH_N)
+    img = image(ARRIVAL_DEPTH_N,ARRIVAL_DEPTH_N)
+    loop j in 0..ARRIVAL_DEPTH_N:
+        z = f64(center.y)+(f64(j)+0.5)*step-extent*0.5
+        loop i in 0..ARRIVAL_DEPTH_N:
+            x = f64(center.x)+(f64(i)+0.5)*step-extent*0.5
+            # The four-corner erosion stencil only changes submerged height
+            # appreciably on the land/sea boundary. Use it there alone.
+            h = new_land_base(x,z).0
+            if h > -4.0 and h < 4.0: h = new_land_depth_height(x,z)
+            img.set(i,j,vec4(f32(clamp(-h/60.0,0.0,1.0)),0,0,1))
+    coast_shelter(img,0,ARRIVAL_DEPTH_N,max(1,int(round(6.0/f64(stride)))))
+    if arrival_depth.id == 0: arrival_depth = texture(img,true)
+    else: update_texture(arrival_depth,img)
+    arrival_area = vec4(center,f32(extent),1)
 
 init_expanded_depth = (fallback: Texture):
     global expanded_depth, nearby_depth, nearby_spare, nearby_image
@@ -2406,14 +2438,21 @@ init_expanded_depth = (fallback: Texture):
 
 update_nearby_depth = ():
     global nearby_depth,nearby_spare,nearby_area,nearby_pending,nearby_row,nearby_shelter_row,nearby_image
+    global arrival_area,nearby_last_eye
     if not geography_enabled: return
     cam = scene_camera().xz
     if abs(cam.x) < 14000.0 and abs(cam.y) < 14000.0: return
+    # A second long jump can come before the previous one has finished.
+    if nearby_row >= 0 and length(cam-nearby_last_eye) > 750.0:
+        nearby_row = -1
+        arrival_area.w = 0.0
+    nearby_last_eye = cam
     if nearby_row < 0:
         if nearby_area.w > 0.5 and length(cam-nearby_area.xy) < 750.0: return
         # Nearest centre keeps a stationary camera within 531 m. Flooring
         # could leave it >750 m away and rebuild the same map every 32 frames.
         nearby_pending = floor(cam/750.0+vec2(0.5,0.5))*750.0
+        if nearby_area.w < 0.5 or length(cam-nearby_area.xy) > 2400.0: arrival_soundings(scene_camera())
         nearby_row = 0
         nearby_shelter_row = 0
     zone("world depth")
@@ -2434,6 +2473,7 @@ update_nearby_depth = ():
         update_texture(nearby_spare,nearby_image)
         old = nearby_depth; nearby_depth = nearby_spare; nearby_spare = old
         nearby_area = vec4(nearby_pending.x,nearby_pending.y,f32(NEAR_DEPTH_EXTENT),1)
+        arrival_area.w = 0.0
         nearby_row = -1
     zone_end()
 
@@ -2604,6 +2644,9 @@ sea_params = (depth: Texture, L: Light, t: f64, w: Wind, cam_vel: vec3, shadows:
     residual = vec2(f32(f64(cam.x) - f64(center.x)), f32(f64(cam.z) - f64(center.y)))
     p = SeaParams(scene_view_proj(), scene_camera(), L.sun_dir, L.sun, L.sky_top, L.sky_horizon, L.haze,
         L.sea_deep, L.sea_shallow, f32(L.fog_density), f32(t), f32(ws / 12.0), vec4(w.dir.x, w.dir.y, f32(ws), f32(swell)), w.drift, rush_of(cam_vel), shadows.quads, shadows.alpha, f32(shadows.n), depth, expanded_depth, nearby_depth, nearby_area, if geography_enabled: 1.0 else: 0.0, render_rays(scene_view_proj()), center, residual, scene_flow, scene_warp_a, scene_warp_b)
+    if arrival_area.w > 0.5:
+        p.local_depth = arrival_depth
+        p.local_area = arrival_area
     p.haze_tangent = L.haze
     p.horizon_dir, p.horizon_sun, p.horizon_warm = horizon_glow(L)
     p.glow_band = L.afterglow
