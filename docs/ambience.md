@@ -34,17 +34,14 @@ period and each cell holds one event at its own hashed moment. Each event plays 
 takes with a little pitch spread. Beds that loop run 3.3-7 s with random, not periodic, swells;
 short textures (cicadas, rain) stay level; crickets and a ship's engine beat by nature.
 `tests/ambience.jo` checks all of this. The bank keeps most instruments at half the rate and the
-muffled copies at a quarter (`ambience_rate_step`, `AMBIENCE_SOFT_STEP`), about 35 MB in all.
+muffled copies at a quarter (`ambience_rate_step`, `AMBIENCE_SOFT_STEP`), about 37 MB in all.
 
-In play the bank is made after the first frame, a few milliseconds a frame
-(`ambience_build_step`, 3 ms): each take a slice at a time (a crowd bed piece by piece: its
-syllables, each talker's mix, the far layers, each reverb comb; a single event by its syllables,
-knocks, drops or runs of samples), then its finish, its half-rate copy and its muffled copy in
-slices too, the next take begun in a piece of its own. What a fresh game hears first is made
-first (`AMBIENCE_BUILD_ORDER`: the shore, the quay's crowd, waves, creaks, gulls). Every slice
-makes the very samples made at once (`tests/ambience.jo`). On the laptop (redfox, 15 November
-2026) the whole bank is 4.1 s of work over about 1,240 frames; the longest piece is 3.3 ms (a
-crowd syllable), the longest frame 6 ms. `tools/ambience_slices.jo` times every piece.
+The game builds the bank over its first frames. `ambience_build_step` allows
+3 ms each frame. A take, its level and seam, and the half-rate and muffled
+copies can all be built in pieces. The shore and quay get priority in
+`AMBIENCE_BUILD_ORDER`. Recorded beds stream from the first frame.
+`tests/ambience.jo` compares sliced and uninterrupted renders.
+`tools/ambience_slices.jo` times each piece on a benchmark host.
 
 There is no animal simulation, air-temperature field or seasonal climate in main. Habitat and
 fixed-summer solar time are explicit proxies for animal presence and daytime heat. Civil dates
@@ -79,7 +76,7 @@ adapter passes the existing saved `day_index`, whose epoch is 09:30 on day zero.
 - Loop amplitudes share a gain budget of 0.055 aboard / 0.65 ashore; hits share 0.035 / 0.42.
   Instruments have a 0.45 peak bound. Musicians use 0.012 per note aboard. A conservative
   file-based comparison of maximum ambient layers against idle engine audio is in the lab.
-- The complete direct/soft instrument bank is 35,780,160 PCM bytes (about 34.1 MiB); notes and
+- The complete direct/soft instrument bank is 36,802,560 PCM bytes (about 35.1 MiB); notes and
   early-reflection copies are additional. Sound arrays are shared between emitter voices.
   No WAV or sample assets add to the download. `SLOPPY_NO_AUDIO=1` skips live sound-bank startup.
 - `Ambience(active=true, playback=false)` allows state/queue evaluation without device calls.
@@ -124,6 +121,16 @@ resonances. One bird keeps its approximate pitch. Two colonies in earshot
 avoid repeating the same call back to back, and a gull's longer laughing
 phrase has a nine-second gap. This memory belongs to the listener. Off-screen
 animals beyond hearing and muted calls leave it alone.
+
+## Harbour
+
+In `src/harbour_sound.jo`, a blow starts several vibrations, some of which
+ring into the next blow. Small differences between the frequencies in a cast
+bell cause a slow beat as it fades. The quay has a shorter, harder sound as
+iron hits wood. A mooring line slips as it takes up strain, and a loose sail
+rolls, fills and cracks as the wind catches its edge. A launch has a firing
+stroke, an exhaust pulse and the clank of the return stroke. A steamer vents
+steam before the whistle chambers sound.
 
 ## Water
 
