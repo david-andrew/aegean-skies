@@ -85,6 +85,37 @@ records physically nearby conversations and carried public news, and checks rece
 Lifelab advances normal routines from startup and walks them under scene leases; it never moves
 people for the camera. Evening captures the second day's dusk square, when the mechanic plays.
 
+## A day at the market
+
+A presser, miller, farmer, fisher or merchant with the afternoon free can
+take a small consignment across the water. They compare prices they have
+actually heard with the local surplus. Both fares, the duty at each end
+and a cushion for old news have to fit. They leave household money behind.
+A parent needs someone they know and trust in town to have the children
+in the evening. A visitor, an urgent promise or an unfinished job can
+keep a would-be trader at home.
+
+The walk to the counter gives somebody else time to buy first. After
+checking again, the trader pays, buys an outward seat and sets aside the
+fare home. The normal passenger service can take several people together.
+There is no sale until they walk up to the other counter. The price may
+have fallen and the market can run out of cash between two customers.
+Someone who waits in vain takes the same goods back by boat. Neither a
+poor sale nor an empty purse strands a passenger.
+
+`World.market_visits` keeps one plan or receipt per traveller. The carrier
+holds up to two ten-kilo packages of oil, wine or parts. The contents
+remain lot-tracked personal cargo until sold. Each occupied place at the
+bench has a saved bay and time of contact. A tray left behind represents
+the actual portions that changed hands or went back into storage. Moving
+or using them up clears that display. The scene, including the sound of
+the wood touching the bench, makes no transfers of its own.
+
+Talk to a passenger about the load on board or ask them ashore how the
+day went. They can tell you where they heard the price and what they
+actually made after the round trip. The traveller's evidence of a short
+till comes from their own failed sale.
+
 ## Questions and speech particulars
 
 The four talk facade signatures and original topic/reply ordinals are unchanged. `TalkReply`
