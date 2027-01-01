@@ -43,7 +43,16 @@ Use `AEGEAN_HARBOUR_REFLECTION=0` for a comparison.
   disc graded pale gold to red as it sinks, flattened and wavering where it meets the water;
   clouds lit from below, gold bases and edges, rose-violet shade. The glow outlasts the sun: for over an hour after sunset an amber band stays low on the sun's side above
   near-black land and sea (silhouettes), then a teal blue hour, then night. Dawn mirrors it.
-- Night: deep navy, stars, lamps in harbors.
+- At night a high full moon picks out the shoulders of the clouds in
+  silver blue. When the moon sets, or passes into eclipse, the sky
+  supplies a much softer light from overhead. Shafts of rain and
+  cloud banks keep the same direction of light as the cumulus.
+
+The tops of the clouds take their light from the sky before a rain deck
+dims the view below it. Keep that colour with the frame's light. A view
+in the title sequence or a change of hour in the sky controls may show
+a different time of day from the weather simulation. The direction of
+moonlight never sets off the sunset palette or daylight brushwork.
 
 ## The islands
 
@@ -94,3 +103,16 @@ lets the pilot move every frame while most of the street stays cached.
 Both maps store depth alone. Only a surface facing the sun can lose
 direct light. Look along a shaded quay wall at noon to check that
 its own coping leaves no repeated teeth in the stone.
+
+At dusk, follow the lanterns along the quay. Each lamp comes on at its
+own hour and throws a warm pool onto the stones, the pilot and whatever
+is being carried past. The red pierhead signal and the keeper's light
+follow their charted colours and timing. A town blackout leaves those
+navigation lights alone. A fallen house loses its windows until rebuilt.
+
+The near lights come from the glass in the standing meshes. They use
+the visible surface and its slope, with no extra shadow map for each
+lamp. An intervening wall can therefore admit some light. From the air
+the harbour glows and long streaks on the water take over. Use
+`AEGEAN_STREET_LIGHT=0` to compare without the local light on objects
+and paving. Software rendering keeps only the luminous glass and glows.
