@@ -49,6 +49,7 @@ struct SprayPath:
     size:vec3=vec3(0,0,0)
 spray_path=(p:SprayPuff)->SprayPath:SprayPath(p.at,p.out,p.along,p.drift,p.born,p.life,p.reach,p.rise,p.carry,p.size)
 struct SprayBank:
+    entry: WaterEntry
     puffs:SprayPuff[]
     credit:f64[8]          # per spray source: puffs owed
     wet:bool[7]            # per part: in the water last frame
@@ -60,6 +61,61 @@ struct SprayBank:
     last:SprayPath[16]
     storm=0.0              # the sea's storm (sea_state)
 spray_bank=SprayBank()
+
+# A steep water entry throws spray even if both floats part company
+# with the aircraft on the first contact. Lay it along the actual run
+# through the water. At flying speed the first hit is already astern
+# of the aeroplane before a single burst has time to open.
+struct WaterEntry:
+    last: WorldPoint
+    along: vec3
+    drift: vec3
+    strength = 0.0
+    born = -1.0
+    thrown = 0
+
+entry_throw=(bank:mut SprayBank,at:WorldPoint,p:WaterEntry,t:f64):
+    side=vec3(p.along.z,0,-p.along.x)
+    power=p.strength*exp(-2.7*max(0.0,t-p.born))
+    loop sign in [-1.0,1.0]:
+        away=side*f32(sign)
+        # Broken crest, the water still racing forward as it falls
+        # away to either side, and a few drops above it.
+        loop j in 0..5:
+            n=bank.serial+1
+            a=spray_hash(n*5); b=spray_hash(n*5+1); c=spray_hash(n*5+2)
+            foot=world_offset(at,away*f32(0.57+0.94*b)+p.along*f32(2.1*(a-0.5)))
+            foot.y=f64(swell_at(foot.x,foot.z,t).x)
+            rise=power*(if j==0:0.34 else:if j==1:1.45+b else:if j==2:2.45+1.35*b else:3.2+2.8*b)
+            size=power*(if j==0:1.35 else:if j==1:1.05 else:if j==2:0.74 else:0.14+0.23*c)
+            reach=power*(if j==0:2.4+b else:if j<3:3.2+2.7*c else:3.2+4.0*a)
+            axes=vec3(0.91+0.27*b,if j==0:0.51 else:1.23,1.3+0.6*c)*f32(size)
+            spray_throw(bank,foot,away,p.along,p.drift,t,1.05+0.52*a+0.23*power,reach,rise,(2.8+3.0*a)*power,axes)
+
+entry_start=(bank:mut SprayBank,at:WorldPoint,velocity:vec3,w:Wind,t:f64):
+    strength=0.40+0.93*smoothstep(15.0,65.0,-f64(velocity.y))
+    bank.entry=WaterEntry(at,splash_heading(velocity),vec3(w.dir.x,0,w.dir.y)*f32(w.speed),strength,t,1)
+    entry_throw(bank,at,bank.entry,t)
+
+entry_step=(bank:mut SprayBank,here:WorldPoint,t:f64):
+    p=bank.entry
+    if p.born<0.0:return
+    delta=world_delta(here,p.last)
+    distance=f64(length(delta.xz))
+    if t<p.born or t-p.born>0.62 or distance>80.0 or p.thrown>=18:
+        bank.entry=WaterEntry()
+        return
+    # Evenly spaced in metres so a missed draw cannot leave gaps.
+    spacing=if render_quality.tier==0:4.6 else:3.05
+    if distance<spacing:return
+    step=delta*f32(spacing/distance)
+    loop distance>=spacing and p.thrown<18:
+        p.last=world_offset(p.last,step);distance-=spacing
+        if not skim_water(p.last.x,p.last.z):p=WaterEntry();break
+        entry_throw(bank,p.last,p,t)
+        p.thrown+=1
+    bank.entry=p
+
 # The chain of a float's side.
 spray_chain=(part:int,side:f64)->int:part*2+(if side>0.0:1 else:0)
 # The kind of a bank's lobes: painted as the curtains' billows, drawn on their own mesh.
@@ -156,7 +212,8 @@ step_spray_bank=(bank:mut SprayBank,f:Flyer,model:CraftModel,sheets:SplashSheet[
     big=boat_spray_scale(f.kind)
     loop part in 0..7:
         sheet=sheets[part];now=targets[part]
-        wet=now.amount>0.0
+        # Downwash also makes a sheet. It cannot cushion the eventual impact.
+        wet=s.on_water and now.amount>0.0
         # A float meeting the water while coming down: a touchdown (or the next of a bounce)
         # throws a burst all round it, bigger the harder it comes down and the faster it runs.
         if wet and not bank.wet[part] and sheet.run>0.05:
@@ -259,7 +316,7 @@ spray_prop_mist=(bank:mut SprayBank,f:Flyer,model:CraftModel,t:f64,dt:f64,sea:f6
         clear=tip.y-crest
         # (within half a metre of the crests, worse the rougher it is)
         near=(1.0-smoothstep(0.0,0.5+0.8*sea,clear))*sea*f64(s.throttle)
-        if near<0.05:continue
+        if near<0.05 or not skim_water(tip.x,tip.z):continue
         bank.credit[7]+=near*14.0*dt
         loop bank.credit[7]>=1.0:
             bank.credit[7]-=1.0

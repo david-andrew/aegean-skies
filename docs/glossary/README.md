@@ -464,12 +464,13 @@ blue discs that stay in every frame are **speed flecks**.
 ### Skim spray
 
 - **Aliases:** skim sheet, downwash track, `skim`.
-- **Definition:** the fainter fan and wake drawn when flying fast just above the water, starting
-  at each float and reaching 4 to 11 m back.
+- **Definition:** the fainter fan and wake drawn when flying fast just above the water. The fan rises
+  from the wave below each float and reaches 4 to 11 m back.
 - **Code:** the skim branch of `src/splash.jo` `splash_instances` and the `skim` argument of
   `src/wake.jo wake_step`.
-- **Rules:** it starts above about 28 to 60 m/s of true speed with less than about 0.6 span of
-  clearance.
+- **Rules:** the effect builds from 28 to 60 m/s of true speed. The spray fades out by 6 m of
+  clearance. At racing speed the wake can still mark the water below a 10 m pass.
+  Neither starts on dry land.
 
 ### Wake
 
