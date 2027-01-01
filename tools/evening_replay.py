@@ -563,7 +563,7 @@ def validate(part1: list[Frame], part2: list[Frame]) -> Receipt:
         )
         dawn_air = receipt.reach(
             2, "dawn lift-off",
-            lambda f: not f.yes("water") and f.point("plane")[1] > 5
+            lambda f: not f.yes("crashed") and not f.yes("capsized") and not f.yes("water") and f.point("plane")[1] > 5
             and float(f["fuel"]) < float(dawn_cast["fuel"])
             and 6.5 <= float(f["hour"]) <= 8.5,
             lambda f: f"airborne at dawn ({float(f['hour']):.2f} h); height {f.point('plane')[1]:.1f} m",
@@ -571,7 +571,7 @@ def validate(part1: list[Frame], part2: list[Frame]) -> Receipt:
         )
         receipt.reach(
             2, "dawn climb",
-            lambda f: not f.yes("water") and f.point("plane")[1] > 15
+            lambda f: not f.yes("crashed") and not f.yes("capsized") and not f.yes("water") and f.point("plane")[1] > 15
             and horizontal(f.point("plane"), dawn_air.point("plane")) > 250,
             lambda f: f"climbing cleanly over the dawn sea at {f.point('plane')[1]:.1f} m",
             after=dawn_air.n, within=900,
