@@ -16,9 +16,10 @@ What a person has to say lives in data/music/status-notes.json (the LOGH list's 
 catalogue piece, the requested pieces); it is merged in. Standard library only.
 
   python3 tools/music_status.py            write docs/music-status.md
+  python3 tools/music_status.py --2027 [search terms]   find requests from Public Domain Day
   python3 tools/music_status.py --check    exit 1 if the page is out of date
 """
-import json, re, struct, sys, zlib
+import csv, json, re, struct, sys, unicodedata, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -303,6 +304,19 @@ def parse_year(composition_cell):
     return m.group(1) if m else ''
 
 
+def requests_2027(terms=()):
+    """Search the research list without adding anything to the playable catalogue."""
+    def plain(value):
+        return ''.join(c for c in unicodedata.normalize('NFKD', value.casefold())
+                       if not unicodedata.combining(c))
+    terms = [plain(term) for term in terms]
+    with (ROOT / 'data/music/requests-2027.tsv').open(encoding='utf-8', newline='') as f:
+        for row in csv.DictReader(f, delimiter='\t'):
+            haystack = plain(' '.join(row.values())) if terms else ''
+            if all(term in haystack for term in terms):
+                yield row
+
+
 def build():
     cat = catalogue()
     notes = json.loads(NOTES.read_text())
@@ -487,6 +501,8 @@ def build():
         'The facts that come from the repository (catalogue numbers, instruments, treatment, sources, where each piece is heard) are derived by `tools/music_status.py`; what a person knows (the LOGH rows, notes on a piece) is in `data/music/status-notes.json`. '
         'To add a piece, see [Adding a piece](#adding-a-piece).')
     out('')
+    out('[Public Domain Day 2027](#public-domain-day-2027) has its own research list, including works that still need a score.')
+    out('')
     # counts
     all_logh = notes['logh']
     from collections import Counter
@@ -516,7 +532,7 @@ def build():
     out('- **not planned**: cannot be identified as one work, or deliberately left out;')
     out('- **requested**: added by the user for consideration, not yet researched.')
     out('')
-    out('**The rule for music.** The user\'s ruling (2026-11-20): anything public domain is fine; anything that is not needs their explicit approval. For a composition that means public domain in the US (published 1930 or earlier, in 2026) and in the EU (every author died 70 or more years ago). The note data must come from a CC0 or public-domain transcription (Mutopia "Public Domain", a PDMX/MuseScore row marked CC0 with no licence conflict) or from our own transcription of a public-domain scan, which is dedicated to CC0 (data/music/SOURCES.md has every record and permission). Nothing here is a recording.')
+    out('**The rule for music.** The project requires public domain in both the US and the EU, with explicit approval for exceptions. In 2027 start with publication by 1931 and the death of the last relevant author by 1956. [Check the actual rights and edition](music-2027.md) for each piece. The note data must come from a CC0 or public-domain transcription (Mutopia "Public Domain", a PDMX/MuseScore row marked CC0 with no licence conflict) or from our own transcription of a public-domain scan, which is dedicated to CC0 (data/music/SOURCES.md has every record and permission). Nothing here is a recording.')
     out('')
     out('**Instruments.** "In the game" is read from the packed events: the synthesizer\'s timbres, with a share of the notes; a timbre under 2% of the notes is called a few notes. "Source file" is the General MIDI program names of the source file\'s tracks (percussion as such); Mutopia\'s LilyPond files often carry a default piano program whatever the score\'s instruments, so the "scoring" line says what the work and the source really are. '
         'The packer maps programs to timbres: pianos to piano; harp; accordions; choir and voices to choir; guitars, banjo and sitars to banjo; basses to bass; timpani; strings to strings; brass to brass; clarinets and all saxophones to clarinet; oboe and English horn to oboe; bassoon; flutes, piccolo and recorders to flute; anything else to strings. '
@@ -619,6 +635,21 @@ def build():
     out('- **The announcer, Morse, the engine and the ambience** are not music and are not listed.')
     out('')
 
+    # Keep unresolved leads separate from the count of playable pieces.
+    research = Counter(row['next'] for row in requests_2027())
+    out('## Public Domain Day 2027')
+    out('')
+    out(f'The [January requests](../data/music/requests-2027.tsv) cover {sum(research.values()) - research["reference"]:,} work leads. '
+        'See [listening priorities and sources](music-2027.md) for the first choices and the separate vocal recording shortlist.')
+    out('')
+    out('| Find a score | Check credits | Establish dates | Later date flagged | Reference books and methods |')
+    out('|---:|---:|---:|---:|---:|')
+    out('| ' + ' | '.join(str(research[k]) for k in ('score', 'credits', 'dates', 'later', 'reference')) + ' |')
+    out('')
+    out('Search the whole list with `python3 tools/music_status.py --2027 gliere quartet`. Each result links back to a catalogue record. '
+        'These are requests for research. Check publication, every relevant author and the edition before using one.')
+    out('')
+
     # --- other candidates
     out('## Other candidates, not in the catalogue')
     out('')
@@ -665,6 +696,13 @@ def add_request(spec):
 
 def main():
     args = sys.argv[1:]
+    if args[:1] == ['--2027']:
+        rows = list(requests_2027(args[1:]))
+        if rows:
+            writer = csv.DictWriter(sys.stdout, fieldnames=list(rows[0]), delimiter='\t', lineterminator='\n')
+            writer.writeheader()
+            writer.writerows(rows)
+        return 0
     if args[:1] == ['--add']:
         add_request(args[1])
     text, _ = build()

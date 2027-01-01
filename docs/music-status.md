@@ -3,6 +3,8 @@
 
 One living page for the music: every work on the *Legend of the Galactic Heroes* (LOGH) list, every other piece in the game's catalogue, and any piece the user wants considered. The facts that come from the repository (catalogue numbers, instruments, treatment, sources, where each piece is heard) are derived by `tools/music_status.py`; what a person knows (the LOGH rows, notes on a piece) is in `data/music/status-notes.json`. To add a piece, see [Adding a piece](#adding-a-piece).
 
+[Public Domain Day 2027](#public-domain-day-2027) has its own research list, including works that still need a score.
+
 ## Counts
 
 | Status | LOGH list (211 works) | More LOGH works from earlier research (9) | Other candidates (49) | Catalogue pieces |
@@ -29,7 +31,7 @@ The catalogue has 117 pieces (numbers 0–116, their positions in `MUSIC_PIECES`
 - **not planned**: cannot be identified as one work, or deliberately left out;
 - **requested**: added by the user for consideration, not yet researched.
 
-**The rule for music.** The user's ruling (2026-11-20): anything public domain is fine; anything that is not needs their explicit approval. For a composition that means public domain in the US (published 1930 or earlier, in 2026) and in the EU (every author died 70 or more years ago). The note data must come from a CC0 or public-domain transcription (Mutopia "Public Domain", a PDMX/MuseScore row marked CC0 with no licence conflict) or from our own transcription of a public-domain scan, which is dedicated to CC0 (data/music/SOURCES.md has every record and permission). Nothing here is a recording.
+**The rule for music.** The project requires public domain in both the US and the EU, with explicit approval for exceptions. In 2027 start with publication by 1931 and the death of the last relevant author by 1956. [Check the actual rights and edition](music-2027.md) for each piece. The note data must come from a CC0 or public-domain transcription (Mutopia "Public Domain", a PDMX/MuseScore row marked CC0 with no licence conflict) or from our own transcription of a public-domain scan, which is dedicated to CC0 (data/music/SOURCES.md has every record and permission). Nothing here is a recording.
 
 **Instruments.** "In the game" is read from the packed events: the synthesizer's timbres, with a share of the notes; a timbre under 2% of the notes is called a few notes. "Source file" is the General MIDI program names of the source file's tracks (percussion as such); Mutopia's LilyPond files often carry a default piano program whatever the score's instruments, so the "scoring" line says what the work and the source really are. The packer maps programs to timbres: pianos to piano; harp; accordions; choir and voices to choir; guitars, banjo and sitars to banjo; basses to bass; timpani; strings to strings; brass to brass; clarinets and all saxophones to clarinet; oboe and English horn to oboe; bassoon; flutes, piccolo and recorders to flute; anything else to strings. The *island pluck* ("bouzouki") stands for the bouzouki, mandolin and guitar, and the harp model also stands for the guitar in several arrangements. The piano follows the venue: the concert grand on the classical programme, the honky-tonk upright at the bar and on the popular and dance programmes ([docs/music-orchestra.md](music-orchestra.md)).
 
@@ -441,6 +443,16 @@ The Hotel Ancora's band plays in the evening, from 19:00 to 23:30 (local time), 
 - **Scenarios:** no scenario cue uses a catalogue piece (the only users of `MUSIC_PIECES` are the radio, the hotel band, the title and the debug menu's audition list).
 - **The announcer, Morse, the engine and the ambience** are not music and are not listed.
 
+## Public Domain Day 2027
+
+The [January requests](../data/music/requests-2027.tsv) cover 1,871 work leads. See [listening priorities and sources](music-2027.md) for the first choices and the separate vocal recording shortlist.
+
+| Find a score | Check credits | Establish dates | Later date flagged | Reference books and methods |
+|---:|---:|---:|---:|---:|
+| 353 | 306 | 745 | 467 | 8 |
+
+Search the whole list with `python3 tools/music_status.py --2027 gliere quartet`. Each result links back to a catalogue record. These are requests for research. Check publication, every relevant author and the edition before using one.
+
 ## Other candidates, not in the catalogue
 
 Pieces considered for a 1920s–30s Mediterranean radio (the earlier research; the ones now in the catalogue are not repeated here), and anything the user has requested. Same statuses.
@@ -487,10 +499,10 @@ Pieces considered for a 1920s–30s Mediterranean radio (the earlier research; t
 | La morocha | Enrique Saborido | 1905 | wanted | Excluded by the old 100-year margin; public domain under the current rule (Saborido d. 1941). No source found yet. |
 | Dicitencello vuje | Rodolfo Falvo | 1930 | wanted | Excluded by the old 100-year margin; public domain under the current rule (Falvo d. 1937; published 1930, so public domain in the US from 2026). No source found yet. |
 | Santa Lucia luntana | E. A. Mario | 1919 | blocked | Not public domain, needs your approval: E. A. Mario d. 1961: EU protection to 2032. |
-| Marches (Sousa) | John Philip Sousa | 1880s–1920s | wanted | Excluded by the old 100-year margin; public domain under the current rule (Sousa d. 1932; check each march was published by 1930). No source found yet. |
+| Marches (Sousa) | John Philip Sousa | 1880s–1920s | wanted | Sousa d. 1932. Check each march for publication by 1931, other authors and a usable early edition. |
 | Colonel Bogey | Kenneth Alford | 1914 | wanted | Excluded by the old 100-year margin; public domain under the current rule (Alford d. 1945). No source found yet. |
-| Operetta numbers (Lehár) | Franz Lehár | 1905–1934 | wanted | Excluded by the old 100-year margin; public domain under the current rule (Lehár d. 1948; check each number was published by 1930). No source found yet. |
-| Marches and operetta numbers (Lincke) | Paul Lincke | 1890s–1920s | wanted | Excluded by the old 100-year margin; public domain under the current rule (Lincke d. 1946; check each was published by 1930). No source found yet. |
+| Operetta numbers (Lehár) | Franz Lehár | 1905–1934 | wanted | Lehár d. 1948. Check each number for publication by 1931, other authors and a usable early edition. |
+| Marches and operetta numbers (Lincke) | Paul Lincke | 1890s–1920s | wanted | Lincke d. 1946. Check each work for publication by 1931, other authors and a usable early edition. |
 | Jalousie | Jacob Gade | 1925 | blocked | Not public domain, needs your approval: Gade d. 1963: EU protection to 2034. |
 | Valencia | José Padilla | 1924 | blocked | Not public domain, needs your approval: Padilla d. 1960: EU protection to 2031. |
 | Serenade (Les Millions d'Arlequin) | Riccardo Drigo | 1900 | wanted | Excluded by the old 100-year margin; public domain under the current rule (Drigo d. 1930). No source found yet. |

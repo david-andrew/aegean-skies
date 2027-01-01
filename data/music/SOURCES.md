@@ -132,10 +132,12 @@ CC0: <https://creativecommons.org/publicdomain/zero/1.0/>.
 
 **The rule** (the user's, from 20 November 2026). A piece ships when both hold:
 
-1. **The composition is in the public domain**, in the United States (published 95 or more years
-   ago: in 2026, in 1930 or earlier) and in the European Union (its composer, and anyone whose part
-   of it is used: a co-composer, arranger, orchestrator or completer, died 70 or more years ago: in
-   2026, in 1955 or earlier).
+1. **The composition is in the public domain in both the United States and the European Union.**
+   In 2027 start by looking for first publication by 1931 and the death of the last relevant
+   author by 1956. Include co-composers, lyricists, arrangers, orchestrators and completers
+   whose contributions are used. Check the edition, the territory and any exceptions for the
+   specific piece. See [the 2027 research list](../../docs/music-2027.md) for the sources of
+   the dates and the separate question of recordings.
    Anything not in the public domain needs the user's explicit approval, piece by piece.
 2. **The note sequence is free to use**: a MuseScore score in PDMX marked CC0 with
    `license_conflict=False`; a Mutopia edition marked Public Domain; or our own transcription

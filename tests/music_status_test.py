@@ -16,6 +16,36 @@ class MusicStatusTests(unittest.TestCase):
         cls.text, cls.notes = music_status.build()
         cls.catalogue = json.loads((ROOT / 'data/music/catalogue.json').read_text())
 
+    def test_january_requests_keep_sources_and_dates_separate(self):
+        rows = list(music_status.requests_2027())
+        sources = {row['source'] for row in rows}
+        self.assertEqual(len(rows), len(sources))
+        self.assertGreaterEqual(sum(bool(r['revision']) for r in rows), 425+899-7)
+        ids = [q for r in rows for q in r['wikidata'].split()]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertGreaterEqual(len(ids), 645)
+        for r in rows:
+            self.assertRegex(r['source'], r'^https://(imslp[.]org/wiki/|www[.]wikidata[.]org/wiki/Q)')
+            self.assertIn(r['next'], ('score', 'credits', 'dates', 'later', 'reference'))
+            self.assertTrue(r['work'] and r['composer'])
+            if r['next'] == 'score':
+                self.assertLessEqual(int(r['publication']), 1931)
+                self.assertLessEqual(int(r['died']), 1956)
+                self.assertFalse(r['words'] or r['arrangement'])
+        for page in re.findall(r'https://imslp[.]org/wiki/[^)]+', (ROOT / 'docs/music-2027.md').read_text()):
+            if 'Category' not in page:
+                self.assertIn(page, sources)
+
+    def test_requests_search_joins_overlaps_without_losing_warnings(self):
+        quartet, = music_status.requests_2027(['gliere', 'quartet', 'op.67'])
+        self.assertEqual(quartet['via'], '1931 + 1956')
+        self.assertEqual(quartet['next'], 'score')
+        warning, = music_status.requests_2027(['nielsen', 'commotio'])
+        self.assertEqual((warning['publication'], warning['wikidata_date'], warning['next']),
+                         ('1932', '1931', 'later'))
+        self.assertTrue(list(music_status.requests_2027(['weill', 'brecht', 'texts'])))
+        self.assertTrue(list(music_status.requests_2027(['miyagi', 'haru no umi', 'dates'])))
+
     def test_page_is_current(self):
         self.assertEqual(PAGE.read_text(), self.text, 'docs/music-status.md is out of date: run python3 tools/music_status.py')
 
