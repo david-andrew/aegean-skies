@@ -52,6 +52,19 @@ steps of that house. The family can meet someone one pace outside or alongside t
 steep stair. The older yard marks still serve open spaces such as the schoolyard. Loading
 an older game adds the steps without moving anyone or redirecting a signed delivery.
 
+When the nurse posts a house call, the child goes home to rest. The passenger
+fare is paid on landing. The visit clock starts when the nurse finishes the
+walk and finds the child at home. If the guardian comes home too, they meet
+and exchange news once. A guardian who missed the visit can describe how
+the child is doing without claiming to have seen the nurse.
+
+With medicine the nurse stays half an hour and the child rests two more hours.
+Without it she stays an hour and the child rests until the following morning.
+If no one takes the job, the family looks after the child until three the next
+afternoon. The nurse uses the ordinary return ferry after the visit. A move or
+evacuation can interrupt the call. [The walking test](../tests/house_call_scene_test.jo)
+follows the flight's last leg with the streets in view.
+
 `life_scene.step_life_scene` returns path searches used; traffic allows one new search per render
 frame, including catch-up ticks. Regular motion stays at fixed 60 Hz. `life_view.set_life_density`
 reduces background children (0 disables children); attached bicycles/instruments and named adults remain authoritative.

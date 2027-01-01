@@ -88,6 +88,13 @@ stock or a sale at that price. The sheets come off the tables at midnight. The u
 for remembered prices still apply. See [the delivery tests](../tests/errands_test.jo) and
 [the tests of what readers learn](../tests/courier_test.jo).
 
+The Agios nurse takes one packet (50 of a box's 1000 units) when she boards for
+a sick child. It has to come from unpromised medicine she owns at the clinic.
+The visit keeps the lot and the production source separately. If a pilot flew
+the medicine in, she can remember using that particular delivery on her rounds.
+Promising a flight, cancelling before boarding or missing the notice spends
+nothing. See [house calls](../tests/house_call_test.jo).
+
 ## Accessors and save contract
 
 - `living_portage.cargo_status(world, job)` gives the current named handling/waiting line.
