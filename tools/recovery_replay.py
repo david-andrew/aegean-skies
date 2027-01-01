@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Fly a fresh Porto Gull through a sea rescue and an independent shore flare.
-Radio controls stay with the wreck or wait in the water. A later bailout requests a fishing boat.
+Radio controls stay with the wreck or wait in the water. A later bailout calls the same launch from a different position.
 
 Bake the game assets, then run python3 tools/recovery_replay.py --out DIR.
 --capture records four excerpts. --capture-rescues records the tow arrival and boat pickup.
@@ -24,8 +24,8 @@ PROBE = ROOT / "tools/recovery_replay_probe.jo"
 EXCERPTS = (
     ("Engine failure", ((2840, 3020, 2),)),
     ("Ditching and R/T", ((3040, 3150, 2),)),
-    ("Fishing boat arrives", ((5230, 6180, 2),)),
-    ("Repair and take-off", ((14400, 16400, 2), (16402, 18300, 12), (18302, 18790, 2))),
+    ("The launch comes out from Porto", ((5390, 6700, 2),)),
+    ("Repair and take-off", ((19800, 20800, 2), (20802, 23988, 12), (23990, 24680, 2))),
 )
 
 
@@ -121,7 +121,7 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--probe", type=Path, help="use an existing release probe")
     parser.add_argument("--capture", action="store_true", help="record and verify four full-world excerpts")
-    parser.add_argument("--capture-rescues", action="store_true", help="record the tow arriving and the fishing boat pickup")
+    parser.add_argument("--capture-rescues", action="store_true", help="record the tow arriving and the launch picking up the swimmer")
     parser.add_argument("--workers", type=int, default=1, help="parallel branch runs (default 1)")
     args = parser.parse_args()
     out = args.out.resolve()

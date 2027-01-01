@@ -8,7 +8,7 @@ from pathlib import Path
 from porto_replay import Frame
 from replay_fuel import fuel_accuracy
 
-LAST = {"sea": 22963, "shore": 16000, "radio": 15460, "swimmer": 14060, "late": 12830}
+LAST = {"sea": 24683, "shore": 16000, "radio": 15460, "swimmer": 14060, "late": 14160}
 ZERO = (0.0, 0.0, 0.0)
 HZ = 60
 
@@ -74,11 +74,6 @@ class Receipt:
         raise ReplayFailure(f"f={end:05}  {label} missed its deadline from {after}. "
                             f"mode={last['mode']} ui={last['ui']} help={last['by']}/{last['stage']} "
                             f"plane={last['plane']} pilot={last['pilot']} offers={last['offers']}")
-
-    def seam(self, f, label, problem, detail):
-        # XPASS needs review too: retire the exception when the game fixes it.
-        self.require(f, problem, f"unexpected pass for {label}. Review and retire its exception")
-        self.log("XFAIL", f, label, detail)
 
 
 def check_departure_fuel(r, off, end):
@@ -173,43 +168,60 @@ def check_stages(r):
                        "the original responder is still on the call after a minute")
     swimmer = stage("leave the wreck", signal.n, 1800 if r.branch == "late" else 120, lambda f: f["mode"] == "descent" and f.yes("abandoned"))
     wet = stage("swimming", swimmer.n, 60, lambda f: f["phase"] == "swimming")
-    launch = stage("fishing boat puts out", wet.n, 330, lambda f: f["stage"] == "routing" and f["need"] == "pickup"
-                   and f["vessel"] in vehicles(f["boats"]) and f["toast"], "a hull in the fleet answers the swimmer")
-    underway = stage("boat approaching", launch.n, 120, lambda f: f["stage"] == "coming" and f["vessel"] == launch["vessel"])
-    beside = stage("boat alongside", underway.n, 2700, lambda f: f["stage"] == "alongside" and f["vessel"] == launch["vessel"]
-                   and dist(vehicles(f["boats"])[f["vessel"]][0], f.point("pilot")) < 22
-                   and dist(vehicles(f["boats"])[f["vessel"]][0], vehicles(launch["boats"])[launch["vessel"]][0]) > 35,
-                   "same fishing boat sailed to the swimmer")
-    at_rail = stage("swimmer reaches the rail", beside.n, 900,
+    launch = stage("harbour launch puts out", wet.n, 330, lambda f: f["stage"] == "routing" and f["need"] == "pickup"
+                   and f["vessel"] in vehicles(f["boats"]) and f["toast"] and f["by"] == "launch"
+                   and abs(float(f["time"]) - float(f["flare"])) < .03, "the swimmer signalled a working launch")
+    hull = launch["vessel"]
+    berth = vehicles(opening["boats"])[hull][0]
+    r.require(launch, horizontal(berth, opening.point("plane")) < 70
+              and horizontal(berth, vehicles(launch["boats"])[hull][0]) < 1
+              and horizontal(berth, launch.point("pilot")) > 3000, "pickup launch was not at her original Porto berth")
+    underway = stage("boat approaching", launch.n, 540, lambda f: f["stage"] == "coming" and f["vessel"] == hull)
+    wait = stage("wait for the launch", underway.n, 330, lambda f: f.yes("skip") and "waiting_for_" in f["reason"])
+    beside = stage("boat alongside", wait.n, 2280, lambda f: f["stage"] == "alongside" and f["vessel"] == hull
+                   and dist(vehicles(f["boats"])[hull][0], f.point("pilot")) < 29
+                   and horizontal(vehicles(f["boats"])[hull][0], berth) > 3000
+                   and int(f["minute"]) >= int(wait["minute"]) + int(wait["total"]),
+                   "the same hull crossed from Porto, the last stretch in sight")
+    # In the later departure the wreck has drifted into the approach.
+    # Allow only the actual swimming distance at 1.4 m/s, plus the turn around a quarter.
+    gap = horizontal(vehicles(beside["boats"])[hull][0], beside.point("pilot"))
+    swim_frames = int((gap + 4.0) * HZ / 1.4)
+    at_rail = stage("swimmer reaches the rail", beside.n, swim_frames,
                     lambda f: f["vessel"] == launch["vessel"] and "is_alongside" in f["card"])
     for f in r.frames[beside.n:at_rail.n + 1]:
         if horizontal(vehicles(f["boats"])[launch["vessel"]][0], f.point("pilot")) > 7:
             r.require(f, "is_alongside" not in f["card"], "alongside called before the swimmer reached the hull")
-    aboard = stage("pilot aboard rescue boat", beside.n, 1000, lambda f: f["stage"] == "carrying" and f.yes("rider")
+    aboard = stage("pilot aboard rescue boat", beside.n, swim_frames + 160, lambda f: f["stage"] == "carrying" and f.yes("rider")
                    and f["vessel"] == launch["vessel"] and f["transfer"] == "seated"
                    and dist(vehicles(f["boats"])[f["vessel"]][0], f.point("pilot")) < 8,
                    "swim and climb completed, wreck still at sea")
-    if r.branch == "late":
-        r.require(beside, float(beside["time"]) - float(underway["time"]) < 46,
-                  "the stopped fishing boat missed its pickup window")
     # (aboard, the passage hurried on: her way in, minute by minute, the last of it sailed in view)
     passage = stage("passage to Porto", aboard.n, 330, lambda f: f.yes("skip") and "aboard_" in f["reason"])
-    home = stage("pilot ashore, wreck at sea", passage.n, 2600, lambda f: f["mode"] == "walking" and f["quay"] == "0"
+    home = stage("pilot ashore, wreck at sea", passage.n, 3400, lambda f: f["mode"] == "walking" and f["quay"] == "0"
                  and f.yes("abandoned") and f.yes("crashed") and f["money"] == opening["money"]
                  and horizontal(f.point("plane"), f.point("pilot")) > 3000
                  and int(f["minute"]) >= int(passage["minute"]) + int(passage["total"]),
                  "free pickup, clock advanced through the passage")
+    r.require(home, horizontal(vehicles(home["boats"])[hull][0], home.point("pilot")) < 6,
+              "the pilot was put ashore away from his rescue boat")
     if r.branch == "late":
         return
     order = stage("ask the harbour crew", home.n, 520, lambda f: f["salvage"] == "0" and f["need"] == "tow"
                   and f["vessel"] in vehicles(f["boats"]) and f["stage"] == "routing")
     tug = order["vessel"]
-    r.require(order, tug in vehicles(opening["boats"]) and order["name"] and order["by"] == "launch",
-              "the commissioned launch did not already exist in the harbour")
+    r.require(order, tug == hull and order["name"] == launch["name"] and order["by"] == "launch",
+              "another launch replaced the one that brought the pilot in")
     harbour = vehicles(opening["boats"])[tug][0]
-    clear = stage("launch clears its berth", order.n, 800,
-                  lambda f: f["stage"] == "coming" and f["vessel"] == tug
-                  and horizontal(vehicles(f["boats"])[tug][0], harbour) > 1)
+    clear = stage("launch departs for salvage", order.n, 800 + 60 * HZ,
+                  lambda f: f["stage"] == "coming" and not f.yes("skip") and f["vessel"] == tug
+                  and horizontal(vehicles(f["boats"])[tug][0], vehicles(order["boats"])[tug][0]) > 1)
+    leaving = r.frames[order.n:clear.n]
+    held = [f for f in leaving if f.yes("giving_way") and dist(vehicles(f["boats"])[tug][1], ZERO) < .11]
+    r.require(clear, not any(f.yes("skip") for f in leaving) and len(leaving) - len(held) <= 800,
+              "launch did not cast off in clear water")
+    if held:
+        r.log("PASS", held[0], "harbour traffic", f"held for a seaplane for {len(held) / HZ:.1f} s before sailing")
     stage("wait for outward voyage", clear.n, 600, lambda f: f.yes("skip") and "waiting_for_" in f["reason"])
     meet = stage("launch reaches wreck", clear.n, 3000, lambda f: f["stage"] == "alongside" and f["vessel"] == tug
                  and horizontal(f.point("plane"), vehicles(f["boats"])[tug][0]) < 42)
@@ -349,10 +361,6 @@ def pilot_speed(f):
 
 
 def check_rescuers(r):
-    ev = r.events
-    opening = r.frames[0]
-    ashore = ev.get("pilot ashore, wreck at sea")
-    spawned = ev.get("fishing boat puts out")
     for prev, f in zip(r.frames, r.frames[1:]):
         boats, old_boats = vehicles(f["boats"]), vehicles(prev["boats"])
         for key, before in (("boats", old_boats), ("air", vehicles(prev["air"]))):
@@ -370,26 +378,13 @@ def check_rescuers(r):
                     metres = 1.8
                 r.require(f, dist(p0, p1) <= metres + speed / HZ + .18, f"rescue {key} {who} jumped {dist(p0,p1):.2f} m")
         added = boats.keys() - old_boats.keys()
-        if added and not (spawned and f.n == spawned.n):
-            r.require(f, all(horizontal(boats[key][0], f.point("pilot")) > 24000 for key in added),
-                      "unannounced rescue hull appeared within sight")
-        if spawned and f.n == spawned.n:
-            distance = dist(boats[f["vessel"]][0], f.point("pilot"))
-            r.require(f, 35 < distance < 90 and added <= {f["vessel"]}, "unexpected pickup launch origin")
-            r.seam(f, "fishing boat appears offshore", f["vessel"] not in old_boats,
-                   f"newly spawned rescue hull first appears {distance:.1f} m from swimmer")
         removed = old_boats.keys() - boats.keys()
-        if removed:
-            # The arrived swimmer's boat disappears on the same passage cut.
-            # The failed salvage launch is explicitly recalled at its home port.
-            if ashore and f.n == ashore.n and prev.yes("rider"):
-                at = old_boats[prev["vessel"]][0]
-                r.require(f, removed == {prev["vessel"]} and prev.yes("skip"), "unexpected vessel loss during passage")
-                r.seam(f, "rescue boat never reaches quay", horizontal(at, opening.point("plane")) > 100,
-                       f"hull is removed {horizontal(at,opening.point('plane')):.0f} m from Porto on arrival")
-            else:
-                r.require(f, all(horizontal(old_boats[key][0], prev.point("pilot")) > 24000 for key in removed),
-                          "rescue hull disappeared within sight")
+        r.require(f, all(horizontal(boats[key][0], f.point("pilot")) > 24000 for key in added),
+                  "unannounced rescue hull appeared within sight")
+        r.require(f, all(horizontal(old_boats[key][0], prev.point("pilot")) > 24000 for key in removed),
+                  "rescue hull disappeared within sight")
+        if f.yes("rider") and f["transfer"] == "seated" and f["vessel"] in boats:
+            r.require(f, dist(boats[f["vessel"]][0], f.point("pilot")) < 8, "pilot left the moving deck")
 
 
 def passage_seconds(prev, f):
