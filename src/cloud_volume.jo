@@ -72,6 +72,7 @@ struct VolumeParams:
     paint_shade: vec3 = vec3(0.33,0.43,0.55)
     repair_ready: f32 = 0.0
     sun_height: f32 = 1.0
+    curls: Texture = Texture()
 
 struct VolumeOut:
     pos: vec4
@@ -809,6 +810,84 @@ mist_density = (y: f32, metres: vec2, through: vec2) -> f32:
     body = smoothstep(-0.59,-0.42,y)*(1.0-smoothstep(top-0.30,top,y))
     body*(0.30+billow*0.54)
 
+# A ray inside the bank can travel tens of kilometres horizontally.
+# Spend the four samples on the nearer cloud. Release the limit gently
+# as the pilot emerges, including through the side of a front.
+deck_reach = (inside: vec3, weight: f32) -> f32:
+    rim = 1.0-smoothstep(0.42,0.65,length(inside.xz/vec2(0.83,0.64)))
+    near = smoothstep(-0.56,-0.29,inside.y)*(1.0-smoothstep(0.06,0.57,inside.y))
+    2600.0/max(rim*near*weight,0.01)
+
+# Small scallops on an overcast sky. Two corrugated sheets turn
+# against one another. Bake their slopes once, so the light along
+# a curl can be filtered as it narrows to the horizon.
+deck_curls = Texture()
+const DECK_N = 128
+
+deck_curl_height = (x: f32,z: f32) -> f32:
+    dx = meadow_tile_fbm(x,z,4.0,3,165.0)
+    dz = meadow_tile_fbm(x,z,4.0,3,316.0)
+    px = x+(dx-0.5)*0.088; pz = z+(dz-0.5)*0.088
+    a = meadow_tile_fbm(px,pz,7.0,4,265.0)
+    b = meadow_tile_fbm(px,pz,12.0,3,187.0)
+    1.0-abs(a-0.58)*1.24-abs(b-0.47)*0.61
+
+deck_curl_image = () -> Image:
+    img = image(DECK_N,DECK_N)
+    rows: f32[]
+    loop z in 0..DECK_N:
+        loop x in 0..DECK_N:
+            rows.push(deck_curl_height(f32(x)/f32(DECK_N),f32(z)/f32(DECK_N)))
+    loop z in 0..DECK_N:
+        loop x in 0..DECK_N:
+            l = rows[z*DECK_N+(x+DECK_N-1)%DECK_N]; r = rows[z*DECK_N+(x+1)%DECK_N]
+            u = rows[((z+DECK_N-1)%DECK_N)*DECK_N+x]; d = rows[((z+1)%DECK_N)*DECK_N+x]
+            h = rows[z*DECK_N+x]
+            img.set(x,z,vec4(clamp(0.5+(r-l)*1.5,0.0,1.0),clamp(0.5+(d-u)*1.5,0.0,1.0),clamp(h,0.0,1.0),1.0))
+    img
+
+deck_curl_light = (q: vec2, y: f32, across: f32, curls: Texture) -> vec3:
+    if across >= 205.0: return vec3(0,0,0.69)
+    uv = vec2(q.x+0.52*q.y,q.y-q.x*0.52)
+    a = sample_lod(curls,uv*vec2(0.00061,0.00084),log2(max(1.0,across*0.078))).xyz
+    turned = vec2(uv.x-uv.y*0.74,uv.y+uv.x*0.74)
+    b = sample_lod(curls,turned*vec2(0.0017,0.0022)+vec2(a.z*0.046,y*0.116),log2(max(1.0,across*0.245))).xyz
+    da = a.xy-vec2(0.5,0.5); db = b.xy-vec2(0.5,0.5)
+    curl = vec3(vec2(da.x-0.52*da.y,da.y+0.52*da.x)*2.20+db*1.46,a.z*0.60+b.z*0.4)
+    mix(curl,vec3(0,0,0.69),smoothstep(66.0,205.0,across))
+
+# A broad swell, long rolls and torn edges. Work in metres, so
+# the weather footprint can cross a country without stretching one
+# lobe across an island. Filter each scale along a long grazing step.
+deck_noise = (q: vec2, across: vec2, scale: vec2) -> vec3:
+    visible = 1.0-smoothstep(0.17,1.12,length(across*scale))
+    if visible <= 0.0: return vec3(0.5,0,0)
+    mix(vec3(0.5,0,0),cloud_layer_noise(q*scale),visible)
+
+deck_rolls = (metres: vec2, across: vec2) -> vec3:
+    # Grazing samples cover a strip that grows both with distance
+    # and with obliquity. Let each scale go before rows fall apart.
+    span = length(across)
+    footprint = vec2(2,2)+vec2(span,span)*max(0.053,span*0.000141)
+    swell = deck_noise(metres+vec2(4917,3190),footprint,vec2(0.00062,0.00082))
+    q = vec2(metres.x+metres.y*0.36,metres.y-metres.x*0.36)
+    q += vec2(1983,2344)+swell.x*vec2(368,475)
+    wave = deck_noise(q,footprint,vec2(0.00215,0.0052))
+    torn = deck_noise(q+vec2(-347,678)+wave.x*vec2(38,61),footprint,vec2(0.0054,0.0117))
+    field = swell.x*0.35+wave.x*0.40+torn.x*0.25
+    slope = wave.yz*vec2(0.55,1.20)+torn.yz*vec2(0.65,1.08)
+    tilt = swell.yz*0.42+vec2(slope.x-slope.y*0.36,slope.y+slope.x*0.36)
+    vec3(field,tilt)
+
+deck_sample = (y: f32, metres: vec2, across: vec2, rim: f32) -> vec4:
+    n = deck_rolls(metres,across)
+    width = smoothstep(0.34,0.695,n.x)
+    bottom = -0.23-width*0.36
+    top = 0.16+width*0.71
+    body = smoothstep(bottom,bottom+0.15,y)*(1.0-smoothstep(top-0.23,top,y))
+    density = body*rim*(0.49+width*0.43)*smoothstep(0.347,0.496,n.x)
+    vec4(n,density)
+
 # Overcast deck, rain veil, fog and storm deck. The translucent ribbons
 # evaluate exactly this same field up to their own, usually nearer, depth.
 volume_weather_sample = (p: vec3, kind: f32, stride: vec3, extent: vec3) -> vec4:
@@ -830,17 +909,7 @@ volume_weather_sample = (p: vec3, kind: f32, stride: vec3, extent: vec3) -> vec4
     if kind == 7.0:
         density = mist_density(p.y,p.xz*extent.xz,stride.xz*extent.xz)
         return vec4(0.5,1,0.5,density*rim)
-    broad_field = cloud_layer_noise(p.xz*35.0)
-    broad = broad_field.x
-    n = broad*0.65+vnoise(p.xz*93.0)*0.35
-    bottom = -0.5+(n-0.5)*0.18
-    top = 0.15+n*0.72
-    body = smoothstep(bottom,bottom+0.12,p.y)*(1.0-smoothstep(top-0.18,top,p.y))
-    density = body*rim*(0.35+n*0.65)*smoothstep(0.27,0.43,n)
-    normal = vec3(0,if p.y < 0.0: -1.0 else: 1.0,0)
-    if density > 0.005:
-        normal = normalize(vec3(-broad_field.y*21.0,clamp(p.y*10.0,-1.0,1.0),-broad_field.z*21.0))
-    vec4(normal*0.5+vec3(0.5,0.5,0.5),density)
+    deck_sample(p.y,p.xz*extent.xz,stride.xz*extent.xz,rim)
 
 # Specialized analytical weather layer shader (shapes 4, 6, 7, 10): compiles out the 96-step
 # cumulus/storm SDF raymarch, atlas fetches, brush strokes, relief, and lightning so full-screen
@@ -876,7 +945,8 @@ volume_weather_fs = (i: VolumeOut, u: VolumeParams) -> vec4:
     interval = cloud_layer_interval(ray.y,u.cam.y,i.center.y-i.extent.y*0.59,i.center.y+i.extent.y*0.87,vec2(enter,min(leave,150000.0)))
     enter = interval.x; leave = interval.y
     inside = (u.cam-i.center)/i.extent
-    if (i.meta.z == 4.0 or i.meta.z == 10.0) and length(inside.xz/vec2(0.83,0.64)) < 0.55 and inside.y > -0.35 and inside.y < 0.12:
+    if i.meta.z == 4.0: leave = min(leave,enter+deck_reach(inside,i.weather.x))
+    if i.meta.z == 10.0 and length(inside.xz/vec2(0.83,0.64)) < 0.55 and inside.y > -0.35 and inside.y < 0.12:
         leave = min(leave,enter+4000.0/max(i.weather.x,0.02))
     if i.meta.z == 7.0:
         # Inside a thick bank the first kilometre owns the view even on a
@@ -920,6 +990,21 @@ volume_weather_fs = (i: VolumeOut, u: VolumeParams) -> vec4:
                 upper = smoothstep(-0.42,0.64,p.y)
                 ripple = 0.1*smoothstep(0.0,0.60,density)
                 light = mix(u.haze,mix(u.shade,white,0.63),0.29+0.44*upper)*(0.80+ripple+upper*0.22)
+            else if kind == 4.0:
+                across = (st/max(1.0,u.low_size.y))*min(19.0,1.22/max(abs(direction.y),0.045))
+                curl = deck_curl_light(p.xz*i.extent.xz,p.y,across,u.curls)
+                tilt = form.yz+curl.xy
+                local = vec3(-tilt.x,clamp(p.y*5.5-0.28,-0.92,0.94),-tilt.y)
+                normal = cloud_to_world(local/sqrt(dot(local,local)+0.12),i.meta.xy)
+                under = smoothstep(-0.46,0.39,p.y)
+                edge = 1.0-smoothstep(0.28,0.65,form.x)
+                riser = smoothstep(0.5,0.91,curl.z)
+                key = dot(normal,sun)*0.51+under*0.09+edge*0.23+(riser-0.5)*0.21
+                lit = smoothstep(-0.12,0.23,key)*0.50+smoothstep(0.28,0.61,key)*0.50
+                shade = u.shade*(0.59+0.42*under+0.23*edge+0.18*riser)
+                silver = lit*(0.17+0.54*under+0.22*edge)+edge*0.11
+                light = mix(shade,white,min(1.0,silver))*(0.77+0.15*under+0.14*riser)
+                light = mix(mix(u.shade,white,0.24+0.40*under),light,smoothstep(5.0,230.0,st))
             else:
                 normal = cloud_to_world((form.xyz * 2.0 - vec3(1, 1, 1)) / i.extent, i.meta.xy)
                 normal = normal / max(length(normal), 0.000001)
@@ -928,7 +1013,6 @@ volume_weather_fs = (i: VolumeOut, u: VolumeParams) -> vec4:
                 shade = u.shade * (0.88 + 0.24 * under)
                 light = mix(shade, white, lit)
                 light *= 1.0-i.weather.y*0.48*(1.0-under*0.5)
-                if kind == 4.0: light *= 0.72+0.28*vnoise(p.xz*93.0)
                 if kind == 6.0: light = if i.weather.y > 1.5: vec3(0.44,0.47,0.52)*sun_lum else: mix(u.shade,u.haze,0.35)*0.85
                 if kind == 10.0: light = mix(vec3(0.10,0.11,0.14),vec3(0.38,0.40,0.45),smoothstep(-0.2,0.8,dot(normal,sun))*(0.15+0.85*under*under))*sun_lum
             light += fwd_sun * (1.0 - density)
@@ -1165,7 +1249,7 @@ volume_composite_sh: Shader
 
 init_cloud_volumes = ():
     global volume_sh, volume_cumulus_sh, volume_weather_sh, volume_quad, volume_atlas, volume_instances, volume_instances_ring, volume_instances_slot, volume_composite_sh,volume_repair_sh
-    global volume_paint_light,volume_paint_shade,volume_paint_grain
+    global volume_paint_light,volume_paint_shade,volume_paint_grain,deck_curls
     volume_paint_light = paint_env_color("CLOUD_PAINT_LIGHT",volume_paint_light)
     volume_paint_shade = paint_env_color("CLOUD_PAINT_SHADE",volume_paint_shade)
     volume_paint_grain = f32(clamp(to_float(env("CLOUD_PAINT_GRAIN") ?? "0.025") ?? 0.025,0.0,0.2))
@@ -1184,6 +1268,9 @@ init_cloud_volumes = ():
         print("CLOUD ATLAS STALE: assets/clouds.png holds older cloud forms; run tools/bake_clouds.jo before building. Making it now.")
         img = cloud_density_image()
     volume_atlas = texture(img, true)
+    deck_curls = texture(deck_curl_image(),true)
+    set_repeat(deck_curls,true)
+    set_mipmaps(deck_curls,true)
     empty: VolumeInstance[]
     volume_instances_ring = [instance_buffer(empty), instance_buffer(empty), instance_buffer(empty)]
     volume_instances_slot = 0
@@ -1358,6 +1445,7 @@ draw_cloud_volumes = (clouds: CloudVolume[], L: Light):
     w = max(1, scene_depth().width / divisor); h = max(1, scene_depth().height / divisor)
     key,radiance = cloud_light(L,f64(scene_camera().y))
     p = VolumeParams(rays, render_eye(chart), normalize(rays[2].xyz), key, radiance, L.shade, L.haze, f32(L.fog_density), world_depth_params(), volume_atlas, scene_depth(), steps, if render_quality.tier == 0: 0.0 else: 1.0, vec2(f32(w), f32(h)), 0.0)
+    p.curls = deck_curls
     p.sun_height = L.sun_dir.y
     if weather_active:
         p.lightning = weather_lightning()

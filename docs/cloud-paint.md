@@ -202,6 +202,26 @@ shows and no second map is blended.
 
 All shaders stay within WebGL2's guaranteed limits (`tools/check_web_shaders.cjs`).
 
+## A broken ceiling
+
+An overcast or a squall carries a bank of low rolls. The ellipse of
+the weather record determines how far the deck extends. Inside it,
+the swell, rolls and smaller edges keep their spacing in metres.
+A wider system covers more country with cloud of the same size.
+
+The four samples of the sky and the veil on a trail use the same
+density and the same limit on a grazing ray inside the bank. The
+limit releases gradually at the sides and top. A small repeating
+sheet of curls gives the light on the rolls finer detail. Only the
+light uses this sheet. Its slopes are filtered by their apparent
+size and fade out on the way to the horizon.
+
+Try `AEGEAN_WEATHER=overcast` and `AEGEAN_WEATHER=country-overcast`
+with `AEGEAN_WEATHER_CENTER="874 -9112"` and
+`AEGEAN_VIEW_AT="874 115 -9112 656 136 -9100 9.5"`.
+For a descent, use `AEGEAN_VIEW_AT="874 1490 -9112 754 1417 -9058 9"`
+and `AEGEAN_VIEW_GLIDE="-38 -100 8"`.
+
 ## Sea fog
 
 A morning bank follows the saved weather cell. The lower edge falls below
