@@ -61,6 +61,8 @@ struct AmbientFigure:
     walk_door = false               # (to or from a house's own door: seen to go in at it, or come out)
     walk_yaw = 0.0
     walk_phase = 0.0
+    walk_retry = 0.0
+    settle = 0.0                   # sitting on the edge of a quay
 
 struct AmbientPath:
     pts: vec3[]                     # ground points about a metre apart
@@ -476,7 +478,7 @@ _amb_legacy_layout = (town: mut AmbientTown, s: WorldSettlement, tw: Town):
             loop du in [0.0, -0.15, 0.15, -0.3, -0.45]:
                 u = u0 + du
                 if u < 0.1 or u > 0.9: continue
-                p = q.a + along * f32(u) + n * f32(sgn * (f64(q.width) * 0.5 + 0.15))
+                p = q.a + along * f32(u) + n * f32(sgn * (f64(q.width) * 0.5 - 0.10))
                 dir = n * f32(sgn)
                 if not amb_edge_over_water(p, dir): continue
                 _amb_legacy_add(town, .sit, vec3(p.x, f32(QUAY_TOP - 0.56), p.y), atan2(f64(dir.x), f64(dir.y)))
@@ -555,12 +557,22 @@ _amb_base_pos = (town: AmbientTown, k: int, t: f64) -> vec3:
         return ambient_along(town.paths[f.path], ambient_distance(f, t)).0
     f.at
 
-_amb_ground = (town: AmbientTown, x: f64, z: f64, fallback_y: f64) -> f64:
-    if town.legacy and ambient_towns.len() > 0:
-        h = walk_height(ambient_towns, x, z)
-        if h > 0.15: return h
-        return fallback_y
-    place_ground(vec2(f32(x), f32(z)))
+_amb_ground = (town: AmbientTown, x: f64, z: f64) -> f64:
+    if town.legacy and ambient_towns.len()>0: return walk_height(ambient_towns,x,z)
+    place_ground(vec2(f32(x),f32(z)))
+
+# A hidden entrance can be out at sea. Test the whole walk, including
+# the water between two dry piers, before anyone sets off.
+amb_dry_walk = (town: AmbientTown, from: vec3, to: vec3) -> bool:
+    if not town.legacy: return true
+    steps=max(1,int(ceil(f64(length(to.xz-from.xz))/0.65)))
+    last=f64(from.y)
+    loop i in 1..steps+1:
+        p=mix(from.xz,to.xz,f32(i)/f32(steps))
+        h=_amb_ground(town,f64(p.x),f64(p.y))
+        if h<0.15 or abs(h-last)>WALK_PLAN_STEP:return false
+        last=h
+    true
 
 # The front door of an original town's house nearest `from` (none: none near), and how near the view
 # has to be for them to be seen to use it (farther, in and out at once).
@@ -582,7 +594,9 @@ _amb_site_door = (town: AmbientTown, from: vec3) -> vec3?:
         if site.chapel or site.service or site.warehouse: continue
         p = site_point(site, -site.width * 0.2, site.depth * 0.5 + 0.35)
         d = f64(length(p - from.xz))
-        if d < best: best = d; out = vec3(p.x, f32(_amb_ground(town, f64(p.x), f64(p.y), f64(from.y))), p.y)
+        if d>=best: continue
+        goal=vec3(p.x,f32(_amb_ground(town,f64(p.x),f64(p.y))),p.y)
+        if amb_dry_walk(town,from,goal): best=d; out=goal
     out
 
 # Nearest doorway or out-of-view exit point for an ambient person leaving/arriving on hour change.
@@ -594,9 +608,9 @@ _amb_door_near = (town: AmbientTown, from: vec3, cam: vec3, dir: vec3, require_h
             loop hp in ambient_towns[s.legacy].houses:
                 d = f64(length(hp.xz - from.xz))
                 if d < 2.0 or d >= best_d: continue
-                cand = vec3(hp.x, f32(_amb_ground(town, f64(hp.x), f64(hp.z), f64(from.y))), hp.z)
+                cand = vec3(hp.x, f32(_amb_ground(town, f64(hp.x), f64(hp.z))), hp.z)
                 if require_hidden and _amb_in_view(cand, cam, dir): continue
-                best_d = d; best = cand
+                if amb_dry_walk(town,from,cand): best_d=d; best=cand
     if best != none: return best
     # Fallback: step inland or behind the camera cone on walkable ground
     fwd = vec3(dir.x, 0, dir.z)
@@ -606,10 +620,10 @@ _amb_door_near = (town: AmbientTown, from: vec3, cam: vec3, dir: vec3, require_h
     loop dist in [22.0, 38.0, 55.0]:
         loop dv in [back, side, -side]:
             cand_xz = from.xz + dv.xz * f32(dist)
-            gy = _amb_ground(town, f64(cand_xz.x), f64(cand_xz.y), f64(from.y))
+            gy = _amb_ground(town, f64(cand_xz.x), f64(cand_xz.y))
             if gy < 0.25: continue
             cand = vec3(cand_xz.x, f32(gy), cand_xz.y)
-            if not require_hidden or not _amb_in_view(cand, cam, dir): return cand
+            if (not require_hidden or not _amb_in_view(cand, cam, dir)) and amb_dry_walk(town,from,cand): return cand
     none
 
 _amb_any_in_view = (town: AmbientTown, cam: vec3, dir: vec3, t: f64, hour: f64) -> bool:
@@ -676,6 +690,8 @@ ambient_step_presence = (cam: vec3, dir: vec3, t: f64, dt: f64, hour: f64, snap:
             f = ambient_town.figures[k]
             f.vis_init = true
             f.vis_state = if ambient_want_shown(f, hour): 1 else: 0
+            f.walk_retry=0.0
+            f.settle=if f.vis_state==1:1.0 else:0.0
             ambient_town.figures[k] = f
         ambient_town.fresh_snap = false
         return
@@ -684,12 +700,16 @@ ambient_step_presence = (cam: vec3, dir: vec3, t: f64, dt: f64, hour: f64, snap:
         f = ambient_town.figures[k]
         want = ambient_want_shown(f, hour)
         home_pos = _amb_base_pos(ambient_town, k, t)
+        # A sitter stands on the deck, not at the height of dangling feet.
+        edge=ambient_town.legacy and f.kind==.sit
+        if edge:home_pos.y=f32(QUAY_TOP)
         if not f.vis_init:
             f.vis_init = true
             if want and (ambient_town.fresh_snap or not _amb_in_view(home_pos, cam, dir)):
                 f.vis_state = 1
             else:
                 f.vis_state = 0
+            f.settle=if f.vis_state==1:1.0 else:0.0
             ambient_town.figures[k] = f
             continue
         if f.met:
@@ -697,6 +717,11 @@ ambient_step_presence = (cam: vec3, dir: vec3, t: f64, dt: f64, hour: f64, snap:
             ambient_town.figures[k] = f
             continue
         near = f64(length(home_pos - cam)) < AMB_DOOR_NEAR
+        if f.walk_retry>0.0 and f.vis_state<2:
+            f.walk_retry=max(0.0,f.walk_retry-step_dt)
+            if f.walk_retry>0 and _amb_in_view(home_pos,cam,dir):
+                ambient_town.figures[k]=f
+                continue
         if f.vis_state == 0:
             if want:
                 # (out of their own door, near enough to be seen, looked at or not)
@@ -715,6 +740,8 @@ ambient_step_presence = (cam: vec3, dir: vec3, t: f64, dt: f64, hour: f64, snap:
                     f.walk_phase = 0.0
                     d0 = home_pos.xz - door.xz
                     f.walk_yaw = if length(d0) > 0.01: atan2(f64(d0.x), f64(d0.y)) else: f.yaw
+                else: f.walk_retry=0.52+0.50*f.rank
+                if edge:f.settle=if f.vis_state==1:1.0 else:0.0
         else if f.vis_state == 1:
             if not want:
                 door1 = if near: _amb_site_door(ambient_town, home_pos) else: none
@@ -732,8 +759,11 @@ ambient_step_presence = (cam: vec3, dir: vec3, t: f64, dt: f64, hour: f64, snap:
                     f.walk_phase = 0.0
                     d0 = exit_p.xz - home_pos.xz
                     f.walk_yaw = if length(d0) > 0.01: atan2(f64(d0.x), f64(d0.y)) else: f.yaw
+                else: f.walk_retry=0.52+0.50*f.rank
         else if f.vis_state == 2:
-            if not f.walk_door and not _amb_in_view(f.walk_pos, cam, dir) or f64(length(f.walk_pos - cam)) > AMB_DOOR_NEAR * 1.5:
+            if edge and f.settle>0:
+                f.settle=max(0.0,f.settle-step_dt/0.86)
+            else if not f.walk_door and not _amb_in_view(f.walk_pos, cam, dir) or f64(length(f.walk_pos - cam)) > AMB_DOOR_NEAR * 1.5:
                 f.vis_state = 0
             else:
                 delta = f.walk_goal.xz - f.walk_pos.xz
@@ -744,7 +774,8 @@ ambient_step_presence = (cam: vec3, dir: vec3, t: f64, dt: f64, hour: f64, snap:
                     mv = min(dist, 1.25 * step_dt)
                     nx = f64(f.walk_pos.x) + f64(delta.x) / dist * mv
                     nz = f64(f.walk_pos.z) + f64(delta.y) / dist * mv
-                    ny = _amb_ground(ambient_town, nx, nz, f64(f.walk_pos.y))
+                    ny = _amb_ground(ambient_town,nx,nz)
+                    if ambient_town.legacy and ny<0.15:continue
                     f.walk_pos = vec3(f32(nx), f32(ny), f32(nz))
                     f.walk_yaw = atan2(f64(delta.x), f64(delta.y))
                     f.walk_phase += mv * AMBIENT_STEP_PHASE
@@ -756,12 +787,16 @@ ambient_step_presence = (cam: vec3, dir: vec3, t: f64, dt: f64, hour: f64, snap:
                 delta = f.walk_goal.xz - f.walk_pos.xz
                 dist = f64(length(delta))
                 if dist <= (if f.kind == .stroll: 0.9 else: max(0.01, 1.25 * step_dt)):
-                    f.vis_state = 1
+                    if edge:
+                        f.walk_pos=home_pos
+                        f.settle=min(1.0,f.settle+step_dt/0.86)
+                    if not edge or f.settle>=1.0:f.vis_state=1
                 else:
                     mv = min(dist, 1.25 * step_dt)
                     nx = f64(f.walk_pos.x) + f64(delta.x) / dist * mv
                     nz = f64(f.walk_pos.z) + f64(delta.y) / dist * mv
-                    ny = _amb_ground(ambient_town, nx, nz, f64(f.walk_pos.y))
+                    ny = _amb_ground(ambient_town,nx,nz)
+                    if ambient_town.legacy and ny<0.15:continue
                     f.walk_pos = vec3(f32(nx), f32(ny), f32(nz))
                     f.walk_yaw = atan2(f64(delta.x), f64(delta.y))
                     f.walk_phase += mv * AMBIENT_STEP_PHASE
@@ -805,6 +840,10 @@ ambient_shown = (f: AmbientFigure, hour: f64) -> bool:
 ambient_pose = (k: int, t: f64) -> CrowdPose:
     f = ambient_town.figures[k]
     if f.vis_state == 2 or f.vis_state == 3:
+        if f.kind==.sit and ambient_town.legacy and f.settle>0.0:
+            k0=smoothstep(0.0,1.0,f.settle)
+            yaw=f.walk_yaw+atan2(sin(f.yaw-f.walk_yaw),cos(f.yaw-f.walk_yaw))*smoothstep(0.0,0.56,f.settle)
+            return CrowdPose(f.look,mix(f.walk_pos,f.at,f32(k0)),yaw,posture=1)
         return CrowdPose(f.look, f.walk_pos, f.walk_yaw, f.walk_phase, 0.7, 0, 0.0)
     p = CrowdPose(f.look, f.at, f.yaw)
     if f.kind == .stroll:
@@ -915,6 +954,12 @@ ambient_draw = (cam: vec3, L: Light, t: f64, hour: f64):
         if d3 >= AMBIENT_SUBPX_DIST: continue
         if k != ambient_look and not sphere_in_frustum(pose.at + vec3(0, 1.0, 0), 2.2, origin, planes): continue
         ambient_drawn += 1
+        if pose.posture==1 and f.vis_state>=2 and d3<=AMBIENT_REACH:
+            look_capturing=k==ambient_look
+            draw_figure(ambient_town.figs[f.look],pose.at,pose.yaw,0,0,L,t,posture=1,settle=smoothstep(0.0,1.0,f.settle))
+            look_capturing=false
+            ambient_draw_calls+=6
+            continue
         if k == ambient_look:
             # (the one the look is on: alone, its figure taken for the outline)
             look_capturing = true
