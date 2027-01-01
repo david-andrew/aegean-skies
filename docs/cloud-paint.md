@@ -118,13 +118,14 @@ marches distance steps in metres, refined only near the surface.
   air's haze three quarters grey, so a front-lit far tower stays cream and slate
   rather than cyan (a far tower at 600 m: lit L* 67, shade 51). A broad sunward self-shadow, never on sun-facing faces, where it
   reads as a crater. A rim light, and a darker flat base.
-- **Brushwork.** Brush strokes in the cloud's own metres curl round each lobe
-  along the terminator (`cloud_strokes`): they break every band edge into
-  dry-brush cuts and pool pigment along the strokes. Beyond the close relief,
+- **Brushwork.** Long marks in the cloud's own frame curl with the lobes
+  by a fraction of a stroke width (`cloud_strokes`). They break the painted
+  bands into dry-brush cuts and pool pigment along the strokes. Beyond the close relief,
   scalloped brush dabs break the silhouette (`cloud_brush`; not on the low tier,
   where its noise at every march step near a surface cost redfox about 0.3 ms). Both stay a few
-  pixels across at any distance, stepping through blended octaves in metres so
-  nothing swims, and never reach more than a tenth of a cloud's size. A storm's
+  pixels across at any distance. Each coarse sample becomes the fine sample
+  at the next octave with identical shear, phase and seed. The silhouette
+  displacement stays within a tenth of a cloud's size. A storm's
   cloud adds broad strokes at its own scale and layers its bands darker toward
   the base and brighter toward the top; it skips the self-shadow probe, whose
   cut drew round holes at that size. A storm's cells and canopy also skip the close relief and the
