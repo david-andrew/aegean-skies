@@ -263,14 +263,18 @@ water and the coast from above.
 
 - **Lightning.** One deterministic schedule per saved storm (`lightning_slot_strike`):
   time is cut into 5.5 s slots, four in five hold a strike, 45% of them cloud to
-  ground. A strike has three or four return strokes over 0.55 s. Its channel
-  (`lightning_bolt`) is a jagged walk with forked branches: from 400 m inside the
-  cloud to the sea, or crawling just under the base. The bolts are camera-facing
+  ground. A strike has three or four return strokes over 0.55 s. All follow
+  the same broken line (`lightning_channel`). A ground strike starts 400 m
+  inside the cloud and ends at the sea. A flash across the cloud dips below
+  the deck and fades back into it at both ends. Its forks spread sideways.
+  Fine branches taper to dark tips. The bolts are camera-facing
   ribbons at least about two and a half pixels across, with a bloom, dimmed but
   never hidden by cloud and rain. The same strike lights its cloud from inside
-  (`cloud_flash`, falling off over about 3 km), flashes the sky near it, and is
-  heard after its distance: on the ground at 343 m/s (`ambience_thunder`); from the
-  aircraft (`src/storm_sound.jo`) at that speed times the speed scale, so a strike 10 km
+  (`cloud_flash`, falling off over about 3 km) and flashes the sky near it.
+  The first sound comes from the closest point on the bright channel at
+  the moment of the flash. The forks and fading tips do not count.
+  Sound travels at 343 m/s on the ground (`ambience_thunder`). In the
+  aircraft (`src/storm_sound.jo`) it follows the flight speed scale, so a strike 10 km
   off is heard some 9 s after its flash, out to 25 km, its roll made loud enough to stand
   8 dB or so over the cockpit's engine, wind and rain.
 - **Rain shafts** (weather kind 8) lean with the wind. The shader intersects
