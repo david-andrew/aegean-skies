@@ -8,7 +8,7 @@ from pathlib import Path
 from porto_replay import Frame
 from replay_fuel import fuel_accuracy
 
-LAST = {"sea": 20963, "shore": 16000, "radio": 15460, "swimmer": 14060, "late": 12830}
+LAST = {"sea": 22963, "shore": 16000, "radio": 15460, "swimmer": 14060, "late": 12830}
 ZERO = (0.0, 0.0, 0.0)
 HZ = 60
 
@@ -215,10 +215,23 @@ def check_stages(r):
                  and horizontal(f.point("plane"), vehicles(f["boats"])[tug][0]) < 42)
     line = stage("launch takes wreck in tow", meet.n, 450, lambda f: f["stage"] == "towing" and f.yes("rope")
                  and f.yes("moored") and f.yes("abandoned") and f["vessel"] == tug)
-    motion = stage("tow under way", line.n, 850, lambda f: f["stage"] == "towing" and not f.yes("skip")
+    # A departure can cross the launch's course as she makes fast. Keep
+    # the original 850-frame bound on getting under way in clear water.
+    # Count only a real standstill for an aircraft, never a skipped wait.
+    motion = stage("tow under way", line.n, 850 + 60 * HZ, lambda f: f["stage"] == "towing" and not f.yes("skip")
                    and horizontal(vehicles(f["boats"])[tug][0], vehicles(line["boats"])[tug][0]) > 2
                    and horizontal(f.point("plane"), line.point("plane")) > 2)
-    wait = stage("wait for tow home", motion.n, 1100, lambda f: f.yes("skip") and "towing_the_aircraft" in f["reason"])
+    pending = r.frames[line.n:motion.n]
+    r.require(motion, all(f["vessel"] == tug and f["stage"] == "towing" and not f.yes("skip") for f in pending),
+              "the tow must start in real time on the same launch")
+    stopped = [f for f in pending if f.yes("giving_way") and dist(vehicles(f["boats"])[tug][1], ZERO) < .11]
+    r.require(motion, motion.n - line.n - len(stopped) <= 850, "launch idled with a clear course")
+    if stopped:
+        r.log("PASS", stopped[0], "launch gives way", f"held for a seaplane for {len(stopped) / HZ:.1f} s, then resumed")
+    # On a day with no traffic the pilot watches more of the tow before
+    # pressing R. Either way the tape has to show the boat and wreck move.
+    wait = stage("wait for tow home", motion.n, 1100 + max(0, 2000 - len(stopped)),
+                 lambda f: f.yes("skip") and "towing_the_aircraft" in f["reason"])
     quay = stage("tow arrives at yard", wait.n, 3500, lambda f: f["stage"] == "warping" and f["vessel"] == tug
                  and horizontal(vehicles(f["boats"])[tug][0], harbour) < 1 and f.yes("rope") and f.yes("abandoned"))
     yard = stage("wreck received by yard", quay.n, 3600, lambda f: f["yard"] == "0" and f.yes("moored") and f.yes("crashed")
