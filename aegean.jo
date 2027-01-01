@@ -16507,7 +16507,7 @@ help_back_off_step = (dt: f64):
         return
     v = vessels.ships[k]
     d = vec3(b.to.x - v.position.x, 0, b.to.z - v.position.z)
-    if f64(length(d)) > 0.2 and sea_depth_ok((v.position + normalize(d) * 1.0).xz, vessel_spec(v.kind).draft):
+    if f64(length(d)) > 0.2 and sea_alongside_ok((v.position + normalize(d) * 1.0).xz, vessel_spec(v.kind).draft,b.port):
         vessels.ships[k].position = v.position + normalize(d) * f32(min(f64(length(d)), 0.8 * dt))
         vessels.ships[k].speed = 0.0
         return
@@ -17208,6 +17208,10 @@ help_return_reset = ():
 help_return_alongside = (port:int,kind:VesselKind) -> RescueAlongside?:
     global sos
     if port>=0 and port==sos.quay_port:return RescueAlongside(sos.quay_at,sos.quay_edge,sos.quay_edge)
+    if port==sos.harbour and kind==.canal_launch and sos.by==.launch and sos.need==.pickup and not sos.berth_side:
+        if let a=rescue_pier_head(towns,port):
+            sos.quay_port=port;sos.quay_at=a.at;sos.quay_edge=a.edge
+            return a
     if sos.berth_side:
         if let berth=vessel_berth(port,kind):
             if let a=rescue_berth_side(towns,port,berth.0,help_landing_taken(),kind):
@@ -17282,7 +17286,10 @@ help_return_watch = (v: Vessel, dt: f64):
     global sos
     if (sos.beach!=none or sos.need==.pickup) and v.status==.underway and v.speed<0.05:sos.return_still+=dt
     else:sos.return_still=0.0
-    stalled=sos.return_still>=20.0
+    # A queue of pilots can occupy a good approach for more than
+    # twenty seconds. Keep the lane while they pass, with a finite
+    # escape for a plane that has come to rest across our track.
+    stalled=sos.return_still>=(if v.yielding_to_aircraft:60.0 else:20.0)
     lost = stalled or help_return_lane < 0 or sos.lane != help_return_lane or li < 0 or vessels.lanes[li].status == .blocked or (v.status == .stopped and lane_left(vessels, v) >= 30.0)
     if not lost: return
     help_return_retry -= dt
@@ -17316,6 +17323,9 @@ help_landing_berth = (place: int, kind: VesselKind) -> (vec2, bool)?:
 # She is in at her berth (or as near as her way goes).
 help_boat_in = (v: Vessel) -> bool:
     li = sea_lane_index(vessels, sos.lane)
+    # An aircraft crossing the last thirty metres can bring the launch to rest.
+    # She is still out on the approach until the pilot has passed.
+    if v.yielding_to_aircraft: return false
     # (on her passage in, not the leg out to him: in at its end, or come to anchor or alongside there)
     li >= 0 and sos.lane == help_return_lane and vessels.lanes[li].status == .ready and v.lane == sos.lane and sos.since > 2.0 and ((lane_left(vessels, v) < 3.0 and v.speed < 0.3) or v.status == .anchored or v.status == .docked or ((v.status == .stopped or v.speed < 0.05) and lane_left(vessels, v) < 30.0))
 
@@ -17359,14 +17369,14 @@ help_come_alongside = (v: Vessel, dt: f64):
     step = min(f64(length(d)), 0.8 * dt)
     vessels.ships[k].position = v.position + normalize(d) * f32(step)
     vessels.ships[k].speed = 0.0
-    # (her head round parallel to the quay, whichever way along it is nearer)
-    want = if abs(angle_delta(along, v.yaw)) < PI * 0.5: along else: along + PI
+    # Bow to the end of a paired pier, or parallel to the long face.
+    want = if rescue_bow_in(a!,v.kind):atan2(f64(a!.edge.x-to.x),f64(a!.edge.z-to.z)) else: if abs(angle_delta(along, v.yaw)) < PI * 0.5: along else: along + PI
     vessels.ships[k].yaw = approach_angle(v.yaw, want, 0.6, dt)
 
 help_water_between = (a: vec3, b: vec3, kind: VesselKind) -> bool:
     loop i in 1..12:
         p = a + (b - a) * f32(f64(i) / 12.0)
-        if not sea_depth_ok(p.xz, vessel_spec(kind).draft): return false
+        if not sea_alongside_ok(p.xz, vessel_spec(kind).draft,sos.quay_port): return false
     true
 
 help_landed = (v: Vessel):
@@ -17379,7 +17389,7 @@ help_landed = (v: Vessel):
     step: vec3? = none
     rail=seat.0
     if let a = help_return_alongside(sos.harbour,v.kind):
-        if sos.beach!=none or sos.berth_side:rail=rescue_rail(v,a.edge)
+        if sos.beach!=none or sos.berth_side or sos.quay_port==sos.harbour:rail=rescue_rail(v,a.edge)
         step = rescue_step(towns, rail, a.edge)
         if step!=none and length(a.at.xz-v.position.xz)<1.0:
             sos.quay_port=sos.harbour;sos.quay_at=a.at;sos.quay_edge=a.edge
@@ -19223,10 +19233,6 @@ update = (dt: f64):
         if title_music_fade <= 0.0: music_audition_stop(title_music)
         else: title_sound(dt)
 
-ferry_moored_clearance = (kind: Craft) -> f64:
-    p = aircraft_profile(kind)
-    max(24.5,sqrt(p.span*p.span*0.25+p.length*p.length*0.36)+6.0)
-
 # A conversation staged beside the nearest idle person or the mechanic.
 # The first shoulder may be over the sea at a berth. Try the other side
 # and a ring of dry spots before standing the pilot beside them.
@@ -20536,25 +20542,20 @@ update_frame = (dt: f64, saves: bool = true):
     p_cid_v = living_world.people[living_world.player].craft
     afloat_near: vec3[]
     air_hazards: VesselAirHazard[]
-    p_spd_v = f64(length(pc.state.velocity.xz))
-    p_run_v = (pc.state.on_water and not pc.state.moored and p_spd_v >= 4.0) or (not pc.state.on_water and f64(pc.state.position.y) < 22.0 and p_spd_v >= 12.0)
-    if pc.state.moored or pc.state.on_water or p_run_v:
-        air_hazards.push(VesselAirHazard(pc.state.position,pc.state.velocity,p_run_v,true,moored_clearance=if pc.state.moored: ferry_moored_clearance(pc.kind) else: 0.0))
+    mine_v = vessel_aircraft(pc.state,pc.kind,player=true)
+    if let h=mine_v:air_hazards.push(h)
     seen_hz: {int: bool} = {p_cid_v: true}
     loop tr in all_air_traffic:
         if tr.craft in seen_hz: continue
-        spd = f64(length(tr.state.velocity.xz))
-        is_run = (tr.state.on_water and not tr.state.moored and (spd >= 4.0 or tr.plan.phase == .takeoff or tr.plan.phase == .land)) or (not tr.state.on_water and f64(tr.state.position.y) < 22.0 and spd >= 12.0 and (tr.plan.phase == .takeoff or tr.plan.phase == .climb or tr.plan.phase == .land or tr.plan.phase == .descend))
-        if tr.state.moored or tr.state.on_water or is_run:
-            air_hazards.push(VesselAirHazard(tr.state.position,tr.state.velocity,is_run,false,moored_clearance=if tr.state.moored: ferry_moored_clearance(tr.kind) else: 0.0))
+        if let h=vessel_aircraft(tr.state,tr.kind,tr.plan.phase,tr.air.departing):
+            air_hazards.push(h)
             seen_hz[tr.craft] = true
     loop a in battle.actors:
-        if a.state.on_water and a.craft != p_cid_v and f64(length((a.state.position-here_v).xz)) < 3000.0: afloat_near.push(a.state.position)
+        if not combat_aircraft_present(a):continue
+        if a.state.on_water and a.craft != p_cid_v and length((a.state.position-here_v).xz)<3000:afloat_near.push(a.state.position)
         if a.craft in seen_hz or a.bailed: continue
-        spd = f64(length(a.state.velocity.xz))
-        is_run = (a.state.on_water and not a.state.moored and spd >= 4.0) or (not a.state.on_water and f64(a.state.position.y) < 22.0 and spd >= 12.0)
-        if a.state.moored or a.state.on_water or is_run:
-            air_hazards.push(VesselAirHazard(a.state.position,a.state.velocity,is_run,false,moored_clearance=if a.state.moored: ferry_moored_clearance(a.spec.kind) else: 0.0))
+        if let h=vessel_aircraft(a.state,a.spec.kind):
+            air_hazards.push(h)
             seen_hz[a.craft] = true
     loop c in living_world.aircraft:
         if c.state == .moored and c.move_owner != .scene and c.id != p_cid_v and f64(length((c.pose.pos-here_v).xz)) < 3000.0: afloat_near.push(vec3(c.pose.pos.x,0,c.pose.pos.z))
@@ -20564,8 +20565,7 @@ update_frame = (dt: f64, saves: bool = true):
     # (what the economy's coasters give way to: the player's own aircraft and the world's moored
     # ones, never the traffic the scene happens to be drawing, so it is the same with no one near)
     economy_hazards: VesselAirHazard[]
-    if pc.state.moored or pc.state.on_water or p_run_v:
-        economy_hazards.push(VesselAirHazard(pc.state.position,pc.state.velocity,p_run_v,true,moored_clearance=if pc.state.moored: ferry_moored_clearance(pc.kind) else: 0.0))
+    if let h=mine_v:economy_hazards.push(h)
     loop c in living_world.aircraft:
         if c.state == .moored and c.id != p_cid_v:
             economy_hazards.push(VesselAirHazard(vec3(c.pose.pos.x,0,c.pose.pos.z),vec3(0,0,0),false,false,moored_clearance=ferry_moored_clearance(Craft(int(c.kind)))))

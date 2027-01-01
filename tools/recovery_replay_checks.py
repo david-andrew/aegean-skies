@@ -116,7 +116,12 @@ def check_stages(r):
                       and f["stage"] in ("routing", "coming") and abs(float(f["time"]) - float(f["flare"])) < .03
                       and dist(f.point("flare_at"), f.point("pilot")) < .1 and int(f["eta"]) > 0,
                       lambda f: f"flare leaves the pilot's position, {f['eta']} minute search")
-        wait = stage("wait for the harbour launch", flare.n, 380, lambda f: f.yes("skip") and "launch" in f["reason"])
+        # The survey depends on the exact patch of beach where the
+        # pilot lands. Wait for the route and the player's actual offer.
+        surveyed = stage("launch finds a way to the beach", flare.n, 8 * HZ,
+                         lambda f: f["stage"] == "coming" and "f:search-wait" in f["offers"]
+                         and f["vessel"] == flare["vessel"] and float(f["lane_m"]) > 0)
+        wait = stage("wait for the harbour launch", surveyed.n, 2 * HZ, lambda f: f.yes("skip") and "launch" in f["reason"])
         held = stage("launch holds off the shore", wait.n, 2500, lambda f: f["stage"] == "alongside"
                      and "f:search-board" in f["offers"] and int(f["minute"]) > int(wait["minute"]),
                      lambda f: f"her last stretch sailed in view, in by minute {f['minute']}")
@@ -380,6 +385,18 @@ def pilot_speed(f):
 
 
 def check_rescuers(r):
+    if r.branch in ("sea", "late"):
+        # Include unloading and backing out. The call can be cleared or
+        # change to a salvage order while the same launch is still moving.
+        passage = r.events["passage to Porto"]
+        cast = r.events["launch departs for salvage"]
+        gaps = [(float(gap), f.n, craft) for f in r.frames[passage.n:cast.n + 1] if not f.yes("skip")
+                for item in f["passing"].split(";") if item
+                for hull, craft, gap in [item.split(":")] if hull == passage["vessel"]]
+        r.require(cast, bool(gaps), "no local seaplane traffic seen on the rescue passage")
+        gap, n, craft = min(gaps)
+        r.require(r.frames[n], gap > 0, f"aircraft {craft} overlapped the launch by {-gap:.2f} m")
+        r.log("PASS", r.frames[n], "closest passing wing", f"aircraft {craft} cleared the launch by at least {gap:.2f} m")
     for prev, f in zip(r.frames, r.frames[1:]):
         boats, old_boats = vehicles(f["boats"]), vehicles(prev["boats"])
         for key, before in (("boats", old_boats), ("air", vehicles(prev["air"]))):
