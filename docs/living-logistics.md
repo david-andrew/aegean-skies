@@ -83,8 +83,11 @@ to the available balance. The ship can sail again after its normal turn-round.
 The buyer already paid at the shipping counter. Its goods move from the ship's hold into
 the lighter, still unavailable to trade or eat. Each passage has a surveyed length and
 time to gather way and slow under the crane. The market receives the original lots, the
-order and the carried news when the clerk takes delivery. The trader can say the lighter
-is out, but only reports landed goods after that receipt. A full counter leaves the goods
+order and the carried news when the clerk takes delivery. The trader can tell you when
+the lighter goes out, brings the load back and waits under the crane. Only a signed
+tally lets the trader report landed goods. For half an hour they can name the ship
+and shipping port even if the coaster has sailed or the lighter takes another job.
+The quantity on offer comes from the counter at the time you ask. A full counter leaves the goods
 in the lighter's custody, with the sling still on. No one's presence is required for a delivery.
 
 At the capitals the coaster crew leave the first marked case on the closed locker.
