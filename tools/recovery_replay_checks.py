@@ -431,6 +431,14 @@ def check_aircraft_motion(r):
             if f["stage"] == "towing":
                 r.require(f, horizontal(f.point("line_anchor"), pos) < 6,
                           "aircraft tow line is detached from the moving launch")
+                r.require(f, horizontal(pos, f.point("plane")) > 9,
+                          "launch turned across the wreck under tow")
+                if prev["stage"] == "towing" and not (prev.yes("skip") or f.yes("skip")):
+                    # Measure both positions from the same stern. While she
+                    # turns, a slack line cannot push the wreck away.
+                    stern = f.point("line_anchor")
+                    r.require(f, horizontal(f.point("plane"), stern) <= horizontal(prev.point("plane"), stern) + .002,
+                              "tow line pushed the wreck away from the stern")
             if f["stage"] == "warping":
                 r.require(f, horizontal(f.point("line_anchor"), yard.point("plane")) < 18,
                           "the yard line is not secured to the quay")
