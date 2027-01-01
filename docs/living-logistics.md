@@ -213,3 +213,21 @@ load and save always validate every point, and strict minute tests also retain t
 Only that immutable point scan is omitted from the game minute's validation; route dimensions,
 endpoints, journey references and progress remain checked. Future route replacement must pass
 full validation before publication. The game-mode save-boundary test still refuses NaN routes.
+
+### At the passenger steps
+
+Leave the aircraft at its berth. At the steps, **R** brings up the fares. The
+first passenger calls the harbour boat to a port. You can join that sailing
+while there is still a seat. Return to the steps and press **R** to wait there.
+If you miss the departure, you get your money back.
+
+Once seated, **T** speaks to the passenger shown. **R** moves to the next
+question or the next person. The buttons work by touch too. The boat keeps
+moving, and you can still look around. **F** passes the time on the open sea
+and leaves you the approach into harbour.
+
+People on the same boat can make one another's acquaintance and pass on
+what they know. A conversation with the pilot is voluntary. A price keeps
+its observation date, a story its source, and a tip about work is a lead to
+check ashore. The pilot's notebook keeps the particulars. The fare office
+doesn't hear the passengers' news until they land.
