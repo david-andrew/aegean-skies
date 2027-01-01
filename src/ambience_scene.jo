@@ -1,6 +1,7 @@
 # Geometry adapter: sources are fixed in world space, not random offsets around an ear.
 use 'ambience.jo'
 use 'lighter_sound.jo'
+from 'ferry_plank.jo' import plank_dwell, PLANK_DOWN, PLANK_LIFT, FERRY_PLANK_FOOT
 use 'ambience_synth.jo'
 use 'objects.jo'
 use 'town_sites.jo'
@@ -15,6 +16,7 @@ from 'grass.jo' import grass_cover
 import 'living_types.jo' as life
 import 'living_conditions.jo' as conditions
 use 'vessel_types.jo'
+from 'sea.jo' import swell_at
 use 'thermal_sites.jo'
 
 struct AmbienceSite:
@@ -244,9 +246,52 @@ ambience_event = (scene: mut AmbienceScene,s: AmbienceSource,cell: int,at: f64,l
 ambience_scene_offer = (sound: Ambience,sources: mut AmbienceSource[],s: AmbienceSource,listener: vec3):
     if sound.enabled[ambience_category(s.kind)]: ambience_offer(sources,s,listener)
 
+# The outer end hits the pier. The quieter scrape comes from the
+# other end as the crew draw it back in. Never play a missed crossing
+# on returning from a wait or loading an old stop.
+plank_contacts = (a: mut Ambience,w: life.World,v: Vessel,previous: f64,now: f64,ear: vec3):
+    if previous<0 or now<=previous or now-previous>0.12: return
+    if v.kind!=.motor_caique or v.status!=.anchored or v.source_trip<0 or length(v.position-ear)>86: return
+    trip = w.trips.get(v.source_trip) ?? return
+    if w.tick<=trip.hold_until_tick: return
+    dwell = plank_dwell(w,trip) ?? return
+    before = int(round(dwell.elapsed-(now-previous)*60.0))
+    down = before<PLANK_DOWN and dwell.elapsed>=f64(PLANK_DOWN)
+    up = f64(before)<dwell.span-f64(PLANK_LIFT) and dwell.elapsed>=dwell.span-f64(PLANK_LIFT)
+    if not down and not up: return
+    at = v.position+transform_dir(rotation_y(v.yaw),FERRY_PLANK_FOOT)
+    if down: at += transform_dir(rotation_y(v.yaw),vec3(-1.65,-0.62,0))
+    sound = AmbienceSource(8300000+v.id,.quay_contact,at,if down: 0.16 else: 0.095,56,
+        pitch=if down: 1.12 else: 0.94,variant=if down: 1 else: 4)
+    ambience_queue(a,sound,now+f64(length(at-ear))/343.0,ear)
+
+# When the bow climbs a swell the screw digs in. A little of the
+# speed goes out of the motor and the white water off the shoulders
+# grows louder. Leave that water behind as the boat goes on.
+bow_wash = (scene: mut AmbienceScene,v: Vessel,source: AmbienceSource,ear: vec3,now: f64,t: f64) -> AmbienceSource:
+    if v.kind!=.motor_caique or v.speed<1.0 or length(v.position-ear)>95: return source
+    if not scene.sound.enabled[ambience_category(.ship_engine)]: return source
+    forward = vec3(f32(sin(v.yaw)),0,f32(cos(v.yaw)))
+    bow = v.position+forward*5.8
+    aft = v.position-forward*4.4
+    rise = f64(swell_at(bow.x,bow.z,t).x-swell_at(aft.x,aft.z,t).x)
+    drive = clamp(rise*1.5,-1.0,1.0)
+    load = clamp(v.speed/8.0,0.0,1.0)
+    engine = source
+    engine.pitch *= 1.0-0.035*drive*load
+    engine.gain *= 1.0+0.15*drive*load
+    key = 8400000+v.id
+    cell = ambience_due(scene.previous_scan,now,key,3.37)
+    if cell>=0:
+        side = if ambience_hash(key,cell,1)<0.5: -1.0 else: 1.0
+        pos = bow+vec3(forward.z,0,-forward.x)*f32(side*1.55)+vec3(0,0.28,0)
+        force = (0.062+0.035*drive+0.035*ambience_hash(key,cell,4))*load
+        ambience_event(scene,AmbienceSource(key,.surge,pos,force,52,pitch=1.45),cell,now,ear,0.17)
+    engine
+
 # (the frame's share of making the instruments, until all are made: see ambience_build_step)
 const AMBIENCE_BUILD_MS = 0.5
-ambience_scene_step = (scene: mut AmbienceScene,w: life.World,fleet: VesselFleet,towns: Town[],groves: Grove[],listener: vec3,dt: f64,flying: bool,wind: vec3,time_lapse:bool=false,rescue: int = -1):
+ambience_scene_step = (scene: mut AmbienceScene,w: life.World,fleet: VesselFleet,towns: Town[],groves: Grove[],listener: vec3,dt: f64,flying: bool,wind: vec3,time_lapse:bool=false,rescue: int = -1,sea_time: f64 = 0.0):
     if not scene.sound.active: return
     ambience_build_step(scene.sound,AMBIENCE_BUILD_MS)
     previous = scene.sound.last_time
@@ -262,6 +307,9 @@ ambience_scene_step = (scene: mut AmbienceScene,w: life.World,fleet: VesselFleet
     # (in the air the aircraft's own storm sound carries the thunder: storm_sound.jo)
     if not flying: ambience_thunder(scene.sound,w,previous,now,listener)
     if not time_lapse:
+        loop ship in fleet.ships:
+            if ship.kind==.motor_caique and ship.status==.anchored:
+                plank_contacts(scene.sound,w,ship,previous,now,listener)
         loop place,boat in w.far.lighters:
             lighter_contacts(scene.sound,place,boat,previous,now,listener)
     scene.sound.refresh -= dt
@@ -367,7 +415,9 @@ ambience_scene_step = (scene: mut AmbienceScene,w: life.World,fleet: VesselFleet
         loop ship in fleet.ships:
             if length(ship.position-listener) > 1400: continue
             current[ship.id] = ship.status
-            if let source = ambience_ship_source(ship,wind,ship.id==rescue): ambience_scene_offer(scene.sound,sources,source,listener)
+            if let source = ambience_ship_source(ship,wind,ship.id==rescue):
+                at = if time_lapse or flying: source else: bow_wash(scene,ship,source,listener,now,sea_time)
+                ambience_scene_offer(scene.sound,sources,at,listener)
             if ship.id in scene.ships and scene.ships[ship.id] != ship.status and vessel_spec(ship.kind).steam and (ship.status == .underway or ship.status == .docked):
                 ambience_queue(scene.sound,AmbienceSource(8000000+ship.id,.whistle,ship.position+vec3(0,5,0),0.20,1200),now,listener)
         scene.ships = current
