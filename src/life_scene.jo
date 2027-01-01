@@ -10,6 +10,7 @@ use 'quay_hand.jo'
 use 'life_types.jo'
 use 'living_life_seed.jo'
 use 'living_life.jo'
+use 'living_counter.jo'
 from 'living_services.jo' import ferry_booking
 use 'living_portage.jo'
 use 'objects.jo'
@@ -45,6 +46,23 @@ life_spot = (towns: Town[], spot: vec3) -> vec3:
             h = walk_height(towns,x,z)
             if h >= 0.25 and abs(h-f64(spot.y)) <= 1.0: return vec3(f32(x),f32(h),f32(z))
     vec3(spot.x,f32(g),spot.z)
+
+# Older walks could take the long shore quay even in a village with a
+# single pier. When the town first comes into view, resume the saved
+# walk on its nearest dry stretch. Never move a child already on land.
+child_landing = (towns: Town[],h: HouseholdResident) -> vec3:
+    hp=h.pose
+    if h.away or h.with_person>=0 or walk_height(towns,hp.x,hp.z)>=0.25: return hp
+    near=life_spot(towns,hp)
+    if near.y>=0.25: return near
+    closest=1e6
+    loop at in h.route+[h.target]:
+        if length(at.xz-hp.xz)>=closest: continue
+        height=walk_height(towns,at.x,at.z)
+        if height<0.25: continue
+        closest=f64(length(at.xz-hp.xz))
+        near=vec3(at.x,f32(height),at.z)
+    if closest<1e6: near else: hp
 
 _free_spot = (towns: Town[], tw: Town, candidate: vec3, fallback: vec3) -> vec3:
     p = _life_ground(towns,candidate)
@@ -145,7 +163,8 @@ configure_life_scene = (w: mut World, towns: Town[], force: bool = false):
         loop person in 1..core_person_count(w):
             if w.people[person].place == place and life_free(w,person): w.people[person].pose.pos = life_spot(towns,w.people[person].pose.pos)
         loop k in 0..w.households.len():
-            if w.households[k].home == place: w.households[k].pose = life_spot(towns,w.households[k].pose)
+            if w.households[k].home == place and not w.households[k].away:
+                w.households[k].pose = life_spot(towns,child_landing(towns,w.households[k]))
     configure_town_fixtures(w,towns)
 
 step_life_scene = (w: mut World, towns: Town[], observer: vec3, dt: f64, nav_budget: int = 1) -> int:
@@ -209,6 +228,10 @@ step_life_scene = (w: mut World, towns: Town[], observer: vec3, dt: f64, nav_bud
             quay_hand_step(w,towns,person,dt)
             continue
         if w.daily_life[person].arrived:
+            if let v=w.market_visits.get(person):
+                if using_counter(v,w.minute) and w.daily_life[person].venue==.market:
+                    w.people[person].pose.rot=facing(-packing_bench(w,counter_place(v)).aisle)
+                    continue
             comp = w.daily_life[person].companion
             if comp >= 0 and w.people[comp].place == w.people[person].place:
                 delta = w.people[comp].pose.pos-p_pos
@@ -218,6 +241,7 @@ step_life_scene = (w: mut World, towns: Town[], observer: vec3, dt: f64, nav_bud
         # local pathfinding, for passengers as well as cargo receivers.
         awaited = any_awaited and cargo_awaited(w,person) >= 0
         if w.daily_life[person].venue==.quay and w.daily_life[person].activity==.wait and ferry_booking(w,person)>=0: awaited = true
+        if w.daily_life[person].venue==.market and on_market_trip(w,person): awaited=true
         if w.daily_life[person].blocked != "" and awaited: w.daily_life[person].blocked = ""
         if w.daily_life[person].blocked != "": continue
         path_rev = w.daily_life[person].path_revision
@@ -227,9 +251,13 @@ step_life_scene = (w: mut World, towns: Town[], observer: vec3, dt: f64, nav_bud
             tgt = w.daily_life[person].target
             beside = life_spot(towns,tgt)
             if beside.xz != tgt.xz: tgt = beside; w.daily_life[person].target = tgt
-            found = navigation.scene_walk_path(towns,"life:{person}:{path_rev}:{tgt}",p_pos,tgt)
+            before,after=counter_steps(w,person,w.daily_life[person].venue,p_pos,tgt)
+            start=if before.len()>0: before.last() else: p_pos
+            end=if after.len()>0: after[0] else: tgt
+            found = navigation.scene_walk_path(towns,"life:{person}:{path_rev}:{tgt}",start,end)
             if found == none: continue
             path = found!
+            if path.len()>0 and before.len()+after.len()>0: path=if before.len()>0: [p_pos]+before+path[1..] else: path+after[1..]+[tgt]
             w.daily_life[person].routed_revision = path_rev
             # (one waiting on the dock for the pilot's cargo goes by the world's own way when the
             # scene's paths can't find one: a quay along a cliff foot, a cliff stair)
@@ -245,7 +273,8 @@ step_life_scene = (w: mut World, towns: Town[], observer: vec3, dt: f64, nav_bud
         if wp >= rlen: w.daily_life[person].arrived = true; continue
         delta = w.daily_life[person].route[wp].xz-p_pos.xz
         distance = f64(length(delta))
-        if distance < 0.10:
+        at_bench=wp+1>=rlen and w.daily_life[person].venue==.market and on_market_trip(w,person)
+        if distance < (if at_bench: 0.009 else: 0.10):
             w.daily_life[person].waypoint = wp + 1
             if wp + 1 >= rlen: w.daily_life[person].arrived = true
             continue
@@ -276,6 +305,10 @@ step_life_scene = (w: mut World, towns: Town[], observer: vec3, dt: f64, nav_bud
         if not howned:
             advance_household_motion(w,k,w.tick-1)
             hp = w.households[k].pose
+            dry=child_landing(towns,w.households[k])
+            if dry!=hp:
+                hp=dry; w.households[k].pose=dry
+                w.households[k].blocked=false; w.households[k].routed_revision= -1
         w.households[k].scene_owned = true; w.households[k].last_tick = w.tick
         if w.households[k].blocked: continue
         hrev = w.households[k].path_revision

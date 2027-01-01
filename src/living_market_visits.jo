@@ -1,0 +1,265 @@
+# A person without an aircraft can sometimes make a day of the market
+# across the water. They hear the other price, walk to both counters and
+# take their chances on it. The boat is the ordinary passenger service.
+use 'living_types.jo'
+use 'living_availability.jo'
+use 'living_schedule.jo'
+use 'living_services.jo'
+use 'living_geometry.jo'
+use 'living_money.jo'
+use 'living_cargo.jo'
+use 'living_counter.jo'
+use 'living_news.jo'
+use 'living_guard.jo'
+use 'trade_quote.jo'
+from 'house_call.jo' import on_house_call, call_resting
+
+const BAG_GRAMS = 20000
+const HOUSE_MONEY = 1400
+
+# A parent can take the late boat if a neighbour can have the
+# children. Choose someone actually known to the parent, in town and
+# staying there. A class at school takes precedence over the visit.
+child_host = (w: World,p: int) -> int:
+    parent=w.people[p]
+    family=false
+    loop h in w.households:
+        if h.guardian!=p: continue
+        if h.with_person>=0 or h.away or h.waiting_at>=0 or h.home!=parent.home or call_resting(w,h.id): return -2
+        family=true
+    if not family: return -1
+    if let plan=w.market_visits.get(p):
+        if plan.stage==.collecting: return plan.host
+    best=-2; score=-1
+    loop q in 1..core_person_count(w):
+        a=w.people[q]
+        if p==q or a.craft>=0 or a.home!=parent.home or a.place!=a.home or a.trip>=0: continue
+        if a.injured_until>w.minute or q in w.fares or a.return_passage_needed or on_market_trip(w,q): continue
+        if looking_after(w,q)>=0 or ferry_booking(w,q)>=0 or on_house_call(w,q): continue
+        if any(w.active_jobs,(id): w.jobs[id].passenger==q): continue
+        if let r=w.relationship_index.get(RelationshipKey(p,q)):
+            tie=w.relationships[r]
+            if tie.trust<500 or tie.grievance>0 or tie.affinity<10 or tie.last_contact_minute<0 or w.minute-tie.last_contact_minute>4320: continue
+            if let other=w.relationship_index.get(RelationshipKey(q,p)):
+                if w.relationships[other].grievance>0 or w.relationships[other].trust<500: continue
+            care=tie.affinity+(if a.occupation==.teacher: 75 else: 0)
+            if care>score: best=q; score=care
+    best
+
+market_day_free = (w: World,p: int) -> bool:
+    person=w.people[p]
+    if person.craft>=0 or person.home<0 or person.home>=5 or person.place!=person.home or person.return_passage_needed: return false
+    if not free_for_local_visit(w,p) or person_has_load(w,p) or on_house_call(w,p): return false
+    if person.occupation not in [Occupation.fisher,.merchant,.oil_presser,.miller,.farmer]: return false
+    if person.vice_active or person.state==.resting or person.fatigue>=900: return false
+    if not w.welcome.done and w.welcome.greeter==p and w.minute<w.welcome.until_minute: return false
+    if looking_after(w,p)>=0: return false
+    loop start,end in work_periods(person.occupation):
+        if local_minute(w.minute)<end: return false
+    loop t in w.public_boats:
+        if t.person==p and t.state<2 and not t.delivered: return false
+    loop h in w.households:
+        if h.with_person==p: return false
+    loop id in w.active_jobs:
+        j=w.jobs[id]
+        if j.passenger==p or j.carrier==p or (j.poster==p and j.delivery_mode==.foot): return false
+    loop id in person.obligations:
+        if not (id in w.obligations): continue
+        o=w.obligations[id]
+        if o.debtor!=p or o.state not in [ObligationState.open,.blocked,.breached]: continue
+        if o.kind in [ObligationKind.delivery,.passenger,.repair] and o.due_minute<w.minute+900: return false
+    true
+
+# No destination stock, cash or current price enters this decision.
+# Whole units keep the two receipts and their duties exact. Each bag
+# starts empty, with no old personal or promised lot in the same bin.
+market_idea = (w: World,p: int,only_port: int = -1,only_good: int = -1) -> MarketVisit?:
+    person=w.people[p]; home=person.home
+    call=next_ferry(w,home)
+    if call.work!=.available and call.work!=.booked: return none
+    if call.work==.booked and (call.taken>=FERRY_SEATS or call.due<w.minute+ferry_walk_minutes(w,home,p)): return none
+    purse=w.accounts[person.account].cents
+    local=w.places[home].market
+    best: MarketVisit?=none
+    score=0
+    loop q in person.prices:
+        port=q.place; g=q.good
+        if port<0 or port>=5 or port==home or (call.work==.booked and port!=call.destination): continue
+        if (only_port>=0 and port!=only_port) or (only_good>=0 and g!=only_good): continue
+        if g not in [1,2,5] or person.pocket.qty[g]!=0: continue
+        age=w.minute-q.observed_minute
+        if age<0 or age>2880 or q.confidence<400: continue
+        price=local.price_cents[g]
+        free=(available(local.inventory,g)-local.target[g])/1000
+        n=min(free,BAG_GRAMS/w.goods[g].package_grams)
+        if n<1 or q.cents<=price: continue
+        there=ferry_fare(w,home,port); back=ferry_fare(w,port,home)
+        if there<0 or back<0 or max(there,back)>1520: continue
+        loop n>0:
+            cost=price*n+trade_duty(price*n,false)
+            if cost+there+back+HOUSE_MONEY<=purse: break
+            n-=1
+        if n<1: continue
+        net=n*(q.cents-price)-trade_duty(price*n,false)-trade_duty(q.cents*n,false)-there-back
+        # Leave more room for error on an old or second-hand account.
+        margin=120+age/24+(1000-q.confidence)/5
+        if net-margin<=score: continue
+        score=net-margin
+        best=MarketVisit(home,port,g,n*1000,q.cents,q.observed_minute,q.source_person,w.minute,since=w.minute)
+    if let idea=best:
+        host=child_host(w,p)
+        if host== -2: return none
+        next=idea; next.host=host
+        return next
+    none
+
+at_stall = (w: World,p: int) -> bool:
+    if let d=w.daily_life.get(p):
+        v=w.market_visits[p]
+        if v.bay<0 or d.place!=w.people[p].place or d.venue!=.market or not d.arrived: return false
+        mark=counter_foot(packing_bench(w,d.place),v.bay)
+        return length(mark.xz-w.people[p].pose.pos.xz)<0.35
+    false
+
+bag_custody = (w: mut World,p: int,v: MarketVisit,packed: bool):
+    loop id in cargo_ids(w,.pocket,p,v.good):
+        if w.cargo[id].job>=0: continue
+        w.cargo[id].where=if packed: CargoWhere.baggage else: CargoWhere.warehouse
+        w.cargo[id].person=if packed: p else: -1
+        w.cargo[id].place=if packed: -1 else: v.home
+        w.cargo[id].pos=if packed: w.people[p].pose.pos else: cargo_stock_spot(w,v.home,v.good)
+
+market_stage = (w: mut World,p: int,stage: MarketStage):
+    w.market_visits[p].stage=stage
+    w.market_visits[p].since=w.minute
+    v=w.market_visits[p]
+    buying=stage==.collecting
+    trading=buying or stage==.selling or stage==.unpacking
+    if trading:
+        w.market_visits[p].bay=claim_counter(w,p)
+        w.market_visits[p].put_down= -1
+        w.market_visits[p].parcels.clear()
+    back=stage==.visiting or stage==.homeward or stage==.unpacking or stage==.done
+    to=if back: v.home else: v.port
+    why=Reason(purpose=if back: Purpose.return_home else: Purpose.trade,actor=p,origin=if back: v.port else: v.home,destination=to,good=v.good,quantity=if v.sold: 0 else: v.quantity,amount_cents=v.received)
+    due=if trading: w.minute+(if buying: 120 else: 150) else if stage==.visiting: w.minute+35 else: w.minute
+    ticket=ferry_booking(w,p)
+    if ticket>=0: due=w.public_boats[ticket].dispatch_minute
+    w.people[p].action=Action(activity=if trading: Activity.trade else: Activity.wait,purpose=why.purpose,reason=why,target_place=to,end_minute=due)
+    if stage==.done: w.people[p].next_decision_minute=w.minute
+
+# Buy and book together. The quote is checked again after the walk,
+# since a neighbour might have bought the last spare cask on the way.
+collect_bag = (w: mut World,p: int,v: MarketVisit):
+    if w.minute-v.since>=120 or not market_day_free(w,p):
+        market_stage(w,p,.done)
+        return
+    if not at_stall(w,p): return
+    plan=market_idea(w,p,v.port,v.good)
+    if plan==none:
+        market_stage(w,p,.done)
+        return
+    order=plan!
+    account=w.people[p].account
+    id=request_ferry(w,p,v.port)
+    if id<0:
+        market_stage(w,p,.done)
+        return
+    back=ferry_fare(w,v.port,v.home)
+    order.reserve=fund_escrow(w,account,back,"return-boat-{id}")
+    before=w.accounts[account].cents
+    if order.reserve<0 or not trade(w,p,v.home,v.good,order.quantity,true):
+        living_fault("market_visit.purchase","person={p} ticket={id}")
+        return
+    order.cost=before-w.accounts[account].cents
+    order.outward=w.trips[id].reason.amount_cents
+    order.homeward=back
+    order.planned=v.planned
+    order.bay=v.bay
+    w.market_visits[p]=order
+    market_stage(w,p,.outward)
+    bag_custody(w,p,order,true)
+    w.trips[id].reason=Reason(purpose=.trade,actor=p,origin=v.home,destination=v.port,good=v.good,quantity=order.quantity,amount_cents=order.outward)
+
+market_visit_step = (w: mut World,p: int):
+    v=w.market_visits[p]
+    if v.stage==.done: return
+    if w.people[p].trip>=0:
+        if w.people[p].action.activity!=.travel:
+            w.people[p].action.activity=.travel
+            w.people[p].action.end_minute=ceil_minutes_from_ticks(w.trips[w.people[p].trip].eta_tick)
+        return
+    elapsed=w.minute-v.since
+    place=w.people[p].place
+    if v.bay<0 and v.stage in [MarketStage.collecting,.selling,.unpacking]:
+        w.market_visits[p].bay=claim_counter(w,p)
+        v=w.market_visits[p]
+    match v.stage:
+        .collecting: collect_bag(w,p,v)
+        .outward:
+            if place==v.port: market_stage(w,p,.selling)
+            else if ferry_booking(w,p)<0:
+                # A cancelled outward fare has already been refunded.
+                if not transfer(w,v.reserve,w.people[p].account,v.homeward,.refund):
+                    living_fault("market_visit.cancellation","person={p} reserve={v.reserve}")
+                    return
+                w.market_visits[p].outward=0; w.market_visits[p].homeward=0
+                market_stage(w,p,.unpacking)
+        .selling:
+            if place!=v.port: return
+            if at_stall(w,p):
+                if v.put_down<0: w.market_visits[p].put_down=w.minute
+                account=w.people[p].account
+                before=w.accounts[account].cents
+                observe_prices(w,p,place)
+                portions=cargo_ids(w,.pocket,p,v.good)
+                if trade(w,p,place,v.good,v.quantity,false):
+                    w.market_visits[p].parcels=portions
+                    w.market_visits[p].sold=true
+                    w.market_visits[p].short_till=false
+                    w.market_visits[p].received=w.accounts[account].cents-before
+                    market_stage(w,p,.visiting)
+                    return
+                counter=w.places[place].market
+                if w.accounts[counter.account].cents<counter.price_cents[v.good]*(v.quantity/1000):
+                    w.market_visits[p].short_till=true
+            # No buyer with the money, or no way to the stall.
+            if elapsed>=150: market_stage(w,p,.visiting)
+        .visiting:
+            if place!=v.port or elapsed<35: return
+            if request_ferry(w,p,v.home)>=0: market_stage(w,p,.homeward)
+        .homeward:
+            if place==v.home: market_stage(w,p,if v.sold: MarketStage.done else: MarketStage.unpacking)
+            else if ferry_booking(w,p)<0: market_stage(w,p,.visiting)
+        .unpacking:
+            if place!=v.home: return
+            if v.put_down<0:
+                if at_stall(w,p):
+                    w.market_visits[p].put_down=w.minute
+                    return
+                if elapsed<150: return
+            else:
+                if w.minute==v.put_down: return
+                w.market_visits[p].parcels=cargo_ids(w,.pocket,p,v.good)
+            bag_custody(w,p,v,false)
+            market_stage(w,p,.done)
+        .done: pass
+
+market_visits_minute = (w: mut World):
+    clock=local_minute(w.minute)
+    looking=clock>=600 and clock<=810 and clock%30==0
+    if not looking and w.market_visits.len()==0: return
+    # Rotate first pick of the day's surplus. Never depend on hash order.
+    n=core_person_count(w)-1
+    loop i in 0..n:
+        p=1+(i+day_index(w.minute))%n
+        if on_market_trip(w,p):
+            market_visit_step(w,p)
+            continue
+        if not looking: continue
+        if let last=w.market_visits.get(p):
+            if w.minute-last.since<1440: continue
+        if market_day_free(w,p):
+            if let idea=market_idea(w,p):
+                w.market_visits[p]=idea
+                market_stage(w,p,.collecting)
