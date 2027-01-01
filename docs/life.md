@@ -116,6 +116,21 @@ day went. They can tell you where they heard the price and what they
 actually made after the round trip. The traveller's evidence of a short
 till comes from their own failed sale.
 
+The pilot can pass on a price too. Look for a remark such as “Oil sold
+well at Hotel Selene” among the questions at home or after saying hello
+on deck. A full bag at the remembered price must plausibly cover both
+fares. A trader who knows as much already has no need of the news.
+The pilot says where and when, and distinguishes a price seen personally
+from one heard secondhand. The trader learns that one price, with the
+original date and reduced confidence. A rumour carries no stock figures.
+
+The conversation leaves the decision to the trader. If they go and
+make a profit after duty and both fares, the sale adds a little trust
+in the pilot. They can tell the pilot how it went on the way home or
+when they meet the following day. See `tests/price_tip_test.jo` for
+the same two flights and river of market prices with and without a word
+to the miller.
+
 ## Questions and speech particulars
 
 The four talk facade signatures and original topic/reply ordinals are unchanged. `TalkReply`
