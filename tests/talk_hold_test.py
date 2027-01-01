@@ -68,6 +68,7 @@ def main():
         probe, who, talk = run(work, "stands", bye + 30, key(bye, "escape"), AEGEAN_TALK="idle", AEGEAN_CAPTURE_MINUTES="40")
         first = min(who)
         start = who[first]
+        assert float(start["me_y"]) > 0.25, f"conversation staged below the quay: {start}"
         for f in range(first, bye):
             w = who[f]
             assert probe[f]["ui"] == "talk", f"frame {f}: the conversation ended by itself: {w}"
