@@ -37,7 +37,7 @@ struct GrassOut:
     color:vec4
 
 struct GrassCell:
-    model:mat4
+    model:mat4    # [0].z: share of the shaded forest floor
     color:vec4
     material:vec4 # normal.xyz, orchard coverage
     working:vec4  # the field under the cell: colour, share (src/fields.jo field_colour)
@@ -202,6 +202,7 @@ grass_vs_at = (v: Vertex3D, inst: GrassCell, u: GroundParams, wind_study: int) -
     col=if wind_study > 0: ground_surface(gi,u,large,true,0.01,strata,0.08,0.015,response,1,study_known=known,wind_study=wind_study) else: ground_surface(gi,u,large,true,0.01,strata,0.08,0.015,response)
     # clump-to-clump tint, fading out with the field so the rim keeps the ground's own colour
     tint = mix(vec3(0.95,0.975,0.93),vec3(1.05,1.03,0.985),patch)
+    col.xyz *= mix(vec3(1,1,1),vec3(0.66,0.86,0.83),inst.model[0].z)
     GrassOut(clip,vec4(col.xyz*mix(vec3(1,1,1),tint,keep),col.w))
 
 # The blades use the terrain's material and lighting, including its colour bands.
@@ -271,7 +272,7 @@ grass_bake_vs = (v: Vertex3D, inst: GrassCell, u: GroundParams) -> GroundOut:
     world_pos = inst.model[3].xyz - u.origin
     normal = inst.material.xyz
     relief_normal = normalize(vec3(normal.x - inst.model[0].w * normal.y, normal.y, normal.z - inst.model[2].w * normal.y))
-    GroundOut(clip, world_pos, normal, inst.color, inst.material.w, 0.0, relief_normal, land = dot(normal, u.land_light.xyz), working = inst.working, air = vec2(1, 0), wall_sun = cliff_light(normal, world_pos, u))
+    GroundOut(clip, world_pos, normal, inst.color, inst.material.w, 0.0, relief_normal, land = dot(normal, u.land_light.xyz), working = inst.working, air = vec2(1, 0), wall_sun = cliff_light(normal, world_pos, u),forest = inst.model[0].z)
 
 grass_bake_fs = (i: GroundOut, u: GroundParams) -> vec4:
     strata = vec3(0, 0, 0)
@@ -280,7 +281,8 @@ grass_bake_fs = (i: GroundOut, u: GroundParams) -> vec4:
     g = ground_surface_lit_hi(i, u, true, 0.01, strata, 0.08, 0.015, vec2(0, 0), ndl)
     meadow_g = g.meadow * g.near * (1.0 - g.riparian)
     meadow_w: f32 = if meadow_g > 0.0 and g.y > 3.0: meadow_g * smoothstep(3.0, 9.0 + i.tint.x * 8.0, g.y) else: 0.0
-    c0 = clamp(g.col * 0.5, vec3(0, 0, 0), vec3(1, 1, 1))
+    grass = g.col * mix(vec3(1,1,1),vec3(0.66,0.86,0.83),i.forest)
+    c0 = clamp(grass * 0.5, vec3(0, 0, 0), vec3(1, 1, 1))
     vec4(vec3(sqrt(c0.x), sqrt(c0.y), sqrt(c0.z)), clamp(meadow_w, 0.0, 1.0))
 
 grass_fast_vs = (v: Vertex3D, inst: GrassCell, u: GrassFastParams) -> GrassOut: grass_fast_vs_at(v, inst, u, 0)
@@ -712,7 +714,7 @@ grass_build_step = (towns: Town[], b: mut GrassBuild, until: f64) -> bool:
         m[1]=vec4(f32(cos(angle)),f32(k),f32(sin(angle)),0)
         detail=grass_detail_slope(x,z,hx,hz)
         m[0]=vec4(1,f32(hx),0,f32(detail.x));m[2]=vec4(0,f32(hz),1,f32(detail.y))
-        material=grass_ground_material(x,z,f32(h))
+        material,rise=grass_ground_and_rise(x,z,f32(h))
         if material.tint.w<0.0:continue
         normal=normalize(material.normal)
         orchard=orchard_cover(vec2(f32(x),f32(z)),f32(h),length(normal.xz)/max(normal.y,0.1))
@@ -720,6 +722,13 @@ grass_build_step = (towns: Town[], b: mut GrassBuild, until: f64) -> bool:
         slope=length(normal.xz)/max(normal.y,0.1)
         stands=clamp(grove_pine_cover(material.tint.x,slope,f32(h))*7.0,0.0,1.0)
         working=field_colour(vec4(0,0,0,0),at,f32(h),1.0-normal.y,stands,orchard,f32(GRASS_STEP),field_warp_cpu(at),field_palette)
+        # In dense woods the blades break into short patches. Use the
+        # same published 14 m rise as the floor, even across grass builds.
+        if rise > 0.11:
+            under = smoothstep(0.11,0.31,rise)*smoothstep(3.5,8.0,f32(h))*smoothstep(0.77,0.91,normal.y)
+            under *= 1.0-smoothstep(0.01,0.33,max(working.w,orchard))
+            m[0].z = under
+            m[1].y *= mix(1.0,0.15+0.42*smoothstep(0.36,0.66,vnoise(at*0.23)),under)
         made=GrassCell(m,material.tint,vec4(normal,orchard),working)
         b.list.push(made)
         if slot >= 0: grass_cover_cells[slot].made=true; grass_cover_cells[slot].cell=made
@@ -1044,11 +1053,12 @@ grass_road_lanes = (center:vec2,radius:f64)->TownLane[]:
     result
 
 # Material comes from the same resident texels as the surrounding terrain.
-grass_ground_material=(x:f64,z:f64,h:f32)->TerrainSample:
+grass_ground_material=(x:f64,z:f64,h:f32)->TerrainSample: grass_ground_and_rise(x,z,h).0
+grass_ground_and_rise=(x:f64,z:f64,h:f32)->(TerrainSample,f32):
     loop tile in terrain_tiles:
         q=vec2(f32((x-tile.x)/14.0),f32((z-tile.z)/14.0))
         if q.x>=0.0 and q.y>=0.0 and q.x<f32(tile.heights.width-1) and q.y<f32(tile.heights.height-1) and tile.cpu_materials.len()>0:
-            return land_cpu_material(tile.cpu_materials,tile.heights.width,q,h)
+            return (land_cpu_material(tile.cpu_materials,tile.heights.width,q,h),0.0)
     # The contact ring publishes level-zero mainland tiles before grass builds.
     tx=int(floor((x-WORLD_ROOT_ORIGIN)/WORLD_TILE_SPAN))
     tz=int(floor((z-WORLD_ROOT_ORIGIN)/WORLD_TILE_SPAN))
@@ -1056,6 +1066,8 @@ grass_ground_material=(x:f64,z:f64,h:f32)->TerrainSample:
     if slot>=0:
         tile=world_tiles[slot]
         ox,oz=world_tile_origin(tx,tz,0)
-        if tile.cpu_materials.len()>0:return land_cpu_material(tile.cpu_materials,17,vec2(f32((x-ox)/14.0),f32((z-oz)/14.0)),h)
+        if tile.cpu_materials.len()>0:
+            rise = if tile.rise.len()==289: wood_grid_at(tile.rise,ox,oz,x,z) else: 0.0
+            return (land_cpu_material(tile.cpu_materials,17,vec2(f32((x-ox)/14.0),f32((z-oz)/14.0)),h),rise)
     # No published ground material yet: do not invent a contrasting grass field.
-    TerrainSample(h,vec3(0,1,0),vec4(0,0,0,-1))
+    (TerrainSample(h,vec3(0,1,0),vec4(0,0,0,-1)),0.0)
