@@ -4,6 +4,8 @@
 3. Mooring and stepping ashore at Porto Vecchio: no stale-camera double snap.
 4. Hotel room exit and entry by the stay's way: no snap or cut either way,
    no 55 m wall fly-through, and smooth entry/exit camera glide.
+5. Sitting at a table and looking at the food and drink.
+6. Opening a map or notebook before the first walking step.
 
 Run serially: python3 tests/camera_seams_play_test.py.
 """
@@ -161,6 +163,19 @@ def main():
         )
         assert peak_shift > 0.25, f"bar_served: expected smooth tabletop nudge, peak_shift={peak_shift:.3f}m"
         print(f"bar_served: ok (max_dp={dp5:.3f}m, max_ang={ang5:.1f}deg, peak_shift={peak_shift:.2f}m)")
+
+        # A sheet can take the keyboard on frame zero. Its background
+        # must still show the pilot's quay, including as the sheet closes.
+        for name, inp, opts in [
+            ("chart_first", key(0, "m") + " " + key(5, "m"), {}),
+            ("book_first", key(5, "escape"), {"AEGEAN_CAPTURE_PANEL": "notebook"}),
+        ]:
+            rows = run_trace(binary, work, name, 12, inp, **opts)
+            assert rows[0][0] == 0 and rows[-1][0] >= 10
+            for r in rows:
+                assert r[1] == "walking" and math.hypot(r[3]-r[9], r[5]-r[10]) < 6.0, (name, r)
+            check_smooth(name, rows, 0, 11)
+            print(f"{name}: ok")
 
     print("camera seams play: ok")
 
