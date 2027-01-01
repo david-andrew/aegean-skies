@@ -1,0 +1,138 @@
+# The public boat answering a distress call is the one that carries
+# fares from this harbour. Her trip owns the outward run, the time
+# alongside the pilot, the landing and the return to her own mooring.
+use 'living_types.jo'
+use 'living_geometry.jo'
+use 'world_point.jo'
+
+const RESCUE_ALONGSIDE = 3*TICKS_PER_MINUTE
+const RESCUE_LAND = 4*TICKS_PER_MINUTE
+const RESCUE_RAIL = 2.55  # half the 4.2 m beam and room for a shoulder
+const RESCUE_ROUND = 4
+
+# A landing by a passing coaster, a harbour boat or the player leaves
+# the pilot in the same position to look for a passage home.
+land_local_pilot = (w: mut World, p: int, place: int, at: vec3):
+    core = place < w.places.len()
+    w.people[p].place = if core: place else: -1
+    w.people[p].far_visit = if core: -1 else: place
+    w.people[p].trip = -1
+    w.people[p].return_passage_needed = w.people[p].home != place
+    w.people[p].next_decision_minute = w.minute
+    place_pose(w.people[p].pose,world_point(at))
+    if core and not (p in w.places[place].residents): w.places[place].residents.push(p)
+
+# A rescue with a saved berth-to-berth route. Old trips with only a
+# buoy and a wreck still use their original two legs.
+harbour_rescue = (trip: Trip) -> bool:
+    trip.mode == .boat and trip.reason.purpose == .rescue and (trip.ferry_boarding_segment < 0 or trip.route.len() > 3)
+
+# A launch should not have to cross an island to reach its passenger.
+# Her own boat mark and fairway lead out of the sheltered harbours.
+rescue_approach = (h: HarborGeometry, at: vec3) -> vec3[]:
+    home = ferry_mooring(h)
+    if water_segment(home,at): return [home,at]
+    mark = boat_mark(h)
+    if water_segment(home,mark) and water_segment(mark,at): return [home,mark,at]
+    fair = boat_fairway(h)
+    if water_segment(home,mark) and water_segment(mark,fair) and water_segment(fair,at): return [home,mark,fair,at]
+    if water_segment(home,h.buoy) and water_segment(h.buoy,at): return [home,h.buoy,at]
+    []
+
+# Select the nearest reachable crew by sailing distance.
+rescue_port = (harbors: HarborGeometry[], at: vec3) -> int:
+    best = -1
+    distance = 1e30
+    loop i in 0..harbors.len():
+        h = harbors[i]
+        if f64(length(at-ferry_mooring(h))) >= distance: continue
+        route = rescue_approach(h,at)
+        if route.len()<2: continue
+        d = path_length(route)
+        if d < distance:
+            best = i
+            distance = d
+    best
+
+rescue_leg_ticks = (a: vec3, b: vec3, speed: f64 = 8.0) -> int:
+    max(1,int(ceil(f64(length(b-a))*60.0/speed)))
+
+# The caique is 13.5 m long. Come round before her bow reaches the
+# swimmer. The last and first eleven metres run parallel to the rail.
+_alongside = (start: vec3, at: vec3) -> vec3[]:
+    if length(at-start)<48: return []
+    d = normalize(at-start)
+    along = vec3(d.z,0,-d.x)
+    stop = at-d*f32(RESCUE_RAIL)+along*0.55
+    radius = 14.0
+    bend: vec3[]
+    loop side in [-1,1]:
+        center = stop+along*f32(11*side)-d*f32(radius)
+        loop j in 0..RESCUE_ROUND+1:
+            k = if side<0: j else: RESCUE_ROUND-j
+            a = 0.5*PI*f64(k)/f64(RESCUE_ROUND)
+            bend.push(center+along*f32(f64(side)*radius*cos(a))+d*f32(radius*sin(a)))
+        if side<0:
+            bend.push(stop)
+            bend.push(stop)
+    if not water_segment(start,bend[0]) or not water_segment(bend[bend.len()-1],start) or not water_path_valid(bend): return []
+    bend
+
+rescue_timing = (trip: mut Trip):
+    trip.eta_tick = trip.departed_tick
+    trip.segment_ticks = []
+    loop k in 0..trip.route.len()-1:
+        speed = 8.0
+        if trip.ferry_boarding_segment>RESCUE_ROUND:
+            off = abs(k-trip.ferry_boarding_segment)
+            if off<=RESCUE_ROUND+1: speed = if off==1: 1.6 else: 3.2
+        if trip.boat_arrival_gate>=0 and k>=trip.boat_arrival_gate: speed = 3.5
+        ticks = rescue_leg_ticks(trip.route[k],trip.route[k+1],speed)
+        if k == trip.ferry_boarding_segment:
+            # Without turning room it takes longer to swim round the bow.
+            ticks = if k>RESCUE_ROUND: RESCUE_ALONGSIDE else: 2*RESCUE_ALONGSIDE
+        else if trip.route[k]==trip.route[k+1]: ticks = RESCUE_LAND
+        trip.segment_ticks.push(ticks)
+        trip.eta_tick += ticks
+
+rescue_course = (trip: mut Trip, h: HarborGeometry, at: vec3) -> bool:
+    route = rescue_approach(h,at)
+    if route.len() < 2: return false
+    # Lie off the swimmer, clear of the wing. The pilot comes over the
+    # side during the dwell, before the boat turns back for the quay.
+    n = route.len()-1
+    approach = route[n-1]
+    bend = _alongside(approach,at)
+    route.remove_at(n)
+    if bend.len()>0:
+        loop point in bend: route.push(point)
+    else:
+        # In a narrow fairway stand off beyond the bow. The pilot
+        # swims to the rail during the wait.
+        leg = at-approach
+        point = at-leg*f32(min(0.95,8.0/max(1.0,f64(length(leg)))))
+        route.push(point)
+        route.push(point)
+    pick = (route.len()+n)/2-1
+    loop j in 0..n: route.push(route[n-1-j])
+    landing = boat_landing(h,true).1
+    turn = boat_approach_turn(h,route[0],landing)
+    gate = route.len()-1
+    if let point = turn: route.push(point)
+    route.push(landing)
+    route.push(landing)
+    if let point = turn: route.push(point)
+    route.push(route[0])
+    if not water_path_valid(route): return false
+    trip.boat_arrival_gate = gate
+    trip.ferry_boarding_segment = pick
+    trip.route = route
+    rescue_timing(trip)
+    true
+
+# The return to the mooring begins at the end of this dwell.
+rescue_landing_leg = (trip: Trip) -> int:
+    if trip.ferry_boarding_segment<0: return -1
+    loop k in trip.ferry_boarding_segment+1..trip.route.len()-1:
+        if trip.route[k]==trip.route[k+1]: return k
+    -1

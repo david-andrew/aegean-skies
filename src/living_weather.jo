@@ -10,6 +10,10 @@ use 'living_travel.jo'
 use 'living_seed.jo'
 use 'living_services.jo'
 use 'living_delivery.jo'
+use 'living_rescue_boat.jo'
+from 'living_boats.jo' import workboat_hull_pose
+from 'living_geometry.jo' import boat_landing
+from 'living_war_rescue.jo' import pilot_in_water
 
 schedule_weather = (w: mut World):
     day = day_index(w.minute)
@@ -166,8 +170,26 @@ _guarded_ditch = (w: mut World, craft: int, reason: Reason) -> int:
         if a.craft == craft and a.kind == .beach_wreck: return id
     p = w.aircraft[craft].operator
     if p < 0: p = w.aircraft[craft].owner
+    if p < 0 or p >= w.people.len(): return -1
     place = nearest_harbor(w,w.aircraft[craft].pose.pos)
     anchor = w.harbors[place].safe_water
+    # Keep the wreck where she came down if a harbour boat can reach
+    # that water. Leave the pilot clear of the wings, on the boat's way in.
+    afloat = anchor
+    survivor = -1
+    if w.far.populated and p != w.player and w.people[p].far_home < 0:
+        hit = w.aircraft[craft].pose.pos
+        hit.y = 0
+        port = rescue_port(w.harbors,hit)
+        if port >= 0:
+            anchor = hit
+            place = port
+            path = rescue_approach(w.harbors[place],hit)
+            delta = path[path.len()-2] - hit
+            afloat = hit + delta * f32(min(0.5,8.0/max(1.0,f64(length(delta)))))
+            home = w.people[p].home
+            country = if home>=0 and home<w.place_country.len(): w.place_country[home] else: w.people[p].citizenship
+            survivor = pilot_in_water(w,p,afloat,country)
     event = emit_event(w,.ditch,-1,p,-1,reason,0,false,anchor)
     id = w.next_aftermath; w.next_aftermath += 1
     w.aftermath[id] = Aftermath(id=id,kind=.beach_wreck,event=event,owner=w.aircraft[craft].owner,craft=craft,place=place,pos=anchor,inventory=Inventory(),reason=reason,created_minute=w.minute,expires_minute=-1)
@@ -180,11 +202,14 @@ _guarded_ditch = (w: mut World, craft: int, reason: Reason) -> int:
     if t >= 0: w.trips[t].state = .failed; w.trips[t].terminal_minute = w.minute
     w.aircraft[craft].operator = -1
     w.aircraft[craft].trip = -1; w.aircraft[craft].place = -1; w.aircraft[craft].dock = -1; w.aircraft[craft].state = .ditched
-    w.aircraft[craft].pose.pos = anchor; w.aircraft[craft].pose.vel = vec3(0,0,0); w.aircraft[craft].revision += 1
+    place_pose(w.aircraft[craft].pose,world_point(anchor))
+    w.aircraft[craft].pose.vel = vec3(0,0,0); w.aircraft[craft].pose.throttle = 0; w.aircraft[craft].revision += 1
     injured = w.minute+1440*(1+draw1000000(w.seed,70,craft,w.minute)%3)
-    w.people[p].trip = -1; w.people[p].place = -1; w.people[p].state = .injured; w.people[p].injured_until = injured; w.people[p].pose.pos = anchor
+    w.people[p].trip = -1; w.people[p].place = -1; w.people[p].state = .injured; w.people[p].injured_until = injured
+    place_pose(w.people[p].pose,world_point(afloat))
+    w.people[p].pose.vel = vec3(0,0,0)
     w.people[p].action = Action(activity=.rest,purpose=.rescue,reason=reason,end_minute=w.minute+90,retry_minute=w.minute+90,failure_code="injured; harbor rescue dispatched")
-    w.rescues.push(RescueTask(person=p,craft=craft,aftermath=id,place=place,dispatch_minute=w.minute+90))
+    w.rescues.push(RescueTask(person=p,craft=craft,aftermath=id,place=place,dispatch_minute=w.minute+90,survivor=survivor))
     id
 
 divert_trip = (w: mut World, trip: int, destination: int) -> bool:
@@ -230,11 +255,24 @@ _guarded_rescue_minute = (w: mut World):
         w.rescue_day = day_index(w.minute)
         loop p in 0..6: w.rescue_spent[p] = 0
     loop i in 0..w.rescues.len():
-        if w.rescues[i].state == 2 or w.minute < w.rescues[i].dispatch_minute: continue
+        if w.rescues[i].state == 2: continue
         p = w.rescues[i].person; place = w.rescues[i].place
+        id = w.rescues[i].survivor
+        if w.rescues[i].state == 3:
+            trip = w.rescues[i].trip
+            advance_public_boat_trip(w,trip,w.tick)
+            if w.trips[trip].segment >= w.trips[trip].segment_ticks.len():
+                w.trips[trip].state = .arrived
+                w.trips[trip].terminal_minute = w.minute
+                w.rescues[i].state = 2
+            continue
         # (come ashore by other means meanwhile, a tow, a launch, his own feet: nobody to fetch. He was
         # given the boat's trip while he stood on a quay, in two places at once, and saves refused)
-        if w.people[p].place >= 0 or (w.rescues[i].state == 0 and w.people[p].trip >= 0):
+        if w.people[p].place >= 0 or w.people[p].far_visit >= 0 or (w.rescues[i].state == 0 and w.people[p].trip >= 0):
+            if id in w.war.survivors:
+                call_off_launch(w,id)
+                w.war.survivors[id].resolved = true
+                continue
             if w.rescues[i].state == 1 and w.rescues[i].trip in w.trips:
                 t = w.rescues[i].trip
                 w.trips[t].state = .arrived; w.trips[t].terminal_minute = w.minute
@@ -242,33 +280,49 @@ _guarded_rescue_minute = (w: mut World):
                 if w.people[p].trip == t: w.people[p].trip = -1
             w.rescues[i].state = 2
             continue
+        if w.minute < w.rescues[i].dispatch_minute: continue
         if w.rescues[i].state == 0:
             if public_boat_busy(w,place):
                 w.rescues[i].dispatch_minute = w.minute+30
                 w.people[p].action.end_minute = w.minute+30; w.people[p].action.retry_minute = w.minute+30
                 continue
-            start = w.harbors[place].buoy; pickup = w.aftermath[w.rescues[i].aftermath].pos
+            start = w.harbors[place].buoy
+            pickup = if id in w.war.survivors: w.war.survivors[id].at else: w.aftermath[w.rescues[i].aftermath].pos
             trip = w.next_trip; w.next_trip += 1
             w.trips[trip] = Trip(id=trip,actor=p,mode=.boat,state=.active,origin=place,destination=place,reason=Reason(purpose=.rescue,actor=p,destination=place),route=[start,pickup,start],cruise_mm_per_sec=8000,departed_tick=w.tick,last_tick=w.tick,eta_tick=w.tick)
-            configure_trip_timing(w,trip,false)
-            # Rescue boat has no aircraft landing phase; distance alone sets both legs.
-            loop s in 0..2:
-                w.trips[trip].segment_ticks[s] = max(1,int(ceil(f64(length(w.trips[trip].route[s+1]-w.trips[trip].route[s]))*60.0/8.0)))
-            w.trips[trip].eta_tick = w.tick+w.trips[trip].segment_ticks[0]+w.trips[trip].segment_ticks[1]
+            if not (id in w.war.survivors) or not rescue_course(w.trips[trip],w.harbors[place],pickup):
+                # Saves made on a simple two-leg run keep the same clock.
+                configure_trip_timing(w,trip,false)
+                ticks = rescue_leg_ticks(start,pickup)
+                w.trips[trip].segment_ticks = [ticks,ticks]
+                w.trips[trip].eta_tick = w.tick+2*ticks
             w.rescues[i].trip = trip; w.rescues[i].state = 1
             w.active_trips.push(trip)
         trip = w.rescues[i].trip
-        elapsed = w.tick-w.trips[trip].departed_tick
-        outward = w.trips[trip].segment_ticks[0]; inward = w.trips[trip].segment_ticks[1]
-        if elapsed >= outward:
-            w.people[p].trip = trip
-            alpha = clamp(f64(elapsed-outward)/f64(inward),0.0,1.0)
-            w.people[p].pose.pos = lerp(w.trips[trip].route[1],w.trips[trip].route[2],f32(alpha))
-        if w.tick < w.trips[trip].eta_tick: continue
-        w.trips[trip].state = .arrived; w.trips[trip].terminal_minute = w.minute
-        w.people[p].place = place; w.people[p].trip = -1; w.people[p].state = .injured
-        w.people[p].pose.pos = w.harbors[place].center+vec3(0,1.2,0)
-        if not (p in w.places[place].residents): w.places[place].residents.push(p)
+        advance_public_boat_trip(w,trip,w.tick)
+        pos = workboat_hull_pose(w.trips[trip]).pos
+        run = w.trips[trip]
+        seen = harbour_rescue(run)
+        pick = if seen: run.ferry_boarding_segment else: 1
+        landing = if seen: rescue_landing_leg(run) else: 1
+        if run.segment < pick: continue
+        if id in w.war.survivors and not w.war.survivors[id].resolved:
+            w.war.survivors[id].assigned_boat = -1
+            w.war.survivors[id].resolved = true
+            w.war.survivors[id].rescued_total = 1
+            w.war.survivors[id].destination = place
+        w.people[p].trip = trip
+        place_pose(w.people[p].pose,world_point(pos))
+        if run.segment <= landing: continue
+        if seen and run.segment < run.segment_ticks.len():
+            w.rescues[i].state = 3
+        else:
+            w.trips[trip].state = .arrived
+            w.trips[trip].terminal_minute = w.minute
+            w.rescues[i].state = 2
+        w.people[p].state = .injured
+        shore = if seen: boat_landing(w.harbors[place],true).0 else: w.harbors[place].center+vec3(0,1.2,0)
+        land_local_pilot(w,p,place,shore)
         if not w.rescues[i].billed:
             service = new_account(w,"rescue-{trip}")
             if w.rescue_spent[place] < 2000 and w.accounts[w.factions[0].account].cents >= 2000:
@@ -284,8 +338,7 @@ _guarded_rescue_minute = (w: mut World):
             obligation = seed_obligation(w,"rescue-{trip}",p,-1,.debt,w.minute+1440,w.minute+2880,2000,place)
             w.obligations[obligation].interest_enabled = false
             w.rescues[i].billed = true
-        w.rescues[i].state = 2
-        emit_event(w,.rescue,place,p,-1,w.trips[trip].reason)
+        emit_event(w,.rescue,place,p,-1,w.trips[trip].reason,pos=shore)
 
 _guarded_recovery_minute = (w: mut World):
     # Failed trips may have been removed from active list by the movement pass.
