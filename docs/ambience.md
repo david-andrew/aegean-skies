@@ -171,10 +171,15 @@ with the aircraft, so only relative motion gives another pilot's engine
 its passing shift in pitch. The low pass in the sample tool also includes
 the reflected sound off the water.
 
+When a taxi ends at a mooring, the last few turns have their own sound.
+The gaps between compression strokes open up and the valve gear rattles
+as the blades come to rest. The propeller eases back on the same beat.
+Aircraft already at rest stay quiet when you arrive or load a save.
+
 ## Comparing sound effects
 
 With an existing output folder, run `AV_SAMPLES=/path/to/folder SLOPPY_NO_AUDIO=1 sloppy --release tools/av_samples.jo`.
-The tool writes the four propeller, exhaust and exterior voices, rain, wind, two
+The tool writes the four propeller, exhaust, exterior and shutdown voices, rain, wind, two
 thunder distances and the synthesized shore instruments. Listen to the four
 `-run.wav` files to hear each motor under load. They use the actual cockpit
 mixer, including the different response times of the propeller and exhaust.
