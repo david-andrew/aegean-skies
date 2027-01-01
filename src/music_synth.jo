@@ -16,6 +16,7 @@ const MUSIC_BODY_SLOTS = 64
 const MUSIC_BODY_FRAMES = 8192
 const MUSIC_RENDER_BLOCK = 128
 const SOLO_WIND = 13
+const SOLO_BOW = 14
 
 enum MusicInstrument: strings, brass, flute, oboe, clarinet, bassoon, piano, harp, bouzouki, accordion, banjo, timpani, drums, bass, choir, trumpet
 
@@ -68,7 +69,7 @@ struct MusicVoice:
     noise_env = 1.0
     noise_decay = 1.0
     tremor = 0.0
-    solo_wind = false
+    solo = false
     thump = 0.0                     # (the 1920s upright: key and damper thumps, their level)
     thump_env = 0.0
     thump_low = 0.0
@@ -249,14 +250,16 @@ music_start = (s: mut MusicSynth, e: MusicEvent, age: int):
     bar = kind == .piano and e.section >= CELESTA and e.section <= XYLOPHONE
     head = (kind == .timpani and e.section == KETTLE) or (kind == .drums and e.section == BATTERY)
     plucked = ((kind == .harp or kind == .bass) and e.section == PIZZICATO) or (kind == .harp and e.section == HARP_HARMONIC)
-    solo = e.section == SOLO_WIND and (kind == .flute or kind == .oboe or kind == .clarinet or kind == .bassoon)
+    solo_wind = e.section == SOLO_WIND and (kind == .flute or kind == .oboe or kind == .clarinet or kind == .bassoon)
+    solo_bow = e.section == SOLO_BOW and kind == .strings
     strike: Strike? = if bar or head or plucked: concert_strike(e.section,e.pitch,hz) else: none
     upright = s.upright and kind == .piano and not bar
     blend = music_blend(s.models,if upright: MUSIC_UPRIGHT else: e.instrument,e.pitch,velocity)
     models = s.models
     parameter = (field: int) -> f64: music_parameter(models,blend,field)
     release = if let a = strike: int(a.release*f64(MUSIC_RATE)) else: max(400,int(parameter(1)*3.0*f64(MUSIC_RATE)))
-    if solo: release = max(release,min(3880,1450+e.duration/3))
+    if solo_wind: release = max(release,min(3880,1450+e.duration/3))
+    if solo_bow: release = min(release,5600)
     if age >= e.duration+release: return
     slot = -1
     loop k in 0..s.voices.len():
@@ -265,7 +268,8 @@ music_start = (s: mut MusicSynth, e: MusicEvent, age: int):
         slot = music_steal(s); s.stolen += 1
     mode = if kind == .piano or kind == .timpani or kind == .drums or kind == .harp or kind == .bouzouki or kind == .banjo or kind == .bass: 1 else: 0
     attack = min(parameter(0),max(0.004,f64(e.duration)/f64(MUSIC_RATE)*0.35))
-    if solo: attack = clamp(attack*0.63,0.009,0.086)
+    if solo_wind: attack = clamp(attack*0.63,0.009,0.086)
+    if solo_bow: attack = clamp(attack*0.57,0.014,0.098)
     loudness = parameter(7)*(if velocity < 45: pow(velocity/45.0,1.5) else: if velocity > 115: pow(velocity/115.0,1.4) else: 1.0)
     balances = [1.0,0.9,0.75,0.85,0.9,0.9,1.1,1.0,0.9,0.9,0.8,1.1,0.8,1.15,0.8,0.90]
     gain = 0.12*loudness*balances[e.instrument]
@@ -311,10 +315,10 @@ music_start = (s: mut MusicSynth, e: MusicEvent, age: int):
         s.voices[slot] = n
         return
     n.ring = if mode == 1: parameter(106) else: 0.0
-    if solo:
-        # The note gets its own air column. Slow movements in pressure share
-        # the unused second and third oscillator slots of this single player.
-        n.solo_wind = true
+    if solo_wind or solo_bow:
+        # Slow changes in pressure share the unused second and third
+        # oscillator slots of the single player.
+        n.solo = true
         n.phase2 = (0.13+phase_offset+0.67*f64(age)/f64(MUSIC_RATE))%1.0
         n.phase3 = (0.37+phase_offset+1.71*f64(age)/f64(MUSIC_RATE))%1.0
         n.vibrato_step = (4.65+0.87*phase_offset)/f64(MUSIC_RATE)
@@ -322,7 +326,13 @@ music_start = (s: mut MusicSynth, e: MusicEvent, age: int):
         n.noise_hz = if kind == .flute: 0.64 else: 0.37
         n.noise = if kind == .flute: 0.087 else: 0.029
         n.transient = if kind == .flute: 0.20 else: 0.065
-    if kind == .strings and e.section >= 1:
+        if solo_bow:
+            n.vibrato_step = (5.25+0.83*phase_offset)/f64(MUSIC_RATE)
+            n.vibrato_depth = 0.0094+0.0027*phase_offset
+            n.noise = 0.049; n.noise_hz = 0.56; n.transient = 0.17
+        if kind == .flute:
+            n.noise = 0.115; n.noise_hz = 0.38; n.transient = 0.31
+    if kind == .strings and e.section >= 1 and not solo_bow:
         # Broad score effort drives a tiny sharpward desk bias. No new audio-rate
         # oscillator: the existing unequal player vibratos also supply faint tremor.
         intensity = clamp((max(e.gain*e.mix_gain,e.end_gain*e.mix_end_gain)-0.40)/0.40,0.0,1.0)
@@ -407,6 +417,18 @@ music_start = (s: mut MusicSynth, e: MusicEvent, age: int):
                 s.body_clock += 1; s.wave_misses += 1
                 s.wave_keys[selected] = MusicBody(true,e.instrument,e.pitch,velocity,0,0,0,s.body_clock)
                 loop i in 0..2*MUSIC_TABLE: s.wave_cache[selected*2*MUSIC_TABLE+i] = s.waves[slot*2*MUSIC_TABLE+i]
+    if solo_wind and kind == .flute:
+        # Below the break the overblown second partial of the section can
+        # obscure the melody. Bring the air column's fundamental forward in
+        # phase, strongest as the player comes off the note. Change the
+        # private cycles after the cache copy so the other flutes stay put.
+        offset = (e.instrument*67+e.pitch*19)%MUSIC_TABLE
+        low = clamp((79.0-f64(e.pitch))/12.0,0.0,1.0)
+        loop i in 0..MUSIC_TABLE:
+            at = slot*2*MUSIC_TABLE+i
+            core = s.sine[(i+offset)%MUSIC_TABLE]
+            s.waves[at] = f32(f64(s.waves[at])*(1.0-0.35*low)+0.51*low*core)
+            s.waves[at+MUSIC_TABLE] = f32(f64(s.waves[at+MUSIC_TABLE])*(1.0-0.74*low)+0.76*low*core)
     if kind == .trumpet:
         s.lips[slot] = MusicLip(u64(23+e.start+e.pitch*1543+slot*43),0,0)
     if upright:
@@ -559,6 +581,8 @@ music_solo_render = (s: mut MusicSynth, k: int, n: mut MusicVoice, count: int):
     depth = n.vibrato_depth
     length = f64(n.duration)
     carried = min(1.0,length/8000.0)
+    bow = n.instrument == .strings
+    air = if n.instrument == .flute: min(1.0,length/21200.0) else: 0.0
     edge = if n.instrument == .flute and n.increment > 0.050: 0.076 else: 0.0
     loop i in 0..count:
         p = music_sine(sine,pressure)
@@ -570,9 +594,14 @@ music_solo_render = (s: mut MusicSynth, k: int, n: mut MusicVoice, count: int):
         breath = (0.064*p+0.029*r)*carried
         wave = music_sine(sine,vibrato)
         pulse = wave*min(1.0,f64(age)/5100.0)*(0.44+2.4*lean+0.15*p)
-        v = music_osc(waves,k,phase,morph)
-        s.body_work[i] = (v+edge*(v*v-0.5))*(1.0+breath+0.40*lean+0.041*pulse-0.16*x*carried)
-        delta = depth*(pulse+0.32*p+0.12*r+1.3*lean-0.24)
+        # Breath changes the colour of a sustained note as well as its pitch.
+        # A moving bow grips the string, settles, and lightens before the lift.
+        lift = air*(1.5*lean+0.089*p+0.07*pulse-0.35*x*x-0.14)
+        contact = if bow: 0.13+0.09*p+0.035*r else: max(0.0,0.96*lift)
+        v = music_osc(waves,k,phase,morph+(1.0-morph)*contact)
+        s.body_work[i] = (v+edge*(v*v-0.5))*(1.0+breath+0.40*lean+0.041*pulse-0.16*x*carried+lift)
+        onset = if bow: 0.008*max(0.0,1.0-f64(age)/1100.0) else: 0.0
+        delta = depth*(pulse+0.32*p+0.12*r+1.3*lean-0.24+lift)-onset
         phase += n.increment*(1.0+delta); phase -= f64(int(phase))
         vibrato += n.vibrato_step*(0.935+0.38*lean+breath); vibrato -= f64(int(vibrato))
         pressure += 0.67/f64(MUSIC_RATE); pressure -= f64(int(pressure))
@@ -584,7 +613,7 @@ music_solo_render = (s: mut MusicSynth, k: int, n: mut MusicVoice, count: int):
 
 music_wind_render = (s: mut MusicSynth, k: int, n: mut MusicVoice, count: int):
     if n.instrument == .trumpet: music_trumpet_render(s,k,n,count); return
-    if n.solo_wind: music_solo_render(s,k,n,count); return
+    if n.solo: music_solo_render(s,k,n,count); return
     kind = n.instrument
     phase = n.phase; phase2 = n.phase2; phase3 = n.phase3
     vibrato = n.vibrato; morph = n.morph
