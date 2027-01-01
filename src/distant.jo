@@ -36,6 +36,7 @@ struct Heard:
     trail: SoundSample[]                   # where it was (x, y, z) and when (w, seconds of game time)
     started = 0.0
     seen = 0.0                      # (the last time it was among the sources)
+    last: EngineSource? = none
 
 struct EngineSource:
     craft: int
@@ -165,50 +166,63 @@ _silence = (h: mut Hearing, i: int):
 # to a few kilometers, then dropping away, so far engines fade out instead of piling up
 _carry = (d: f64) -> f64: min(pow(60.0 / max(d, 15.0), 0.7), 2.0) * exp(-max(d - 2500.0, 0.0) / 1500.0)
 
+# A trip starts before takeoff and ends after taxiing. The cruise
+# setting for distant flight cannot stand in for a closed throttle
+# while the pilot lets the floats run down to the berth.
+traffic_motor = (trip:bool,surface:bool,throttle:f64) -> f64:
+    if trip and not surface and throttle<0.05:0.7 else:throttle
+
+traffic_motor_gain = (surface:bool,speed:f64) -> f64:
+    if surface:0.62+0.38*smoothstep(7.0,26.0,speed) else:1.0
+
+const MOTOR_COAST = 0.48
+
 # each frame: the engines about, heard by a listener at `ear` moving at `ear_vel`
 hear_engines = (h: mut Hearing, sources: EngineSource[], ear: vec3, ear_vel: vec3, t: f64, precise_ear:WorldPoint?=none):
     listener=precise_ear ?? world_point(ear)
     if not h.ready: return
     # keep each aircraft's recent path (a sample every twentieth of a second, twelve seconds back)
     loop src in sources:
+        if not src.on: continue
         k = -1
         loop i in 0..h.heard.len():
             if h.heard[i].craft == src.craft: k = i
         if k < 0:
-            if not src.on or f64(length(src.pos - ear)) > HEARING: continue
+            if f64(length(src.pos - ear)) > HEARING: continue
             h.heard.push(Heard(src.craft))
             k = h.heard.len() - 1
         h.heard[k].seen = t
+        h.heard[k].last = src
         tr = h.heard[k].trail
         if tr.len() == 0 or t - tr[tr.len() - 1].time >= 0.05: h.heard[k].trail.push(SoundSample(src.point ?? world_point(src.pos),t))
         loop h.heard[k].trail.len() > 2 and t - h.heard[k].trail[0].time > 12.0: h.heard[k].trail.remove_at(0)
     # the nearest few, by where their sound comes from now
     dist: (f64, int)[]
     loop i in 0..h.heard.len():
+        if h.heard[i].seen!=t and (h.heard[i].near_v<0 or t-h.heard[i].seen>=MOTOR_COAST):continue
         p, _ = _was(h.heard[i].trail, t)
-        dist.push((f64(length(world_delta(p,listener))), i))
+        # Give a working motor priority over one that is winding down.
+        dist.push((f64(length(world_delta(p,listener)))+(if h.heard[i].seen==t:0.0 else:HEARING*2), i))
     sort(dist, (x: (f64, int)) -> f64: x.0)
     keep = fill(false, h.heard.len())
     loop j in 0..min(VOICES, dist.len()): keep[dist[j].1] = true
     i = 0
     loop i < h.heard.len():
         hd = h.heard[i]
-        src = EngineSource(-1, vec3(0, 0, 0), vec3(0, 0, 0), 0.0, false, 1.0)
-        found = false
-        loop s in sources:
-            if s.craft == hd.craft:
-                src = s
-                found = true
-        # (gone from the world, or long out of hearing: forgotten)
-        if not found or (not keep[i] and t - hd.seen > 1.0) or f64(length(src.pos - ear)) > HEARING * 1.3:
+        # She can leave the traffic list in the same frame that she
+        # makes fast. Let the last note run down at her last position.
+        elapsed=t-hd.seen
+        if hd.last==none or elapsed<0 or elapsed>=MOTOR_COAST or (elapsed>0 and not keep[i]) or f64(length(hd.last!.pos-ear))>HEARING*1.3:
             _silence(h, i)
             h.heard.remove_at(i)
             keep.remove_at(i)
             continue
-        if not keep[i] or not src.on:
+        if not keep[i]:
             _silence(h, i)
             i += 1
             continue
+        src=hd.last!
+        coast=smoothstep(0.0,MOTOR_COAST,elapsed)
         if hd.voice != src.voice:
             _silence(h, i)
             h.heard[i].voice = src.voice
@@ -228,7 +242,7 @@ hear_engines = (h: mut Hearing, sources: EngineSource[], ear: vec3, ear_vel: vec
         # recedes, hear more of the low exhaust and its diffuse return.
         away = clamp(f64(dot(v,world_delta(p,listener)))/max(d*f64(length(v)),1.0),0.0,1.0)
         far = 1.0-(1.0-0.33*away)*(1.0-smoothstep(55.0, 1250.0, d))
-        base = src.tone * engine_note(src.throttle, src.true_speed)
+        base = src.tone * engine_note(src.throttle, src.true_speed)*(1.0-0.29*coast)
         pitch = base * doppler
         # (its image under the sea: the reflected sound, weaker, with its own path and Doppler)
         img = WorldPoint(p.x, -p.y, p.z)
@@ -255,7 +269,7 @@ hear_engines = (h: mut Hearing, sources: EngineSource[], ear: vec3, ear_vel: vec
             h.heard[i].near_r = ids[2]
             h.heard[i].far_r = ids[3]
         hd2 = h.heard[i]
-        fade = smoothstep(0.0,0.21,t-hd2.started)
+        fade = smoothstep(0.0,0.32,t-hd2.started)*(1.0-coast)
         level *= fade
         level2 *= fade
         move_world_sound(hd2.near_v, p, level * cos(far * PI * 0.5), 1000000000.0)
