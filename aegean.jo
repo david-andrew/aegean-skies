@@ -115,6 +115,7 @@ use 'src/trim.jo'
 use 'src/pilot_radio.jo'
 use 'src/grass.jo'
 use 'src/sound.jo'
+from 'src/rescue_sound.jo' import swim_splash, near_water
 use 'src/stairways.jo'
 use 'src/landing_stairs.jo'
 use 'src/ambience.jo'
@@ -242,6 +243,7 @@ use 'src/instrument_faces.jo'
 use 'src/cockpit_cabins.jo'
 use 'src/bailout.jo'
 use 'src/descent_view.jo'
+from 'src/survivor_view.jo' import SwimmerSignal, SIGNAL_LIFT, signal_muzzle
 use 'src/fabric.jo'
 use 'src/debugmenu.jo'
 use 'src/aircraft_picker.jo'
@@ -2735,7 +2737,7 @@ _terrace_room_role = (person: int) -> int:
 # time passing: the screen darkens, the scene's people and craft are folded back into the world,
 # the world's clock runs on in steps, and the screen comes back
 leisure_time_step = (dt: f64):
-    global skip, skip_run, me, folk_sync_t, follow, rain_move
+    global skip, skip_run, me, folk_sync_t, follow, rain_move, descent_camera
     bar_music_stop(bar_music)
     hush_audio(audio)
     hush_storm(storm_audio)
@@ -2875,6 +2877,10 @@ leisure_time_step = (dt: f64):
         done_now = skip.left == 0 and sos.skip_metres<=0.0 and patrol_wait_ticks == 0 and (not skip.visible or skip.waking or skip.visual_elapsed >= skip.visual_duration)
         if done_now:
             reset_skip_run()
+            if skip.after==5 and me.mode==.descent:
+                if let boat=pickup_in_sight():
+                    loop d in battle.descents:
+                        if d.person==living_world.player and not d.released: descent_sight_boat(descent_camera,d,boat)
             if skip.after == 2: finish_launch()
             if skip.after == 8: tender_repaired()
             if skip.after == 6: help_arrive()
@@ -3078,6 +3084,7 @@ swim_move = (move: vec2, dt: f64, strong: bool):
     _place_swimmer(st.pos)
     swim_tread = approach(swim_tread, if swim.effort > 0.05: 0.0 else: 1.0, 2.5, dt)
     if swim.splash:
+        if dbg.snd_world[4]: swim_splash(audio.rescue,swim.strokes,swim.effort)
         ahead = vec3(f32(sin(me.yaw)), 0, f32(cos(me.yaw)))
         at = vec3(me.pos.x, f32(swim.level), me.pos.z) + ahead * (if swim.strokes == 0: 0.0 else: 0.7)
         if swim.strokes == 0:
@@ -9583,6 +9590,7 @@ last_shots = 0
 plunge = 0.0
 plunge_v = 0.0
 slap_t = -1.0                       # (the last weak float slap that threw spray)
+pilot_in_sea = false
 MUZZLES: vec3[] = [vec3(-2.7, 1.7, -1.3), vec3(2.7, 1.7, -1.3)]
 
 aircraft_exchange_reason = (old: int, next: int) -> str:
@@ -18243,8 +18251,31 @@ help_capture_step = ():
 help_flare_at = vec3(0, 0, 0)
 help_flare_t = -100.0
 help_flare_dir = vec3(0, 0, 0)
+help_flare_wet = false
+help_flare_yaw = 0.0
+help_flare_muzzle = vec3(0,0,0)
+
+pickup_in_sight = () -> vec3?:
+    if sos.stage!=.coming or sos.need!=.pickup or sos.vessel<0: return none
+    k=vessel_index(vessels,sos.vessel)
+    if k<0: return none
+    boat=vessels.ships[k].position
+    if length(boat-me.pos)<100: boat else: none
+
+pilot_signal = () -> SwimmerSignal:
+    if me.mode!=.descent: return SwimmerSignal()
+    SwimmerSignal(age=if help_flare_wet:t-help_flare_t else: -1.0,yaw=help_flare_yaw,boat=pickup_in_sight())
+
 help_flare = (at: vec3, ahead: bool = false):
-    global help_flare_at, help_flare_t, help_flare_dir
+    global help_flare_at, help_flare_t, help_flare_dir, help_flare_wet, help_flare_yaw, help_flare_muzzle
+    help_flare_wet=false
+    if me.mode==.descent:
+        loop d in battle.descents:
+            if d.person!=living_world.player or d.released or d.phase!=.swimming: continue
+            help_flare_wet=true
+            help_flare_yaw=descent_camera.look.yaw+PI
+            help_flare_muzzle=signal_muzzle(d,me_fig,t+SIGNAL_LIFT,help_flare_yaw)
+    if frames(audio.rescue.flare)>0: play(audio.rescue.flare,0.51,delay=if help_flare_wet:SIGNAL_LIFT else:0.0)
     help_flare_at = at; help_flare_t = t; help_flare_dir = vec3(0, 0, 0)
     if ahead:
         _, d = screen_ray(vec2(f32(f64(screen_width()) * 0.5), f32(f64(screen_height()) * 0.5)))
@@ -18258,13 +18289,43 @@ help_flare_pos = (age: f64) -> vec3:
         up = 110.0 * rise - max(0.0, age - 3.0) * 4.5
         return help_flare_at + help_flare_dir * f32(80.0 * rise + max(0.0, age - 3.0) * 2.5) + vec3(0, f32(up), 0)
     up = if age < 3.0: 160.0 * rise else: 160.0 - (age - 3.0) * 6.0
-    help_flare_at + vec3(f32(age * 1.5), f32(up), 0)
+    (if help_flare_wet:help_flare_muzzle else:help_flare_at) + vec3(f32(age * 1.5), f32(up), 0)
+
+# The star is overhead almost at once. Leave the first curl of powder
+# above the hand, then thin the climbing trail as the wind carries it.
+draw_signal_smoke = (age: f64):
+    if age>7.0: return
+    trail=WorldParticles()
+    air=wind_now_vec()
+    loop i in 0..92:
+        # Close, overlapping puffs in the first ten metres, drawn
+        # farther apart as the plume widens above the swimmer.
+        k=f64(i)/3.0
+        ta=0.0015*k+0.00032*k*k+0.00076*pow(max(0.0,k-15.0),3.0)
+        if ta>age: break
+        since=age-ta
+        fade=(1.0-smoothstep(0.0,3.5+ta,since))/(1.0+1.2*since)
+        if fade<0.01: continue
+        p=help_flare_pos(ta)
+        windage=since*(1.0-exp(-since*0.35))
+        p+=air*f32(windage*0.43)+vec3(sin(k*0.69+age*2)*since*0.17,since*0.39,cos(k*1.3)*since*0.12)
+        radius=0.21+0.066*k+since*(0.35+0.084*sin(k*2.4))+0.14*max(0.0,k-15.0)
+        trail.items.push(WorldParticle(p,vec3(0,0,0),1,1,f32(radius),vec4(0.98,0.93,0.85,f32(0.48*fade)),precise=world_point(p),published=p,ready=true))
+    draw_curved_particles(trail,false)
+    if age>=0.17: return
+    flash=WorldParticles()
+    q=help_flare_muzzle
+    glow=f32(1.0-smoothstep(0.02,0.17,age))
+    flash.items.push(WorldParticle(q,vec3(0,0,0),1,1,0.60,vec4(2.5,1.4,0.5,glow),precise=world_point(q),published=q,ready=true))
+    flash.items.push(WorldParticle(q,vec3(0,0,0),1,1,1.65,vec4(1.0,0.26,0.10,0.54*glow),precise=world_point(q),published=q,ready=true))
+    draw_curved_particles(flash,true)
 
 draw_help_flare = (L: Light):
-    age = t - help_flare_t
+    age = t - help_flare_t - (if help_flare_wet:SIGNAL_LIFT else:0.0)
     ahead = f64(length(help_flare_dir)) > 0.5
     burn = if ahead: 22.0 else: 14.0
     if age < 0.0 or age > burn + 8.0: return
+    if help_flare_wet: draw_signal_smoke(age)
     cam = scene_camera()
     # (fired from the hills, by day: the trail of smoke it climbs on, which hangs and spreads after
     # it, and the star itself larger than a lamp, as a Very light's is, to be seen in the sun)
@@ -18283,7 +18344,7 @@ draw_help_flare = (L: Light):
     p = help_flare_pos(age)
     glow = f32(if age > burn - 2.0: (burn - age) * 0.5 else: 1.0)
     lamps = WorldParticles()
-    if ahead:
+    if ahead or help_flare_wet:
         d = f64(length(p - cam))
         lamps.items.push(WorldParticle(p, vec3(0, 0, 0), 1, 1, f32(max(0.9, d * 0.006)), vec4(vec3(1.0, 0.35, 0.18) * 2.0, glow), precise = world_point(p), published = p, ready = true))
         lamps.items.push(WorldParticle(p, vec3(0, 0, 0), 1, 1, f32(max(3.0, d * 0.022)), vec4(vec3(1.0, 0.22, 0.10), 0.45 * glow), precise = world_point(p), published = p, ready = true))
@@ -19369,7 +19430,7 @@ update_frame = (dt: f64, saves: bool = true):
     if me.mode == .descent:
         loop d in battle.descents:
             if d.person == living_world.player and not d.released:
-                descent_phase = d.phase
+                descent_phase = if d.overboard: .swimming else: d.phase
                 break
     pad_mode = if looking: PAD_SEATED else if title.open or paused or (ui != .none and not talk_on_foot) or notebook.open or show_chart: PAD_PANEL else if me.mode == .aboard: (if pc.state.on_water or pc.state.moored: PAD_WATER else if pc.state.on_ground: PAD_GROUND else: PAD_AIR) else if me.mode == .descent: (if descent_phase == .falling: PAD_FALLING else if descent_phase == .canopy: PAD_CANOPY else: PAD_SWIM) else if me.mode == .walking and swim.active: PAD_SWIM else: PAD_WALK
     lay_out_screen()                # (upright or on its side, a phone gets its own units)
@@ -20365,6 +20426,14 @@ update_frame = (dt: f64, saves: bool = true):
         if valid:
             me.pos = help_passenger_at(help_seat_pose().0, t)
             lt.place_pose(living_world.people[living_world.player].pose,world_point(me.pos))
+            across=t-sos.climbed-DROP_OFF
+            if across>0.0 and across<help_swim_s-0.45 and help_swim_hand(across)>help_swim_hand(across-dt):
+                if dbg.snd_world[4]: swim_splash(audio.rescue,help_swim_hand(across))
+                p=help_swim_at(across+0.47)
+                p.y=swell_at(f64(p.x),f64(p.z),t).x
+                emit(spray_ps,p,7,1.66,rgba(0.96,0.98,1.0,0.80),0.63,0.12,0.8,vec3(0,1,0))
+            if across>=help_swim_s and across-dt<help_swim_s and sos.by!=.pilot and sos.by!=.wingman:
+                if dbg.snd_world[7] and frames(audio.rescue.rail)>0: play(audio.rescue.rail,0.29)
     if not rope.tied and pc.state.moored and offshore == none: tie_up()
     dust_ps.update(dt)
     # debugging: F1 opens the panel; its standing switches
@@ -20497,10 +20566,18 @@ update_frame = (dt: f64, saves: bool = true):
         ,other_air=[loop p in air_events.pilots:AirContact(p.craft,p.state.position,p.state.velocity,p.capital,p.state.on_water,p.state.moored)]
     )
     zone_end()
+    global pilot_in_sea
+    if me.mode!=.descent: pilot_in_sea=false
     if me.mode==.descent:
         loop mut d in battle.descents:
             if d.person!=living_world.player or d.released:continue
             # Follow the pose that this frame draws, once the combat clock has advanced.
+            if d.phase==.swimming and not pilot_in_sea and d.age-max(0.0,d.wet)<0.20:
+                if dbg.snd_world[4]: swim_splash(audio.rescue,0)
+                splash=descent_render_pose(d,battle.render_alpha).position
+                splash.y=f32(swim_level(f64(splash.x),f64(splash.z)))
+                emit(spray_ps,splash,44,3.2,rgba(0.97,0.99,1.0,0.88),0.92,0.21,0.9,vec3(0,1,0))
+            pilot_in_sea=d.phase==.swimming
             held=descent_camera.look.distance
             if pad.on and descent_camera.ready and not menus_open():
                 descent_camera.look.yaw -= f64(pad.orbit.x) * touch_look_gain()
@@ -20730,6 +20807,9 @@ update_frame = (dt: f64, saves: bool = true):
     smoke_ps.update(dt)
     flying = me.mode == .aboard
     where = if flying: pc.state.position else: me.pos
+    boarding=sos.aboard and me.mode==.free and t-sos.climbed<DROP_OFF+help_swim_s+0.38
+    immersed=pilot_in_sea or (swim.active and swim.swimming and swim.diving<0.0) or boarding
+    near_water(audio.rescue,dt,immersed and not title.open and dbg.snd_world[4])
     shore = abs(f64(surface_height(f64(where.x), f64(where.z)))) * 8.0 + (if flying: f64(where.y) * 2.0 else: 0.0)
     # (the sounds go by the speed as designed: true speed / the speed scale)
     if not title.open and (fixed_step_run or title_handover_frame < 0 or frame_number() > title_handover_frame + 1):
@@ -20752,7 +20832,7 @@ update_frame = (dt: f64, saves: bool = true):
             offered = [loop v in world_ambience.sound.sources: "{v.kind}:{v.gain:.3}"]
             print("AMBIENCE frame {frame_number()} ear {ear.x:.0},{ear.y:.1},{ear.z:.0} hour {f64(lt.local_minute(living_world.minute))/60.0:.1} indoors {world_ambience.indoors} loops {playing} offered {offered} hits {world_ambience.sound.hits.len()}")
         if fixed_step_run or title_handover_frame < 0 or frame_number() > title_handover_frame + 3:
-            ambience_scene_step(world_ambience,living_world,vessels,towns,groves,ear,dt,flying and not pc.state.moored,wind_now_vec(),time_lapse=presentation.thermal.active)
+            ambience_scene_step(world_ambience,living_world,vessels,towns,groves,ear,dt,flying and not pc.state.moored,wind_now_vec(),time_lapse=presentation.thermal.active,rescue=sos.vessel)
             wildlife_voices(world_ambience,wildlife,ear)
             life_audio.update_life_audio(life_sound,living_world,ear,t,dbg.snd_world[3],flying,
                 (a: vec3,b: vec3) -> f64: ambience_obstruction(a,b,towns))
@@ -21304,7 +21384,7 @@ draw_world = (L: Light):
         draw_air_far(air_visual,all_air_traffic,L,t,battle)
         ci=combat_index(battle,living_world.people[living_world.player].craft)
         left=ci>=0 and battle.actors[ci].bailed
-        draw_combat_aircraft(combat_visual,battle,craft_models,L,t,if left:-1 else:living_world.people[living_world.player].craft,living_world.player,me_fig)
+        draw_combat_aircraft(combat_visual,battle,craft_models,L,t,if left:-1 else:living_world.people[living_world.player].craft,living_world.player,me_fig,pilot_signal())
         if reel.active: draw_newsreel(reel_view,reel,battle,vessels,vessel_view,L,t)
         draw_screening(screening,living_world,hotel,L,t,scene_camera())
         if (scenario_engagement(battle) or patrol.stage != .none) and ci>=0:
