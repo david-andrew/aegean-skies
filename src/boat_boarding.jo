@@ -25,6 +25,8 @@ import 'harbour_launch.jo' as launches
 import 'living_travel.jo' as travel
 use 'harbour_launch_types.jo'
 use 'air_gangway.jo'
+use 'ferry_plank.jo'
+from 'living_services.jo' import FerryPlace, ferry_places, ferry_waiting
 use 'berth_transfer.jo'
 from 'living_rescue_boat.jo' import harbour_rescue, rescue_landing_leg, RESCUE_RAIL
 from 'bailout.jo' import Descent
@@ -82,6 +84,9 @@ struct FerryRide:
     feet = vec3(0,0,0)
     yaw = 0.0
     passage_minutes = 0
+    phase = 0.0
+    stride = 0.0
+    sit = 0.0
 
 pilot_ferry = (w: lt.World) -> int:
     id = w.people[w.player].trip
@@ -118,39 +123,73 @@ pilot_ferry_pose = (w: lt.World, vessels: VesselFleet, steps: vec3[], id: int, e
     # Other passengers fill the benches from the stern. Reserve the last seat.
     at, yaw = boat_rider_seat_local(.motor_caique,services.FERRY_SEATS-1)
     seat = v.position+transform_dir(rotation_y(v.yaw),at)
-    # Give the boat time to finish turning alongside before the step across.
-    u = clamp((stage.1/60.0-2.0)/BOAT_STEP_SECONDS,0.0,1.0)
-    if phase==0 and not alongside: u = 0.0
-    if phase==2:
-        if stage.0>=0 and stage.0+1<trip.route.len() and length(trip.route[stage.0+1]-trip.route[stage.0])>0.5: u = 1.0
-        u = 1.0-u
-    if phase==1 or u>=1.0:
-        ride.seated = true; ride.feet = seat; ride.yaw = v.yaw+yaw-PI
-        ride.passage_minutes = ferry_open_minutes(w,trip,stage,v.position)
-    else:
-        d = if phase==0: seat-shore else: shore-seat
+    if phase==0 and not alongside:
+        ride.feet = shore
+        d = v.position-shore
         ride.yaw = atan2(f64(d.x),f64(d.z))
-        ride.climbing = u>0.0
-        ride.ashore = phase==2 and not ride.climbing
-        ride.feet = rider_climb_point(shore,seat,u)
+        return ride
+    if phase!=1:
+        if phase==2 and (stage.0+1>=trip.route.len() or length(trip.route[stage.0+1]-trip.route[stage.0])>0.5):
+            ride.ashore = true; ride.feet = shore; ride.yaw = v.yaw-PI*0.5
+            return ride
+        walk = ferry_step(v,shore,services.FERRY_SEATS-1,0,stage.1,stage.2,phase==2)
+        if walk.sit<1.0:
+            ride.yaw = walk.yaw
+            ride.climbing = not walk.ashore
+            ride.ashore = phase==2 and walk.ashore
+            ride.feet = if ride.climbing: walk.at else: shore
+            ride.phase = walk.phase; ride.stride = walk.stride; ride.sit = walk.sit
+            return ride
+    ride.seated = true; ride.feet = seat; ride.yaw = v.yaw+yaw-PI
+    ride.passage_minutes = ferry_open_minutes(w,trip,stage,v.position)
     ride
 
+draw_ferry_planks = (w: lt.World, vessels: VesselFleet, view: VesselView, steps: vec3[], L: Light, t: f64, extra: f64):
+    loop v in vessels.ships:
+        if v.kind!=.motor_caique or v.source_trip<0 or v.status!=.anchored or length(v.position-scene_camera())>300: continue
+        if not (v.source_trip in w.trips): continue
+        trip = w.trips[v.source_trip]
+        phase, alongside = boat_trip_rider_phase(w,trip,extra)
+        if phase==1 or not alongside: continue
+        leg,elapsed,span = workboats.boat_trip_stage(w,trip,extra)
+        if leg+1>=trip.route.len() or length(trip.route[leg+1]-trip.route[leg])>0.5: continue
+        place = if phase==2: trip.destination else: trip.origin
+        if place<0 or place>=steps.len(): continue
+        if let body = view.poses.get(v.id):
+            afloat = body
+            afloat[3] += vec4(render_origin(scene_camera()),0)
+            foot = transform_point(afloat,FERRY_PLANK_FOOT)
+            u = smoothstep(4.0,50.0,elapsed)*smoothstep(0.0,29.0,span-elapsed)
+            shore = lerp(foot,steps[place],f32(u))
+            draw_air_gangway(AirGangway(FERRY_PLANK_FOOT,FERRY_PLANK_FOOT,foot,shore),afloat,L,t)
+
+_ferry_footing = (f: mut Folk, walk: FerryStep, leaving: bool):
+    f.boat_step = if leaving: 4 else: 2
+    f.boat_step_t = walk.sit
+    f.boat_riding = true; f.shown = true; f.posture = 0; f.speed = 0.0
+    f.pos = walk.at; f.precise = world_point(walk.at); f.published = walk.at; f.precise_ready = true
+    f.yaw = walk.yaw; f.phase = walk.phase; f.stride = walk.stride
+
 # Update walking, stepping aboard, riding seated, and stepping ashore for active boat/ferry Folk.
-update_boat_riders = (folks: mut Folk[], w: lt.World, vessels: VesselFleet, towns: Town[], dt: f64, extra_ticks: f64 = 0.0, snap: bool = false):
-    # Count slots per vessel so multiple passengers on the same boat take distinct seats.
-    vessel_slots: {int: int} = {}
+update_boat_riders = (folks: mut Folk[], w: lt.World, vessels: VesselFleet, towns: Town[], dt: f64, extra_ticks: f64 = 0.0, snap: bool = false, steps: vec3[] = []):
+    bookings: {int: {int: FerryPlace}} = {}
     loop mut f in folks:
         trip_id = person_boat_trip(w, f.person)
         if trip_id < 0:
             if f.boat_trip >= 0 or f.boat_riding or f.boat_step != 0:
+                f.boat_child = none
                 f.boat_trip = -1; f.boat_riding = false; f.boat_vessel = -1; f.boat_step = 0; f.boat_step_t = 0.0
             continue
         trip = w.trips[trip_id]
         vid = WORKBOAT_ID_BASE + trip_id
         recovery = harbour_rescue(trip)
         if (trip.mode==.ferry or recovery) and vessel_index(vessels,ferry_id(trip.origin))>=0: vid = ferry_id(trip.origin)
-        slot = if let cur = vessel_slots.get(vid): cur else: 0
-        vessel_slots[vid] = slot + (if trip.mode==.ferry: services.ferry_seats(w,f.person) else: 1)
+        seat = FerryPlace()
+        if trip.mode==.ferry:
+            if not (trip_id in bookings): bookings[trip_id] = ferry_places(w,trip_id)
+            if let ticket = bookings[trip_id].get(f.person): seat = ticket
+        slot = seat.slot
+        f.boat_slot = slot; f.boat_child = none
         f.boat_trip = trip_id; f.boat_vessel = vid
         if adrift.adrift_index(w, trip_id) >= 0:
             f.boat_riding = true; f.boat_step = 3; f.shown = false
@@ -188,8 +227,8 @@ update_boat_riders = (folks: mut Folk[], w: lt.World, vessels: VesselFleet, town
                     swim = if u<0.27: lerp(from,elbow,f32(u/0.27)) else: lerp(elbow,rail,f32((u-0.27)/0.73))
                 k = clamp((elapsed-span+444.0)/396.0,0.0,1.0)
                 p = lerp(swim,seat_world,f32(smoothstep(0.58,0.89,k)))
-                steps = clamp(k/0.63,0.0,1.0)*9.0
-                rise = steps-0.071*sin(steps*TAU)
+                rungs = clamp(k/0.63,0.0,1.0)*9.0
+                rise = rungs-0.071*sin(rungs*TAU)
                 p.y = f32(lerp(-SWIM_DEPTH_DRAWN,f64(seat_world.y),rise/9.0)+0.17*sin(smoothstep(0.53,0.79,k)*PI))
                 f.boat_step = 5; f.boat_step_t = k; f.boat_riding = true; f.shown = true
                 f.pos = p; f.precise = world_point(p); f.published = p; f.precise_ready = true
@@ -197,11 +236,40 @@ update_boat_riders = (folks: mut Folk[], w: lt.World, vessels: VesselFleet, town
                 f.yaw = v.yaw+PI*0.5-PI*0.15*smoothstep(0.72,0.92,k)
                 continue
         is_ferry = trip.mode == .ferry or recovery
-        orig_shore = if trip.origin >= 0 and trip.origin < w.harbors.len(): geo.boat_landing(w.harbors[trip.origin], ferry = is_ferry).0 else: f.pos
-        dest_shore = if trip.destination >= 0 and trip.destination < w.harbors.len(): geo.boat_landing(w.harbors[trip.destination], ferry = is_ferry).0 else: f.pos
-        if towns.len() > 0:
-            orig_shore = vec3(orig_shore.x, f32(folk_ground_y(towns, f64(orig_shore.x), f64(orig_shore.z), f64(orig_shore.y))), orig_shore.z)
-            dest_shore = vec3(dest_shore.x, f32(folk_ground_y(towns, f64(dest_shore.x), f64(dest_shore.z), f64(dest_shore.y))), dest_shore.z)
+        # Reuse the same landing as the plotted boat and the player's
+        # crossing. No terrain query per seated passenger and frame.
+        place = if phase==2: trip.destination else: trip.origin
+        shore = f.pos
+        if phase!=1 and place>=0 and place<w.harbors.len():
+            if is_ferry and place<steps.len(): shore = steps[place]
+            else:
+                shore = geo.boat_landing(w.harbors[place],ferry=is_ferry).0
+                if towns.len()>0: shore.y = f32(folk_ground_y(towns,f64(shore.x),f64(shore.z),f64(shore.y)))
+        orig_shore = shore; dest_shore = shore
+        if is_ferry and vk>=0 and phase!=1:
+            leaving = phase==2
+            if not leaving and trip.ferry_boarding_segment>=0 and trip.ferry_boarding_segment<trip.route.len():
+                berth = trip.route[trip.ferry_boarding_segment]
+                orig_shore = ferry_waiting(shore,berth,seat.rank)
+            if alongside and (leaving or snap or f.boat_step==2 or length((f.pos-orig_shore).xz)<0.085):
+                leg,elapsed,span = workboats.boat_trip_stage(w,trip,extra_ticks)
+                v = vessels.ships[vk]
+                if leaving and (leg+1>=trip.route.len() or length(trip.route[leg+1]-trip.route[leg])>0.5):
+                    # Already clear when the boat turns away; the world
+                    # releases the ticket on the next minute boundary.
+                    elapsed = span
+                    if leg<trip.route.len():
+                        v.position = trip.route[leg]
+                        d = v.position-shore
+                        v.yaw = atan2(-f64(d.z),f64(d.x))
+                walk = ferry_step(v,shore,slot,seat.rank,elapsed,span,leaving)
+                if seat.child:
+                    f.boat_child = ferry_step(v,shore,slot+2,seat.rank-1,elapsed,span,leaving)
+                if walk.sit<1.0 or (seat.child and f.boat_child!.sit<1.0):
+                    _ferry_footing(f,walk,leaving)
+                    continue
+                phase = 1
+                f.boat_step = 3
         if snap:
             if phase == 0:
                 f.boat_step = 1; f.boat_riding = false; f.shown = true; f.posture = 0; f.stride = 0.0; f.speed = 0.0
@@ -221,7 +289,7 @@ update_boat_riders = (folks: mut Folk[], w: lt.World, vessels: VesselFleet, town
                     f.precise = world_point(f.pos); f.precise_ready = true
                 dx = f64(orig_shore.x) - f.precise.x; dz = f64(orig_shore.z) - f.precise.z
                 hd = sqrt(dx * dx + dz * dz)
-                if hd > 0.45:
+                if hd > (if is_ferry: 0.07 else: 0.45):
                     spd = 1.5
                     step_d = min(hd, min(0.25, spd * max(dt, 0.001)))
                     np, nyaw = folk_walk_toward(towns, f.precise, orig_shore, step_d, dt)
@@ -323,11 +391,9 @@ draw_boat_riders = (folks: Folk[], vessels: VesselFleet, vessel_view: VesselView
             loop f in folks:
                 if f.boat_vessel==v.id and f.boat_step==5: turn = 0.77*(1.0-smoothstep(0.62,0.96,f.boat_step_t))
             draw_figure_at(ferry_boatman!,hull*translation(helm)*rotation_y(PI),0.0,0.0,L,t,arms=vec2(0.93,1.01),elbows=vec2(0.43,0.32),head_yaw=-turn,render_local=true)
-    vessel_slots: {int: int} = {}
     loop f in folks:
         if not f.boat_riding or not f.shown: continue
-        slot = if let cur = vessel_slots.get(f.boat_vessel): cur else: 0
-        vessel_slots[f.boat_vessel] = slot + (if f.person in with: 3 else: 1)
+        slot = f.boat_slot
         if f64(length(f.pos - cam)) > BOAT_RIDER_DRAW_DIST: continue
         if not sphere_in_frustum(f.pos + vec3(0, 1.0, 0), 3.0, origin, planes): continue
         if f.boat_step == 5:
@@ -339,8 +405,14 @@ draw_boat_riders = (folks: Folk[], vessels: VesselFleet, vessel_view: VesselView
                     vk = vessel_index(vessels,f.boat_vessel)
                     if vk>=0: draw_caique_climb(f,vessels.ships[vk],hull,L,t)
         else if f.boat_step == 2 or f.boat_step == 4:
-            draw_figure(f.fig, f.pos, f.yaw, f.phase, 0.3, L, t, arms = vec2(2.1, 2.1))
-            if f.person in with: draw_figure(with[f.person], f.pos - vec3(f32(sin(f.yaw) * 0.75), 0, f32(cos(f.yaw) * 0.75)), f.yaw, f.phase + 1.3, 0.4, L, t)
+            if station_ferry(f.boat_vessel):
+                sit = f.boat_step_t
+                draw_figure(f.fig,f.pos,f.yaw,f.phase,f.stride,L,t,posture=if sit>0.0: 1 else: 0,settle=sit)
+                if let c = f.boat_child:
+                    if f.person in with: draw_figure(with[f.person],c.at,c.yaw,c.phase,c.stride,L,t,posture=if c.sit>0.0: 1 else: 0,settle=c.sit)
+            else:
+                draw_figure(f.fig, f.pos, f.yaw, f.phase, 0.3, L, t, arms = vec2(2.1, 2.1))
+                if f.person in with: draw_figure(with[f.person], f.pos - vec3(f32(sin(f.yaw) * 0.75), 0, f32(cos(f.yaw) * 0.75)), f.yaw, f.phase + 1.3, 0.4, L, t)
         else:
             if let hull = vessel_view.poses.get(f.boat_vessel):
                 vk = vessel_index(vessels, f.boat_vessel)
