@@ -66,7 +66,7 @@ in origin custody, before the scene's rescue or tow. Salvage preserves each clie
 and source, with the loss retained historically. A job with no surviving load closes and
 refunds its unpaid reward. A partial delivery pays only for the surviving share.
 
-Decisions, worker selection, economic rules and world ticks run per game minute (2 seconds).
+Decisions, worker selection, economic rules and world ticks run per game minute (4 seconds at normal speed).
 The existing 60 Hz scene clock advances walking and aircraft physics. The notebook's live
 entries name the worker, cargo location or blockage; it is a projection, not another scheduler.
 
@@ -74,6 +74,19 @@ Some jobs are errands of the islands (`src/errands.jo`, glossary "Errands of the
 mail bag, the morning papers, ice, sponges and the nurse, posted by the one whose work it is at
 its hour as ordinary sealed or passenger jobs, with `cause.beneficiary` naming who meets the
 aircraft, so the dock handover above applies unchanged. `World.errands` keeps what each is.
+
+At five, the printer seals Porto Vecchio's local lead story and that morning's legal market
+prices into the bundle. The island keeps publishing its own news. Copies there include the
+Porto sheet only after the receiver signs, even if someone has already bought the local paper.
+It gives the time of printing and the time and name on the receipt. An unsigned or lost
+bundle never reaches the tables.
+
+The receiver reads it at handover. A visitor can read it at the café, and the pilot at the
+café or a paper stand. A reader can mention one quotation in conversation. It keeps the
+press time when passed on, can inform a pilot's choice of a return cargo, and never promises
+stock or a sale at that price. The sheets come off the tables at midnight. The usual rules
+for remembered prices still apply. See [the delivery tests](../tests/errands_test.jo) and
+[the tests of what readers learn](../tests/courier_test.jo).
 
 ## Accessors and save contract
 
