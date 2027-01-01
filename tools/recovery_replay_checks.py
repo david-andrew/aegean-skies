@@ -8,7 +8,7 @@ from pathlib import Path
 from porto_replay import Frame
 from replay_fuel import fuel_accuracy
 
-LAST = {"sea": 24683, "shore": 16000, "radio": 23300, "swimmer": 15420, "late": 17360}
+LAST = {"sea": 25759, "shore": 16000, "radio": 23300, "swimmer": 15420, "late": 17360}
 ZERO = (0.0, 0.0, 0.0)
 HZ = 60
 

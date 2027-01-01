@@ -25,7 +25,7 @@ EXCERPTS = (
     ("Engine failure", ((2840, 3020, 2),)),
     ("Ditching and R/T", ((3040, 3150, 2),)),
     ("The launch comes out from Porto", ((5390, 6700, 2),)),
-    ("Repair and take-off", ((19800, 20800, 2), (20802, 23988, 12), (23990, 24680, 2))),
+    ("Repair and take-off", ((20876, 21876, 2), (21878, 25064, 12), (25066, 25756, 2))),
 )
 
 
