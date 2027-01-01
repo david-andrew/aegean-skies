@@ -70,12 +70,22 @@ held there. Coasters give way to the player's aircraft and the world's moored on
 (`far_air_hazards`), never to traffic only the scene draws. Aircraft use the existing traffic/scene lease.
 Walking, wages, local scene admission and figures exclude people bound to an aircraft or boat.
 
-A laden coaster's crew turn to her first box at the minute that finds her within 100 m of her
-lane's end (`FarJourney.unload_tick`), and the receipt records the box (`FarVehicle.landed`: the
-voyage, the tick, the place, its source and portion, and when they turned to). The
-[first box](glossary/README.md#first-box) hand-over on her deck follows from those and the tick
-alone (`src/far_unloading.jo`): a hold at sea extends the wait, an empty call or a refused load
-shows nothing, and drawing it moves no goods.
+A laden coaster's hands open the hold within 100 m of the lane end. The
+[first box](glossary/README.md#first-box) keeps its source and portion through a hold,
+a save and the hand-over. At a small port the ship hands it straight to the market.
+
+Kalyrassa and Orenthessa each have one double-ended motor lighter. Only a loaded merchant
+arrival can call her. The ship waits in its own berth and keeps custody until she comes
+alongside. A second arrival must wait. Two people from the district workforce take the
+boat and pier shifts and earn an eighth of the freight from the carrier's purse, limited
+to the available balance. The ship can sail again after its normal turn-round.
+
+The buyer already paid at the shipping counter. Its goods move from the ship's hold into
+the lighter, still unavailable to trade or eat. Each passage has a surveyed length and
+time to gather way and slow under the crane. The market receives the original lots, the
+order and the carried news when the clerk takes delivery. The trader can say the lighter
+is out, but only reports landed goods after that receipt. A full counter leaves the goods
+on the boat. No one's presence is required for a delivery.
 
 Each port has room for all its published services at once. The route bake sounds the
 last 640 m at metre intervals. It tries the whole hull on arrival and departure, including
