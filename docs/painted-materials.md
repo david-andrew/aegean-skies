@@ -65,6 +65,20 @@ scree; broad exposed patches and steep cliffs retain limestone. This replaces
 the narrow ridge-dependent vegetation cutoff that produced pale scar streaks.
 The same material runs on the original islands and streamed mainland.
 
+At a steep fall the cliff takes its bearing across 35 metres of the
+height map. Opposite sides of a joint on a sheer wall then agree about
+where the sun is. Each streamed patch stops its samples at its own edge.
+The original triangle normal still lights shallow rock. Short shelves,
+shade under the lip and the scrub along it follow the same bedding.
+In raking light the beds break up the shadow boundary. Their relief
+fades with projected size, before the detail can shimmer. This changes
+the material only. Heights, water depth and contacts keep their values.
+
+Check the low sun from a boat at Agios Nikolaos with
+`AEGEAN_VIEW_AT="4220 52 -4580 4480 71 -4300 8.2"`,
+`AEGEAN_SKY_DAYS=18.375885` and `AEGEAN_WEATHER=clear`.
+Add `AEGEAN_VIEW_GLIDE="-30 0 16"` to pass the headland.
+
 Sea body colour has a separate optical-depth ramp: open shelves reach the deep
 blue palette at 12 m, sheltered coves retain a 24 m ramp. Physical bathymetry,
 seabed transparency, shoreline opacity, waves, wakes and shelter data are
