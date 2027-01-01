@@ -131,15 +131,13 @@ marches distance steps in metres, refined only near the surface.
   brush dabs and step longer to a coarser tolerance: at kilometres across that detail
   showed nothing and cost redfox medium about 2 ms near a storm (the shelf keeps both
   for its ragged lit lip, a medium and high feature: on low it goes plain too, every
-  storm body marches coarser, and the rain veil and shafts take fewer samples, which
-  brought a near storm on redfox low from +3.9 to +2.1 ms over the old storm's). The
+  storm body marches coarser, and the broad rain veil takes two samples). The
   strokes and dabs are keyed to the low-resolution pixel
   they land in, never finer, so they don't flicker pixel by pixel on shaded sides. The strokes live in the shader, not the
   atlas: every RGBA8 texel already holds four forms.
 
-The third-resolution colour target, depth reconstruction, edge repair, decks,
-rain and fog are as before. The visibility veil for blended effects
-(`src/cloud_transparency.jo`) marches the same forms.
+The visibility veil for blended effects (`src/cloud_transparency.jo`) uses the
+same rain columns and weather layers, clipped to each effect's own depth.
 
 ## Shadows (`src/cloud_shadow.jo`, `src/cloud_shadow_map.jo`)
 
@@ -193,7 +191,9 @@ The fade:
 - Things well above the cloud bases are not shaded: 400 to 1800 m over the
   condensation level near the camera. That covers an aircraft over the field
   and high peaks. The map holds coverage only, no heights.
-- Shadows fade out with a low sun, and at the map's edge.
+- Shadows fade as the sun sets, at the map's edge and with the visibility of
+  the surface through the air. This keeps a distant bank of cloud from
+  casting a dark outline across the haze on the horizon.
 
 The map is redrawn every 8 frames on low and medium (2 on high), sooner when
 the camera has moved 600 m or the sun has turned. It is anchored in the world,
@@ -238,14 +238,17 @@ All shaders stay within WebGL2's guaranteed limits (`tools/check_web_shaders.cjs
   aircraft (`src/storm_sound.jo`) at that speed times the speed scale, so a strike 10 km
   off is heard some 9 s after its flash, out to 25 km, its roll made loud enough to stand
   8 dB or so over the cockpit's engine, wind and rain.
-- **Rain shafts** (weather kind 8): a few dark columns and curtains under the
-  storm's core, clear air between, the lower rain carried downwind (the layer's
-  box turns with the storm's wind), streaked, and ragged scud hanging under the
-  base. The march holds to their cylinder, six samples. The squall's veil is
-  thinner under a storm.
-- **Rain inside and under a storm.** A second, denser set of streaks; streaks
-  follow the airflow and lengthen with speed. Beads on the windscreen in the
-  cockpit. Near a storm's core the view closes in, darker and greyer.
+- **Rain shafts** (weather kind 8) lean with the wind. The shader intersects
+  each sight line with each column separately and clips it at the shore,
+  the sea or the cloud base. Three Gaussian quadrature points along each
+  chord integrate the falloff from the core to the edge. Even a narrow
+  curtain seen from miles away gets all three. The torn cloud below the
+  ceiling has its own shallow layer. In the broad veil between columns,
+  long steps average the folds they cross to avoid radiating streaks.
+- **Rain inside and under a storm.** The drops drift with accumulated wind
+  and stretch in the slipstream. On the glass, beads follow airflow and
+  gravity across the windscreen and side panes. Near the core the view
+  closes in, darker and greyer.
 - **Inside a cloud.** The mist carries darker and lighter masses at a few tens of
   metres, sampled along the view in world metres, so they rush past with speed and
   turbulence. `CLOUD_INSIDE_SIZE`, `_CONTRAST` and `_BRIGHTNESS` tune it;
