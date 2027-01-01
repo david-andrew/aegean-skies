@@ -2254,7 +2254,7 @@ On the rivers branch until it lands.
   `billow_vertex`) and painted with the crowns' deep emerald/pine palette and 3D octahedral leaf tufts;
   near and mid-range crowns
   use true-spherical sculpted 12-sided 3-ring domes (morphed seamlessly from the 8-sided 2-ring mesh
-  across 250–190 m) with 5 protruding round 8-sided 3-ring lobes growing gently over 130–50 m while
+  across 250–190 m) with 5 protruding round 8-sided 4-ring lobes growing gently over 130–50 m while
   the core dome tucks slightly underneath (`env_dome=0.92`), drawn solid with Early-Z (`billow_near_solid_sh`, zero
   view-dependent edge re-cutting or hexagonal facets), lifted sunlit-foot occlusion (`open=clamp(up*1.35+0.14,0,1)` matched continuously at 250 m so closed woods knit together without 360-degree dark marble halos), luminance-matched flat bands smoothly over 80–220 m ([Crowns](#crowns), banded), and 3D object-space leaf-tuft cushion modelling with inner foliage pockets below 95 m. Direct sun on 3D canopy billows, shells and grove crowns fades cleanly to shade across `sun_dir.y = -0.02..0.12` on the CPU so dusk woods never glow after sunset. Clumps keep partial canopy-sheet texture down to 320 m so mid-range woods never expose bald smooth domes before crowns cover them. Its light is grouped as a painter groups a wood's values: near,
   every dome has its own light and deep hollows; from a few hundred metres a crown takes most
@@ -2281,6 +2281,17 @@ On the rivers branch until it lands.
   mass or a clump stands only where the wood covers its middle, so a small wood is crowns on
   the sheet. The old islands' woods are the same domes standing on the ground (no sheet is
   lifted there: their woods are small, and the ground's paint of the crowns is the floor).
+- **On foot** the nearest crowns become individual trees. Within 125 m each crown narrows and
+  lifts onto a forked stem. The lobes close underneath, and the broad masses sink below the
+  ground. In the mainland woods the same canopy rise controls the leaf litter and the shorter
+  grass. From inside the wood the ground draws ahead of those broad masses to hide them early.
+  The pilot and the follow camera respect the trunk at its published root. The sun view projects
+  the nearby trees with the buildings, using inset silhouettes. Roots leave with their terrain
+  slots. Offscreen travel never uses the drawing cache.
+- **Near trees** live in `src/woodland.jo`, `src/woodland_roots.jo` and `src/woodland_shade.jo`.
+  See `woodland_floor` in `src/terrain.jo`, `grass_ground_and_rise` in `src/grass.jo` and
+  `tests/woodland_test.jo`. For a comparison without the trees' cast shadows set
+  `AEGEAN_WOOD_SHADOW=0`.
 - **Code:** `src/canopy.jo` (`wood_cover`); `src/world_terrain.jo` (the sheet:
   `world_shell_vertex`, `world_shell_fragment`, `canopy_floor`; the billows: `billow_make`,
   `billow_top`, `billow_vertex`, `billow_fragment`, `billow_mesh`, `billow_gather`,
