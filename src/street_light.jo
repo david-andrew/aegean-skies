@@ -1,0 +1,230 @@
+# The light that reaches a street from a real lantern or window. Keep its
+# position with the mesh that carries the glass. Far town glows and the
+# charted sea lights are a different job (town_lights.jo).
+use 'town_shadow.jo'
+use 'render_space.jo'
+use 'depth_space.jo'
+
+struct StreetGlass:
+    at: vec3
+    reach: f32                  # metres, negative for light from a room
+
+# Alpha is the same material mark obj_finish_light uses at dusk. Group
+# the connected faces of one lit opening, including the spherical globes
+# of the southern ports. A red buoy is not a porch light.
+street_glass = (vs: Vertex3D[], start: int = 0) -> StreetGlass[]:
+    lights: StreetGlass[]
+    j = start
+    loop j < vs.len():
+        c = vs[j].color
+        if c.w >= 0.9 or c.w < 0.4 or (c.w < 0.65 and c.x > 0.4):
+            j += 3
+            continue
+        lo = vs[j].pos; hi = lo
+        finish = j
+        loop finish+2 < vs.len() and vs[finish].color == c:
+            a = vs[finish].pos; b = vs[finish+1].pos; d = vs[finish+2].pos
+            # The first two faces of a box are opposite (and may
+            # be a full window apart). A second *coplanar* pane in
+            # a canal arcade may also follow without a colour change.
+            if finish > j and dot(vs[j].normal,vs[finish].normal) > 0.99:
+                gap = max(max(lo-a,a-hi),vec3(0,0,0))
+                if dot(gap,gap)>0.25: break
+            lo = min(lo,min(a,min(b,d))); hi = max(hi,max(a,max(b,d)))
+            finish += 3
+        h = hi.y-lo.y
+        if h > 0.16:
+            reach = if c.w >= 0.77: 11.0 else: if c.w >= 0.65: 8.0 else: -clamp(3.1+h*1.4,3.2,6.3)
+            lights.push(StreetGlass((lo+hi)*0.5,reach))
+        j = max(finish,j+3)
+    lights
+
+street_windows = (lights: mut StreetGlass[], panes: StreetGlass[], model: mat4):
+    loop pane in panes: lights.push(StreetGlass(transform_point(model,pane.at),pane.reach))
+
+# Repeat every 64 cells. A 1024 metre render-origin shift leaves the
+# time at which a room lights up and the colour of its light unchanged.
+street_hash = (c: vec2) -> f32:
+    q = c - floor(c / 64.0) * 64.0
+    h = fract(q * vec2(0.1031, 0.1030))
+    h += vec2(dot(h, vec2(h.y + 33.33, h.x + 33.33)))
+    fract((h.x + h.y) * h.x)
+
+street_phase = (p: vec3) -> f32:
+    street_hash(floor(p.xz * 0.25) + floor(p.y * 0.25) * vec2(17.0, 31.0))
+
+street_dusk = (sy: f32, phase: f32, lamp: f32) -> f32:
+    onset = mix(mix(0.06, -0.14, phase), mix(0.085, -0.015, phase), lamp)
+    band = mix(0.022, 0.026, lamp)
+    1.0 - smoothstep(onset-band, onset+band, sy)
+
+# Project the two tangents to the light's circle in the x,z (or y,z)
+# plane. A box around a lamp just beside the eye can cover the whole
+# screen even when the pool itself is entirely out of sight.
+street_interval = (x: f32,z: f32,r: f32,scale: f32) -> vec2:
+    if z <= -r: return vec2(1,-1)
+    d = x*x+z*z-r*r
+    if d <= 0: return vec2(-1,1)
+    arm = sqrt(d)
+    a = abs(x)
+    # z <= r puts the outer tangent behind the eye.
+    l = (a*arm-z*r)*scale/max(z*arm+a*r,0.000001)
+    h: f32 = 1
+    if z > r: h = (a*arm+z*r)*scale/max(z*arm-a*r,0.000001)
+    l = max(-1.0,l-0.0001); h = min(1.0,h+0.0001)
+    if x < 0: vec2(-h,-l) else: vec2(l,h)
+
+street_bounds = (center: vec4, radius: f32, scale: vec2) -> vec4:
+    xy = center.xy/scale
+    x = street_interval(xy.x,center.w,radius,scale.x)
+    y = street_interval(xy.y,center.w,radius,scale.y)
+    vec4(x.x,y.x,x.y,y.y)
+
+struct StreetBeam:
+    bounds: vec4
+    source: vec4                # xyz relative to eye, w inverse squared range
+    flame: vec4                 # rgb, 1 for a lantern, 0 for a room
+    second: vec4
+    other: vec4
+struct StreetLight:
+    depth: Texture
+    rays: mat4
+    cam: vec3
+    ab: vec2
+    pixel: vec2
+struct StreetSample:
+    pos: vec4
+    ndc: vec2
+    source: vec4
+    flame: vec4
+    second: vec4
+    other: vec4
+
+street_vs = (v: StreetCorner, b: StreetBeam, u: StreetLight) -> StreetSample:
+    p = mix(b.bounds.xy,b.bounds.zw,v.xy)
+    StreetSample(vec4(p,0,1),p,b.source,b.flame,b.second,b.other)
+
+street_wash = (to: vec3,d2: f32,edge: f32,normal: vec3,flame: vec4) -> vec3:
+    lamp = flame.w
+    dir = to / sqrt(max(d2,0.04))
+    # A hood over the lantern. Some light also comes back off the
+    # paving onto a shaded sleeve or under the window's stone sill.
+    down = smoothstep(-0.72,0.12,dir.y)
+    bounce = mix(0.29,0.14,lamp)
+    face = mix(bounce,1.0,smoothstep(-0.12,0.91,dot(normal,dir)))
+    wash = edge*edge/(1.0+d2*mix(0.31,0.068,lamp))
+    flame.rgb*(face*wash*mix(0.16,1.0,down))
+
+street_fs = (i: StreetSample, u: StreetLight) -> vec4:
+    uv = i.ndc*0.5+vec2(0.5,0.5)
+    raw = sample(u.depth,uv).x
+    ray = (u.rays*vec4(i.ndc,1,0)).xyz
+    t = world_depth_decode(raw,u.ab)
+    p = ray*t
+    to = i.source.xyz-p
+    d2 = dot(to,to)
+    edge = max(0.0,1.0-d2*i.source.w)
+    alt = i.second.xyz-p
+    a2 = dot(alt,alt)
+    rim = if i.second.w > 0.0: max(0.0,1.0-a2*i.second.w) else: 0.0
+    if edge+rim <= 0.0: discard()
+    tx = world_depth_decode(sample(u.depth,uv+vec2(u.pixel.x,0)).x,u.ab)
+    ty = world_depth_decode(sample(u.depth,uv+vec2(0,u.pixel.y)).x,u.ab)
+    normal = town_receiver(u.rays,ray,u.pixel,t,tx,ty)
+    # An oil light catches a stone step. Below the quay the dark
+    # water takes a narrow reflection instead of a broad orange patch.
+    above = mix(0.09,1.0,smoothstep(0.25,0.90,u.cam.y+p.y))
+    c = street_wash(to,d2,edge,normal,i.flame)*above
+    if rim > 0.0:
+        # Exactly the same screen blend as two separate lights.
+        c += (vec3(1,1,1)-c)*street_wash(alt,a2,rim,normal,i.other)*above
+    vec4(c,1)
+
+street_on = env("AEGEAN_STREET_LIGHT") != "0"
+street_sh = Shader()
+street_quad = Mesh()
+street_buf: InstanceBuffer[StreetBeam]
+street_beams: StreetBeam[]
+street_frame = -1
+street_chart = vec3(0,0,0)
+street_vp = mat4()
+street_scale = vec2(1,1)
+street_sun: f32 = 1.0
+
+init_street_light = ():
+    global street_sh,street_quad,street_buf
+    if not street_on or __soft: return
+    street_sh = make_shader(shader(street_vs,street_fs))
+    street_quad = mesh([StreetCorner(vec2(0,0)),StreetCorner(vec2(1,0)),StreetCorner(vec2(0,1)),StreetCorner(vec2(1,1))],[u32(0),u32(1),u32(2),u32(2),u32(1),u32(3)])
+    empty: StreetBeam[]
+    street_buf = instance_buffer(empty)
+
+street_begin = (sun: vec3) -> bool:
+    global street_frame,street_chart,street_beams,street_vp,street_scale,street_sun
+    if not street_on or not __post_active or __soft or scene_warp_b.x > 0: return false
+    street_sun = normalize(sun).y
+    if street_sun >= 0.111: return false
+    street_frame = frame_number()
+    street_chart = render_origin(scene_camera())
+    street_vp = render_view_proj(street_chart)
+    r = render_rays(street_vp)
+    street_scale = vec2(1.0/length(r[0].xyz),1.0/length(r[1].xyz))
+    street_beams.clear()
+    true
+
+street_emit = (p: vec3, reach: f32, eye: vec3, dim: f32, signal: vec3 = vec3(0,0,0)):
+    global street_beams
+    d = p-eye
+    d2 = dot(d,d)
+    lamp = reach > 0
+    range = if lamp: 210.0 else: 115.0
+    if d2 >= range*range: return
+    clip = street_vp*vec4(p,1)
+    if clip.w < -abs(reach): return
+    rect = street_bounds(clip,abs(reach),street_scale)
+    if rect.x >= rect.z or rect.y >= rect.w: return
+    fade = 1.0-smoothstep(range*0.55,range,sqrt(d2))
+    color = signal
+    if signal.x == 0.0:
+        phase = street_phase(p)
+        on = street_dusk(street_sun,phase,if lamp: 1.0 else: 0.0)
+        if on*fade < 0.001: return
+        tint = mix(vec3(1.0,0.47,0.16),vec3(1.0,0.64,0.31),fract(phase*17.31))
+        power = if reach > 10: 0.87 else: if lamp: 0.64 else: 0.41
+        color = tint*f32(power*on)
+    source = vec4(d,1.0/(reach*reach))
+    flame = vec4(color*f32(dim*fade),if lamp: 1.0 else: 0.0)
+    # Under two adjoining lanterns both lights can fill the view. Reuse
+    # the depth and the surface normal there, keeping small panes separate.
+    if (rect.z-rect.x)*(rect.w-rect.y) > 2.0:
+        loop k in 0..street_beams.len():
+            q = street_beams[k].bounds
+            if street_beams[k].second.w == 0 and (q.z-q.x)*(q.w-q.y)>2.0:
+                street_beams[k].bounds = vec4(min(rect.xy,q.xy),max(rect.zw,q.zw))
+                street_beams[k].second = source
+                street_beams[k].other = flame
+                return
+    street_beams.push(StreetBeam(bounds=rect,source=source,flame=flame))
+
+street_add = (glass: StreetGlass[], dim: f32 = 1.0, origin: vec3 = vec3(0,0,0)):
+    if street_frame != frame_number() or dim <= 0: return
+    eye = render_eye(street_chart)
+    loop g in glass: street_emit((origin-street_chart)+g.at,g.reach,eye,dim)
+
+# Charted lights are lit by the keeper or harbour. Their own colour
+# and flash timing take precedence over the domestic lamps' dusk.
+street_signal = (at: vec3, reach: f32, color: vec3, level: f64):
+    if street_frame != frame_number() or level <= 0: return
+    street_emit(at-street_chart,reach,render_eye(street_chart),f32(level),color)
+
+street_draw = (chart: vec3,vp: mat4):
+    global street_buf
+    if street_frame != frame_number() or street_beams.len() == 0 or street_sh.prog == 0: return
+    zone("street lights")
+    set_instances(street_buf,street_beams)
+    pixel = vec2(1.0/f32(scene_depth().width),1.0/f32(scene_depth().height))
+    blend(.screen)
+    u = StreetLight(scene_depth(),render_rays(vp),render_eye(chart),world_depth_params(),pixel)
+    draw_instanced(street_sh,street_quad,street_buf,u,0,street_beams.len())
+    blend(.premultiplied)
+    zone_end()
