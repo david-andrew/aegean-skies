@@ -15,6 +15,7 @@ const MUSIC_KINDS = MUSIC_MODEL_KINDS
 const MUSIC_BODY_SLOTS = 64
 const MUSIC_BODY_FRAMES = 8192
 const MUSIC_RENDER_BLOCK = 128
+const MUSIC_HANDOFF = 64           # a 4 ms release for displaced voices
 const SOLO_WIND = 13
 const SOLO_BOW = 14
 
@@ -127,6 +128,9 @@ struct MusicSynth:
     reverb_at = 0
     fade = 0
     stolen = 0
+    handoff: f64[]
+    handoff_work: f64[]
+    handoff_until = 0
     gain = 1.0
     wet = 0.18
     # the piece's automatic balance (tools/music_balance.py): a high shelf per instrument, dB
@@ -160,6 +164,8 @@ make_music_synth = () -> MusicSynth:
     s.body_samples = fill(0.0,MUSIC_BODY_SLOTS*MUSIC_BODY_FRAMES)
     s.body_modes = fill(MusicMode(),MUSIC_BODY_SLOTS*MUSIC_PARTIALS)
     s.body_work = fill(0.0,MUSIC_RENDER_BLOCK)
+    s.handoff = fill(0.0,MUSIC_HANDOFF)
+    s.handoff_work = fill(0.0,MUSIC_HANDOFF)
     s.delays = [fill(0.0,479),fill(0.0,631),fill(0.0,797),fill(0.0,941),fill(0.0,89),fill(0.0,127)]
     s.damp = fill(0.0,4)
     s
@@ -224,24 +230,52 @@ music_shelf = (s: MusicSynth, instrument: int, f: f64) -> f64:
     u = clamp((f-s.shelf_hz*0.7)/(s.shelf_hz*0.8),0.0,1.0)
     pow(10.0,s.shelf_db[instrument]*u*u*(3.0-2.0*u)/20.0)
 
-# No voice is free: take the one whose loss is heard least. First the quietest of those already
-# dying away (a note in its release; a plucked or struck one ringing down, by its fundamental's
-# decay). A bowed or blown note still held goes only when every voice is one, and then the one
-# nearest its end: a pedal under a busy texture is the last to go, where taking the oldest voice
-# took it first. Voice state only, so the choice is the same with the caches on or off.
+# First try the quietest release or ringing string. Protect the first
+# 30 ms of a strike. If only held parts are left, give up the one nearest
+# its end so the pedal survives. All choices use the same state with or
+# without body caching.
 music_steal = (s: MusicSynth) -> int:
     slot = -1; quietest = 0.0
     loop k in 0..s.voices.len():
         v = s.voices[k]
-        if v.mode == 0 and v.age < v.duration: continue
-        level = abs(v.gain)*v.attack_env*v.gate*(if v.mode == 1: exp(-v.ring*f64(v.age)/f64(MUSIC_RATE)) else: 1.0)
+        # Rank a struck note by the sound about to emerge. Its first
+        # sample is silent even when its mallet will carry the chord.
+        if (v.mode == 0 and v.age < v.duration) or v.age < MUSIC_RATE*3/100: continue
+        level = abs(v.gain)*v.gate*(if v.mode == 1: exp(-v.ring*f64(v.age)/f64(MUSIC_RATE)) else: 1.0)
         if slot < 0 or level < quietest: slot = k; quietest = level
     if slot >= 0: return slot
     left = 0
     loop k in 0..s.voices.len():
         v = s.voices[k]
+        if v.age < MUSIC_RATE*3/100: continue
         if slot < 0 or v.duration-v.age < left: slot = k; left = v.duration-v.age
+    if slot >= 0: return slot
+    # Even the attacks alone exceed the budget.
+    loop k in 0..s.voices.len():
+        gain = abs(s.voices[k].gain)
+        if slot < 0 or gain < quietest: slot = k; quietest = gain
     slot
+
+# A loud ringing string cut off mid-cycle leaves a click. Mix the last
+# few samples into a fixed scratch ring before assigning the slot (and its
+# oscillator state) to another note. No extra voices, and nothing queued
+# while reconstructing voice ages on a seek.
+music_release_slot = (s: mut MusicSynth, slot: int):
+    loop i in 0..MUSIC_HANDOFF: s.handoff_work[i] = 0.0
+    # As in music_render, split at the edge of a cached body.
+    voice = s.voices[slot]
+    first = MUSIC_HANDOFF
+    if voice.body >= 0:
+        left = MUSIC_BODY_FRAMES-(voice.age-s.bodies[voice.body].origin)
+        if left > 0: first = min(first,left)
+    music_voice_render(s,slot,s.handoff_work,0,first)
+    if first < MUSIC_HANDOFF and s.voices[slot].active:
+        music_voice_render(s,slot,s.handoff_work,first,MUSIC_HANDOFF-first)
+    loop i in 0..MUSIC_HANDOFF:
+        t = f64(i)/f64(MUSIC_HANDOFF)
+        scale = if s.piece == 0 and voice.instrument == .strings: music_opening_strings_gain(s.cursor+i) else: 1.0
+        s.handoff[(s.cursor+i)%MUSIC_HANDOFF] += scale*s.handoff_work[i]*(1.0-t*t*(3.0-2.0*t))
+    s.handoff_until = s.cursor+MUSIC_HANDOFF
 
 music_start = (s: mut MusicSynth, e: MusicEvent, age: int):
     kind = MusicInstrument(e.instrument)
@@ -266,6 +300,7 @@ music_start = (s: mut MusicSynth, e: MusicEvent, age: int):
         if not s.voices[k].active: slot = k; break
     if slot < 0:
         slot = music_steal(s); s.stolen += 1
+        if age == 0 and s.voices[slot].age > 0: music_release_slot(s,slot)
     mode = if kind == .piano or kind == .timpani or kind == .drums or kind == .harp or kind == .bouzouki or kind == .banjo or kind == .bass: 1 else: 0
     attack = min(parameter(0),max(0.004,f64(e.duration)/f64(MUSIC_RATE)*0.35))
     if solo_wind: attack = clamp(attack*0.63,0.009,0.086)
@@ -444,6 +479,8 @@ music_seek = (s: mut MusicSynth, seconds: f64):
     s.cursor = clamp(int(seconds*f64(MUSIC_RATE)),0,s.frames)
     s.voices = fill(MusicVoice(),MUSIC_VOICES)
     s.next = 0; s.fade = 0; s.stolen = 0
+    s.handoff_until = 0
+    loop k in 0..s.handoff.len(): s.handoff[k] = 0
     loop k in 0..s.delays.len(): s.delays[k] = fill(0.0,s.delays[k].len())
     s.damp = fill(0.0,4); s.reverb_at = 0
     s.hall_early = fill(0.0,s.hall_early.len())
@@ -826,6 +863,11 @@ music_render = (s: mut MusicSynth, count: int) -> f64[]:
         else:
             loop k in 0..MUSIC_VOICES:
                 if s.voices[k].active: music_voice_render(s,k,out,at,n)
+        if s.cursor < s.handoff_until:
+            loop i in 0..min(n,s.handoff_until-s.cursor):
+                k = (s.cursor+i)%MUSIC_HANDOFF
+                out[at+i] += s.handoff[k]
+                s.handoff[k] = 0
         if s.concert_hall:
             loop i in 0..n: out[at+i] = music_concert_hall_sample(s,out[at+i])
         else:

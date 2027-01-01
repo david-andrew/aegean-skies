@@ -75,11 +75,26 @@ renderers still choose alike (`tests/music_cache.jo`).
 - A piece that never fills 64 voices never reaches this code, and its output is bit-identical
   to before. Of the 103 pieces then in the catalogue, the ones that do fill them, and so sound
   different (their held notes now last), are listed with the measurements in the change's report.
-- The title's Ravel, with every part sounding, would use up to 142 voices if there were no
+- The original 19-bar Ravel excerpt, with every part sounding, would use up to 142 voices if there were no
   ceiling. At 64 with this rule its third-octave band levels are within 0.13 dB on average
   (0.75 dB at the 95th percentile) of the unlimited render, and its bass below 150 Hz within
   0.1 dB of the sustained parts rendered alone. More voices would cost processor time in exactly
   the passages that fill them, for a change that small, so the ceiling was left where it is.
+
+### Keeping the attack when the orchestra is full
+
+A new harp note starts with a silent sample. Comparing the instantaneous attack
+envelopes could give that slot straight to the next finger in the same chord.
+Across bars 1–238 of *Daphnis et Chloé*, Part III, this lost 1,004 harp and
+71 keyboard attacks before they sounded. The synth now protects the first
+30 ms and ranks ringing notes by their projected level. If even the attacks
+fill every slot it takes the quietest one. In the same run all 1,075 sounded.
+
+A displaced note gets 64 samples (4 ms) to fade into a shared ring before
+its slot is reused. Only this short tail is rendered ahead. The two fixed
+buffers cost 1 KiB. Seeking empties the ring. The cache test steals a chord
+twice across a body boundary and compares unequal render blocks sample by
+sample, with and without caching.
 
 ## Reproduce validation and runtime checks
 
