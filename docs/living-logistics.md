@@ -85,7 +85,16 @@ the lighter, still unavailable to trade or eat. Each passage has a surveyed leng
 time to gather way and slow under the crane. The market receives the original lots, the
 order and the carried news when the clerk takes delivery. The trader can say the lighter
 is out, but only reports landed goods after that receipt. A full counter leaves the goods
-on the boat. No one's presence is required for a delivery.
+in the lighter's custody, with the sling still on. No one's presence is required for a delivery.
+
+At the capitals the coaster crew leave the first marked case on the closed locker.
+The mast derrick lowers it onto the lighter's hold cover. The shore crane then
+swings it onto the landing table. The clerk carries it across the pier and the
+needle on the scale registers its portion before it passes into the weighhouse.
+Only that first package is shown. The two workers represent the paid district
+shift and have no separate personal account. All these movements are derived from
+the saved dispatch and the current tick. Skipping, saving and loading, or first
+coming upon a job in progress need no special playback.
 
 Each port has room for all its published services at once. The route bake sounds the
 last 640 m at metre intervals. It tries the whole hull on arrival and departure, including

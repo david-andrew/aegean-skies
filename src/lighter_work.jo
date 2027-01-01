@@ -1,0 +1,200 @@
+# All the poses along one trip. Times come from the same ticket as the
+# stock and the wages. A missed tide, a save or a time skip needs no
+# observer-side state to catch up.
+use 'lighter_course.jo'
+use 'pier_layout.jo'
+use 'living_far_types.jo'
+use 'vessel_types.jo'
+use 'world_point.jo'
+from 'far_unloading.jo' import locker_top, UNLOAD_SLING
+
+const SLING_EYE = vec3(0,1.06,0)
+const ON_HATCH = vec3(0,1.45,0)
+const HANDS_OFF = 3.15
+const CASE_DOWN = 10.0
+const LEAVE_STAND = 0.83
+_fraction = (t: f64, a: f64, b: f64) -> f32:
+    s=f32(clamp((t-a)/(b-a),0.0,1.0))
+    s*s*(3.0-2.0*s)
+
+struct LaunchPose:
+    at: WorldPoint
+    yaw: f64
+    speed: f64
+    hand: f64
+    look: f64
+
+# Metres per second, negative when going stern first. Keep the final
+# addition in doubles. Sub-centimetre steps matter at a hundred km.
+launch_pose = (b: FarLighter, tick: int) -> LaunchPose:
+    p=LIGHTER_REST; dir=vec2(-1,0)
+    speed=0.0; hand=0.0; look=0.0
+    if b.sent>=0 and b.berth>=0 and tick>=b.sent:
+        way=b.passages[b.berth]
+        d=lighter_run(b,f64(tick))
+        p=lighter_point(way,d); dir=lighter_bow(way,d)
+        speed=(lighter_run(b,f64(tick-1))-lighter_run(b,f64(tick+1)))*30.0
+        since=f64(tick-b.sent)/60.0
+        end=if b.back_empty>=0: b.back_empty+way.ticks else: if b.taken>=0: lighter_due(b)-LIGHTER_LIFT else: -1
+        hand=f64(_fraction(since,0.0,1.1))
+        if end>=0: hand*=1.0-f64(_fraction(f64(tick-end)/60.0,-0.05,1.25))
+        look=f64(_fraction(since,1.0,2.4))*(1.0-f64(_fraction(f64(tick-lighter_alongside(b))/60.0,-2.0,0.0)))
+    side=vec2(-b.out.y,b.out.x)
+    delta=b.out*p.x+side*p.y
+    bow=b.out*dir.x+side*dir.y
+    here=world_offset(world_point(vec3(b.tip.x,0,b.tip.z)),vec3(delta.x,0,delta.y))
+    LaunchPose(here,atan2(f64(bow.x),f64(bow.y)),speed,hand,look)
+
+# Ease between the two small angles of roll and pitch while the case
+# leaves one hull and finds the other. The two bows lie parallel.
+_upright = (a: mat4, b: mat4, s: f32, p: vec3) -> mat4:
+    m=a
+    loop i in 0..3: m[i]=vec4(normalize(mix(a[i].xyz,b[i].xyz,s)),0)
+    m[3]=vec4(p,1)
+    m
+
+struct Hoist:
+    feet: vec3
+    head: vec3
+    hook: vec3
+    box: mat4
+    visible = false
+    bound = false
+
+# The loading table to the lighter. A derrick on the forward mast
+# lowers as the two craft come alongside. Its spar has a fixed length.
+# The line pays out, the spar luffs outwards, the hook comes back
+# empty. The eye of the sling follows the signed case through the roll.
+derrick_pose = (b: FarLighter, tick: int, coaster: mat4, hull: mat4) -> Hoist:
+    side=b.passages[b.berth].side
+    pre=f64(tick-lighter_alongside(b))/60.0
+    t=if b.taken<0: -1.0 else: f64(tick-b.taken)/60.0
+    reach=_fraction(t,4.5,7.25)
+    rig=_fraction(pre,-10.0,-4.0)*(1.0-_fraction(t,11.5,17.5))
+    tie=_fraction(t,1.0,HANDS_OFF)*(1.0-_fraction(t,CASE_DOWN+0.2,13.6))
+    start=locker_top(side)
+    from_ship=transform_point(coaster,start)
+    to_boat=transform_point(hull,ON_HATCH)
+    h=mix(from_ship,from_ship+vec3(0,1.04,0),_fraction(t,HANDS_OFF,4.5))
+    clear=to_boat+vec3(0,3.29,0)
+    p=mix(mix(h,clear,reach),to_boat,_fraction(t,7.25,CASE_DOWN))
+    box=_upright(coaster,hull,reach,p)
+    heel=vec3(0,4.1,3.38)
+    target=vec3(mix(start.x,f32(side*LIGHTER_ALONGSIDE),reach),0,start.z)
+    across=(target-vec3(heel.x,0,heel.z))*rig
+    sheave=heel+across+vec3(0,sqrt(8.05*8.05-dot(across,across)),0)
+    feet=transform_point(coaster,heel); head=transform_point(coaster,sheave)
+    hook=mix(head-vec3(0,0.74,0),transform_point(box,SLING_EYE),tie)
+    Hoist(feet,head,hook,box,t>=UNLOAD_SLING and t<CASE_DOWN,t>=HANDS_OFF and t<=CASE_DOWN+0.2)
+
+struct TallyHand:
+    shown = false
+    foot = vec3(0,0,0)
+    face = 0.0
+    metres = 0.0
+    stride = 0.0
+    holding = false
+    reach = 0.0
+    gaze = 0.0
+    box = vec3(0,0,0)
+    angle = 0.0
+
+# The hatch is backed by a short roller bed. Once the ship's case is
+# inside the shutter it is the market's and we draw no more of it.
+const CASE_INSIDE = 6.03
+const TALLY_END = 9.91
+const TALLY_START = 8.15
+const TALLY_SET = 5.12
+
+_facing = (a: vec3, b: vec3) -> f64: atan2(f64(b.x-a.x),f64(b.z-a.z))
+_way = (angle: f64) -> vec3: vec3(f32(sin(angle)),0,f32(cos(angle)))
+
+# From inside the weighhouse to the town side of the table. Approach
+# the long face, lift, then step away before turning with the case.
+tally_pose = (home: f64, released: f64) -> TallyHand:
+    land=pier_land()
+    a=TallyHand(box=land)
+    if home<TALLY_START or released>TALLY_END: return a
+    a.shown=true
+    turn=vec3(CLERK_DOOR.x,0,7.76)
+    wait=vec3(land.x,0,land.z+1.19)
+    take=vec3(land.x,0,land.z+0.87)
+    put=vec3(CHECK_SCALE.x-0.84,0,CHECK_SCALE.z)
+    t=released
+    a.foot=wait; a.face=PI
+    q=home-TALLY_START
+    if q<5.63:
+        a.stride=0.8; a.metres=q*1.29
+        a.foot=if q<1.07: mix(CLERK_DOOR,turn,f32(q/1.07)) else: mix(turn,wait,f32((q-1.07)/4.56))
+        a.face+=(_facing(turn,wait)+PI)*f64(_fraction(q,0.77,1.37)-_fraction(q,5.03,5.63))
+    if t<0: return a
+    a.foot=mix(wait,take,_fraction(t,0.02,0.55))
+    a.reach=f64(_fraction(t,0.05,0.66))
+    a.gaze= -0.34*f64(_fraction(t,0.05,0.66)-_fraction(t,0.89,1.33))
+    if t<LEAVE_STAND: return a
+    a.holding=t<TALLY_SET
+    march=_facing(wait,put)
+    a.face=PI+(march-PI)*f64(_fraction(t,1.06,1.98))
+    a.face+=(PI*0.5-march)*f64(_fraction(t,4.38,4.93))
+    a.foot=mix(take,wait,_fraction(t,LEAVE_STAND,1.49))
+    a.foot=mix(a.foot,put,f32(clamp((t-1.56)/3.18,0.0,1.0)))
+    a.metres=max(0.0,t-1.56)*1.51
+    a.stride=0.81*f64(_fraction(t,1.43,1.68)-_fraction(t,4.62,4.86))
+    a.box=mix(land,a.foot+vec3(0,0.65,0)+_way(a.face)*0.53,_fraction(t,LEAVE_STAND,1.33))
+    a.angle=a.face-PI
+    a.box.y+=0.174*_fraction(t,4.36,4.79)
+    a.box=mix(a.box,CHECK_SCALE,_fraction(t,4.77,TALLY_SET))
+    a.box+=vec3(1.17,0,0)*_fraction(t,5.18,CASE_INSIDE)
+    if t<TALLY_SET: return a
+    a.reach=1.0-f64(_fraction(t,5.63,6.2))
+    out=vec3(1.66,0,7.76)
+    face=_facing(put,out)+2.0*PI
+    a.face=PI*0.5+(face-PI*0.5)*f64(_fraction(t,5.77,6.37)-_fraction(t,7.39,7.97))
+    a.face*=1.0-f64(_fraction(t,8.87,9.43))
+    if t<6.32: return a
+    a.metres=1.68*(t-6.32)
+    a.stride=0.85*f64(_fraction(t,6.32,6.47))
+    if t<7.66: a.foot=mix(put,out,f32((t-6.32)/1.34))
+    else if t<9.12: a.foot=mix(out,turn,f32((t-7.66)/1.46))
+    else: a.foot=mix(turn,CLERK_DOOR,f32((t-9.12)/0.79))
+    a
+
+# The dial follows the portion on the first dispatch slip, then returns
+# to its stop as the case rolls over the scale and into the hatch.
+scale_angle = (seconds: f64, portion: int) -> f64:
+    rest= -2.04
+    if seconds<4.87 or seconds>6.32: return rest
+    load=clamp(f64(portion)*0.001,0.0,1.0)
+    q=max(0.0,seconds-TALLY_SET)
+    settle=1.0+0.074*sin(32.0*q)*exp(-9.0*q)
+    rest+4.08*load*settle*f64(_fraction(seconds,4.87,TALLY_SET)-_fraction(seconds,5.35,5.86))
+
+struct PierWork:
+    jib: mat4
+    gear: Hoist
+    clerk: TallyHand
+    swing: f64
+    home: f64
+    released: f64
+
+pier_pose = (b: FarLighter, tick: int, pier: mat4, hull: mat4) -> PierWork:
+    home=if b.taken<0: -100.0 else: f64(tick-lighter_due(b)+LIGHTER_LIFT)/60.0
+    released=if b.landed<0: -1.0 else: f64(tick-b.landed)/60.0
+    turn=CRANE_TURN*f64(_fraction(home,3.6,10.72)*(1.0-_fraction(released,1.25,9.7)))
+    jib=pier*translation(CRANE_PIVOT)*rotation_y(-turn)
+    head=transform_point(jib,CRANE_HEAD)
+    rise=_fraction(home,0.0,3.6)
+    land=_fraction(home,10.72,13.88)
+    case_at=mix(transform_point(hull,ON_HATCH),head-vec3(0,4.96,0),rise)
+    hand=tally_pose(home,released)
+    case_at=mix(case_at,transform_point(pier,hand.box),land)
+    box=_upright(hull,pier,rise,case_at)*rotation_y(hand.angle)
+    # The hook hangs clear even on a wait, lets go only at receipt.
+    tight=_fraction(home,-3.25,0.0)*(1.0-_fraction(released,0.0,1.45))
+    eye=transform_point(box,SLING_EYE)
+    if released>=0: eye=transform_point(pier,pier_land()+SLING_EYE)
+    rest=head-vec3(0,3.5,0)
+    hook=mix(rest,eye,tight)
+    loaded=b.taken>=0 and tick>=b.taken+int(CASE_DOWN*60.0) and released<CASE_INSIDE
+    gear=Hoist(transform_point(pier,CRANE_PIVOT),head,hook,box,loaded,home>=0 and released<=0)
+    PierWork(jib,gear,hand,turn,home,released)
