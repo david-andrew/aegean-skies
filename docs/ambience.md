@@ -153,6 +153,24 @@ a wave and the spray each rise and fall in their own time. Trapped air rings
 at a range of pitches. The rock face takes a single heavy blow while a second
 lip of foam overtakes the first on the beach.
 
+## The pilot and the people nearby
+
+Boots land when the supporting foot changes in the walking animation. Each
+landing needs some travel, so pushing against a wall, coming back into view
+or advancing the clock cannot set off a row of steps. A boot on a plank
+excites the boards under it. The same heel and sole make a short tap on the
+quay and shift loose grains on earth. The game uses the positions of the
+people walking around each other or crossing to a waiting aircraft. Up to
+five neighbouring footfalls can sound alongside the pilot within 14 metres.
+The **Footsteps** switch under **Sounds** isolates the change.
+
+When a passing pilot picks you up, the climb into the second seat brings
+the engine, exhaust, wind, rain and float wash of that aircraft with it.
+The outside motor fades back in on the last slow taxi. The listener moves
+with the aircraft, so only relative motion gives another pilot's engine
+its passing shift in pitch. The low pass in the sample tool also includes
+the reflected sound off the water.
+
 ## Comparing sound effects
 
 With an existing output folder, run `AV_SAMPLES=/path/to/folder SLOPPY_NO_AUDIO=1 sloppy --release tools/av_samples.jo`.
@@ -166,7 +184,7 @@ For the same takeoff with and without wear, use `AEGEAN_CAPTURE_TAKEOFF=worn`
 or `AEGEAN_CAPTURE_TAKEOFF=1` on a fresh save with `AEGEAN_MISS_TRACE=1`.
 `flyby.wav` follows a passing Gull and the sound reflected off the sea.
 Add `AV_EFFECTS=1` to save the individual water, airframe, combat and town
-sounds alongside those takes.
+sounds alongside those takes, including four `boot-` takes per surface.
 For a longer flight with cloth, wire, airframe and water, run
 `FLIGHT_AUDIO_DIR=/path/to/folder SLOPPY_NO_AUDIO=1 sloppy --release tools/flight_polish_audio.jo`.
 
