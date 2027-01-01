@@ -213,12 +213,22 @@ def check_stages(r):
     r.require(order, tug == hull and order["name"] == launch["name"] and order["by"] == "launch",
               "another launch replaced the one that brought the pilot in")
     harbour = vehicles(opening["boats"])[tug][0]
-    clear = stage("launch departs for salvage", order.n, 800 + 60 * HZ,
+    # Backing off the steps can move the hull several metres before the
+    # outward route exists. Start measuring headway once it is surveyed.
+    ready = stage("clear of the steps", order.n, 20 * HZ,
+                  lambda f: f["stage"] == "coming" and f["vessel"] == tug)
+    cast = vehicles(ready["boats"])[tug][0]
+    backing = r.frames[order.n:ready.n]
+    r.require(ready, all(f["stage"] == "routing" and f["vessel"] == tug and not f.yes("skip") for f in backing)
+              and horizontal(cast, vehicles(order["boats"])[tug][0]) <= 12.1,
+              "the launch must clear the steps in real time")
+    clear = stage("launch departs for salvage", ready.n, 800 + 60 * HZ,
                   lambda f: f["stage"] == "coming" and not f.yes("skip") and f["vessel"] == tug
-                  and horizontal(vehicles(f["boats"])[tug][0], vehicles(order["boats"])[tug][0]) > 1)
-    leaving = r.frames[order.n:clear.n]
+                  and horizontal(vehicles(f["boats"])[tug][0], cast) > 3)
+    leaving = r.frames[ready.n:clear.n]
     held = [f for f in leaving if f.yes("giving_way") and dist(vehicles(f["boats"])[tug][1], ZERO) < .11]
-    r.require(clear, not any(f.yes("skip") for f in leaving) and len(leaving) - len(held) <= 800,
+    r.require(clear, all(f["stage"] == "coming" and f["vessel"] == tug and not f.yes("skip") for f in leaving)
+              and len(leaving) - len(held) <= 800,
               "launch did not cast off in clear water")
     if held:
         r.log("PASS", held[0], "harbour traffic", f"held for a seaplane for {len(held) / HZ:.1f} s before sailing")
