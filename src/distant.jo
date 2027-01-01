@@ -37,6 +37,7 @@ struct Heard:
     started = 0.0
     seen = 0.0                      # (the last time it was among the sources)
     last: EngineSource? = none
+    throttle = 0.0
 
 struct EngineSource:
     craft: int
@@ -161,16 +162,28 @@ _silence = (h: mut Hearing, i: int):
     h.heard[i].near_r = -1
     h.heard[i].far_r = -1
 
-# how loud an engine is at d meters (1 at 60 m): falling off more gently than sound pressure in
-# still air (an engine droning over the sea carries a long way, and the game's ears are kind) out
-# to a few kilometers, then dropping away, so far engines fade out instead of piling up
-_carry = (d: f64) -> f64: min(pow(60.0 / max(d, 15.0), 0.7), 2.0) * exp(-max(d - 2500.0, 0.0) / 1500.0)
+# A propeller close by includes a second, strong voice off the water.
+# Match that pair at chase distance to the motor heard in the cockpit.
+# Keep the long carry across the sea and the falloff beyond 2.5 km.
+_carry = (d: f64) -> f64:
+    near = pow(7.5 / max(d, 4.5), 0.38)
+    distant = pow(60.0 / max(d, 15.0), 0.7)
+    min(near, distant) * exp(-max(d - 2500.0, 0.0) / 1500.0)
 
-# A trip starts before takeoff and ends after taxiing. The cruise
-# setting for distant flight cannot stand in for a closed throttle
-# while the pilot lets the floats run down to the berth.
-traffic_motor = (trip:bool,surface:bool,throttle:f64) -> f64:
-    if trip and not surface and throttle<0.05:0.7 else:throttle
+# The shortest part of a low pass, when the blades sweep across the
+# listener. An escort flying at our shoulder makes no such rush.
+blade_pass = (delta: vec3, relative: vec3, distance: f64) -> f64:
+    if distance >= 190.0: return 1.0
+    speed = f64(length(relative))
+    if speed <= 22.0: return 1.0
+    along = f64(dot(delta, relative)) / (max(distance, 1.0) * speed)
+    across = 1.0-0.78*clamp(along*along,0.0,1.0)
+    1.0+0.92*across*smoothstep(22.0,72.0,speed)*(1.0-smoothstep(30.0,190.0,distance))
+
+# A flight projected from a distant trip can lack a throttle setting.
+# In the scene, even in mid-air, a closed throttle means a real glide.
+traffic_motor = (trip:bool,surface:bool,throttle:f64,materialized:bool=false) -> f64:
+    if trip and not materialized and not surface and throttle<0.05:0.7 else:max(throttle,0.0)
 
 traffic_motor_gain = (surface:bool,speed:f64) -> f64:
     if surface:0.62+0.38*smoothstep(7.0,26.0,speed) else:1.0
@@ -191,6 +204,12 @@ hear_engines = (h: mut Hearing, sources: EngineSource[], ear: vec3, ear_vel: vec
             if f64(length(src.pos - ear)) > HEARING: continue
             h.heard.push(Heard(src.craft))
             k = h.heard.len() - 1
+        # Don't let a controller's change of setting splice two different
+        # notes together. The prop takes longer to slow than to spin up.
+        elapsed = t - h.heard[k].seen
+        rpm = h.heard[k].throttle
+        rate = if src.throttle > rpm: 5.0 else: 3.0
+        h.heard[k].throttle = if h.heard[k].last == none or elapsed < 0: src.throttle else: rpm+(src.throttle-rpm)*(1.0-exp(-rate*elapsed))
         h.heard[k].seen = t
         h.heard[k].last = src
         tr = h.heard[k].trail
@@ -236,13 +255,13 @@ hear_engines = (h: mut Hearing, sources: EngineSource[], ear: vec3, ear_vel: vec
             v = src.vel
             u = world_delta(listener,p)/f32(d)
             doppler = clamp((SOUND_SPEED-f64(dot(ear_vel,u)))/max(SOUND_SPEED-f64(dot(v,u)),30.0),0.5,2.2)
-        power = 0.45 + 0.55 * src.throttle
-        level = power * _carry(d) * src.gain
+        power = 0.45 + 0.55 * hd.throttle
+        level = power * _carry(d) * src.gain * blade_pass(world_delta(p, listener), v-ear_vel, d)
         # The sharp blade noise carries broadside. As the aircraft
         # recedes, hear more of the low exhaust and its diffuse return.
         away = clamp(f64(dot(v,world_delta(p,listener)))/max(d*f64(length(v)),1.0),0.0,1.0)
         far = 1.0-(1.0-0.33*away)*(1.0-smoothstep(55.0, 1250.0, d))
-        base = src.tone * engine_note(src.throttle, src.true_speed)*(1.0-0.29*coast)
+        base = src.tone * engine_note(hd.throttle, src.true_speed)*(1.0-0.29*coast)
         pitch = base * doppler
         # (its image under the sea: the reflected sound, weaker, with its own path and Doppler)
         img = WorldPoint(p.x, -p.y, p.z)
@@ -250,7 +269,7 @@ hear_engines = (h: mut Hearing, sources: EngineSource[], ear: vec3, ear_vel: vec
         d2 = max(f64(length(world_delta(img,listener))), 1.0)
         u2 = world_delta(listener,img) / f32(d2)
         doppler2 = clamp((SOUND_SPEED - f64(dot(ear_vel, u2))) / max(SOUND_SPEED - f64(dot(vimg, u2)), 30.0), 0.5, 2.2)
-        level2 = power * _carry(d2) * 0.55 * src.gain
+        level2 = power * _carry(d2) * 0.55 * src.gain * blade_pass(world_delta(img, listener), vimg-ear_vel, d2)
         far2 = 0.17+0.83*smoothstep(30.0, 980.0, d2)
         if hd.near_v < 0:
             # Start the sea return behind the direct wave by the extra
