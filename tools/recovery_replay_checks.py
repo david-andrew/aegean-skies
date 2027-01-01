@@ -8,7 +8,7 @@ from pathlib import Path
 from porto_replay import Frame
 from replay_fuel import fuel_accuracy
 
-LAST = {"sea": 24683, "shore": 16000, "radio": 15460, "swimmer": 14060, "late": 17360}
+LAST = {"sea": 24683, "shore": 16000, "radio": 23300, "swimmer": 14800, "late": 17360}
 ZERO = (0.0, 0.0, 0.0)
 HZ = 60
 
@@ -160,11 +160,46 @@ def check_stages(r):
                        and f["stage"] == "carrying"
                        and dist(vehicles(f["air"])[identifier][0], f.point("pilot")) < 10)
         r.require(aboard, aboard.yes("abandoned") and not aboard.yes("moored"), "the pilot is still recorded aboard the wreck")
-        stage("rescue aircraft flies away with survivor", aboard.n, 3200,
-              lambda f: responding(f) and f.yes("rider") and not f.yes("air_wet")
-              and vehicles(f["air"])[identifier][0][1] > 20)
+        up = stage("rescue aircraft flies away with survivor", aboard.n, 3200,
+                   lambda f: responding(f) and f.yes("rider") and not f.yes("air_wet")
+                   and vehicles(f["air"])[identifier][0][1] > 20)
         for f in r.frames[reply.n:aboard.n + 1]:
             r.require(f, responding(f), "the radio responder lost the survivor before boarding")
+        if r.branch == "swimmer":
+            wait = stage("ride with the clock running", up.n, 1200,
+                         lambda f: f.yes("skip") and reply["name"] in f["reason"])
+        landing = stage("radio pilot ties up at Porto", up.n, 10000,
+                        lambda f: responding(f) and f["carrier_state"] == "moored" and f.yes("berth")
+                        and f["carrier_place"] == f["crew_place"] == f["port"] == "0"
+                        and int(f["carrier_dock"]) >= 0 and f["carrier_trip"] == "-1",
+                        lambda f: f"{f['name'].replace('_', ' ')}, berth {f['carrier_dock']}, minute {f['minute']}")
+        for f in r.frames[aboard.n:landing.n + 1]:
+            r.require(f, responding(f) and f["crew"] == reply["crew"] and f.yes("rider")
+                      and dist(f.point("pilot"), f.point("seat")) < .10, "survivor separated from the second seat")
+            if f.n < landing.n:
+                r.require(f, f["stage"] == "carrying" and f["mode"] == "free"
+                          and f["carrier_trip"] == aboard["carrier_trip"], "passenger lost the original flight")
+            if r.branch == "radio":
+                r.require(f, not f.yes("skip"), "the witnessed flight skipped ahead")
+            elif f.n >= wait.n:
+                r.require(f, f.yes("skip") and horizontal(f.point("carrier_pos"), vehicles(f["air"])[identifier][0]) < .1,
+                          "rescue aircraft left its trip behind the wait card")
+        if r.branch == "swimmer":
+            r.require(landing, int(landing["minute"]) - int(wait["minute"]) == int(landing["total"]) > 0,
+                      "the wait did not stop at the carrier's first arrival")
+        step = stage("rise from the second seat", landing.n, 3,
+                     lambda f: f["mode"] == "walking" and f["xfer"] == "rescue-ashore")
+        ashore = stage("survivor steps off the gangplank", step.n, 9 * HZ,
+                       lambda f: not f.yes("rider") and f["mode"] == "walking" and f["stage"] == "none"
+                       and f["quay"] == "0" and not f.yes("skip"))
+        for f in r.frames[step.n:ashore.n]:
+            r.require(f, responding(f) and f.yes("berth") and f["xfer"] == "rescue-ashore"
+                      and f["carrier_dock"] == landing["carrier_dock"], "rescue aircraft left during the climb")
+        r.require(ashore, 1 < horizontal(ashore.point("pilot"), landing.point("pilot")) < 12
+                  and ashore.point("pilot")[1] > .3 and horizontal(ashore.point("pilot"), ashore.point("plane")) > 2000,
+                  "the survivor did not walk off the actual aircraft at the destination")
+        stage("quay crew can fetch the original wreck", ashore.n, HZ,
+              lambda f: f.yes("abandoned") and "r:salvage" in f["offers"])
         return
     signal = reply
     if r.branch == "late":
@@ -384,6 +419,14 @@ def pilot_speed(f):
     return 4.5  # running, climbing or swimming at the boat
 
 
+def flight_minute(r, prev, f):
+    # One world minute of the same trip, with the screen fully dark.
+    # Every other carrier, the wreck and ordinary frames keep their bounds.
+    return (r.branch == "swimmer" and prev.yes("skip") and f.yes("skip")
+            and prev["by"] == f["by"] == "pilot" and prev["stage"] == "carrying"
+            and float(f["fade"]) == 1 and int(f["minute"]) == int(prev["minute"]) + 1)
+
+
 def check_rescuers(r):
     if r.branch in ("sea", "late"):
         # Include unloading and backing out. The call can be cleared or
@@ -406,7 +449,10 @@ def check_rescuers(r):
                 p1, v1 = current[who]
                 speed = max(dist(v0, ZERO), dist(v1, ZERO))
                 elapsed = passage_seconds(prev, f)
-                # Minutes passing behind the wait card advance only the working launch.
+                if key == "air" and flight_minute(r, prev, f):
+                    # One minute is four seconds of flight, at 60 m/s in the schedule.
+                    r.require(f, dist(p0, p1) <= 245, "carrier exceeded one minute of flight")
+                    continue
                 metres = (2.4 if f["stage"] in ("coming", "carrying") else 1.8) * elapsed if key == "boats" and who == f["vessel"] else 0
                 if r.branch == "shore" and who == f["vessel"] and f["stage"] == "carrying" and (prev.yes("skip") or f.yes("skip")):
                     # The clock advances in minutes. Each displayed passenger frame pays down
@@ -504,6 +550,10 @@ def check_pilot_motion(r):
     seen_transfers = set()
     for prev, f in zip(r.frames, r.frames[1:]):
         step = dist(prev.point("pilot"), f.point("pilot"))
+        if flight_minute(r, prev, f):
+            r.require(f, dist(f.point("pilot"), f.point("seat")) < .10 and step <= 250,
+                      "flight wait moved the passenger off the carrier")
+            continue
         if r.branch == "shore" and f.n > ev["dry unserved shore"].n:
             r.require(f, step <= 3, f"shore rescue moved the pilot {step:.2f} m in one frame")
         # A descent is drawn between combat ticks. Its published speed can
@@ -558,7 +608,7 @@ def check_frames(r):
     check_pilot_motion(r)
     final = r.frames[-1]
     r.require(final, not final.yes("skip") and final["ui"] == "none", "controls did not return before the tape ended")
-    if r.branch in ("sea", "shore"):
+    if r.branch in ("sea", "shore", "radio", "swimmer"):
         r.require(final, final["stage"] == "none", "recovery still pending")
     r.log("PASS", final, "per-frame continuity",
           f"{len(r.frames)} consecutive frames, including waits, separate custody, fuel, parts and every recovery vehicle")

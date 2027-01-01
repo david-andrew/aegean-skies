@@ -2877,6 +2877,12 @@ leisure_time_step = (dt: f64):
                 pc.state.mooring_point.y += f32((water + pc.spec.float_height - pc.state.mooring_point.y)*f64(step)/f64(skip.left))
                 publish_moored_pose()
             skip.left -= step
+        # A flight with a passing pilot advances one world minute at a
+        # time. Stop at the first actual landing, before the pilot can
+        # leave on another trip, in either minute driver.
+        if skip.after == 9 and not skip_run.active and help_flight_minute():
+            skip.total -= skip.left
+            skip.left = 0
         done_now = skip.left == 0 and sos.skip_metres<=0.0 and patrol_wait_ticks == 0 and (not skip.visible or skip.waking or skip.visual_elapsed >= skip.visual_duration)
         if done_now:
             reset_skip_run()
@@ -17867,6 +17873,7 @@ relay_pilot_help = (reason: str):
 
 help_pilot_step = ():
     global sos
+    if skip.active or (sos.stage == .done and sos.aboard): return
     k = help_traffic_index()
     if k < 0:
         if sos.stage==.done:help_drop()
@@ -17902,11 +17909,16 @@ help_pilot_step = ():
     else if sos.stage == .alongside and sos.need != .fuel and help_aboard_done():
         traffic_release_assist(tr, wind_now_vec(), flight_env(t,tr.state.position)); traffic[k] = tr
         d = help_pilot_bound()
-        sos.harbour_name = if d >= 0: SETTLEMENTS[d].name else: "the nearest harbour"
+        sos.harbour = d
+        sos.harbour_name = if d >= 0: help_harbour_name(d) else: "the nearest harbour"
         sos.stage = .carrying; sos.since = 0.0
         help_say(sos.name, "In you get. I'm for {sos.harbour_name}; they'll fetch your aircraft in from there.")
     else if sos.stage == .carrying:
-        if sos.since > 600.0: help_wait()
+        if help_flight_over(): help_pilot_home()
+        else if tr.trip in living_world.trips and living_world.trips[tr.trip].destination != sos.harbour:
+            sos.harbour = living_world.trips[tr.trip].destination
+            sos.harbour_name = help_harbour_name(sos.harbour)
+            help_say(sos.name, "Change of plan. We're putting in at {sos.harbour_name}.")
     else if sos.stage == .alongside and sos.since > 6.0 and sos.need == .fuel:
         me_craft = living_world.people[living_world.player].craft
         moved = help_cans(living_world, tr.craft, me_craft, CANS_ML)
@@ -17923,18 +17935,63 @@ help_pilot_step = ():
     else if sos.stage == .done and (traffic[k].assist_stage == 0 or sos.since > 120.0):
         sos = HelpCall()
 
-# Flown on with the passing pilot (the flight skipped): ashore at the town they were bound for; the
-# aircraft stays where it ditched until the pilot commissions the quay crew.
+# The same arrival whether we rode the whole way or let the clock run.
+# The aircraft's record, not the town nearest the wreck, owns this berth.
+help_flight_over = () -> bool:
+    if sos.who < 0 or sos.who >= living_world.aircraft.len(): return true
+    c = living_world.aircraft[sos.who]
+    c.trip < 0 or c.state == .ditched or c.state == .wrecked
+
+# With the scene folded, the trip owns the movement. Carry both the
+# passenger and the camera with it, including a diversion or a hold.
+help_flight_minute = () -> bool:
+    global me
+    k = help_traffic_index()
+    if k < 0: return true
+    traffic_projection(traffic[k], living_world)
+    me.pos = help_carrier_seat().0
+    lt.place_pose(living_world.people[living_world.player].pose, world_point(me.pos))
+    help_camera()
+    help_flight_over()
+
 help_pilot_home = ():
-    global pc, sos
-    d = help_pilot_bound()
-    if d < 0: d = max(0, town_here(pc.state.position))
-    tw = towns[d]
+    global me, sos, xfer
+    k = help_traffic_index()
+    if k < 0: return
+    tr = traffic[k]
+    c = living_world.aircraft[tr.craft]
+    if c.state != .moored or c.place < 0 or c.trip >= 0: return
+    sos.harbour = c.place
+    sos.harbour_name = help_harbour_name(c.place)
+    st = tr.state
+    at = translation(st.position) * quat_to_mat4(st.orientation)
+    model = craft_models[tr.model]
+    seat = rider_seat(ride_seat(model), false, tr.spec.span) - vec3(0, 1.55, 0)
+    from = cam_pose_now()
+    yaw = heading_yaw(heading(st))
+    if let g = air_gangway(towns, at, tr.kind, model):
+        xfer = gangway_ashore(g, at, seat, yaw)
+        clear_gangway(xfer, towns, g)
+        # Look from the aft quarter through the gap behind the wing.
+        eye = at[2].xyz + normalize(g.shore - g.aboard) * 0.55
+        follow.yaw = atan2(f64(eye.x), f64(eye.z))
+        follow.pitch = 0.30
+    else:
+        toward = nearest_bollard(towns, st.position) ?? living_world.people[tr.person].pose.pos
+        path = berth_path(towns, at, seat, model.exit, tr.spec.span, toward, lower_wing(tr.kind)) ?? return
+        xfer = xfer_ashore(path, yaw)
+        xfer_from_carrier(xfer, at)
     leave_aircraft_for_recovery()
-    step_ashore(tw.docks[0], from_aircraft=false)
-    sync_walker_point()
-    say_toast("Flown on to {tw.name}. Ask the harbour crew to recover your aircraft.")
-    sos = HelpCall()
+    sos.stage = .done
+    me.mode = .walking
+    place_walker_exactly(transform_point(at, seat))
+    me.yaw = yaw
+    xfer.kind = "rescue-ashore"
+    if skip.active:
+        follow.placed = false
+        update_player_follow(0.0, input = false)
+    else: shore_view(from)
+    mouse_lock(false)
 
 tow_words_due = false               # (a tow just begun, its skipper yet to say how long it will be)
 
@@ -18060,12 +18117,12 @@ help_wait = ():
         return
     if sos.by == .pilot and sos.stage == .carrying:
         k = help_traffic_index()
-        if k < 0: return
+        if k < 0 or help_flight_over(): return
         tr = traffic[k]
-        d = help_pilot_bound()
-        far = if d >= 0: f64(length(towns[d].center - tr.state.position)) else: 20000.0
-        sos.stage = .done
-        leisure_skip(max(5, int(far / max(tr.spec.cruise_speed * 0.8, 20.0) / 60.0) + 8), "flown on to {sos.harbour_name}", after = 9)
+        far = f64(length(help_harbour_at(sos.harbour) - tr.state.position))
+        # A bound for a long hold, never a promise that she has landed.
+        leisure_skip(60 + int(far / max(tr.spec.cruise_speed * 0.8, 20.0) / 60.0), "on board with {sos.name}", after = 9)
+        skip.rate = 1
         return
     if sos.by == .wingman and sos.stage == .carrying:
         i = combat_index(battle, sos.who)
@@ -20636,6 +20693,12 @@ update_frame = (dt: f64, saves: bool = true):
         ,other_air=[loop p in air_events.pilots:AirContact(p.craft,p.state.position,p.state.velocity,p.capital,p.state.on_water,p.state.moored)]
     )
     zone_end()
+    # The aircraft and the figure drawn in its second seat both moved
+    # on this traffic tick. Publish the same position for the passenger,
+    # even on the last frame before a save or a flight wait.
+    if me.mode == .free and sos.aboard and (sos.by == .pilot or sos.by == .wingman) and help_carrier().0:
+        me.pos = help_passenger_at(help_carrier_seat().0, t)
+        lt.place_pose(living_world.people[living_world.player].pose, world_point(me.pos))
     global pilot_in_sea
     if me.mode!=.descent: pilot_in_sea=false
     if me.mode==.descent:
