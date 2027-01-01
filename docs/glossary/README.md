@@ -1307,10 +1307,15 @@ On the rivers branch until it lands.
 - **Definition:** the period altimeter: one face numbered 0 to 9 round the whole circle, a tick
   every 20 m, with a long thin hand for the hundreds of metres (one turn per 1,000 m) and a short
   broad hand for the thousands (one turn per 10,000 m). 1,250 m reads short hand a quarter past
-  1, long hand at 2½. The face says "×100 m" (on the panels "M X100").
+  1, long hand at 2½. The face says "×100 m".
 - **Code:** `src/hud.jo altimeter_dial` and `altimeter_hands` (the HUD gauge); in
-  `src/cockpit.jo` the full-circle face in `build_cockpit`, the `short_hand` mesh, and the long
+  `src/cockpit.jo` the `short_hand` mesh and the long
   hand from `cockpit_values` (index 1), drawn in `draw_cockpit`, on every aircraft's panel.
+  In `src/instrument_faces.jo` the full-circle face shares the hands' `dial_hand_angle`.
+  The faces, compass card, wireless scale and small labels are printed once on a single
+  mipmapped sheet. The hands and cork float move in front of it. The red index is fixed
+  over the compass, where the extra graduations at either end meet as north passes it.
+  Check `tests/instrument_faces_test.jo` and `tools/cockpitlab.jo` at noon and after dark.
 - **Rules:** keep the brass dial style; the short hand sits under the long one.
 - **Capture:** `AEGEAN_FLYING='1250 60'` (HUD) and `AEGEAN_FLYING='1250 60 cockpit'`.
 
