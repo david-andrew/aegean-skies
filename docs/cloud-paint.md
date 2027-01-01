@@ -202,6 +202,20 @@ shows and no second map is blended.
 
 All shaders stay within WebGL2's guaranteed limits (`tools/check_web_shaders.cjs`).
 
+## Sea fog
+
+A morning bank follows the saved weather cell. The lower edge falls below
+sea level so that a pilot can see a nearby jetty through the mist without
+seeing clear across the strait. The upper edge rolls in metres independent
+of the size of the cell. A grazing sight line inside the bank spends its
+samples close to the eye. As the aircraft climbs out, direct light and blue
+sky return while the fog still hides the beach below.
+
+For a comparison use `AEGEAN_WEATHER=fog`, with `AEGEAN_WEATHER_CENTER="447 -6052"`.
+The views `AEGEAN_VIEW_AT="649 3.65 -6034 423 4 -6311 8.2"` and
+`AEGEAN_VIEW_AT="874 160 -9112 842 2 -8490 8.2"` show the harbour from the
+water and the coast from above.
+
 ## Storms (`src/lightning.jo`, `src/storm_render.jo`, `src/weather_scene.jo`)
 
 - **A system, drawn as few large pieces** (`storm_system_clouds`): a saved storm is about 26 km
