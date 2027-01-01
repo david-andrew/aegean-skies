@@ -477,17 +477,11 @@ def check_pilot_motion(r):
             r.require(f, step <= 22 and f.yes("moored"), "pilot boarded or disembarked outside dock reach")
             r.require(f, step <= limit, f"{'boarding' if f.n in boardings else 'step ashore'}: pilot moved {step:.2f} m in one frame")
         elif bail and f.n == bail.n:
-            r.require(f, step <= limit + 4.0, "pilot left the wreck beyond cockpit reach")
+            r.require(f, step <= limit, f"bailout moved pilot {step:.2f} m against {limit:.2f} m allowance")
             if r.branch != "shore":
                 r.require(f, prev["by"] == f["by"] == "pilot" and f["need"] == "pickup"
                           and f["name"] == prev["name"], "the responding pilot lost the survivor at bailout")
-            r.seam(f, "bailout seat transfer", step > limit, f"pilot moved {step:.2f} m against {limit:.2f} m allowance")
-        elif bail and prev.n == bail.n and f["phase"] == prev["phase"] == "swimming" and step > limit:
-            # A submerged exit on this route snaps the swimmer up to the
-            # drawn waterline. A shallower exit can already be at the surface.
-            r.require(f, abs(f.point("pilot")[1] + .5) < .03 and horizontal(f.point("pilot"), prev.point("pilot")) <= limit,
-                      "unexpected movement after the submerged bailout")
-            r.seam(f, "swimmer snaps to waterline", step > limit, f"pilot moved vertically {f.point('pilot')[1]-prev.point('pilot')[1]:+.2f} m in one frame")
+            r.log("PASS", f, "bailout seat transfer", f"pilot moved {step:.2f} m against {limit:.2f} m allowance")
         elif ashore and f.n == ashore.n:
             # (in alongside the landing aboard her: he steps from her deck onto the quay, within the
             # reach a boarding at a dock has; no cut)
@@ -497,9 +491,9 @@ def check_pilot_motion(r):
         elif prev.yes("rider") and f.yes("rider") and prev["transfer"] != f["transfer"]:
             change = (prev["transfer"], f["transfer"])
             r.require(f, change in {("drop", "swim"), ("swim", "climb"), ("climb", "seated")}
-                      and step < 1.5 and horizontal(f.point("pilot"), prev.point("pilot")) < .10,
+                      and step <= limit and horizontal(f.point("pilot"), prev.point("pilot")) < .10,
                       f"unexpected rescue boarding displacement {step:.2f} m")
-            r.seam(f, f"pilot height at {change[0]} to {change[1]}", step > limit, f"body origin stepped {step:.2f} m")
+            r.log("PASS", f, f"pilot height at {change[0]} to {change[1]}", f"body origin moved {step:.3f} m")
             seen_transfers.add(change)
         elif step > limit and prev.yes("rider") and f.yes("rider") and f["transfer"] == "seated" and f["vessel"] in vehicles(f["boats"]):
             # (seated aboard the boat as her passage in is hurried on: he goes where she goes, and is

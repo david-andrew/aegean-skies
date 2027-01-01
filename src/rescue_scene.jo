@@ -14,9 +14,12 @@ use 'sea_routes.jo'
 use 'combat.jo'
 from 'traffic.jo' import Traffic
 use 'rescued_rider.jo'
+from 'swimming.jo' import SWIM_BODY
+from 'survivor_view.jo' import SWIM_DEPTH_DRAWN, swimmer_frame, survivor_vest
 use 'sea.jo'
 use 'water_field.jo'
 use 'folk.jo'
+from 'objects.jo' import obj_sh, obj_local_params
 use 'look.jo'
 use 'render_space.jo'
 use 'geography.jo'
@@ -58,17 +61,17 @@ help_need_now = (at_fuel_pier: () -> bool) -> HelpNeed:
 
 keep_help = () -> HelpCheckpoint:
     HelpCheckpoint(repair_port=repair_port, call=sos, tow_at=help_tow_at, tow_heading=help_tow_h, wreck_tilt=sos_wreck_tilt,
-        from=help_from, in_water=help_in_water, swim_to=help_swim_to, swim_seconds=help_swim_s, tried=sos_tried)
+        from=help_from, in_water=help_in_water, swim_to=help_swim_to, swim_via=help_swim_via, swim_seconds=help_swim_s, tried=sos_tried)
 
 restore_help = (kept: HelpCheckpoint, vessels: mut VesselFleet, adrift_vessel: int, salvage: (int) -> void, search_tow: (vec3) -> void):
-    global sos, sos_tried, sos_serial, sos_wreck_tilt, help_tow_at, help_tow_h, help_from, help_in_water, help_swim_to, help_swim_s, help_still, beached_still
+    global sos, sos_tried, sos_serial, sos_wreck_tilt, help_tow_at, help_tow_h, help_from, help_in_water, help_swim_to, help_swim_via, help_swim_s, help_still, beached_still
     global vessel_mooring
     global repair_port, yard_observer
     yard_observer = vec2(1e9,1e9)
     repair_port=kept.repair_port
     sos=kept.call; sos_tried=kept.tried; sos_wreck_tilt=kept.wreck_tilt
     help_tow_at=kept.tow_at; help_tow_h=kept.tow_heading; help_from=kept.from
-    help_in_water=kept.in_water; help_swim_to=kept.swim_to; help_swim_s=kept.swim_seconds; help_still=0.0; beached_still=0.0
+    help_in_water=kept.in_water; help_swim_to=kept.swim_to; help_swim_via=kept.swim_via; help_swim_s=kept.swim_seconds; help_still=0.0; beached_still=0.0
     if sos.vessel>=HELP_VESSEL and sos.vessel<YARD_LAUNCH: sos_serial=max(sos_serial,sos.vessel-HELP_VESSEL)
     # Old checkpoints kept the launch and its line but dropped the call. Release the old tow and
     # put its pilot back at the wreck with an active search, including saves taken aboard the launch.
@@ -145,10 +148,11 @@ const DROP_OFF = 0.8
 help_from = vec3(0, 0, 0)
 help_in_water = vec3(0, 0, 0)
 help_swim_to = vec3(0, 0, 0)
+help_swim_via: vec3?
 help_swim_s = 0.0
-help_board = (to: vec3, living_world: mut lt.World, battle: mut Battle, t: f64, player_model: () -> CraftModel,
+help_board = (to: vec3, vessels: VesselFleet, living_world: mut lt.World, battle: mut Battle, t: f64, player_model: () -> CraftModel,
               swim_level: (f64, f64) -> f64, help_camera: () -> void):
-    global help_from, help_in_water, help_swim_to, help_swim_s
+    global help_from, help_in_water, help_swim_to, help_swim_via, help_swim_s
     if me.mode == .aboard and (sos.by == .pilot or sos.by == .search) and sos.need == .tow:
         leave_aircraft_for_recovery(living_world)
         # The pilot swims across here. Hand the moving wreck to the same
@@ -172,14 +176,21 @@ help_board = (to: vec3, living_world: mut lt.World, battle: mut Battle, t: f64, 
         # Use the surveyed waterline just off the landing for the step in.
         if sos.beach!=none and sos.alongside.y>0.0:help_in_water.y=sos.alongside.y
         # (from the water, where he is; standing on the shore, from his feet, down into it)
-        help_from = if sos.need == .pickup: help_in_water - vec3(0, 0.5, 0) else: at
+        help_from = at
         loop mut d in battle.descents:
-            if d.person == living_world.player and not d.released and d.phase == .swimming: d.released = true
+            if d.person == living_world.player and not d.released and d.phase == .swimming:
+                help_from = swimmer_frame(d,t,0.0)[3].xyz
+                d.released = true
     else:
         help_from = at + quat_rotate(pc.state.orientation, player_model().cockpit - vec3(0, 1.55, 0))
         help_in_water += way * f32(pc.spec.span * 0.12 + 1.0)
-    help_swim_to = vec3(to.x, help_in_water.y, to.z) - way * f32(if sos.by == .wingman: 1.2 else: vessel_spec(sos.kind).beam * 0.5 + 0.4)
-    help_swim_s = f64(length(help_swim_to - help_in_water)) / SWIM_PACE
+    k=vessel_index(vessels,sos.vessel)
+    if k>=0 and sos.by!=.wingman and sos.by!=.pilot:
+        help_swim_to,help_swim_via=boat_swim_rail(vessels.ships[k],help_in_water)
+    else:
+        help_swim_to=vec3(to.x,help_in_water.y,to.z)-way*1.2
+        help_swim_via=none
+    help_swim_s=swim_length(help_in_water,help_swim_via,help_swim_to)/SWIM_PACE
     me.mode = .free
     help_camera()
     mouse_lock(false)
@@ -222,22 +233,95 @@ help_seat_pose = (vessels: VesselFleet, help_carrier_seat: () -> (vec3, f64)) ->
     if k < 0: return (pc.state.position, 0.0)
     boat_deck_seat(vessels.ships[k])
 
+# The body rotates about its hips from upright to a swimming stroke.
+# Let the feet rise with it, and sink back down as the hands find the rail.
+help_stroke = (sec: f64, duration: f64) -> f64:
+    smoothstep(0.0,0.60,min(sec,duration-sec))
+
+help_swim_at = (sec: f64) -> vec3:
+    swim_course(help_in_water,help_swim_via,help_swim_to,sec/max(help_swim_s,0.001))
+
+help_swimmer_at = (p: vec3, t: f64, stroke: f64) -> vec3:
+    level=swell_at(f64(p.x),f64(p.z),t).x
+    if sos.beach!=none and sos.alongside.y>0.0 and not water_at(f64(p.x),f64(p.z)).wet: level=help_in_water.y
+    vec3(p.x,level-f32(lerp(SWIM_DEPTH_DRAWN,SWIM_BODY,stroke)),p.z)
+
 help_passenger_at = (seat: vec3, t: f64) -> vec3:
-    age = t-sos.climbed
-    if age < DROP_OFF: return rider_climb_point(help_from,help_in_water-vec3(0,1.3,0),age/DROP_OFF)
-    if age < DROP_OFF+help_swim_s:
-        p = mix(help_in_water,help_swim_to,f32((age-DROP_OFF)/max(help_swim_s,0.1)))
-        level=swell_at(f64(p.x),f64(p.z),t).x
-        if sos.beach!=none and sos.alongside.y>0.0 and not water_at(f64(p.x),f64(p.z)).wet:level=help_in_water.y
-        return vec3(p.x,level-0.5,p.z)
-    if age < DROP_OFF+help_swim_s+CLIMB_ACROSS:
-        return rider_climb_point(help_swim_to-vec3(0,1.3,0),seat-vec3(0,0.4,0),(age-DROP_OFF-help_swim_s)/CLIMB_ACROSS)
-    seat
+    age=t-sos.climbed
+    sec=age-DROP_OFF
+    climb=sec-help_swim_s
+    if climb>=CLIMB_ACROSS: return seat
+    if sec<0.0:
+        to=help_swimmer_at(help_in_water,t,0.0)
+        k=smoothstep(0.0,DROP_OFF,age)
+        if sos.need==.pickup: return mix(help_from,to,f32(k))
+        return rider_climb_point(help_from,to,k)
+    if climb<0.0:
+        p=help_swim_at(sec)
+        return help_swimmer_at(p,t,help_stroke(sec,help_swim_s))
+    from=help_swimmer_at(help_swim_to,t,0.0)
+    rider_climb_point(from,seat,smoothstep(0.0,CLIMB_ACROSS,climb))
 
 help_boat_seat_model = (vessel_view: VesselView) -> mat4?:
     if sos.by == .wingman or sos.by == .pilot: return none
     ship = vessel_view.poses.get(sos.vessel) ?? return none
     ship*translation(boat_deck_seat_local(sos.kind))
+
+const HELP_SWIM_RATE = 3.2
+
+# Choose a whole turn at each end of the swim. Re-evaluating the
+# shortest arc every frame reverses an arm midway through a reach.
+help_arm = (sec: f64,duration: f64,offset: f64) -> f32:
+    grip=2.30
+    total=duration*HELP_SWIM_RATE
+    phase=clamp(sec,0.0,duration)*HELP_SWIM_RATE
+    start=0.4
+    first=start+atan2(sin(offset-start),cos(offset-start))
+    last=first-total
+    reach=last+atan2(sin(grip-last),cos(grip-last))
+    angle=lerp(start,first-phase,smoothstep(0.0,0.60,sec))
+    angle=lerp(angle,reach,smoothstep(-0.8,0.0,sec-duration))
+    f32(atan2(sin(angle),cos(angle)))
+
+# One figure throughout the transfer. Its vest shares the torso's pivot.
+# Aboard a boat, finish in the drawn deck's frame, including roll and heave.
+draw_help_passenger = (fig: Figure,seat: (vec3,f64),deck: mat4?,L: Light,t: f64):
+    sec=t-sos.climbed-DROP_OFF
+    climb=sec-help_swim_s
+    way=help_swim_at(max(0.0,sec)+0.35)-help_swim_at(min(help_swim_s,sec)-0.35)
+    face=atan2(f64(way.x),f64(way.z))
+    rail=seat.0-help_swim_to
+    grip_yaw=atan2(f64(rail.x),f64(rail.z))
+    face+=atan2(sin(grip_yaw-face),cos(grip_yaw-face))*smoothstep(-0.82,0.0,climb)
+    turn=smoothstep(0.60,1.95,climb)
+    yaw=face+atan2(sin(seat.1-face),cos(seat.1-face))*turn
+    frame=render_model(translation(me.pos)*rotation_y(yaw+PI),render_origin(scene_camera()))
+    if let boat=deck:
+        if climb>=CLIMB_ACROSS: frame=boat
+        else if climb>1.45:
+            # Only the last hand's breadth between the two decks.
+            settle=f32(smoothstep(1.45,CLIMB_ACROSS,climb))
+            frame[3]=vec4(frame[3].xyz+(boat[3].xyz-(seat.0-render_origin(scene_camera())))*settle,1)
+            loop k in 0..3: frame[k]=mix(frame[k],boat[k],settle)
+    body=frame*scaling(f64(fig.height))
+    if sec<0.0 and sos.need!=.pickup:
+        draw_figure_at(fig,frame,0,0,L,t,arms=vec2(2.3,2.3),render_local=true)
+    else if climb<0.0:
+        k=help_stroke(sec,help_swim_s)
+        lean=1.35*k
+        arms=vec2(help_arm(sec,help_swim_s,PI),help_arm(sec,help_swim_s,0.0))
+        draw_figure_at(fig,frame,max(0.0,sec)*HELP_SWIM_RATE,k*0.8,L,t,posture=5,lean=lean,arms=arms,render_local=true)
+        body=swimming_torso(body,lean)
+    else if climb<1.65:
+        grip=f32(2.3*(1.0-smoothstep(0.62,1.65,climb)))
+        stride=sin(PI*climb/1.65)*0.65
+        draw_figure_at(fig,frame,climb*5.0,stride,L,t,arms=vec2(grip,grip),render_local=true)
+        body=body*figure_pose(fig,climb*5.0,stride)
+    else:
+        sat=smoothstep(1.65,CLIMB_ACROSS,climb)
+        draw_figure_at(fig,frame,0,0,L,t,posture=1,settle=sat,render_local=true)
+        body=settling_torso(fig,body,sat)
+    if sos.need==.pickup: draw(obj_sh,survivor_vest(fig),obj_local_params(L,t,body))
 
 # The boatman stays with the hull at the helm and handles the line at the yard.
 rescue_boatman: Figure?
@@ -277,14 +361,7 @@ draw_rescue_boatmen = (L: Light, vessels: VesselFleet, vessel_view: VesselView, 
 # behind the wingman's aircraft.
 help_camera = (free: mut FlyCamera, vessels: VesselFleet, t: f64, help_carrier: () -> (bool, CraftState, int, f64)):
     eye = pc.state.position + vec3(0, 10, 20); look = pc.state.position
-    if sos.aboard and t - sos.climbed < DROP_OFF + help_swim_s:
-        # (the swim: from behind the swimmer, toward the boat or the float they swim for)
-        way = normalize(help_swim_to - help_in_water + vec3(0.0001, 0, 0))
-        k = clamp((t - sos.climbed - DROP_OFF) / max(help_swim_s, 0.1), 0.0, 1.0)
-        p = mix(help_in_water, help_swim_to, f32(k))
-        eye = p - way * 9.0 + vec3(-way.z, 0, way.x) * 3.0 + vec3(0, 5, 0)
-        look = p + way * 12.0 + vec3(0, 1, 0)
-    else if sos.by == .wingman or sos.by == .pilot:
+    if sos.by == .wingman or sos.by == .pilot:
         c = help_carrier()
         if not c.0: return
         st = c.1
@@ -300,6 +377,27 @@ help_camera = (free: mut FlyCamera, vessels: VesselFleet, t: f64, help_carrier: 
         # line, not the tow, which lags as she turns)
         eye = seat + side * f32(spec.beam * 0.5 + 8.0) + f * 6.0 + vec3(0, 9, 0)
         look = seat - f * 1.5
+    sec=t-sos.climbed-DROP_OFF
+    climb=sec-help_swim_s
+    if sos.aboard and climb<CLIMB_ACROSS:
+        # Stay on the swimmer's side of the hull. Ease over the rail
+        # with him on an arc, never cutting straight through the boat.
+        p=help_swim_at(sec)
+        way=normalize(help_swim_to-help_in_water+vec3(0.0001,0,0))
+        side=vec3(-way.z,0,way.x)
+        if let bend=help_swim_via:
+            if dot(bend-help_in_water,side)<0.0: side= -side
+        focus=p+way*1.2+vec3(0,0.4,0)
+        start= -way*7.0+side*4.2+vec3(0,3.2,0)
+        finish=eye-look
+        a=atan2(f64(start.x),f64(start.z))
+        b=atan2(f64(finish.x),f64(finish.z))
+        turn=smoothstep(-0.2,CLIMB_ACROSS,climb)
+        yaw=a+atan2(sin(b-a),cos(b-a))*turn
+        radius=lerp(f64(length(start.xz)),f64(length(finish.xz)),turn)
+        height=lerp(f64(start.y),f64(finish.y),turn)
+        look=mix(focus,look,f32(turn))
+        eye=look+vec3(f32(sin(yaw)*radius),f32(height),f32(cos(yaw)*radius))
     free.pos = eye
     dir = normalize(look - eye)
     free.yaw = atan2(-f64(dir.x), -f64(dir.z)); free.pitch = asin(f64(dir.y))
