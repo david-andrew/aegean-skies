@@ -1,4 +1,5 @@
 use 'cove_pier.jo'
+from 'risen_land.jo' import risen_revision
 use 'yard_berth.jo'
 # The only terrain dependency; no renderer or Town import.
 use 'living_types.jo'
@@ -340,60 +341,83 @@ ferry_sea_route = (base: vec3[], origin: HarborGeometry, destination: HarborGeom
         route.push(boat_mark(destination))
     route
 
-# Conservative water-only routes. Outer sea corners bypass islands; choose shortest valid arc.
-# Baked at construction, never from a per-minute planner or the camera.
-water_route = (harbors: HarborGeometry[], origin: int, destination: int) -> vec3[]:
-    a = harbors[origin]; b = harbors[destination]
-    am = boat_mark(a); af = boat_fairway(a)
-    bm = boat_mark(b); bf = boat_fairway(b)
-    best: vec3[]
-    distance = 1e30
-    direct = [am,af,bf,bm]
-    if water_path_valid(direct): return direct
-    corners = [vec3(-10500,0,-10500),vec3(10500,0,-10500),vec3(10500,0,10500),vec3(-10500,0,10500)]
-    loop first in 0..4:
-        if not water_segment(af,corners[first]): continue
-        loop last in 0..4:
-            if not water_segment(corners[last],bf): continue
-            loop direction in [-1,1]:
-                points = [am,af,corners[first]]
-                corner = first
-                loop corner != last:
-                    corner = (corner+direction+4)%4
-                    points.push(corners[corner])
-                points.push(bf); points.push(bm)
-                length_m = path_length(points)
-                if length_m < distance and water_path_valid(points): best = points; distance = length_m
-    if best.len() >= 2: return best
-    direct_safe = [a.buoy,a.safe_water,b.safe_water,b.buoy]
-    if water_path_valid(direct_safe): return direct_safe
-    loop first in 0..4:
-        if not water_segment(a.safe_water,corners[first]): continue
-        loop last in 0..4:
-            if not water_segment(corners[last],b.safe_water): continue
-            loop direction in [-1,1]:
-                points = [a.buoy,a.safe_water,corners[first]]
-                corner = first
-                loop corner != last:
-                    corner = (corner+direction+4)%4
-                    points.push(corners[corner])
-                points.push(b.safe_water); points.push(b.buoy)
-                length_m = path_length(points)
-                if length_m < distance and water_path_valid(points): best = points; distance = length_m
-    best
+# Bearings off the headlands of the inner sea. Only turns, never
+# destinations. A launch can pass the islands without visiting their
+# quays or going out to the edge of the chart to round a point.
+passage_marks = () -> vec3[]:
+    [
+        vec3(1500,0,-5140),                                         # clear of Porto's takeoff run
+        vec3(2350,0,425),vec3(1225,0,1675),vec3(-2260,0,2220),       # south of Kalamos
+        vec3(-800,0,-2260),vec3(-1700,0,-1750),                     # through the northern channel
+        vec3(3460,0,-4240),vec3(3710,0,-4030),                      # north of Selene
+        vec3(3630,0,-1720),vec3(3870,0,-2240),                      # off her southern approach
+        vec3(-9410,0,860),vec3(-7840,0,525)                         # south of Kryfo
+    ]
+
+passage_clear = (a: vec3, b: vec3, harbors: HarborGeometry[]) -> bool:
+    # Check the portion near each flying lane, including those of
+    # harbours other than the two served by this boat.
+    near = [loop k in 0..harbors.len(): if ferry_leg_gap(a,b,harbors[k].center)<1400.0: k]
+    count = max(1,int(ceil(f64(length(b-a))/40.0)))
+    loop i in 0..count+1:
+        point = lerp(a,b,f32(f64(i)/f64(count)))
+        if terrain.height(point.x,point.z)>-3.0: return false
+        loop k in near:
+            if length(point-harbors[k].center)<1400.0 and not seaplane_lane_clear(harbors[k],point,85.0): return false
+    true
+
+# Sound each leg once. Only the chart marks can be intermediate points,
+# so two boats never have to use a third harbour as a turning basin.
+passage_chart = (harbors: HarborGeometry[], packed: bool, outer: bool = false) -> {int: vec3[]}:
+    h = harbors.len()
+    pt = [loop port in harbors: boat_fairway(port)]
+    pt.extend(passage_marks())
+    if outer:
+        loop x in [-10500,10500]:
+            loop z in [-10500,10500]: pt.push(vec3(x,0,z))
+    n = pt.len()
+    dist = [loop i in 0..n*n: 1e20]
+    via = [loop i in 0..n*n: -1]
+    loop i in 0..n:
+        loop j in 0..i:
+            if not passage_clear(pt[i],pt[j],harbors): continue
+            distance = f64(length(pt[i]-pt[j]))
+            dist[i*n+j]=distance; dist[j*n+i]=distance
+            via[i*n+j]=j; via[j*n+i]=i
+    loop k in h..n:
+        loop i in 0..n:
+            if via[i*n+k]<0: continue
+            loop j in 0..n:
+                if i==j: continue
+                d = dist[i*n+k]+dist[k*n+j]
+                if d<dist[i*n+j]:
+                    dist[i*n+j]=d; via[i*n+j]=via[i*n+k]
+    routes: {int: vec3[]}
+    loop i in 0..h:
+        loop j in 0..i:
+            if via[i*n+j]<0: continue
+            route = [boat_mark(harbors[i]),pt[i]]
+            cur = i
+            loop cur!=j:
+                cur = via[cur*n+j]
+                route.push(pt[cur])
+            route.push(boat_mark(harbors[j]))
+            if not water_path_valid(route): continue
+            routes[if packed: route_pair(i,j) else: i*h+j] = route
+            route.reverse()
+            routes[if packed: route_pair(j,i) else: j*h+i] = route
+    routes
 
 cached_sea_key: u64 = u64(0)
 cached_sea_routes: {int: vec3[]}
 build_sea_routes = (harbors: HarborGeometry[], packed: bool = true) -> {int: vec3[]}:
     global cached_sea_key, cached_sea_routes
-    key = hash(harbors) xor u64(terrain.terrain_key())
+    key = hash(harbors) xor u64(terrain.terrain_key()) xor hash(risen_revision)
     if packed: key = key xor u64(0x71)
     if key == cached_sea_key and cached_sea_routes.len() > 0: return cached_sea_routes
-    routes: {int: vec3[]}
-    loop origin in 0..harbors.len():
-        loop destination in 0..harbors.len():
-            if origin == destination: continue
-            route = water_route(harbors,origin,destination)
-            if route.len() >= 2: routes[if packed: route_pair(origin,destination) else: origin*harbors.len()+destination] = route
+    routes = passage_chart(harbors,packed)
+    # A newly risen island can close a channel. Only in that case
+    # also look for a course by way of the outer sea.
+    if routes.len()<harbors.len()*(harbors.len()-1): routes = passage_chart(harbors,packed,true)
     cached_sea_key = key; cached_sea_routes = routes
     routes
