@@ -46,6 +46,12 @@ when folded; the next different goal or geometry publication can replan it. Actu
 bounded size/duration and transmit carried accounts/prices only within earshot. Merely living in
 the same settlement is not a meeting or proof that somebody heard a private conversation.
 
+In the six original ports a household keeps the same house number through a move into a
+tent, rebuilding and a reload. The occupants, their visitors and local deliveries use the
+steps of that house. The family can meet someone one pace outside or alongside them on a
+steep stair. The older yard marks still serve open spaces such as the schoolyard. Loading
+an older game adds the steps without moving anyone or redirecting a signed delivery.
+
 `life_scene.step_life_scene` returns path searches used; traffic allows one new search per render
 frame, including catch-up ticks. Regular motion stays at fixed 60 Hz. `life_view.set_life_density`
 reduces background children (0 disables children); attached bicycles/instruments and named adults remain authoritative.
