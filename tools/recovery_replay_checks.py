@@ -143,9 +143,11 @@ def check_stages(r):
                   lambda f: f"{f['name'].replace('_',' ')} answered by radio")
     if r.branch in ("radio", "swimmer"):
         identifier = next(iter(vehicles(reply["air"])))
+        r.require(reply, reply["rescuer"] == reply["crew"] != "-1", "missing pilot on the distress call")
 
         def responding(f):
-            return f["by"] == "pilot" and f["name"] == reply["name"] and identifier in vehicles(f["air"])
+            return (f["by"] == "pilot" and f["name"] == reply["name"] and identifier in vehicles(f["air"])
+                    and f["rescuer"] == reply["rescuer"])
 
         if r.branch == "swimmer":
             swimmer = stage("leave the wreck", reply.n, 120, lambda f: f["mode"] == "descent" and f.yes("abandoned"))
@@ -189,12 +191,22 @@ def check_stages(r):
                       "the wait did not stop at the carrier's first arrival")
         step = stage("rise from the second seat", landing.n, 3,
                      lambda f: f["mode"] == "walking" and f["xfer"] == "rescue-ashore")
+        front = stage("pilot waits in the front seat", step.n, 3,
+                      lambda f: f.fields.get("crew_step") == "4" and f["crew_aircraft"] == identifier
+                      and float(f["crew_wait"]) > 2 and .55 < dist(f.point("crew_at"), f.point("seat")) < 2.5)
+        follow = stage("pilot follows the survivor", front.n, 5 * HZ,
+                       lambda f: f.fields.get("crew_step") == "4" and float(f["crew_wait"]) == 0
+                       and dist(f.point("crew_at"), front.point("crew_at")) > 1)
+        r.require(follow, follow.n - front.n >= 2 * HZ, "pilot cut in front of the survivor")
         ashore = stage("survivor steps off the gangplank", step.n, 9 * HZ,
                        lambda f: not f.yes("rider") and f["mode"] == "walking" and f["stage"] == "none"
                        and f["quay"] == "0" and not f.yes("skip"))
         for f in r.frames[step.n:ashore.n]:
             r.require(f, responding(f) and f.yes("berth") and f["xfer"] == "rescue-ashore"
                       and f["carrier_dock"] == landing["carrier_dock"], "rescue aircraft left during the climb")
+            if f.n >= front.n:
+                r.require(f, f["crew_aircraft"] == identifier and f["crew_step"] == "4"
+                          and dist(f.point("pilot"), f.point("crew_at")) > .5, "pilot disappeared or walked through the survivor")
         r.require(ashore, 1 < horizontal(ashore.point("pilot"), landing.point("pilot")) < 12
                   and ashore.point("pilot")[1] > .3 and horizontal(ashore.point("pilot"), ashore.point("plane")) > 2000,
                   "the survivor did not walk off the actual aircraft at the destination")
