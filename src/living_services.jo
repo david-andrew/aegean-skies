@@ -7,6 +7,7 @@ from 'house_call.jo' import on_house_call
 use 'living_money.jo'
 use 'living_events.jo'
 use 'living_geometry.jo'
+from 'living_portage.jo' import cargo_walk_route
 use 'living_boat_berths.jo'
 from 'living_boats.jo' import workboat_hull_pose
 from 'living_rescue_boat.jo' import harbour_rescue, rescue_timing
@@ -76,6 +77,25 @@ ferry_booking = (w: World, p: int) -> int:
         if task.person==p and task.craft<0 and task.state==0: return i
     -1
 
+ferry_meeting = (w: World, booking: int) -> vec3:
+    ticket = w.public_boats[booking]
+    shore, berth = boat_landing(w.harbors[ticket.origin],true)
+    if ticket.person==w.player: return shore
+    # While the bookings still have separate trips, leave space for
+    # earlier departures as well as the people on the same sailing.
+    # On the sailing itself, the bow bench boards first.
+    rank = if ferry_seats(w,ticket.person)==3: 1 else: 0
+    loop i in 0..w.public_boats.len():
+        b = w.public_boats[i]
+        if b.state!=0 or b.craft>=0 or b.origin!=ticket.origin or i==booking: continue
+        if b.person==w.player or b.dispatch_minute<ticket.dispatch_minute or (b.dispatch_minute==ticket.dispatch_minute and i>booking):
+            rank += if ferry_seats(w,b.person)==3: 2 else: 1
+    if rank<FERRY_SEATS: return ferry_waiting(shore,berth,rank)
+    # The overflow waits on the other side of the board, away from
+    # the end of the narrow timber pier.
+    along = normalize(vec3(shore.z-berth.z,0,berth.x-shore.x))
+    shore-vec3(along.z,0,-along.x)*1.05-along*f32(0.82+1.02*f64(rank-FERRY_SEATS))
+
 # A sale is for this sailing only. Don't take a fare for the queue behind it.
 ferry_sailing = (w: World, origin: int, dest: int) -> int:
     if public_boat_busy(w,origin) or w.places[origin].harbor_closed: return -1
@@ -105,6 +125,28 @@ wait_for_ferry = (w: mut World) -> int:
     if task.dispatch_minute<=w.minute or not ferry_at_steps(w,task.origin): return 0
     w.people[w.player].action = Action(activity=.wait,purpose=.return_home,target_place=task.destination,end_minute=task.dispatch_minute)
     task.dispatch_minute-w.minute
+
+# Some of the houses above Agios Nikolaos are a longer walk from
+# the steps than the ordinary notice. Book a sailing they can make.
+ferry_walk_notice = (w: World, origin: int, p: int) -> int:
+    at = w.people[p].pose.pos
+    shore = boat_landing(w.harbors[origin],true).0
+    path = cargo_walk_route(w,origin,at,shore)
+    max(FERRY_NOTICE,5+int(ceil(path_length(path)*60.0/(1.25*f64(TICKS_PER_MINUTE)))))
+
+# Someone still coming down the hill can take the next boat. Don't
+# send them over open water to the pier or hold up other passengers.
+ferry_on_the_way = (w: World, task: PublicBoatTask) -> bool:
+    if task.craft>=0 or task.person==w.player: return false
+    p = w.people[task.person]
+    if p.place!=task.origin or p.trip>=0 or passenger_craft(w,task.person)>=0: return false
+    # Older bookings can overlap a porter's round. Finish it ashore.
+    if p.carriage>=0 or person_has_load(w,task.person): return true
+    if not (task.person in w.daily_life): return false
+    walk = w.daily_life[task.person]
+    if walk.place!=task.origin or walk.venue!=.quay or walk.activity!=.wait: return false
+    shore = boat_landing(w.harbors[task.origin],true).0
+    length(walk.target-shore)<6.0 and length(p.pose.pos-shore)>7.0
 
 _ferry_ready = (w: World, task: PublicBoatTask) -> bool:
     p = w.people[task.person]
@@ -137,6 +179,9 @@ _guarded_request_service = (w: mut World, person: int, destination: int, craft: 
         if origin>=6: return -1
         dispatch = ferry_sailing(w,origin,destination)
         if dispatch<=w.minute: return -1
+    else if craft<0:
+        if origin>=w.harbors.len(): return -1
+        dispatch = w.minute+ferry_walk_notice(w,origin,person)
     orig_turn: vec3?
     dest_turn: vec3?
     arrival_gate = -1
@@ -224,6 +269,9 @@ advance_public_boat_trip = (w: mut World, id: int, to_tick: int):
             break
     orig_shore = if is_ferry and w.trips[id].origin >= 0 and w.trips[id].origin < w.harbors.len(): boat_landing(w.harbors[w.trips[id].origin], ferry = true).0 else: vec3(0,0,0)
     dest_shore = if is_ferry and w.trips[id].destination >= 0 and w.trips[id].destination < w.harbors.len(): boat_landing(w.harbors[w.trips[id].destination], ferry = true).0 else: vec3(0,0,0)
+    board = w.trips[id].ferry_boarding_segment
+    seats: {int: FerryPlace}
+    if not rescue and is_ferry and w.trips[id].segment<=board: seats=ferry_places(w,id)
     loop remaining > 0 and w.trips[id].segment < last_seg:
         s = w.trips[id].segment; duration = max(1, w.trips[id].segment_ticks[s])
         if is_ferry and not claim_boat_berth(w,id,boat_berth_for_leg(w,w.trips[id],s)):
@@ -242,14 +290,15 @@ advance_public_boat_trip = (w: mut World, id: int, to_tick: int):
             if w.public_boats[j].delivered or s >= w.public_boats[j].delivery_segment: continue
             if w.public_boats[j].craft < 0:
                 pj = w.public_boats[j].person
-                board = w.trips[id].ferry_boarding_segment
                 if s <= board and board+1 < delivery_seg and length((w.trips[id].route[board+1]-w.trips[id].route[board]).xz) < 0.5:
+                    rank = if let seat=seats.get(pj): seat.rank else: 0
+                    spot = ferry_waiting(orig_shore,w.trips[id].route[board],rank)
                     cur = pose_point(w.people[pj].pose)
-                    dx = f64(orig_shore.x) - cur.x; dz = f64(orig_shore.z) - cur.z
+                    dx = f64(spot.x) - cur.x; dz = f64(spot.z) - cur.z
                     hd = sqrt(dx*dx + dz*dz)
                     step_m = f64(dt) / 60.0 * 1.45
                     if hd <= step_m or hd < 0.05:
-                        place_pose(w.people[pj].pose, world_point(orig_shore))
+                        place_pose(w.people[pj].pose, world_point(spot))
                     else:
                         place_pose(w.people[pj].pose, WorldPoint(cur.x + dx/hd*step_m, f64(orig_shore.y), cur.z + dz/hd*step_m))
                 else if s == delivery_seg - 1 and dwell:
@@ -338,6 +387,9 @@ _guarded_advance_public_boats = (w: mut World):
         origin = w.public_boats[i].origin; dest = w.public_boats[i].destination
         if w.public_boats[i].state == 0:
             if w.minute < w.public_boats[i].dispatch_minute: continue
+            if ferry_on_the_way(w,w.public_boats[i]):
+                w.public_boats[i].dispatch_minute = w.minute+10
+                continue
             if w.public_boats[i].craft < 0 and not _ferry_ready(w,w.public_boats[i]):
                 # Only hold a private call. Never delay other passengers.
                 if p==w.player and w.people[p].place==origin and w.minute==w.trips[id].departed_tick/TICKS_PER_MINUTE+FERRY_NOTICE and ferry_known(w,origin):
@@ -369,7 +421,7 @@ _guarded_advance_public_boats = (w: mut World):
                     if occupied>=FERRY_SEATS: break
                     pj = w.public_boats[j].person
                     need = ferry_seats(w,pj)
-                    if occupied+need<=FERRY_SEATS and _ferry_ready(w,w.public_boats[j]):
+                    if occupied+need<=FERRY_SEATS and _ferry_ready(w,w.public_boats[j]) and not ferry_on_the_way(w,w.public_boats[j]):
                         co_riders.push(j); occupied += need
             total = 0
             deliv = w.public_boats[i].delivery_segment
