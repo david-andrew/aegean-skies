@@ -357,7 +357,7 @@ def build():
 
     # --- the catalogue rows
     piece_info = []
-    manual = {'mahler-opening': 'Symphony No. 5, I: Trauermarsch, the opening (bars 1–28)', 'magnetic': 'Magnetic Rag', 'bethena': 'Bethena, a concert waltz'}
+    manual = {'daphnis-lever-du-jour': 'Daphnis et Chloé, Part III (title music)', 'mahler-opening': 'Symphony No. 5, I: Trauermarsch, the opening (bars 1–28)', 'magnetic': 'Magnetic Rag', 'bethena': 'Bethena, a concert waltz'}
     for i, e in enumerate(cat):
         pid = e['id']
         n = notes['pieces'].get(pid, {})
@@ -387,7 +387,10 @@ def build():
         minor = [k for k, v in shares if k not in main]
         game = ', '.join(TIMBRE_NOTE.get(k, k) for k in main) + (f' (and a few {", ".join(minor)} notes)' if minor else '')
         mid = ROOT / 'data/music/source' / f'{src}.mid'
-        if mid.exists():
+        if pid == 'daphnis-lever-du-jour':
+            game = 'orchestra and choir, including solo strings and winds, plucked strings, two harps, tuned bars and percussion'
+            source = 'opening MIDI and the rest of the ballet score in tools/daphnis'
+        elif mid.exists():
             programs = midi_programs(mid)
             programs = [p for p in programs if p not in ('Tremolo Strings', 'Pizzicato Strings')] + (['strings: tremolo and pizzicato variants'] if any(p in ('Tremolo Strings', 'Pizzicato Strings') for p in programs) else [])
             source = ', '.join(programs)
@@ -402,6 +405,8 @@ def build():
             treat.append(f'annotated performance ({tables["ANNOTATED"] and "data/music/" + {"adagietto": "adagietto-performance.json", "clair-de-lune": "clair-de-lune-performance.json"}[pid]})')
         elif pid == 'mahler-opening':
             treat.append('annotated solo to bar 8 (data/music/opening-performance.json), then our full-score transcription played as arranged (data/music/mahler-opening-score.txt)')
+        elif pid == 'daphnis-lever-du-jour':
+            treat.append(f"{p['bars']} bars with a performed tempo map, breathing space and balance for each desk")
         elif pid in tables['AS_ARRANGED']:
             treat.append('played as arranged: no interpretation pass')
         elif pid in tables['APPLY_MOOD']:
@@ -628,7 +633,7 @@ def build():
     out('### The title music, and everything else')
     out('')
     title_s = cat[title]['frames'] / RATE
-    out(f'- **Title music:** {linked_title(title, cat)} (src/title_music.jo): whole movement ({int(title_s // 60)}:{int(title_s % 60):02d}), looping with a silent pause after the close, with a gain curve after the receiver.')
+    out(f'- **Title music:** {linked_title(title, cat)} (src/title_music.jo) plays through Part III ({int(title_s // 60)}:{int(title_s % 60):02d}), with the concert hall and a silent pause before the repeat.')
     out('- **Café Aman** is a radio station (1360 kHz, 21:00–05:00 local), not a place in the game: plucked strings, tangos round midnight.')
     out('- **Street musicians** play a generated plucked phrase (src/street_phrase.jo: a scale, a theme and its variations on a bouzouki part), not a catalogue piece; only the nearest musician is heard (src/life_audio.jo).')
     out('- **Scenarios:** no scenario cue uses a catalogue piece (the only users of `MUSIC_PIECES` are the radio, the hotel band, the title and the debug menu\'s audition list).')

@@ -136,9 +136,9 @@ PIECES = [
  ('greek-nystaxan-ta-matakia-mou', 'Nystaxan ta matakia mou (My eyes grew sleepy)', 'Traditional Greek; coll. L.-A. Bourgault-Ducoudray', 'Cafe Aman'),
  ('greek-ena-poulaki', 'Ena poulaki (A little bird)', 'Traditional Greek; coll. L.-A. Bourgault-Ducoudray', 'Hotel Ancora'),
  ('greek-astrapsen-i-anatoli', 'Astrapsen i anatoli (A cradle song)', 'Traditional Greek; coll. L.-A. Bourgault-Ducoudray', 'Hotel Ancora'),
- # The title's music (src/title_music.jo), not on the radio: the opening of Part III, from rehearsal
- # 155 to the bar before 158, in our own transcription of every part (daphnis_lever below).
- ('daphnis-lever-du-jour', 'Daphnis et Chloe: Lever du jour', 'Maurice Ravel', 'Title'),
+ # The title uses Part III of the ballet from rehearsal 155 to the double bar.
+ # Keep its original catalogue index and asset name for saved selections.
+ ('daphnis-lever-du-jour', 'Daphnis et Chloe: Part III', 'Maurice Ravel', 'Title'),
  # Schubert's Ave Maria (Ellens dritter Gesang, D. 839), voice and piano: the tune on the violin
  # (the singer's line), the piano as written; the whole song, its three strophes as printed. On the
  # classical station's round and, one evening in three, in the hotel's set.
@@ -167,7 +167,7 @@ def usual_piano(station):
 # loudness (tools/music_level.py, BS.1770 over the whole piece). Missing: 1.0. The Mahler opening,
 # set by ear as the solo call (.90, -28.0 LUFS on music_level's meter), now runs on into the full
 # orchestra: its level brings the whole excerpt back to that loudness (-20.3 LUFS at .90).
-LEVEL = {'adagietto': .70, 'mahler-opening': .37, 'magnetic': .40, 'el-choclo': .70, 'gladiators': .22,
+LEVEL = {'daphnis-lever-du-jour': .41, 'adagietto': .70, 'mahler-opening': .37, 'magnetic': .40, 'el-choclo': .70, 'gladiators': .22,
          'ikariotikos': 1.2, 'bethena': .55, 'gymnopedie': 1.40, 'ave-maria': .60, 'clair-de-lune': .38,
          'adelita': .85, 'berceuse': .30, 'gymnopedie-orchestra': .70}
 LEVEL.update(json.loads((ROOT/'data/music/levels.json').read_text()) if (ROOT/'data/music/levels.json').exists() else {})
@@ -206,7 +206,7 @@ HAND_SET_BALANCE = {
  'gymnopedie': 'the gentle touch: a soft mean velocity per voice (GENTLE), set by ear',
  'gymnopedie-orchestra': "the arranger's own levels (gymnopedie_orchestra), the tune set over the rest by ear",
  # The title's music is balanced with the title's own work, not here.
- 'daphnis-lever-du-jour': "the title's music: the arranger's own level per part (DAPHNIS_PARTS)",
+ 'daphnis-lever-du-jour': "the concert balance for Part III in DAPHNIS_PARTS and tools/daphnis/performance.py",
 }
 
 # Pieces that are songs: a singer (src/singer.jo, the hotel band's voice) sings the melody wherever
@@ -390,7 +390,7 @@ MOOD = {
  'greek-ena-poulaki': ('tender', 'a Greek song from the 1877 collection'),
  'greek-astrapsen-i-anatoli': ('tender', 'a Greek song from the 1877 collection'),
  'schubert-ave-maria': ('tender', "Ellen's prayer to the Virgin: very slow, sustained over rocking arpeggios, hushed"),
- 'daphnis-lever-du-jour': ('dreamy', 'daybreak: brooks murmuring in flutes, clarinets and harps, birdsong, the theme rising to full light'),
+ 'daphnis-lever-du-jour': ('dreamy', 'from murmuring brooks at dawn through the flute solo to the final dance'),
  'new-world-scherzo': ('dance-like', "the scherzo's wild dance in three, its lilting trio between: light, quick, the pulse held"),
  'new-world-finale': ('stately', "the finale's brass theme and its return of the earlier movements' themes: driving, broad, the pulse held"),
 }
@@ -642,8 +642,8 @@ def gymnopedie_orchestra(notes):
 # (19 bars). The source is our own transcription of every part of the Durand full score at
 # concert pitch (data/music/source/daphnis-155-24.mid and .musicxml; data/music/SOURCES.md), its
 # MIDI tracks in score order, as named here. The synthesizer has no alto flute, piccolo, cor
-# anglais, small or bass clarinet, trombone, tuba or celesta: each plays on the nearest timbre it
-# has (below). The bass drum's one held stroke, left from before 155, is not played.
+# anglais, small or bass clarinet, trombone or tuba. Use the nearest timbre.
+# Track 20 selects celesta bars in the keyboard family. The bass drum's one held stroke, left from before 155, is not played.
 # Each part: (instrument, its level at the opening's pp).
 DAPHNIS_PARTS = [
  ('Piccolo', FLUTE, .26), ('Flute 1 (solo calls)', FLUTE, .34), ('Flutes 1-2', FLUTE, .50), ('Alto flute', FLUTE, .44),
@@ -695,9 +695,6 @@ def daphnis_lever(notes):
   if ins in (STRINGS,BRASS,BASSOON) and d>=2:
    # held notes: a soft start, and on to the level of the bar they end in, tapering
    g0=g*.9;g1=g*level(min(end-.01,b+d))/lv*.8
-  if b+d>=end-1e-6 and d>=1.5:
-   # the last chord rings on for two beats and dies away
-   d+=2;g1=0.0
   if name in ('Piccolo','Solo violins 1-3') and d>=1:
    # their long notes are trills (the MIDI holds the written note)
    k=0;at=b
@@ -821,6 +818,8 @@ GRACE_SKIP = {'mahler-opening', 'daphnis-lever-du-jour'}
 GRACE_OVERLAPPED = {'thunder-lightning'}
 
 def pack(notes, mix_levels=False, sections=None):
+ # Sectioned scores carry both independent mix gains in every MUS4 event.
+ mix_levels=mix_levels or sections is not None
  events=[]
  extended=len(notes[0])>7 and not mix_levels
  for n in notes:
@@ -846,10 +845,9 @@ def build(name):
  notes=opening() if name=='mahler-opening' else read_midi(ROOT/'data/music/source'/f'{source_of(name)}.mid')
  if name=='mahler-opening':
   performance=dict(phrases=6,source='solo-call timing and effort targets (pickup to bar 8); our full-score transcription to bar 28 (mahler-opening-score.txt), played as arranged',duration_after=max(n[0]+n[1] for n in notes),pickup='sixteenth-note triplets',tied_notes='single continuous event',bars='pickup and bars 1-27, and bar 28 to its second beat')
- elif name in AS_ARRANGED:
-  written=max(n[0]+n[1] for n in notes)
-  notes=arrange(name,notes)
-  performance=dict(source='arranged from our transcription, played as arranged',duration_before=written,duration_after=written)
+ elif name=='daphnis-lever-du-jour':
+  from daphnis import part_three
+  return part_three(arrange(name,notes))
  else:
   clock=score_clock(ROOT/'data/music/source'/f'{source_of(name)}.mid',name)
   notes,performance=interpret(arrange(name,notes),name,clock)
@@ -872,6 +870,20 @@ def build(name):
  sections={track:i for i,key in enumerate(['harp','violin_1','violin_2','viola','cello','bass']) for track in annotation['section_tracks'][key]} if name=='adagietto' else None
  return notes,performance,sections
 
+def store_score(path,blob):
+ # zlib releases can encode the same events differently. Keep the shipped
+ # bytes (and catalogue byte count) when the decoded score is unchanged.
+ if path.is_file():
+  old=path.read_bytes()
+  if old==blob:return len(old)
+  try:
+   reader=zlib.decompressobj(wbits=-15)
+   if reader.decompress(old)==zlib.decompress(blob,-15) and reader.eof and not reader.unused_data:
+    return len(old)
+  except zlib.error:
+   pass
+ return path.write_bytes(blob)
+
 def main():
  meta=[]; performances={}; unbalanced=[]
  for name,title,composer,station in PIECES:
@@ -888,13 +900,14 @@ def main():
   performance.update(part_balance=record)
   if record['status'] in ('missing','stale'):unbalanced.append(f"{name} ({record['status']})")
   blob,end,events=pack(notes,mix_levels=name in ANNOTATED or balanced,sections=sections)
-  (ROOT/'data/music'/f'{name}.z').write_bytes(blob)
-  meta.append(dict(id=name,title=title,composer=composer,station=station,piano=usual_piano(station),frames=end,notes=len(events),bytes=len(blob),mood=MOOD[name][0],mood_reason=MOOD[name][1],mood_applied=name in APPLY_MOOD,balance=record['status']))
-  print(name,len(events),f'{end/RATE:.2f}s',len(blob),'bytes')
+  size=store_score(ROOT/'data/music'/f'{name}.z',blob)
+  meta.append(dict(id=name,title=title,composer=composer,station=station,piano=usual_piano(station),frames=end,notes=len(events),bytes=size,mood=MOOD[name][0],mood_reason=MOOD[name][1],mood_applied=name in APPLY_MOOD,balance=record['status']))
+  print(name,len(events),f'{end/RATE:.2f}s',size,'bytes')
  if unbalanced and PART_BALANCE:print('NO PART BALANCE (run tools/music_part_balance.py, then pack again): '+', '.join(unbalanced))
  (ROOT/'data/music/performance.json').write_text(json.dumps(performances,indent=2)+'\n')
  (ROOT/'data/music/catalogue.json').write_text(json.dumps(meta,indent=2)+'\n')
- lines=['# Generated by tools/music_pack.py; edit source MIDI or converter, then rebuild.', 'use \'web_assets.jo\'', '', 'struct MusicPiece:', '    title: str', '    composer: str', '    station: str', '    frames: int', '    shelf_hz = 0.0                  # the automatic balance\'s high shelf (tools/music_balance.py)', '    shelf_db: f64[] = []            # (dB per instrument above shelf_hz)', '    piano = 0                       # the piano it is played on: 0 the concert grand, 1 the 1920s upright', '    level = 1.0                     # its level in the mix (tools/music_pack.py LEVEL)', '    hall = false                    # heard in the concert hall\'s reverberation',
+ lines=['# Generated by tools/music_pack.py. Edit the source score or converter and rebuild.', 'use \'web_assets.jo\'', '', 'struct MusicPiece:', '    title: str', '    composer: str', '    station: str', '    frames: int', '    shelf_hz = 0.0                  # the automatic balance\'s high shelf (tools/music_balance.py)', '    shelf_db: f64[] = []            # (dB per instrument above shelf_hz)', '    piano = 0                       # the piano it is played on: 0 the concert grand, 1 the 1920s upright', '    level = 1.0                     # its level in the mix (tools/music_pack.py LEVEL)', '    hall = false                    # heard in the concert hall\'s reverberation',
+ '    wet = 0.18                      # hall reflections in the concert mix',
  '    sung: vec2[] = []               # a song: the stretches (seconds) a singer sings its melody (src/singer.jo)',
  '    sung_lead = 0                   # the instrument whose notes are the tune (MusicInstrument)',
  '    sung_floor = 0                  # the lowest pitch of it that is the tune',
@@ -909,12 +922,14 @@ def main():
   piano=', piano = 1' if usual_piano(r['station'])=='upright' else ''
   level=LEVEL.get(r['id'],1.0);piano+=f', level = {level}' if level!=1.0 else ''
   piano+=', hall = true' if r['id'] in HALL else ''
+  if r['station']=='Title':piano+=', wet = 0.29'
   if r['id'] in SUNG:
    sg=SUNG[r['id']];piano+=', sung = ['+', '.join(f'vec2({a}, {b})' for a,b in sg['windows'])+f"], sung_lead = {sg['lead']}, sung_floor = {sg['floor']}, sung_gain = {sg['gain']}"
   lines.append('    MusicPiece('+','.join(json.dumps(r[k]) for k in ['title','composer','station'])+f",{r['frames']}{extra}{piano}),")
  lines+= [']','','music_asset_path = (piece: int) -> str:', '    match piece:']
  for i,r in enumerate(meta):lines.append(f'        {i}: "lazy/music/{r["id"]}.z"')
- lines+= ['        else: ""','','music_bytes = (piece: int) -> u8[]:', '    when TARGET == "wasm":', '        if piece == 13: return embed(\'../data/music/new-world-largo.z\')', '        p = music_asset_path(piece)', '        if p == "": return []', '        if let b = web_asset_bytes(p): return b', '        _ = web_asset_request(p)', '        []', '    else:', '        match piece:']
+ title, = [i for i,r in enumerate(meta) if r['station']=='Title']
+ lines+= ['        else: ""','','music_bytes = (piece: int) -> u8[]:', '    when TARGET == "wasm":', f'        if piece == {title}: return embed(\'../data/music/{meta[title]["id"]}.z\')', '        p = music_asset_path(piece)', '        if p == "": return []', '        if let b = web_asset_bytes(p): return b', '        _ = web_asset_request(p)', '        []', '    else:', '        match piece:']
  for i,r in enumerate(meta):lines.append(f'            {i}: embed(\'../data/music/{r["id"]}.z\')')
  lines+= ['            else: []','']
  (ROOT/'src/music_data.jo').write_text('\n'.join(lines))

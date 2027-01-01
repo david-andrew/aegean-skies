@@ -102,8 +102,36 @@ The opening call has a dedicated trumpet model, leaving ensemble brass separate.
 upper-partial balance changes with effort, a short positive pitch transient marks the
 attack, and a level-dependent brightness stage softens the tone as support falls. The
 performed note targets have three effort points; `MUS2` extends the event format with a
-peak and its location. The Adagietto uses `MUS3` for independent section gains; other scores retain `MUS1`.
+peak and its location. `MUS3` adds independent section gains to the two-point contour.
+`MUS4` keeps those gains and packs the desk into the high nibble of the instrument
+byte. Zero selects the usual player. Values 1–15 select desks 0–14.
 Seeking reconstructs either part of the effort contour directly.
+
+### The title orchestra
+
+The title plays Ravel’s *Daphnis et Chloé*, Part III, in one performance.
+Figure 155 starts at the beginning, 172 at 5:25 and 199 at 11:42.
+The game keeps the old catalogue key `daphnis-lever-du-jour`. The MIDI supplies
+the first 19 bars. [The score in tools/daphnis](../tools/daphnis/) supplies the
+remaining 357. It continues the horn ties at 158 and changes metre through the
+final dance. [Source and editorial details](../data/music/SOURCES.md) identify
+the printed score, doublings and reductions.
+
+The voice limit stays at 64. A new attack has 30 ms to speak before the player
+considers it for replacement. Fading resonances give way first, with a 4 ms
+release mixed into the following samples. This matters most where the two
+harps, tuned percussion and massed strings play together. After the last chord
+the hall rings out for two seconds. The title waits four more before repeating.
+The concert feed goes directly to the title. The radio keeps its own tuning,
+record surface and station level.
+
+Run `python3 tools/music_pack.py`, `python3 tools/music_tempo.py` and
+`python3 tools/music_status.py` from the project root after editing the
+score. The tests in `tests/daphnis*_test.py` check the printed bar counts,
+entries, sounding pitches, meter changes, release and packed bytes. The
+title tests in `tests/music.jo` exercise the same player as the game.
+
+### Opening call
 
 `opening-performance.json` is a coarse annotation of the solo, not a general performance
 inference algorithm. It corrects the pickup rhythm and tied-note transcription, and gives
@@ -272,7 +300,7 @@ the touch and its tone are untouched) and records them in `data/music/performanc
 without gains; `tests/music_part_balance_test.py` fails until it is balanced again.
 
 Pieces balanced by hand (`music_pack.HAND_SET_BALANCE`: the Adagietto, the trumpet call, Clair de
-lune, both Gymnopédies, and Ravel's *Lever du jour*) are measured and reported, never changed; nor are
+lune, both Gymnopédies, and Ravel’s *Daphnis et Chloé*, Part III) are measured and reported, never changed; nor are
 the four pieces that already had a balance in `performance.json` (`balance_db`, per instrument,
 from `tools/music_balance.py`: the Magnetic Rag, El Choclo, Ave Maria, Adelita). `--calibrate` prints what they
 measure and what the balance would have asked of them (under 2.5 dB for each part).

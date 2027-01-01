@@ -111,11 +111,14 @@ def main():
     for name, source in pieces():
         mid = ROOT / 'data/music/source' / f'{source}.mid'
         p = perf.get(name, {})
-        if not mid.exists() or 'duration_before' not in p:
+        if 'quarter_map' in p:
+            steps = p['quarter_map']
+        elif not mid.exists() or 'duration_before' not in p:
             rows.append((f'    []', name))
             continue
-        stretch = p['duration_after'] / p['duration_before']
-        steps = played_quarter_map(name, stretch) if name == 'schubert-ave-maria' else quarter_map(mid, stretch)
+        else:
+            stretch = p['duration_after'] / p['duration_before']
+            steps = played_quarter_map(name, stretch) if name == 'schubert-ave-maria' else quarter_map(mid, stretch)
         rows.append(('    [' + ', '.join(f'vec2({a}, {q})' for a, q in steps) + ']', name))
     lines.append('\n'.join(f'{code}{"," if k + 1 < len(rows) else ""}  # {name}' for k, (code, name) in enumerate(rows)))
     lines.append(']')

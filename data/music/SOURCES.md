@@ -24,7 +24,7 @@ The status of every piece considered for the game, in the catalogue or not, is i
 | Suite bergamasque: Clair de lune | Claude Debussy (1862–1918), 1905 | [Mutopia, DebussyC/L75](https://www.mutopiaproject.org/ftp/DebussyC/L75/debussy_Ste_Bergamesq_Clair/), Keith OHara, Fromont 1905 | Mutopia explicitly marks the transcription **Public Domain** |
 | Adelita | Francisco Tárrega (1852–1909) | [Mutopia, TarregaF/adelita-duo](https://www.mutopiaproject.org/ftp/TarregaF/adelita-duo/), Jeffrey Olson's two-guitar arrangement, Antich y Tena | Mutopia explicitly marks the arrangement **Public Domain** |
 | Berceuse (Dolly, Op. 56) | Gabriel Fauré (1845–1924), 1894 | [Mutopia, FaureG/O56](https://www.mutopiaproject.org/ftp/FaureG/O56/faure_dolly_berceuse/), Mike Blackstock's flute-and-guitar adaptation, Hamelle | Mutopia explicitly marks the adaptation **Public Domain** |
-| Symphony No. 9 "From the New World", II: Largo (also the title's music) | Antonín Dvořák (1841–1904), 1894 | [julian9284, score 4285886](https://musescore.com/julian9284/scores/4285886) | CC0 1.0 |
+| Symphony No. 9 "From the New World", II: Largo | Antonín Dvořák (1841–1904), 1894 | [julian9284, score 4285886](https://musescore.com/julian9284/scores/4285886) | CC0 1.0 |
 | Symphony No. 9 "From the New World", III: Scherzo (Molto vivace) | Dvořák, 1894 | [mike320, score 1509886](https://musescore.com/user/6105546/scores/1509886) | Public Domain Mark 1.0 (the uploader's mark on MuseScore; PDMX records no licence conflict) |
 | Symphony No. 9 "From the New World", IV: Allegro con fuoco | Dvořák, 1894 | [mike320, score 1509896](https://musescore.com/user/6105546/scores/1509896) | Public Domain Mark 1.0 (the uploader's mark on MuseScore; PDMX records no licence conflict) |
 | Symphony No. 7, II: Allegretto | Ludwig van Beethoven (1770–1827), 1816 | [alexander, score 949716](https://musescore.com/user/15685/scores/949716) | CC0 1.0 |
@@ -40,7 +40,7 @@ The status of every piece considered for the game, in the catalogue or not, is i
 | Lohengrin: Bridal Chorus (choir and piano) | Richard Wagner (1813–1883), 1850 | [Nicolas, score 43724](https://musescore.com/nicolas/scores/43724); the voices sung by our choir | CC0 1.0 |
 | Hungarian Dance No. 1 (piano) | Johannes Brahms (1833–1897), 1869 | [ÐÑÐ·ÑÐºÐ°Ð½Ñ, score 1386646](https://musescore.com/user/1580161/scores/1386646) | CC0 1.0 |
 | Daphnis et Chloé: Introduction (Part I, a reduction) | Maurice Ravel (1875–1937), 1912 | [Derek Benton, score 5888526](https://musescore.com/user/6053266/scores/5888526) | CC0 1.0 |
-| Daphnis et Chloé, Part III: Lever du jour, rehearsal 155 to the bar before 158 (19 bars) | Ravel, 1912; full score, Durand, 1913 | Our concert-pitch transcription of every part from printed pp. 184–193 of the [Durand 1913 full score](https://archive.org/details/imslp-et-chlo-ravel-maurice) (archive.org's mirror of IMSLP): `source/daphnis-155-24.musicxml` and `.mid` | Public-domain 1913 score; new transcription dedicated to CC0 1.0 |
+| Daphnis et Chloé, Part III (title music) | Maurice Ravel, 1912. Full score, Durand, 1913 | Our transcription and game arrangement from the [Durand full score](https://archive.org/details/imslp-et-chlo-ravel-maurice), plate D. & F. 9127, printed pp. 184–308. The opening is in `source/daphnis-155-24.musicxml` and `.mid`. The continuation is in [tools/daphnis](../../tools/daphnis/). | Public-domain 1913 score. Our transcription and arrangement are dedicated to CC0 1.0. |
 | Boléro | Ravel, 1929 | [darkblue865, score 5173477](https://musescore.com/user/15856401/scores/5173477) | CC0 1.0 |
 | The Barber of Seville: Overture | Gioachino Rossini (1792–1868), 1816 | [mike320, score 2540876](https://musescore.com/user/6105546/scores/2540876) | CC0 1.0 |
 | Carmen: Prelude (piano four hands) | Georges Bizet (1838–1875), 1875 | [Noah Godard, score 255426](https://musescore.com/user/125838/scores/255426) | CC0 1.0 |
@@ -190,31 +190,35 @@ a small subset of metadata retained. This is not an endorsement by any source au
     13–19 (the harmony is sure: A, D over F-sharp, D-sharp, G-sharp), the second horns' and the
     third and fourth trumpets' triplet notes in bars 14–16 and 20–22, the horns' and bassoons'
     notes in bars 24–27, the trumpets' high note in bar 26 and the trombones' chords in bar 27.
-* *Daphnis et Chloé* (Part III: Lever du jour), rehearsal 155 to the bar before 158: 19 bars,
-  73.2 s at the score's crotchet = 50, ending where the theme's first statement has sunk away (158
-  begins the next phrase; formerly the title's music, kept in the catalogue). Every part of the full
-  score is transcribed at sounding pitch (clarinets in A and E-flat, bass clarinet, horns in F,
-  alto flute, cor anglais, contrabassoon, contrabasses and celesta are written as they sound).
-  The earlier catalogue piece under this name was the ballet's *Introduction* in a reduction; it
-  keeps its place on the radio under its own title.
-  - Transcribed, not printed: the harp glissandi are written out string by string on the pedal
-    setting the printed accidentals show; the three solo violins' harmonics are at their sounding
-    pitches; grace notes are short notes; trills are marked on the written note. Slurs, hairpins
-    and dynamics are not in the MusicXML: the arrangement (`daphnis_lever` in
-    `tools/music_pack.py`) carries the printed dynamics bar by bar.
-  - Least certain (quiet colour or inner doubling): the piccolo's bird calls in bars 14–16,
-    flute 1's solo calls in bars 13 and 16, and the upper note of trombones 1–2 at 157.
-  - Our synthesizer lacks some of the score's instruments. Each plays on the nearest timbre:
-
-    | Score | Synthesizer |
-    |---|---|
-    | Alto flute, piccolo | flute |
-    | Cor anglais | oboe |
-    | Clarinet in E-flat, bass clarinet | clarinet |
-    | Trombones, tuba | brass (the horn timbre) |
-    | Celesta | piano, very softly |
-    | Three solo violins, in harmonics | strings |
-    | Bass drum (one held stroke left from before 155) | not played |
+* Ravel’s *Daphnis et Chloé*, Part III, runs from rehearsal 155 to the final
+  double bar. The three scenes are *Lever du jour*, *Pantomime* and *Danse
+  générale*. The title plays them continuously. No. 26 is the separate
+  introduction to Part I on the radio. The score source is the 1913 ballet
+  in the [IMSLP catalogue](https://imslp.org/wiki/Daphnis_et_Chlo%C3%A9_%28Ravel%2C_Maurice%29).
+  - For rehearsals 155–157 the earlier 33-part concert-pitch transcription
+    supplies 19 bars, 61 quarter notes at 50 per minute. The opening MIDI and
+    MusicXML end here. `daphnis_lever` in `tools/music_pack.py` applies the
+    dynamics and ornaments. The harp glissandi are written out on the pedal
+    settings, the violin harmonics at sounding pitch. The piccolo and flute
+    calls in bars 13–16 and a trombone doubling at 157 remain less certain.
+    The preceding scene’s held bass drum is omitted.
+  - From 158 onward the notation in `tools/daphnis/` uses printed pages,
+    rehearsal figures, metre, quarter-note fractions, sounding pitches and
+    playing instructions. The four horns sustain through the join on page 193.
+    The timing map integrates changes in tempo through held notes. The
+    performance file indexes the figures by bar, page and elapsed seconds.
+  - This is a game arrangement. The main lines, harmonies, solo exchanges,
+    wordless chorus, dance rhythms and changes of tempo carry the form.
+    Octave doublings, divided strings, orchestral unisons, some figures
+    under the melody, tremolos, rolls, trills, glissandi and free cadenzas
+    are interpreted or reduced for the available players. Individual parts
+    and the timing of ornaments are editorial choices. The largest
+    uncertainty is in the inner parts of the full orchestra.
+  - The renderer gives celesta, glockenspiel, xylophone, kettledrums, other
+    percussion, plucked strings, harp harmonics and several soloists their
+    own attacks. The flute family shares a model, as do the clarinets. Cor
+    anglais uses the oboe, and lower brass uses the horn family. The concert
+    hall carries the end of the last chord before the title’s four-second pause.
 * Schubert's Ave Maria is the whole song as the Mutopia edition prints it: 43 bars, an introduction,
   the three strophes of the German text (after Walter Scott's *The Lady of the Lake*; 312 voice notes;
   the piano as printed, 2,023 notes) and the postlude, with no repeat cut and no note added. The
