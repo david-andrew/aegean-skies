@@ -77,9 +77,17 @@ voyage, the tick, the place, its source and portion, and when they turned to). T
 alone (`src/far_unloading.jo`): a hold at sea extends the wait, an empty call or a refused load
 shows nothing, and drawing it moves no goods.
 
-Published routes are hull-verified; current ship motion follows them. Crossing-traffic policy,
-independent harbor berth spacing, generic far airline services and scene cart models are separate
-work. No second decorative crew or vessel is added when a ship comes into view.
+Each port has room for all its published services at once. The route bake sounds the
+last 640 m at metre intervals. It tries the whole hull on arrival and departure, including
+the turns, with neighbouring berths occupied. A shoal can move the start of a turn farther
+out. The hull follows this curve while the ledger keeps its original lane and timetable.
+The survey checks fixed obstacles, including aircraft docks and buoys. Two moving ships
+can still meet on the same stretch of open water.
+
+Run `AEGEAN_BERTH_SURVEY=1 sloppy --release tools/bake_living_routes.jo` to renew only the
+berths of an otherwise matching route catalogue. Saves made before this survey keep their
+journeys, accounts and cargo. They receive the surveyed layout once, with duplicate claims
+reassigned in fleet order. Later loads retain the saved layout and claims.
 
 ## Politics, forces and war
 
