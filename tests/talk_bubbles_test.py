@@ -154,6 +154,8 @@ def main():
         t = talk[whole + 20]
         options = int(t["options"])
         got = boxes(t)
+        subjects = t["opts"].split("|")
+        assert "What's_the_news?" in subjects and "Who_should_I_know_here?" in subjects, subjects
         assert options > 4 and len(got) == 4 + 2 + 1, f"{options} things to say, {len(got)} bubbles: {t['boxes']}"
         theirs = bubble(t)
         for i, (x, y, w, h) in enumerate(got):
@@ -175,6 +177,18 @@ def main():
         assert abs(boxes(late)[0][1] - pinned[0][1]) < 1.0, f"menu top jumped when replies expired: {pinned[0]} -> {boxes(late)[0]}"
         print(f"left alone: {chars} characters in {seconds:.1f} s, then {options} things to say; the answers faded, {late['options']} left")
         at = whole + 30
+
+        # Ask a question beyond the services. Page and key come from the words actually
+        # offered, so a new service can move a subject without changing this check.
+        question = "Who_should_I_know_here?"
+        page, index = divmod(subjects.index(question), 4)
+        assert page > 0, subjects
+        turns = [key(at + 10 * i, "tab") for i in range(page)]
+        press = at + 10 * page
+        _, talk = run(work, "neighbours", press + 80, " ".join([key(first + 20, "space"), *turns, key(press, f"n{index+1}")]))
+        assert int(talk[press - 1]["set"]) == page
+        assert talk[press + 5]["words"] == question, talk[press + 5]
+        assert talk[press + 65]["line"] != talk[press - 1]["line"] and shown(talk[press + 65]) > 0
 
         # ---- the keys: Space, Tab, a number, Escape
         probe, talk = run(work, "keys", at + 520, " ".join([key(first + 20, "space"), key(at, "tab"), key(at + 20, "n1"), key(at + 500, "escape")]))
