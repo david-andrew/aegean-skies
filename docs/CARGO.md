@@ -36,6 +36,16 @@ several restocking lots of the same owner and good. The old anonymous goods deco
 scene-only Pending crates are removed; lamp posts, bollards and empty architectural fixtures
 remain scenery.
 
+At the counter, pick a line, adjust the number of loads with − and +, then choose Buy or
+Sell. On a keyboard use Up and Down for goods, Left and Right for loads, and B or S to
+trade. Tab switches the marked button and Enter presses it. A controller uses the D-pad,
+the bumpers and A. The two-page book on a short screen has arrows for further goods.
+
+Stock excludes reservations. Yours counts unpromised loads at this warehouse. Buying
+doesn't require space aboard, since the purchase stays ashore until carried. Prices on
+the rows are for one load each way. The buttons show the whole order with duty rounded
+once, as on the receipt. A queued order lapses if the price changes before it settles.
+
 The geometry adapter reads the actual Town quays, houses, moorings and boats. Boat deliveries
 use a walkable handover point next to an actual moored boat and draw the received goods aboard
 that boat. A foot delivery between same-island settlements updates the person's settlement
