@@ -68,12 +68,36 @@ leader ID is available to the war controller. Do not call with huge catch-up
 intervals on the render thread: every elapsed fixed tick is deliberately retained.
 
 An `external` hull reads an existing owner's pose and never integrates again.
-The scene currently binds only real fishing trips from `query_boats`, including
-their dawn departure, stationary fishing period and morning return. It does not
-start fishing or award catches. Public ferry/tow tasks have no suspendable vessel
-lease yet and are deliberately not bound: their passenger is not a ship owner.
-The trade/war adapter must register its saved ships and transfer movement
-ownership explicitly; the game does not seed a second decorative trading fleet.
+The scene binds the working boats from `query_boats`, including the fishing
+boats and the public launches. A fishing trip belongs to a skipper. A passenger
+launch belongs to a harbour, keeps its hull when a second fare joins and comes
+home empty after putting its passengers ashore. The same boat goes to the aid
+of a downed airman. The scene never starts a catch or creates a second fleet.
+
+## Going by boat
+
+On foot at the passenger steps, open the fares with **R**. Pick a port by
+number, arrows or touch and book with **Enter** or the button. The time at sea
+covers the run between the harbour marks. Allow time for coming alongside and
+waiting for traffic. The sheet shows where you left the aircraft, and warns
+if buying a single will leave you short of the boat fare back to it.
+
+Return to the steps with empty hands and use **R** to wait. If you miss
+the call, your fare comes back. You can watch the whole crossing or use
+**F** in open water to pass the time. Either way, the boat still has to
+take its turn at the landing. The aircraft stays at its berth.
+
+Each of the six harbours has one launch with six passenger seats. Its
+first booking sets the destination and the departure time. Later bookings
+can share it without cutting short anyone's walk. A child travels with
+an adult. Passengers walk down through town and queue at the steps, even
+if the pilot is on another island. The boat is unavailable during a tow,
+a rescue or a crossing.
+
+The chart in `living_geometry.jo` checks the water between headlands and
+keeps through traffic clear of seaplane runs. It uses the same course
+both ways. Each trip keeps its own copy, so a new chart on loading a save
+doesn't move a boat already underway.
 
 ## Combat, damage and durable outcomes
 
