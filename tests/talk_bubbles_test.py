@@ -88,10 +88,49 @@ def said_by(talk, frame, within=4):
     return next((f for f in range(frame, frame + within + 1) if f in talk and talk[f]["words"] != talk[frame - 1]["words"]), None)
 
 
+def check_two_people(work):
+    # Finish the greeting early, answer and let the merchant walk off down
+    # the quay. On the upright phone an upper wing used to catch the view
+    # during this turn and drive both people out of the picture.
+    cases = [(s, 290, "1:mouse=5x5") for s in ("390x844", "844x390", "320x665")]
+    cases.append(("390x844", 625, f"{key(140, 'space')} {key(178, 'n1')}"))
+    for size, frames, script in cases:
+        _, talk = run(work, f"quay-{size}-{frames}", frames, script, SLOPPY_WINDOW=size,
+                      AEGEAN_TALK="1", AEGEAN_CAPTURE_MINUTES="0", AEGEAN_TOUCH="1")
+        # Like the boxes, head positions are in the game’s logical units.
+        width, height = map(float, talk[max(talk)]["view"].split("x"))
+        margin = width * 16 / int(size.split("x")[0])
+        checked = 0
+        for f, t in talk.items():
+            replies = boxes(t)
+            if replies:
+                checked += 1
+            for face in ("mine", "partner"):
+                if face == "partner" and f < min(talk) + 50:
+                    continue  # the opening turn brings them into view
+                assert t[face] != "off", (size, f, face)
+                x, y = map(float, t[face].split(","))
+                assert margin < x < width - margin and margin < y < height - margin, (size, f, face, x, y)
+                for rect in replies + [bubble(t), own_bubble(t)]:
+                    if rect[2] > 0:
+                        assert not rects_overlap(rect, (x - margin, y - margin, 2 * margin, 2 * margin)), (size, f, face, x, y, rect)
+            cx, cy, radius = map(float, t["thumb"].split(","))
+            for x, y, w, h in replies:
+                assert x >= 0 and x + w <= width and y >= 0 and y + h <= height, (size, f, x, y, w, h)
+                dx = max(0, x - cx, cx - x - w)
+                dy = max(0, y - cy, cy - y - h)
+                assert dx * dx + dy * dy > radius * radius, (size, f, "Walk", x, y, w, h)
+        assert checked > 20, (size, checked)
+        if frames == 625:
+            assert any(t["walking"] == "true" and float(t["gap"]) > 6.5 for t in talk.values())
+        print(f"{size}: both faces and the walk control clear in {checked} frames")
+
+
 def main():
     scratch = Path.home() / "dev/tmp/aegean-skies/talk-bubbles-test"
     scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=scratch) as work:
+        check_two_people(work)
         # ---- left alone: the line arrives, then what he can say is there; an answer unanswered fades
         probe, talk = run(work, "alone", 1150, "1:mouse=5x5")
         first = min(talk)
