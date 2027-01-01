@@ -1122,7 +1122,34 @@
   const staged = keys.some(([k]) => k.startsWith("AEGEAN_") && !["AEGEAN_QUALITY", "AEGEAN_TOUCH", "AEGEAN_TITLE"].includes(k));
   sloppy.env.__aegean_staged = () => staged ? 1 : 0;
   let card = null;
-  sloppy.env.__aegean_shown = () => { if (card) { card.remove(); card = null; } };
+  // Ordinary visits never load the recorder, inspect storage or contact
+  // a room. The private link carries its invitation after the #.
+  const invitation = /^#report=([A-Z0-9]{8})\.([0-9a-f]{64})$/.exec(location.hash || "");
+  let recorder;
+  sloppy.env.__aegean_memo_enabled = () => invitation ? 1 : 0;
+  sloppy.env.__aegean_memo_pending = () => recorder?.pending() ? 1 : 0;
+  sloppy.env.__aegean_memo_view = (p, n) => {
+    // Copy the readings before returning the string to the game. The
+    // frame is complete in the microtask, before WebGL presents it.
+    const state = sloppy.text(p, n);
+    queueMicrotask(() => recorder?.frame(state));
+  };
+  sloppy.env.__aegean_shown = () => {
+    if (card) { card.remove(); card = null; }
+    if (!invitation) return;
+    const version = /(?:^|&)v=([0-9a-z]+)/i.exec(wasmVersion)?.[1] || "1";
+    const ui = import("./memo.js?v=" + version);
+    const queue = import("./memo-queue.js?v=" + version);
+    Promise.all([ui, queue]).then(([{ mountRecorder }, { outbox }]) => {
+      recorder = mountRecorder(document.getElementById("sloppy-canvas"), invitation[1], invitation[2], version, outbox);
+    }).catch(() => {
+      const notice = document.createElement("div");
+      notice.textContent = "Voice reports unavailable. Reload to try again.";
+      notice.style.cssText = "position:fixed;top:8%;left:50%;transform:translateX(-50%);background:#152530ed;color:#fff4dc;padding:10px 16px;border-radius:8px;z-index:15;pointer-events:none";
+      document.body.append(notice);
+      setTimeout(() => notice.remove(), 9000);
+    });
+  };
   // (while the game prepares the world before its title: which step, and how far, 0..1: the ring fills)
   sloppy.env.__aegean_progress = (stage, fraction) => {
     if (!card) return;

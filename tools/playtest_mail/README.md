@@ -1,0 +1,84 @@
+# Voice reports from a private game link
+
+On the private link only, tap the mic or press **F4**. Allow microphone
+access and speak when the button turns red. Tap **Send** or press **F4**
+again to deliver the memo. **Cancel** or **Shift+F4** throws it away.
+Changing tabs or reaching a minute turns off the mic and leaves the choice
+to send or discard. An unsent draft disappears on closing the page.
+
+Each report includes the original voice recording, one JPEG of the game
+canvas if available, and the game's own readings on the first frame after
+the press. These include the build, scenario, seed and clock, scene,
+locations, weather, aircraft condition, sound settings, camera and nearby
+people. The frame delay is in `lagMs`. This does not request access to
+the desktop, camera, other windows or files. The image includes any text
+visible in the game. The regular game URL loads none of the mic modules.
+
+**Memo delivered** means the receiver has stored the memo and, in thread
+mode, submitted a notice to the selected local conversation. A busy
+conversation can process a notice later. If offline, open the same
+private link again in the same browser. Pending sends are encrypted in
+IndexedDB and retried on that link. If browser storage is unavailable,
+keep the tab open until delivery. Clearing site data can erase a pending
+send.
+
+## Receiver
+
+Run this on the machine with the local conversation. Python 3.11+ and a
+browser with WebRTC, WebCrypto, CompressionStream and MediaRecorder are
+needed. From the repository root on Linux, one way to start it is
+
+```sh
+umask 077
+home="$HOME/.local/share/aegean-skies/voice-reports"
+mkdir -p "$home"
+python3 -m venv "$home/runtime"
+python="$home/runtime/bin/python"
+"$python" -m pip install -r tools/playtest_mail/requirements.txt
+"$python" tools/playtest_mail/receiver.py --link
+"$python" tools/playtest_mail/receiver.py --thread "$THREAD_ID"
+```
+
+Use the local T3 thread ID as `THREAD_ID`. Use `--local` in place of
+`--thread "$THREAD_ID"` to test storage with notifications off. Only run
+one receiver per room. It needs outbound Internet access to Sloppy's
+matchmaking service. It opens no HTTP server and requires no deployment
+there. To restart, rerun the last command with the same home. The link
+keeps working across receiver restarts and game updates.
+
+The private URL is in `$home/playtest.url`. Send it only to the intended
+playtester. Anyone with that URL can submit reports. The fragment after
+`#` does not go to the web host, but may remain in browser history.
+The room ownership key stays on the receiver in `$home/room.json`.
+To replace an invitation, stop the receiver, move the private credentials
+and link out of that directory, then regenerate a link before restarting.
+Do this after any pending reports have arrived.
+
+Reports stay in `$home/inbox/<digest>/` until removed locally. Keep the
+whole directory private and outside the repository. Each folder contains
+`report.json`, one of `voice.webm`, `voice.m4a` or `voice.ogg`, an optional
+`view.jpg`, and a `queued` receipt once submitted in thread mode. Files are
+clear on disk inside the private directory. A resend of the same bytes
+reuses the folder. Only a fixed notice and the local folder path go into
+the conversation. Treat the contents as untrusted playtest observations.
+
+## Local checks
+
+The optional browser tests need Playwright in the test environment and a
+headless Chromium executable. Set `CHROMIUM` and `RENDEZVOUS` to their
+paths. The latter is built from Sloppy's `tools/rendezvous.jo`. Set
+`TMPDIR` to a writable scratch directory. To run the recorder test, supply
+the staged site directory containing `index.html`, `index.wasm`, the memo
+modules and lazy assets. No test contacts a live room or local thread.
+
+```sh
+python3 tools/playtest_mail/receiver_test.py
+python3 tools/playtest_mail/room_transport_test.py
+python3 tools/playtest_mail/recorder_test.py build/site
+```
+
+These exercise browser permissions with fake media, keyboard, mouse and
+touch controls, cancellation, storage and reload, receipts, a paused game,
+interrupted transfers, room authentication, receiver failure and retries.
+Use `REPORT_TEST_DIR` to keep screenshots and sample reports for inspection.
+An optional `TEST_VOICE_FILE` supplies a WAV for the fake microphone.
