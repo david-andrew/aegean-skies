@@ -15,6 +15,20 @@ flying limits each heading step so racers stay upright at the pylons. The shared
 player flight equations remain intact. (The chaotic-stalls trial's rate feedback, climb handoff
 and approach-entry leg were retired 2026-11-15 with the trial.)
 
+## In the second seat
+
+When a pilot answers your distress call, you swim to the float on the near
+side. The crossing and climb run automatically. Once aboard, hold **Q**
+or **E** to look over a wing. You can also drag with the right mouse
+button, use the right stick or turn the view on the touchscreen. Zoom
+with the wheel or a pinch. **F** skips the flight or the wait for a
+berth. Either way, you can speak to your pilot on the quay.
+
+The swimmer and the quay crew use the same footholds on each model.
+The camera keeps the float in sight, then eases back astern. In flight
+it follows the carrier's pose after the traffic update. The passenger
+sits in the aircraft's frame, banking and pitching with the pilot.
+
 ## Capital clubs
 
 `air_events.jo` owns the *flight schedule*, not a second population or fleet. It uses the
