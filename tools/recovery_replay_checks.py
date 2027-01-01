@@ -8,7 +8,7 @@ from pathlib import Path
 from porto_replay import Frame
 from replay_fuel import fuel_accuracy
 
-LAST = {"sea": 24683, "shore": 16000, "radio": 15460, "swimmer": 14060, "late": 14160}
+LAST = {"sea": 24683, "shore": 16000, "radio": 15460, "swimmer": 14060, "late": 17360}
 ZERO = (0.0, 0.0, 0.0)
 HZ = 60
 
@@ -205,14 +205,17 @@ def check_stages(r):
                  "free pickup, clock advanced through the passage")
     r.require(home, horizontal(vehicles(home["boats"])[hull][0], home.point("pilot")) < 6,
               "the pilot was put ashore away from his rescue boat")
-    if r.branch == "late":
-        return
-    order = stage("ask the harbour crew", home.n, 520, lambda f: f["salvage"] == "0" and f["need"] == "tow"
+    late = r.branch == "late"
+    order = stage("ask the harbour crew", home.n, 1600 if late else 520, lambda f: f["salvage"] == "0" and f["need"] == "tow"
                   and f["vessel"] in vehicles(f["boats"]) and f["stage"] == "routing")
     tug = order["vessel"]
     r.require(order, tug == hull and order["name"] == launch["name"] and order["by"] == "launch",
               "another launch replaced the one that brought the pilot in")
     harbour = vehicles(opening["boats"])[tug][0]
+    if late:
+        outbound = vehicles(order["boats"])[tug]
+        r.require(order, dist(outbound[1], ZERO) > .3 and horizontal(outbound[0], harbour) > 4,
+                  "the recall must catch the launch on her way back to her berth")
     # Backing off the steps can move the hull several metres before the
     # outward route exists. Start measuring headway once it is surveyed.
     ready = stage("clear of the steps", order.n, 20 * HZ,
@@ -232,6 +235,12 @@ def check_stages(r):
               "launch did not cast off in clear water")
     if held:
         r.log("PASS", held[0], "harbour traffic", f"held for a seaplane for {len(held) / HZ:.1f} s before sailing")
+    if late:
+        # She stopped on her old leg and turned offshore. A failed
+        # dispatch followed by a retry would drop the job in between.
+        r.require(clear, all(f["stage"] == "coming" and f["vessel"] == tug for f in r.frames[clear.n:]),
+                  "the recalled launch abandoned the salvage order")
+        return
     stage("wait for outward voyage", clear.n, 600, lambda f: f.yes("skip") and "waiting_for_" in f["reason"])
     meet = stage("launch reaches wreck", clear.n, 3000, lambda f: f["stage"] == "alongside" and f["vessel"] == tug
                  and horizontal(f.point("plane"), vehicles(f["boats"])[tug][0]) < 42)
