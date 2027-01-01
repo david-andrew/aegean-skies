@@ -8,7 +8,7 @@ from pathlib import Path
 from porto_replay import Frame
 from replay_fuel import fuel_accuracy
 
-LAST = {"sea": 24683, "shore": 16000, "radio": 23300, "swimmer": 14800, "late": 17360}
+LAST = {"sea": 24683, "shore": 16000, "radio": 23300, "swimmer": 15420, "late": 17360}
 ZERO = (0.0, 0.0, 0.0)
 HZ = 60
 
@@ -210,8 +210,25 @@ def check_stages(r):
         r.require(ashore, 1 < horizontal(ashore.point("pilot"), landing.point("pilot")) < 12
                   and ashore.point("pilot")[1] > .3 and horizontal(ashore.point("pilot"), ashore.point("plane")) > 2000,
                   "the survivor did not walk off the actual aircraft at the destination")
+        for f in r.frames[reply.n:ashore.n]:
+            r.require(f, f["memories"] == "0,0", "the rescue was credited before the survivor reached the quay")
+        r.require(ashore, ashore["memories"] == "1,1" and ashore["saved_by"] == reply["crew"]
+                  and ashore["rescued_place"] == landing["carrier_place"]
+                  and ashore["rescued_minute"] == ashore["minute"] and dist(ashore.point("rescued_at"), ashore.point("pilot")) < .1,
+                  "the pilots remembered the wrong landing")
+        for f in r.frames[ashore.n:]:
+            r.require(f, f["memories"] == "1,1" and f["pilot_memory"] == f["survivor_memory"] == ashore["pilot_memory"],
+                      "rescue missing or counted twice after the news spread")
         stage("quay crew can fetch the original wreck", ashore.n, HZ,
               lambda f: f.yes("abandoned") and "r:salvage" in f["offers"])
+        if r.branch == "swimmer":
+            spoke = stage("pilot checks on the survivor", ashore.n, 6 * HZ,
+                          lambda f: f["ui"] == "talk" and f["speaking"] == reply["crew"] and f["question"] == "safe_ashore")
+            thanked = stage("thank the pilot on the quay", spoke.n, 6 * HZ,
+                            lambda f: f["ui"] == "talk" and f["speaking"] == reply["crew"] and f["question"] == "none"
+                            and f["said"] and f["said"] != spoke["said"])
+            stage("part company at the steps", thanked.n, 6 * HZ,
+                  lambda f: f["ui"] == "none" and "r:salvage" in f["offers"])
         return
     signal = reply
     if r.branch == "late":
