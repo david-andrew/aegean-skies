@@ -10,6 +10,14 @@ trade, fish, smuggle, race, and fight, and the stories come from what they do.
 **Play it in the browser:** https://david-andrew.github.io/aegean-skies/ (built from `main` on
 every push).
 
+To change the time of day, pause with **P** and open **World**. If that tab is hidden,
+enable **Advanced settings** in **Settings**. Drag the sky time to preview the light
+and use the arrows for individual minutes. **Set sky time** keeps that light as you
+play, with the sun moving at the normal rate. **Use clock** returns it to local time.
+The cockpit clock, work and travel keep their own schedule. To advance them too,
+choose **Wait until** while ashore or moored and confirm the interval. An earlier
+hour means tomorrow.
+
 ## Running it
 
 ```sh
