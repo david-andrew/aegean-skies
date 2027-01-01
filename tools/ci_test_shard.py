@@ -28,6 +28,8 @@ WEIGHTS = ROOT / "tools" / "ci_test_weights.json"
 # files run with --release (their loops are too slow in a debug build; the same ones pages.yml
 # runs with --release, plus living_far_delivery_month verified identical in release and debug)
 RELEASE = {"tests/sky_test.jo", "tests/nature_test.jo", "tests/town_plants_test.jo", "tests/living_far_delivery_month.jo"}
+# A nested write in a loop can reach a save checkpoint only with release optimizations.
+RELEASE.add("tests/living_checkpoint_test.jo")
 # multi-test .jo files split into one shard item per test case so heavy seeds run in parallel
 SPLIT_FILES = {"tests/living_world_test.jo"}
 TEST_DECL_RE = re.compile(r'^test\s+"([^"]+)"\s*:', re.M)

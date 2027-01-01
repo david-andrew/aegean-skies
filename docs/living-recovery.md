@@ -15,6 +15,13 @@ inventory projections, provenance roots, reservations, price residuals and event
 Ordinary expected refusals (no money, occupied dock, stale command) retain their existing API
 results. A failed condition formerly asserted by the caller is still loud in strict tests.
 
+With Sloppy 0.47.1, a release build can write through a shared parent array when a loop
+calls `push`, `clear` or another mutator on a list inside an element. For example, meeting
+a new person used to leave an index in the saved person's list without its corresponding
+relationship. Assign the new list through the parent element. The tests in
+`tests/living_checkpoint_test.jo` keep a checkpoint alive across the write and run in
+release mode in CI.
+
 Minute rules take a checkpoint after the clock reaches that minute. They stop between dependent
 phases after a fault, and restore the entire economic minute on failure. Physical time and
 already committed player motion keep advancing. A pre-existing cash/goods imbalance skips
