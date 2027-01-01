@@ -21,7 +21,7 @@ def take(game, folder, condition):
         SLOPPY_THREADS="1", SLOPPY_FRAMES="182", SLOPPY_WINDOW="320x180",
         SLOPPY_SCREENSHOT=str(out / "end.png"), SLOPPY_SAVE_DIR=str(out / "save"),
         AEGEAN_NO_WORLD="1", AEGEAN_CAPTURE_READY="1", AEGEAN_TITLE="0",
-        AEGEAN_CAPTURE_TAKEOFF=condition, AEGEAN_MISS_TRACE="1",
+        AEGEAN_CAPTURE_TAKEOFF=condition, AEGEAN_MISS_TRACE="1", AEGEAN_CAMERA_TRACE="1",
         AEGEAN_CAPTURE_CLEAN="1", AEGEAN_FRAMES_ONLY="1", AEGEAN_FRAMES=f"{out} 1 180 60",
         AEGEAN_AUDIO_CAPTURE=str(out / "mix.wav"), AEGEAN_AUDIO_SECONDS="3",
     )
@@ -29,6 +29,12 @@ def take(game, folder, condition):
                          capture_output=True, timeout=240)
     assert run.returncode == 0, run.stderr[-2000:]
     assert sorted(p.name for p in out.glob("f*.png")) == [f"f{i:05}.png" for i in range(3)]
+    # play_at pans and attenuates each voice against the last camera.
+    # Between two kept pictures the ear must still travel with the plane.
+    ears = {int(line.split()[1][2:]): line.split(" x=")[1].split(" dx=")[0]
+            for line in run.stdout.splitlines() if line.startswith("CAMTRACE f=")}
+    assert all(i in ears for i in range(1, 181)), len(ears)
+    assert len({ears[i] for i in range(130, 170)}) > 30
     with wave.open(str(out / "mix.wav"), "rb") as w:
         assert w.getnchannels() == 2 and w.getframerate() == 48000
         assert w.getnframes() == 3 * w.getframerate()
