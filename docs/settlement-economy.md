@@ -226,13 +226,17 @@ witness account can order an inspection to withdraw, allowing five game minutes 
 withdrawal, repairs and dispatch comply. Merchants and ordinary foreign passage do not qualify.
 The saved warning identifies the original intrusion and a pair cannot resolve it twice.
 
-An existing paid carrier may physically take signed accounts it has actually received to a
-reachable council. No distant event index informs that council. Three independent received
-reports and actual supplied forces are still required for declaration; recovery of readiness
-reconsiders the council's retained evidence without needing a fourth report. Declarations must
-travel back by the same report carriage system. Small border clashes remain unnamed; existing
-significant-engagement/title-card APIs are unchanged. New enum values and saved fields are
-appended with legacy defaults, preserving old saves and the landed war/map interfaces.
+Each port keeps up to twelve reports. After setting aside current public bulletins and trade
+requests, the clerk makes room for up to three recent, credible, signed accounts of incidents
+affecting the country that controls the port. The same rule applies when packing the outgoing
+mail. Reports of distant battles can still fill the remaining spaces. A carrier can only bring
+the council papers the carrier actually received.
+
+Declaration still requires three independent accounts at the council, enough tension and
+two supplied forces. A second copy of a report adds no weight. When readiness recovers the
+council reconsiders the evidence it still holds. Declarations must travel back by the same
+carriers. During peace, a quiet spell can bring a mobilising country back to strained relations
+and eventually to calm. The daily review cannot end a war or lift an armistice.
 
 ### Buying-paper ancestry
 
