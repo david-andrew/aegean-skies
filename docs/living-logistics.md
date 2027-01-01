@@ -96,6 +96,12 @@ shift and have no separate personal account. All these movements are derived fro
 the saved dispatch and the current tick. Skipping, saving and loading, or first
 coming upon a job in progress need no special playback.
 
+The wake follows the trailing end of the boat. Its two tracks stay separate even
+when an empty return begins immediately. The lamps move with the wheel shelter and
+jib. Motor pitch follows speed, and the winch falls silent while its hook hangs
+still. A hook, a footstep or a case hitting the rollers sounds once at its point
+of contact. Time spent away or skipped never leaves a string of blows to play.
+
 Each port has room for all its published services at once. The route bake sounds the
 last 640 m at metre intervals. It tries the whole hull on arrival and departure, including
 the turns, with neighbouring berths occupied. A shoal can move the start of a turn farther
