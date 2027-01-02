@@ -29,7 +29,10 @@ python3 tools/stage_web_assets.py site             # prepare the soundtrack and 
 ```
 
 The world spans 500 × 400 km around the original archipelago. Open the chart
-with **M** and use **Tab** to switch between the local chart and the whole sea.
+with **M** and use **Tab** to switch between a single sheet and all the maps
+you own. Click or tap a spot on a sheet to pencil in a cross. The margin gives
+the compass bearing and distance from your current position, even after you
+close the chart and come back. Tap the cross again or choose **Clear** to erase it.
 Beyond the six home ports, coasters carry goods, orders and news between the
 settlements of Kalyra, Orenthia and the islands. See [how the ports trade](docs/living-logistics.md).
 `AEGEAN_WORLD=0` disables the expanded geography for comparisons.

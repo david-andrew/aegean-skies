@@ -5651,6 +5651,11 @@ advances the person's route on its fixed clock.
     berth. Lights are published from the lighthouses (`publish_light_features`); the core
     archipelago has none.
   - Coastline, towns and roads are drawn as before.
+  - Click or tap a point on any owned sheet to draw a pencil cross. The distance and
+    compass bearing in the margin update while you move. A cross on an old chart stays
+    where you put it, even if the chart has a dock in the wrong place. The pilot keeps
+    the mark between flights. Click it again, right-click the paper or choose Clear to
+    rub it out. Only the chart shows it.
 - **Code:** `ChartMark`, `_draw_sheet_marks` in `src/chart.jo`; `sheet_marks` in
   `src/paper_overlays.jo`; `publish_light_features` in `src/map_scene.jo`;
   `tests/chart_editions_test.jo`.
