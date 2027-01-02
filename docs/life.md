@@ -36,9 +36,16 @@ News may be incomplete or stale; the game does not quietly refresh its occurrenc
 `living_life_seed.set_life_venues(w,core_place,venues)` publishes stable semantic anchors.
 `life_scene.configure_life_scene` publishes the merged settlement registry, uses real original
 quays/house frontages for core routines and grounds targets. New places use `place_landmarks`.
-The saved sparse catalog currently provides context, not new far-world people, markets or flights.
-Kalyra/Orenthia capital IDs are independent of optional detailed authority seats. See DESIGN for
-far/coarse economy migration, funded forces and escalation; there is no running war yet.
+The registry gives each outlying settlement a stable identity. Its residents, markets,
+journeys and military activity are described in [Living logistics](living-logistics.md).
+Kalyra and Orenthia have capital IDs independent of the optional detailed authority seats.
+
+An eyewitness speaks from memory. An account passed from person to person names
+the last speaker. A name on a printed harbour account identifies who said it,
+without implying a personal meeting. A public order names the work and destination
+when it was issued. Even if a ship turns back, an old paper aboard another boat
+still describes the original sailing. Older saves with only an order number yield
+the general news until a newer report comes in.
 
 Only free people follow routines. Delivery, repair, paid shifts, injury and actual trips have
 priority. Nearby walking leases use the player's collision checks. A blocked route remains blocked
