@@ -160,7 +160,10 @@ Boots land when the supporting foot changes in the walking animation. Each
 landing needs some travel, so pushing against a wall, coming back into view
 or advancing the clock cannot set off a row of steps. A boot on a plank
 excites the boards under it. The same heel and sole make a short tap on the
-quay and shift loose grains on earth. The game uses the positions of the
+quay and shift loose grains on earth. In grass a softer tread follows the
+first brush of stems against cloth, with a second rustle as the stems lift.
+The choice follows the same ground cover that grows the meadow, even when
+the walker is out of view. The game uses the positions of the
 people walking around each other or crossing to a waiting aircraft. Up to
 five neighbouring footfalls can sound alongside the pilot within 14 metres.
 The **Footsteps** switch under **Sounds** isolates the change.
