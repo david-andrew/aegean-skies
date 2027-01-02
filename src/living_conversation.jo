@@ -8,6 +8,7 @@ use 'living_types.jo'
 use 'life_types.jo'
 use 'living_phrases.jo'
 use 'living_questions.jo'
+use 'rough_day.jo'
 use 'living_talk_context.jo'
 use 'living_talk_words.jo'
 use 'living_voice_lines.jo'
@@ -67,6 +68,8 @@ conversation_topics = (w: World, speaker: int, listener: int) -> TalkOption[]:
             if conversation_preview(w,speaker,listener,item.topic).text!="": deck.push(item)
         return deck+extra
     if not people_can_talk(w,speaker,listener): return []
+    if can_tell_crash(w,speaker,listener) and conversation_preview(w,speaker,listener,.crash).text!="":
+        extra.insert(0,TalkOption(.crash,"I crashed my plane."))
     topics = [TalkOption(.greeting,"Say hello")]+extra+[TalkOption(.weather,"The weather"),TalkOption(.home,"Their day")]
     loop job in w.active_jobs:
         j = w.jobs[job]
@@ -450,7 +453,7 @@ conversation_candidates = (w: World, speaker: int, listener: int, topic: TalkTop
                 break
     result: SpeechCandidate[]
     used_openers:{str:bool}
-    if p.far_home>=0 and topic!=.greeting and topic!=.farewell and topic!=.weather and topic!=.lodging:
+    if p.far_home>=0 and topic!=.greeting and topic!=.farewell and topic!=.weather and topic!=.lodging and topic!=.crash:
         far = far_speech_candidates(w,speaker,listener,topic)
         loop k in 0..far.len(): far[k].text = fresh_opener_cached(w,speaker,listener,cap_first(far[k].text),used_openers)
         return far
@@ -470,6 +473,8 @@ conversation_candidates = (w: World, speaker: int, listener: int, topic: TalkTop
                 loop k in 0..result.len(): result[k].ask = question(.apology,result[k].text)
             # (his name, as it has reached them: src/reputation_talk.jo)
             result = rep_greeting(w,speaker,listener,known,result)
+            if rel<0 or w.relationships[rel].grievance<=250:
+                result+=ask_after_crash(w,speaker,listener,voice)
             if rel >= 0:
                 last = w.speech.get(speaker,SpeechLedger()).last_contact.get(listener,-1)
                 loop m in w.relationships[rel].memories:
@@ -593,6 +598,7 @@ conversation_candidates = (w: World, speaker: int, listener: int, topic: TalkTop
                         result.push(c)
         .home: result = context_day(w,speaker,voice,listener)
         .price_tip: return tip_reply(w,speaker,listener)
+        .crash: return crash_response(w,speaker,listener,voice)
         .music: result = context_music(w,speaker)
         .lodging: result = lodging_candidates(w,speaker,listener,voice)
         .farewell: result = context_farewell(w,speaker,listener,voice)
@@ -655,7 +661,7 @@ _conversation_selection = (w: World, speaker: int, listener: int, topic: TalkTop
     if active_lines >= SPEECH_RECENT_LINES-1: turn.exhausted = true; return (turn,[])
     candidates = conversation_candidates(w,speaker,listener,topic,private,passenger_flights)
     # An exhausted subject yields an honest refusal, then silence, never a fabricated new fact.
-    if not aboard and topic not in [TalkTopic.farewell,.price_tip]: candidates += _bank(quiet_lines(voice_of(w,speaker)),"quiet",-100)
+    if not aboard and topic not in [TalkTopic.farewell,.price_tip,.crash]: candidates += _bank(quiet_lines(voice_of(w,speaker)),"quiet",-100)
     # A turn never opens with the same five words as the speaker's previous turn: a follow-up
     # adds particulars or moves on, it doesn't repeat the frame with a new noun.
     previous_opening = if let line = last_spoken(w,speaker): opening_words(line.text) else: ""
@@ -698,11 +704,12 @@ _guarded_converse = (w: mut World, speaker: int, listener: int, topic: TalkTopic
     # A new relationship can affect introductions, so rebuild that uncommon case.
     if not acquainted and not aboard:
         candidates = conversation_candidates(w,speaker,listener,topic,private,passenger_flights)
-        if topic not in [TalkTopic.farewell,.price_tip]: candidates += _bank(quiet_lines(voice_of(w,speaker)),"quiet",-100)
+        if topic not in [TalkTopic.farewell,.price_tip,.crash]: candidates += _bank(quiet_lines(voice_of(w,speaker)),"quiet",-100)
     key = ""; detail = TalkQuestion(.none,"","")
     loop c in candidates:
         if c.text == turn.text: key = c.key; detail = c.ask; break
     ledger.recent.push(SpokenLine(key,turn.text,w.minute,listener,topic))
+    if topic==.crash:ledger.heard_crash=recent_crash(w,listener)
     # Preserve silence instead of publishing a partial journal entry.
     if not (ledger.recent.len() <= SPEECH_RECENT_LINES):
         living_fault("living_conversation.converse.0",guard_context(w)+" speaker={speaker} listener={listener} topic={topic} private={private}")
@@ -771,6 +778,12 @@ _guarded_answer_conversation = (w: mut World, speaker: int, listener: int, reply
     if ledger.pending_listener != listener or ledger.pending_question == "" or w.minute-ledger.question_minute > 30: turn.exhausted = true; return turn
     if not people_can_talk(w,speaker,listener): turn.exhausted = true; return turn
     detail = if ledger.pending_kind == .none: question_details(ledger.pending_question) else: TalkQuestion(ledger.pending_kind,ledger.pending_question,ledger.pending_echo,ledger.pending_open_topic)
+    # A repeated acceptance of the invitation cannot answer the new
+    # question. The same applies to a late answer after a topic change.
+    if detail.kind in [QuestionKind.catch_up,.rough_day,.shaken] or reply in [TalkReply.good_day,.hard_day]:
+        if reply!=.leave and not question_replies(detail).any((o):o.reply==reply):
+            turn.exhausted=true
+            return turn
     ledger.pending_question = ""; ledger.pending_listener = -1; ledger.pending_kind = .none; ledger.pending_echo = ""
     w.speech[speaker] = ledger
     if detail.kind == .none: turn.exhausted = true; return turn
@@ -778,6 +791,12 @@ _guarded_answer_conversation = (w: mut World, speaker: int, listener: int, reply
     if reply == .leave: return converse(w,speaker,listener,.farewell)
     voice = voice_of(w,speaker)
     lines: str[]
+    follow = QuestionKind.none
+    if listener==w.player:
+        if detail.kind==.company and reply in [TalkReply.reassure,.decline]:
+            follow=.catch_up
+            if reply==.reassure:lines=take_a_minute(w,speaker,voice)
+        if (detail.kind==.day and reply==.decline) or (detail.kind==.catch_up and reply==.hard_day):follow=.rough_day
     if detail.kind == .meet_friend and reply == .reassure:
         if let fid = to_int(detail.echo):
             if fid >= 0 and fid < w.people.len():
@@ -830,6 +849,14 @@ _guarded_answer_conversation = (w: mut World, speaker: int, listener: int, reply
         else: turn.exhausted = true; return turn
     turn.text = lines[chosen]
     existing.recent.push(SpokenLine("reply:{detail.kind}:{reply}:{chosen}",turn.text,w.minute,listener,.home))
+    if follow!=.none:
+        # The answer itself contains the question. Keep it pending just
+        # like an opening question, including across a save and reload.
+        turn.question_kind=follow
+        turn.replies=question_replies(question(follow,turn.text),existing.sequence)
+        existing.pending_kind=follow;existing.pending_question=turn.text
+        existing.pending_echo=turn.text;existing.pending_open_topic=.home
+        existing.pending_listener=listener;existing.question_minute=w.minute
     # Preserve silence instead of publishing a partial journal entry.
     if not (existing.recent.len() <= SPEECH_RECENT_LINES):
         living_fault("living_conversation.answer_conversation.2",guard_context(w)+" speaker={speaker} listener={listener} reply={reply}")
