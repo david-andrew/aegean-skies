@@ -21,7 +21,14 @@ hour means tomorrow.
 To learn the night sky, open **P → Settings → Accessibility → Constellations at night**.
 Choose **Lines and names** to find the figures, **Lines** to practise recognising
 them or **Off** for the unaided sky. A small ring marks Polaris in the named view.
-The horizon directly below it is north.
+The horizon directly below it is north. You can also take a seat on a
+public bench, press **L** to study the sky and **H** to let an hour pass.
+
+For the night in an outlying port, ask someone for directions to the inn.
+Follow the blue **INN** sign and click the door, or press **F** at the step.
+A room costs six phoinikes. Pick the bed to sleep, or try the chair and
+window first. You can leave and return with the same key until eleven
+the next morning. The Hotel Ancora and the inland baths have their own rates.
 
 ## Running it
 
