@@ -2156,9 +2156,10 @@ ripples a few metres across form and fade. The broad patches travel
 at slightly different rates. The ripples run at an angle to one another
 and bend the fronts as they pass. Stiffer stems stand up among the
 softer ones and each clump follows the wind a fraction of a second late.
-The flash of light on a crest follows that same bend. The ripples fade
-over 150 to 600 metres and the gusts over 1.4 to 2.6 km, depending on
-quality.
+The flash of light on a crest follows that same bend. Its regular
+component fades between 42 and 105 metres to keep the pattern from
+showing in flight. The irregular ripples fade over 150 to 600 metres and
+the gusts over 1.4 to 2.6 km, depending on quality.
 
 The game builds a 128-square tile of noise. Each period divides
 `GUST_PERIOD` so the offsets can wrap without a step. See `meadow_step`
