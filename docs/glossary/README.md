@@ -4773,6 +4773,17 @@ of it. There are no needs meters and no penalties, ever (`docs/leisure.md`).
 
 ### Stargazing
 
+To find north in the early evening, follow the outer edge of the Big
+Dipper's bowl from Merak to Dubhe. Continue about five times that span to
+the Pole Star. The point on the horizon beneath it is within a degree of
+compass north. Look for the other six stars of the Little Dipper on a
+clear, dark night. The pilot records the bearing in the notebook after
+recognising the pointers or the Pole Star.
+
+The [Little Dipper catalogue](https://atlas.starparty.ca/asterisms/little-dipper)
+gives the positions and magnitudes of the seven stars. The game keeps
+its fixed summer sky throughout the year.
+
 - **Definition:** lying back at night on a hilltop or the end of the hotel's pier, the view drifting
   slowly round the sky. The brighter stars stand at their places on the game's own celestial
   sphere (its pole 20 degrees up toward the north, the summer sun at 6h on the equator, as
