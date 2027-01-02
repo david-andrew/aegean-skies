@@ -373,7 +373,10 @@ key_controls = (f: mut Flyer, dt: f64, moved: vec2 = vec2(0, 0)) -> Controls:
         if abs(f.look_yaw) + abs(f.look_pitch) < 0.002: f.look_yaw = 0.0; f.look_pitch = 0.0; f.pad_look = false
     # (on the water or tied up: taxiing, where the mouse orbits the view; with the mouse only
     # looking, outside the cockpit, the same orbit in the air too)
-    if (slow or (look_only and not f.cockpit_view)) and tweaks.orbit_camera and not pad.on:
+    if st.crashed or st.capsized:
+        # The wreck view takes its own bearings from the impact frame.
+        md = vec2(0, 0)
+    else if (slow or (look_only and not f.cockpit_view)) and tweaks.orbit_camera and not pad.on:
         # (a trial, Tweaks: moving the mouse while slow takes the camera off the follow to an orbit about the
         # aircraft, as the camera on foot: the mouse turns it about and up and down the same way,
         # the wheel brings it nearer or farther; it starts where the follow camera was)
@@ -587,7 +590,7 @@ _cam_shape = (kind: Craft) -> vec4:
         .falco: vec4(13, 3.5, 2.6, 1.1)
         _: vec4(15, 4, 2.2, 1.2)
 
-chase = (f: mut Flyer, dt: f64):
+chase = (f: mut Flyer, dt: f64, turn: f64 = 0.0, lift: f64 = 0.0, zoom: f64 = 1.0, home: bool = false, bollard: vec3? = none):
     if dt <= 0.0: return
     st = f.state
     base = craft_point(st)
@@ -596,38 +599,71 @@ chase = (f: mut Flyer, dt: f64):
     sp = f64(length(v))
     nose = quat_rotate(st.orientation, vec3(0, 0, -1))
     vdir = if sp > 2.0 and not st.moored: v / f32(sp) else: nose
-    # wrecked: the camera stops dead where it was, as if it had hit a wall, and shakes with it; the
-    # wreck goes on without it (falling away, plunging in), and drags it along only once it is far
-    # off. It looks at the wreck, or where it went into the water, and never goes under itself.
+    # The impact stops the eye while the hull plunges in. The first
+    # gesture can take over at any time, starting at that very eye.
     if (st.crashed or st.capsized) and f.placed:
         if not f.wreck_cam:
             f.wreck_cam = true
+            f.orbiting = false
+            f.orbit_w = 0.0
             f.jolt = clamp(sp / 45.0, 0.25, 1.6)
         c = world_delta(if f.cam_ready:f.cam_point else:world_point(f.cam_pos),WorldPoint(base.x,0,base.z))
-        d = f64(length(c - P))
-        if d > 55.0: c = P + (c - P) * f32(55.0 / d)
+        sea = f64(swell_at(base.x, base.z, f.sea_t).x)
+        at = vec3(0,max(P.y,f32(sea)),0)
+        # Once afloat, drift with the wreck even if the pilot leaves
+        # the view alone. Keep a long fall in frame before splashdown.
+        if not f.orbiting and (turn != 0 or lift != 0 or zoom != 1 or home or (st.on_water and f.jolt < 0.06)):
+            rel = c-at
+            f.orbiting = true
+            f.orbit_yaw = atan2(f64(rel.x),-f64(rel.z))
+            f.orbit_pitch = atan2(f64(rel.y),f64(length(rel.xz)))
+            f.orbit_dist = f64(length(rel))
+        if f.orbiting:
+            if home:
+                f.orbit_yaw = heading(st)+PI
+                f.orbit_pitch = 0.36
+                f.orbit_dist = 19.0
+            f.orbit_yaw -= turn
+            f.orbit_pitch = clamp(f.orbit_pitch+lift,-1.35,1.39)
+            f.orbit_dist = clamp(f.orbit_dist*zoom,9.0,90.0)
+            f.orbit_pitch = max(f.orbit_pitch,asin(clamp((sea+2.0-f64(at.y))/f.orbit_dist,-1.0,1.0)))
+            c = at + heading_vector(f.orbit_yaw)*f32(f.orbit_dist*cos(f.orbit_pitch))
+            c.y += f32(f.orbit_dist*sin(f.orbit_pitch))
+        else:
+            d = f64(length(c - P))
+            if d > 55.0: c = P + (c - P) * f32(55.0 / d)
         c.y = max(c.y, f32(max(f64(swell_at(base.x+f64(c.x), base.z+f64(c.z), f.sea_t).x), surface_height(base.x+f64(c.x), base.z+f64(c.z))) + 2.0))
         f.cam_point=WorldPoint(base.x+f64(c.x),f64(c.y),base.z+f64(c.z));f.cam_ready=true
         f.cam_pos=world_vec(f.cam_point)
         f.jolt = f.jolt * exp(-2.2 * dt)
-        sea = f64(swell_at(base.x+f64(P.x), base.z+f64(P.z), f.sea_t).x)
-        at = if f64(P.y) < sea: vec3(P.x, f32(sea), P.z) else: P
         want = normalize(at - c + vec3(0, 0.0001, 0))
-        f.look = normalize(f.look + (want - f.look) * f32(1.0 - exp(-7.0 * dt)))
+        f.look = if f.orbiting: want else: normalize(f.look + (want - f.look) * f32(1.0 - exp(-7.0 * dt)))
         f.look_v = vec3(0, 0, 0)
         f.roll = f.roll * exp(-3.0 * dt)
         f.cam_up = quat_rotate(quat_axis_angle(f.look, f.roll), vec3(0, 1, 0))
         return
-    f.wreck_cam = false
+    if f.wreck_cam:
+        f.orbiting = false
+        f.wreck_cam = false
     f.jolt = f.jolt * exp(-2.2 * dt)
     # (adrift and slow: the camera keeps the way it last looked, level, and does not chase a
     # tumbling nose round under the water)
-    frozen = st.crashed or st.capsized or ((st.beached or st.on_water) and sp < 3.0)
+    frozen = st.crashed or st.capsized or ((st.beached or st.on_water) and (sp < 3.0 or bollard!=none))
     if not f.placed:
         f.path = if frozen and length(vdir.xz) > 0.2: normalize(vec3(vdir.x, 0.0, vdir.z)) else: vdir
     if frozen:
         # Level the chase path smoothly instead of snapping flat.y to 0 on contact or slowdown.
         f.path = normalize(vec3(f.path.x, f.path.y * f32(exp(-3.0 * dt)), f.path.z))
+        # When hands are off, ease toward the quay in azimuth alone.
+        # A manual orbit always owns both axes.
+        if let post=bollard:
+            toward=post-st.position
+            if not f.orbiting and not f.cockpit_view and length(toward.xz)>1.0 and length(f.path.xz)>0.2:
+                angle=atan2(f64(f.path.x),-f64(f.path.z))
+                delta=angle_delta(atan2(f64(toward.x),-f64(toward.z)),angle)
+                angle+=clamp(delta*(1.0-exp(-0.9*dt)),-0.48*dt,0.48*dt)
+                flat_dir=heading_vector(angle)*length(f.path.xz)
+                f.path=vec3(flat_dir.x,f.path.y,flat_dir.z)
     else:
         f.path = normalize(f.path + (vdir - f.path) * f32(1.0 - exp(-6.0 * dt)))
     flat = vec3(f.path.x, f.path.y * 0.6, f.path.z)
@@ -896,7 +932,13 @@ chase_frame = (f: mut Flyer, t: f64, tracking:vec3 = vec3(0,0,-1), weight:f64 = 
     if not f.placed:chase(f,1.0/60.0)
     dt=if f.target_camera_time<0:1.0/60.0 else:clamp(t-f.target_camera_time,0.0,0.1)
     frame=clear_chase_camera(f,target_chase_camera(f,tracking,weight,dt),dt,towns);f.target_camera_time=t
-    frame.up=steady_camera_up(f,frame.view,frame.up)
+    # A water orbit stops short of the poles. Keep its horizon exact
+    # even looking steeply down, where carrying the last up vector over
+    # from an airborne manoeuvre would turn a little yaw into roll.
+    level=f.orbiting and (f.wreck_cam or (f.orbit_w>0.99 and (f.state.on_water or f.state.moored)))
+    if level and weight<=0.00001 and length(frame.view.xz)>0.05:
+        frame.up=normalize(vec3(0,1,0)-frame.view*frame.view.y)
+    else: frame.up=steady_camera_up(f,frame.view,frame.up)
     f.screen_view=frame.view;f.screen_up=frame.up;f.screen_ready=true
     frame
 
