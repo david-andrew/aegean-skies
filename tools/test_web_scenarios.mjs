@@ -5,6 +5,7 @@
 // Headless WebGL2 compatibility proxy (software GL), not phone timing. Node22+, Chromium.
 // node tools/test_web_scenarios.mjs <chromium> <built/index.html> [frames=30]
 import {resolve} from 'node:path';
+import {readFileSync} from 'node:fs';
 import {launchBrowser} from './web_browser.mjs';
 import {openPage} from './web_page.mjs';
 
@@ -24,8 +25,21 @@ const pending = new Map();
 let logs = [], errors = [];
 let failed = 0;
 try {
-  for (let i = 0; i < 150 && !/DevTools listening on (ws:\S+)/.test(stderr); i++) await sleep(100);
-  const port = new URL(stderr.match(/DevTools listening on (ws:\S+)/)[1]).port;
+  // Chrome also writes its chosen port to the fresh profile. On some runners
+  // the banner on stderr is late or missing. Wait for either source, and
+  // report an actual launch failure separately from a failing scenario.
+  let port;
+  const deadline = Date.now() + 45000;
+  while (Date.now() < deadline && browser.exitCode === null && browser.signalCode === null) {
+    const banner = stderr.match(/DevTools listening on ws:\/\/[^/]+:(\d+)\//);
+    if (banner) { port = banner[1]; break; }
+    try {
+      const [line, socket] = readFileSync(resolve(browser.profile, 'DevToolsActivePort'), 'utf8').split(/\r?\n/);
+      if (/^\d+$/.test(line) && socket?.startsWith('/devtools/browser/')) { port = line; break; }
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    await sleep(100);
+  }
+  if (!port) throw Error(`Chrome did not start DevTools (${browser.exitCode ?? browser.signalCode ?? '45s timeout'})\n${stderr.slice(-2000)}`);
   const target = (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find((t) => t.type === 'page');
   ws = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise((r) => ws.addEventListener('open', r, {once: true}));
