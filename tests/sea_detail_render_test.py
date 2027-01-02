@@ -36,9 +36,15 @@ def main():
         # painter must not silently erase it. Fair-water baselines are from
         # 171834b; calm retains at least 40% despite losing wave/crest contrast.
         env.pop('PRECISION_MARKS')
-        for hour, expected in baseline['material'].items():
+        # This view faces north. Keep testing the original light from ahead
+        # against 171834b. Also check the game's southern sun against the
+        # same angle on the last build before the sky turned. At sunset
+        # the sun is due west, so the two views coincide.
+        cases = [(hour, count, '1') for hour, count in baseline['material'].items()]
+        cases.extend((hour, count, '0') for hour, count in baseline['south_sun'].items())
+        for hour, expected, reflect in cases:
             for wind in ['0', '6']:
-                env.update(SEA_HOUR=hour, SEA_WIND=wind)
+                env.update(SEA_HOUR=hour, SEA_WIND=wind, SEA_REFLECT_LIGHT=reflect)
                 subprocess.run(['sloppy', 'tools/sea_detail_view.jo'], cwd=ROOT, env=env, check=True)
                 with Image.open(shot) as image:
                     crop = image.convert('RGB').crop(tuple(baseline['material_roi']))
@@ -46,8 +52,9 @@ def main():
                 count = sum(max(p) > 3 for p in difference.getdata())
                 ratio = count / expected
                 minimum = 0.4 if wind == '0' else 0.9
-                assert minimum <= ratio <= 1.1, f'Sea material hour={hour} wind={wind}: {count}, ratio={ratio:.3f}'
-                print(f'Sea material hour={hour} wind={wind}: {count}, reference ratio={ratio:.3f}')
+                report = f'Sea material hour={hour} wind={wind} reflected={reflect}: {count}, reference ratio={ratio:.3f}'
+                assert minimum <= ratio <= 1.1, report
+                print(report)
 
 
 if __name__ == '__main__':
