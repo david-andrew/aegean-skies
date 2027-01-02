@@ -2651,6 +2651,10 @@ and `grass_cell_study_nm` and `grass_stem` in `src/grass.jo`.
   A pilot who parachuted into the sea can signal with the same flare. A boat searches even
   without a signal, boards the pilot from the water, and carries them to a safe harbour or the
   tender. Pickup preserves the pilot's side and engagement when a situation hands back to play.
+  On the launch, T talks to the skipper, R changes the question and F skips ahead. The skipper
+  can explain how to get the aircraft back. Asking about it never orders a tow. Near the landing
+  you can wave to a person in sight on the quay. They can remember seeing you come in when you
+  meet ashore. What happened to the aircraft is still yours to tell.
   If a live rescue route fails, "Wait for a search boat" advances the clock through the search
   and the return to harbour. A pilot ashore on an island without a harbour can signal for passage
   back to Porto Vecchio. A saved tow or rescue resumes with the boat and the line in place.
