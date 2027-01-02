@@ -462,13 +462,22 @@ def check_rescuers(r):
         # change to a salvage order while the same launch is still moving.
         passage = r.events["passage to Porto"]
         cast = r.events["launch departs for salvage"]
-        gaps = [(float(gap), f.n, craft) for f in r.frames[passage.n:cast.n + 1] if not f.yes("skip")
+        gaps = [(float(gap), f.n, craft, hull) for f in r.frames[passage.n:cast.n + 1] if not f.yes("skip")
                 for item in f["passing"].split(";") if item
-                for hull, craft, gap in [item.split(":")] if hull == passage["vessel"]]
-        r.require(cast, bool(gaps), "no local seaplane traffic seen on the rescue passage")
-        gap, n, craft = min(gaps)
-        r.require(r.frames[n], gap > 0, f"aircraft {craft} overlapped the launch by {-gap:.2f} m")
-        r.log("PASS", r.frames[n], "closest passing wing", f"aircraft {craft} cleared the launch by at least {gap:.2f} m")
+                for hull, craft, gap in [item.split(":")] if hull in (passage["vessel"], "shuttle")]
+        for key, name in ((passage["vessel"], "rescue launch"), ("shuttle", "moored shuttle")):
+            seen = [item for item in gaps if item[3] == key]
+            r.require(cast, bool(seen), f"no local seaplane traffic seen near the {name}")
+            gap, n, craft, _ = min(seen)
+            r.require(r.frames[n], gap > 0, f"aircraft {craft} overlapped the {name} by {-gap:.2f} m")
+            r.log("PASS", r.frames[n], "closest passing wing", f"aircraft {craft} cleared the {name} by at least {gap:.2f} m")
+        boats = [(float(gap), f.n) for f in r.frames[passage.n:cast.n + 1] if not f.yes("skip")
+                 for item in f["shuttles"].split(";") if item
+                 for hull, gap in [item.split(":")] if hull == passage["vessel"]]
+        r.require(cast, bool(boats), "no pilots' launch seen on the rescue passage")
+        gap, n = min(boats)
+        r.require(r.frames[n], gap > 0, f"pilots' launch overlapped the rescue boat by {-gap:.2f} m")
+        r.log("PASS", r.frames[n], "pilots' launch", f"at least {gap:.2f} m between hulls")
     for prev, f in zip(r.frames, r.frames[1:]):
         boats, old_boats = vehicles(f["boats"]), vehicles(prev["boats"])
         for key, before in (("boats", old_boats), ("air", vehicles(prev["air"]))):
