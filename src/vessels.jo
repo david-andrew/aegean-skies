@@ -1,6 +1,7 @@
 use 'world_point.jo'
 # One deterministic motion/damage owner for a caller's existing vessels.
 use 'vessel_types.jo'
+use 'vessel_contact.jo'
 use 'sea_routes.jo'
 use 'water_field.jo'
 use 'water_types.jo'
@@ -39,7 +40,7 @@ spawn_convoy = (f: mut VesselFleet,convoy: int,ships: Vessel[]) -> bool:
 stop_vessel = (f: mut VesselFleet,id: int,attacker: int = -1) -> bool:
     k = vessel_index(f,id)
     if k < 0 or f.ships[k].status != .underway: return false
-    f.ships[k].status = .stopped; f.ships[k].speed = 0; f.ships[k].velocity = vec3(0,0,0); f.ships[k].attacker = attacker
+    f.ships[k].status = .stopped; f.ships[k].speed = 0; f.ships[k].recoil = 0; f.ships[k].velocity = vec3(0,0,0); f.ships[k].attacker = attacker
     vessel_event(f,f.ships[k],.stopped)
     true
 resume_vessel = (f: mut VesselFleet,id: int) -> bool:
@@ -119,7 +120,7 @@ _point_seg_dist = (p: vec2, a: vec2, b: vec2) -> f64:
 vessel_should_yield = (
     v_pos: vec2, v_dir: vec2, v_speed: f64, spec: VesselSpec,
     berth: vec2, has_berth: bool, hazards: VesselAirHazard[], skip_player: bool = false,
-    leg_end: vec2? = none
+    leg_end: vec2? = none, turning: bool = false
 ) -> bool:
     if hazards.len() == 0: return false
     stop_dist = v_speed * v_speed / 0.7 + spec.length * 0.6 + 18.0
@@ -133,6 +134,11 @@ vessel_should_yield = (
             # without reserving the next 420 m of the pilot's current heading.
             if abs(f64(h.pos.y))>8.0:continue
             sep=h.pos.xz-v_pos
+            # While casting off, the pilot can already be drawing away
+            # from our centre and still have a wing over our turning circle.
+            if turning and length(h.vel.xz)>0.5:
+                swing=0.5*sqrt(spec.length*spec.length+spec.beam*spec.beam)
+                if length(sep)<swing+h.taxi_span*0.5+1.0:return true
             # Use steerage way while stopped. Otherwise braking shrinks
             # the horizon and we creep back into the crossing.
             speed=max(v_speed,min(2.0,spec.speed))
@@ -232,15 +238,24 @@ vessel_tick = (f: mut VesselFleet,wind: vec2,obstacle:vec3=vec3(0,-10000,0),obst
         # clear, and waiting on it held the tow, and the pilot aboard her, at sea for good)
         end_pt = lane.points[lane.points.len()-1]
         tow_in = false
+        close = false
         loop other in f.ships:
             if other.id == v.id or other.status == .sunk: continue
             separation=other.position.xz-v.position.xz
-            if abs(separation.x*dir.y-separation.y*dir.x)>f32((spec.beam+vessel_spec(other.kind).beam)*0.5+1.0):continue
+            os = vessel_spec(other.kind)
+            radius = (spec.length+os.length)*0.6+1.0
+            if dot(separation,separation)<radius*radius: close = true
             ahead = f64(dot(separation,dir))
-            if ahead >= -0.1 and ahead < (spec.length+vessel_spec(other.kind).length)*0.65+12.0 and (ahead > 0.1 or other.id < v.id):
+            if ahead >= -0.1 and ahead < (spec.length+os.length)*0.65+12.0 and (ahead > 0.1 or other.id < v.id):
+                # A crossing boat occupies her length across our track.
+                lateral = abs(f64(separation.x*dir.y-separation.y*dir.x))
+                if lateral > (spec.beam+os.length+os.beam)*0.5+1.0: continue
+                course = vec2(f32(sin(other.yaw)),f32(cos(other.yaw)))
+                width = os.beam*abs(f64(dot(dir,course))) + os.length*abs(f64(dir.x*course.y-dir.y*course.x))
+                if lateral > (spec.beam+width)*0.5+1.0: continue
                 target = 0.0
-                if v.id == tug and other.status != .underway and f64(length(other.position.xz-end_pt)) < (spec.length+vessel_spec(other.kind).length)*0.65+32.0: tow_in = true
-        if tow_in and v.speed < 0.05:
+                if v.id == tug and other.status != .underway and f64(length(other.position.xz-end_pt)) < (spec.length+os.length)*0.65+32.0: tow_in = true
+        if tow_in and v.speed < 0.05 and v.recoil == 0.0:
             v.status = if lane.anchorage: .anchored else: .docked
             v.speed = 0; v.velocity = vec3(0,0,0); vessel_event(f,v,.arrived); f.ships[k] = v; continue
         # Yield to a nearby aircraft's present and predicted path. Braking is physical;
@@ -265,18 +280,33 @@ vessel_tick = (f: mut VesselFleet,wind: vec2,obstacle:vec3=vec3(0,-10000,0),obst
             lateral=abs(f64(separation.x*dir.y-separation.y*dir.x))
             stop_distance=v.speed*v.speed/0.7+spec.length*0.6+12.0
             if ahead>-spec.length*0.5 and ahead<stop_distance and lateral<spec.beam*0.5+12.0:target=0.0
-        if vessel_should_yield(v.position.xz,dir,v.speed,spec,berth,true,hazards,v.id==tug or v.id==rescue):
+        swinging = v.speed<0.5 and abs(f64(dir.x)*cos(v.yaw)-f64(dir.y)*sin(v.yaw))>0.05
+        if vessel_should_yield(v.position.xz,dir,v.speed,spec,berth,true,hazards,v.id==tug or v.id==rescue,turning=swinging):
             v.yielding_to_aircraft = target>0
             target=0.0
-        v.speed += clamp(target-v.speed,-0.35*VESSEL_DT,0.18*VESSEL_DT)
-        advance = min(distance-v.progress,v.speed*VESSEL_DT)
+        if v.recoil > 0.0:
+            v.recoil = max(0.0,v.recoil-0.8*VESSEL_DT)
+            if v.progress <= 0.0: v.recoil=0.0
+        else: v.speed += clamp(target-v.speed,-0.35*VESSEL_DT,0.18*VESSEL_DT)
+        advance = clamp((v.speed-v.recoil)*VESSEL_DT,-v.progress,distance-v.progress)
         pos = a+dir*f32(v.progress+advance)
         yaw = atan2(f64(dir.x),f64(dir.y))
         # Back out of a beach landing along the surveyed inbound track before
         # turning the bow around. The stern and bow have the same draft guard.
         if lane.retrace and length(pos-lane.start)<spec.length*2.0:yaw+=PI
         turn = atan2(sin(yaw-v.yaw),cos(yaw-v.yaw))
-        v.yaw += clamp(turn,-VESSEL_DT*0.3,VESSEL_DT*0.3)
+        if v.recoil == 0 and not (v.yielding_to_aircraft and v.speed<0.05):
+            v.yaw += clamp(turn,-VESSEL_DT*0.3,VESSEL_DT*0.3)
+        # At close quarters the lane's centreline alone misses sterns
+        # swinging across it. Lose way against the fenders, then fall
+        # back a little along the water just sailed. Never shift the
+        # other hull or its schedule to let this one through.
+        if close and not fender_clear(f.ships,f.ships[k],pos,v.yaw):
+            v.yaw=f.ships[k].yaw
+            v.recoil = min(0.95,v.speed*0.35)
+            v.speed = 0.0; v.velocity = vec3(0,0,0)
+            f.ships[k] = v
+            continue
         # Guard actual hull corners at low cadence, plus every segment transition.
         # A failed guard stops on the last valid pose; it never teleports ashore.
         if advance > 0 and (f.tick%15 == v.id%15 or v.progress == 0.0) and not vessel_footprint_wet(v,pos,v.yaw):
@@ -292,7 +322,8 @@ vessel_tick = (f: mut VesselFleet,wind: vec2,obstacle:vec3=vec3(0,-10000,0),obst
                 if water.wet:level=water.level
             v.precise=WorldPoint(f64(a.x)+f64(dir.x)*v.progress,level,f64(a.y)+f64(dir.y)*v.progress)
             v.position=world_vec(v.precise);v.published=v.position;v.precise_ready=true
-            v.velocity = vec3(dir.x*f32(v.speed),0,dir.y*f32(v.speed))
+            way = if advance<0: advance/VESSEL_DT else: v.speed
+            v.velocity = vec3(dir.x,0,dir.y)*f32(way)
             if v.progress >= distance-0.001: v.segment += 1; v.progress = 0.0
         f.ships[k] = v
 
@@ -312,7 +343,7 @@ set_vessel_route = (f: mut VesselFleet,id: int,lane_id: int) -> bool:
     v = f.ships[k]; lane = f.lanes[li]; spec = vessel_spec(v.kind)
     if v.external or v.status == .underway or v.status == .sinking or v.status == .sunk: return false
     if length(v.position.xz-lane.start) > 2 or lane.draft < spec.draft or lane.clearance < spec.beam*0.5: return false
-    v.lane = lane_id; v.segment = 0; v.progress = 0; v.status = .waiting_route
+    v.lane = lane_id; v.segment = 0; v.progress = 0; v.recoil = 0.0; v.status = .waiting_route
     f.ships[k] = v
     true
 
