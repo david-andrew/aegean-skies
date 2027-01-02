@@ -168,12 +168,12 @@ async def main() -> int:
         r = await send(1000, 1)
         check("small memo delivered", r["ok"] and recv.got[-1:] == [synth(1000, 1)], r)
 
-        big = 4 * 1024 * 1024
+        big = memo_room.MAX_MEMO_BYTES
         r = await send(big, 2)
-        check("4 MiB memo delivered", r["ok"] and len(recv.got) == 2 and recv.got[-1] == synth(big, 2), {k: v for k, v in r.items()})
+        check("maximum size memo delivered", r["ok"] and len(recv.got) == 2 and recv.got[-1] == synth(big, 2), {k: v for k, v in r.items()})
 
         r = await send(big + 1, 3)
-        check("over 4 MiB refused locally", not r["ok"] and r["code"] == "too-large", r)
+        check("over the limit refused locally", not r["ok"] and r["code"] == "too-large", r)
 
         calls = recv.calls
         r = await send(500, 4, secret=secrets.token_hex(32))
@@ -252,7 +252,7 @@ async def main() -> int:
         check("room transfer ending on a window boundary", r["ok"] and recv.got[-1] == synth(n, 34), r)
         r = await send(big, 35)
         packets = await page.evaluate("window.packets")
-        check("4 MiB with no WebRTC", r["ok"] and recv.got[-1] == synth(big, 35)
+        check("maximum size with no WebRTC", r["ok"] and recv.got[-1] == synth(big, 35)
               and len(packets) > 1000 and max(packets) < 4096, r)
         r = await send(300001, 21)
         check("lost receipt retried on a different path", r["ok"] and recv.calls == calls + 2, r)

@@ -5,6 +5,7 @@ for static files and a temporary Sloppy rendezvous. The browser
 receives a fake audio device. Optional REPORT_TEST_DIR saves evidence.
 """
 import asyncio
+import gzip
 import json
 import logging
 import os
@@ -160,7 +161,9 @@ async def check(game, tmp, out, server, base):
             assert 0 <= meta["lagMs"] < 60000 and 1500 <= meta["durationMs"] < 65000, meta
             assert (first/"queued").exists() and (first/"voice.webm").stat().st_size > 512
             assert not await page.evaluate("window.testTracks.length")
-            print("reload delivered one memo with voice, state and frame")
+            raw = gzip.decompress((first/"moment.slpb.gz").read_bytes())
+            assert raw.startswith(b"SLPB\x01") and len(raw) > 100000
+            print("reload delivered one memo with voice, state, frame and checkpoint", len(raw))
             await page.keyboard.press("p")
             await mic.click()
             await send.wait_for()
@@ -169,6 +172,7 @@ async def check(game, tmp, out, server, base):
             await page.get_by_text("Memo delivered").wait_for()
             await quiet()
             assert len(records) == 2 and "view pause " in (records[1]/"report.json").read_text()
+            assert gzip.decompress((records[1]/"moment.slpb.gz").read_bytes()) != raw
             print("pause menu captured and delivered")
             if out:
                 for ix, dest in enumerate(records):

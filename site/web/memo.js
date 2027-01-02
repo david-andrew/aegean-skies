@@ -133,7 +133,7 @@ async function encode(take) {
   const voice = new Blob(take.chunks);
   const meta = new TextEncoder().encode(JSON.stringify(take.info));
   if (voice.size <= 32) throw Error("empty");
-  const limit = 4 * 1024 * 1024;
+  const limit = 8 * 1024 * 1024;
   // Even a slow readback gets the whole recording to finish. A broken
   // encoder must never prevent delivery of the voice and readings.
   let timeout;
@@ -141,20 +141,34 @@ async function encode(take) {
     timeout = setTimeout(() => resolve(null), 6000);
   })]);
   clearTimeout(timeout);
-  if (!image || image.type !== "image/jpeg" || 16 + meta.length + voice.size + image.size > limit) {
+  const recordingLimit = 4 * 1024 * 1024;
+  if (!image || image.type !== "image/jpeg" || 16 + meta.length + voice.size + image.size > recordingLimit) {
     image = new Blob();
   }
-  if (16 + meta.length + voice.size > limit) throw Error("large");
-  const header = new DataView(new ArrayBuffer(16));
-  header.setUint32(0, 0x41535631); // ASV1
+  if (16 + meta.length + voice.size > recordingLimit) throw Error("large");
+  // Keep ASV1 for recordings without a checkpoint (including old queued
+  // reports). A slow page or an unusually large world must not lose a memo.
+  const point = await take.point;
+  const attach = point?.size && 20 + meta.length + voice.size + image.size + point.size <= limit;
+  const header = new DataView(new ArrayBuffer(attach ? 20 : 16));
+  header.setUint32(0, attach ? 0x41535632 : 0x41535631);
   header.setUint32(4, meta.length, true);
   header.setUint32(8, voice.size, true);
   header.setUint32(12, image.size, true);
-  return new Uint8Array(await new Blob([header, meta, voice, image]).arrayBuffer());
+  if (attach) header.setUint32(16, point.size, true);
+  return new Uint8Array(await new Blob([header, meta, voice, image, attach ? point : ""]).arrayBuffer());
+}
+
+async function compact(bytes) {
+  if (!bytes) return null;
+  try {
+    const compressed = new Blob([bytes]).stream().pipeThrough(new CompressionStream("gzip"));
+    return await new Response(compressed).blob();
+  } catch { return null; }
 }
 
 const formats = ["audio/webm;codecs=opus", "audio/mp4", "audio/ogg;codecs=opus", "audio/webm"];
-const consent = "Sends your voice, game view, flight details and up to 8 seconds of game movement to the playtest inbox.";
+const consent = "Sends your voice, game view, playable game state and up to 8 seconds of game movement to the playtest inbox.";
 const prompt = "Record a voice memo (F4)";
 const stopTracks = stream => stream?.getTracks().forEach(t => t.stop());
 
@@ -205,11 +219,11 @@ export function mountRecorder(canvas, room, secret, version, outbox) {
   if (canvas.requestFullscreen && document.documentElement.requestFullscreen) {
     canvas.requestFullscreen = options => document.documentElement.requestFullscreen(options);
   }
-  let take = null;
+  let take = null, serial = 0;
   const ui = panel(press, cancel);
   const idle = () => ui.show("idle", "Memo", prompt);
   idle();
-  ui.notice("Tap the mic or press F4 to record. Press again to send your voice, game view, flight details and recent movement.", 8500);
+  ui.notice("Tap the mic or press F4 to record. Press again to send your voice, game view, playable game state and recent movement.", 8500);
   const enqueue = outbox(room, secret, version, (state, count, code) => {
     if (state === "sending") ui.notice(count > 1 ? "Sending " + count + " memos…" : "Sending…");
     if (state === "sent") ui.notice("Memo delivered", 3000);
@@ -222,6 +236,7 @@ export function mountRecorder(canvas, room, secret, version, outbox) {
     const current = take;
     if (!current || (current.mode === "saving" && typeof error !== "string")) return;
     take = null;
+    current.finishPoint?.(null);
     clearInterval(current.timer);
     clearTimeout(current.limit);
     if (current.rec?.state === "recording") current.rec.stop();
@@ -324,6 +339,28 @@ export function mountRecorder(canvas, room, secret, version, outbox) {
   document.addEventListener("visibilitychange", () => { if (document.hidden) suspend(); });
 
   return {
+    // Ask once on the snapshot frame. The game freezes its copy then
+    // and writes it over subsequent frames, even with the menu open.
+    ticket() {
+      if (take?.needsFrame && !take.point && typeof CompressionStream === "function") {
+        const current = take;
+        current.ticket = ++serial;
+        current.point = new Promise(resolve => {
+          const timer = setTimeout(() => current.finishPoint(null), 12000);
+          current.finishPoint = value => {
+            clearTimeout(timer);
+            current.ticket = 0;
+            resolve(value);
+          };
+        });
+      }
+      return take?.ticket || 0;
+    },
+    checkpoint(ticket, bytes) {
+      const current = take;
+      if (!ticket || ticket !== current?.ticket) return;
+      compact(bytes).then(current.finishPoint);
+    },
     pending: () => Boolean(take?.needsFrame),
     live: () => take?.mode === "live",
     motion: trail.motion,

@@ -45,7 +45,7 @@ import websockets
 SERVER = "wss://matchmaking.sloppy-lang.org"
 GAME = "aegean-memos"
 DEFAULT_STUN = "stun:stun.l.google.com:19302"
-MAX_MEMO_BYTES = 4 * 1024 * 1024
+MAX_MEMO_BYTES = 8 * 1024 * 1024
 CHUNK = 16000
 ROOM_CHUNK = 2688
 ROOM_WINDOW = 8

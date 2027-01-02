@@ -25,6 +25,22 @@ This does not request access to
 the desktop, camera, other windows or files. The image includes any text
 visible in the game. The regular game URL loads none of the mic modules.
 
+During play the same press also takes a playable copy of the simulation
+and scene. This includes the pilot, passengers, settlements, personal
+relationships, money, aircraft, weather, camera, nearby people, cats
+and current conversation. The copy leaves out notebook entries, drafts,
+input bindings and other save slots. Words visible on screen can still
+appear in the screenshot. Cancelling discards the whole report.
+
+The game freezes this copy alongside the readings and writes it over
+the next few frames. The page compresses it and sends it with the voice
+under the same encryption. It never needs a free save slot. The game
+keeps playing, including while the browser asks for mic access. A title
+screen report, a browser without gzip compression, a checkpoint taking
+more than 12 seconds, or a report over 8 MiB can leave out the playable
+copy. The original 4 MiB allowance for voice, image and readings still
+applies. Older reports keep working.
+
 **Memo delivered** means the receiver has stored the memo and, in thread
 mode, submitted a notice to the selected local conversation. A busy
 conversation can process a notice later. If offline, open the same
@@ -76,10 +92,38 @@ Do this after any pending reports have arrived.
 Reports stay in `$home/inbox/<digest>/` until removed locally. Keep the
 whole directory private and outside the repository. Each folder contains
 `report.json`, one of `voice.webm`, `voice.m4a` or `voice.ogg`, an optional
-`view.jpg`, and a `queued` receipt once submitted in thread mode. Files are
+`view.jpg`, an optional `moment.slpb.gz` and a `queued` receipt once
+submitted in thread mode. Files are
 clear on disk inside the private directory. A resend of the same bytes
 reuses the folder. Only a fixed notice and the local folder path go into
 the conversation. Treat the contents as untrusted playtest observations.
+
+## Open the reported scene
+
+The receiver only stores the attachment. Use a local build of the game
+to examine it. Work in a private scratch directory. For a first frame and
+another after a second of walking, set `report` to the report directory and
+choose two output paths outside the repository.
+
+```sh
+python3 tools/playtest_mail/open_report.py "$report" \
+    --still "$TMPDIR/before.png" --input "12:w+ 54:w-" --after "$TMPDIR/after.png"
+```
+
+Use `--play` instead of the image and input options to take over in a
+window. The launcher creates an empty save area for that run and removes
+it on exit. Only the reviewer supplies input. The last recorded camera
+movements are evidence, never commands. For repeated inspections build
+`sloppy build --release tools/playtest_mail/replay.jo -o "$TMPDIR/replay"`
+once and pass `--binary "$TMPDIR/replay"` to the launcher.
+
+The first image holds the world at the reported tick for eight draws
+while scenery loads. Headless controls begin at frame 8. The log compares
+the restored camera and tick with the original and reports where the
+pilot is after 60 frames. This is a live game from that point forward.
+Transient spray, audio voices, the part of a sentence already revealed,
+menus and browser-specific controls can differ. For a past build, check
+the revision in `report.json` before comparing the scene with current code.
 
 ## Local checks
 

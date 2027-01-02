@@ -1,5 +1,6 @@
 """Record on Firefox with peer connections disabled. No real mic, thread or remote service."""
 import asyncio
+import gzip
 import json
 import os
 from pathlib import Path
@@ -58,7 +59,11 @@ async def record(playwright, tmp, server):
           window.testRecorder = mountRecorder(canvas, room, key, 'test', outbox);
         }""", [cfg["room"], cfg["secret"]])
         await page.keyboard.press("F4")
-        await page.evaluate("testRecorder.frame('Gull at the quay')")
+        await page.evaluate("""() => {
+          const t = testRecorder.ticket();
+          testRecorder.frame('Gull at the quay');
+          testRecorder.checkpoint(t, new TextEncoder().encode('SLPB\\x01test'));
+        }""")
         await page.locator("button.live").wait_for(timeout=8000)
         await page.wait_for_timeout(1100)
         await page.locator("button.live").click()
@@ -68,6 +73,7 @@ async def record(playwright, tmp, server):
         assert info["game"] == "Gull at the quay" and info["screen"] == [480, 300]
         assert next(saved[0].glob("voice.*")).stat().st_size > 500
         assert (saved[0] / "view.jpg").stat().st_size > 100
+        assert gzip.decompress((saved[0] / "moment.slpb.gz").read_bytes()) == b"SLPB\x01test"
         print("Firefox", browser.version, "sent voice, view and readings with WebRTC disabled")
     finally:
         host.cancel()

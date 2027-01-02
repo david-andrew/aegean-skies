@@ -19,7 +19,7 @@
 
 const SERVER = "wss://matchmaking.sloppy-lang.org";
 const GAME = "aegean-memos";
-export const MAX_MEMO_BYTES = 4 * 1024 * 1024;
+export const MAX_MEMO_BYTES = 8 * 1024 * 1024;
 const CHUNK = 16000;                       // plaintext bytes per data channel message
 const ROOM_CHUNK = 2688;                   // base64, tag and command fit in 4096 bytes
 const ROOM_WINDOW = 8;                     // wait for a sealed acknowledgement every 21 KiB
@@ -155,7 +155,7 @@ export async function sendMemo({ room, secret, bytes, signal, server = SERVER } 
   if (typeof room !== "string" || !/^[A-Z0-9]{8}$/.test(room)) fail("input", "room must be 8 capital letters or digits");
   if (typeof secret !== "string" || !/^[0-9a-f]{64}$/.test(secret)) fail("input", "secret must be 64 lower-case hex digits");
   if (!(bytes instanceof Uint8Array)) fail("input", "bytes must be a Uint8Array");
-  if (bytes.length === 0 || bytes.length > MAX_MEMO_BYTES) fail("too-large", "a memo is 1 byte to 4 MiB");
+  if (bytes.length === 0 || bytes.length > MAX_MEMO_BYTES) fail("too-large", "a memo is 1 byte to 8 MiB");
   if (typeof server !== "string" || !/^wss?:\/\//.test(server)) fail("input", "bad server address");
   if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
 

@@ -1,5 +1,6 @@
 """Test metadata bounds, private persistence, receipt and retry semantics."""
 import asyncio
+import gzip
 import json
 from pathlib import Path
 import struct
@@ -8,6 +9,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 import receiver
+import open_report
 
 VOICE = b"\x1aE\xdf\xa3" + b"v"*250
 PHOTO = b"\xff\xd8\xffjpeg\xff\xd9"
@@ -22,6 +24,34 @@ def packet(audio=VOICE, img=PHOTO, **fields):
 
 
 class Inbox(unittest.IsolatedAsyncioTestCase):
+    def test_checkpoint_stays_compressed_and_separate(self):
+        data = packet()
+        point = gzip.compress(b"SLPB\x01" + b"world"*200)
+        second = b"ASV2" + data[4:16] + struct.pack("<I", len(point)) + data[16:] + point
+        dest = receiver.store(self.home, second)
+        self.assertEqual((dest / "moment.slpb.gz").read_bytes(), point)
+        self.assertEqual((dest / "voice.webm").read_bytes(), VOICE)
+        self.assertEqual((dest / "view.jpg").read_bytes(), PHOTO)
+        self.assertEqual(open_report.decompress(dest / "moment.slpb.gz"), gzip.decompress(point))
+        self.assertFalse((receiver.store(self.home, data) / "moment.slpb.gz").exists())
+        for bad in [second[:-1], second[:18], second+b"x", second.replace(point, b"x"*len(point))]:
+            with self.assertRaises(ValueError):
+                receiver.unpack(bad)
+
+    def test_review_limits(self):
+        path = self.home / "input"
+        blob = gzip.compress(b"SLPB\x01" + b"1234"*16)
+        for bad in (blob[:-1], blob + blob, gzip.compress(b"unknown")):
+            path.write_bytes(bad)
+            with self.assertRaises(ValueError):
+                open_report.decompress(path)
+        path.write_bytes(blob)
+        with patch.object(open_report, "MAX_RAW", 32), self.assertRaises(ValueError):
+            open_report.decompress(path)
+        settings = open_report.view_options({"screen": [1120, 640], "game":
+            "camera vec3(5, 5, 1)   quality 1   touch true   controller false\nAEGEAN_SPAWN=5"})
+        self.assertEqual(settings, {"SLOPPY_WINDOW": "1120x640", "AEGEAN_QUALITY": "medium", "AEGEAN_TOUCH": "1"})
+
     def setUp(self):
         t = tempfile.TemporaryDirectory()
         self.addCleanup(t.cleanup)
