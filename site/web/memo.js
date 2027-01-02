@@ -154,11 +154,53 @@ async function encode(take) {
 }
 
 const formats = ["audio/webm;codecs=opus", "audio/mp4", "audio/ogg;codecs=opus", "audio/webm"];
-const consent = "Sends your voice, game view and flight details to the playtest inbox.";
+const consent = "Sends your voice, game view, flight details and up to 8 seconds of game movement to the playtest inbox.";
 const prompt = "Record a voice memo (F4)";
 const stopTracks = stream => stream?.getTracks().forEach(t => t.stop());
 
+// Keep frame detail at the press and a little context leading up to it.
+// Neither stream touches disk or leaves this page until the player sends.
+export function movementHistory(now = () => performance.now()) {
+  const fresh = Array(48), earlier = Array(80);
+  let frames = 0, samples = 0, last = -Infinity;
+  function motion(mode, rider, ...xyz) {
+    const t = now(), item = {t, mode, rider, xyz};
+    fresh[frames++ % fresh.length] = item;
+    if (t - last >= 95) {
+      earlier[samples++ % earlier.length] = item;
+      last = t;
+    }
+  }
+  function readings(game) {
+    if (!frames) return game;
+    const end = now(), rows = [];
+    let before = Infinity;
+    for (const [ring, count] of [[fresh, frames], [earlier, samples]]) {
+      for (let i = 1; i <= Math.min(count, ring.length); ++i) {
+        const {t, mode, rider, xyz} = ring[(count - i) % ring.length];
+        if (end - t > 8000) break;
+        if (t >= before) continue;
+        before = t;
+        rows.push([Math.round(t - end), mode, rider, ...xyz.map(x => Math.round(x * 1000))].join(" ") + "\n");
+      }
+    }
+    if (!rows.length) return game;
+    const key = "trail ms mode(0 foot 1 plane 2 bailout 3 rescue boat 4 free) rider subject_mm.xyz eye_mm.xyz forward_x1000.xyz\n";
+    // Make room for the current state first, then the most recent frames.
+    let room = 15800 - game.length - key.length;
+    const keep = [];
+    for (const row of rows) {
+      if (row.length > room) break;
+      keep.push(row);
+      room -= row.length;
+    }
+    return keep.length ? game + key + keep.reverse().join("") : game;
+  }
+  return {motion, readings};
+}
+
 export function mountRecorder(canvas, room, secret, version, outbox) {
+  const trail = movementHistory();
   // In this mode include the microphone controls in canvas fullscreen.
   if (canvas.requestFullscreen && document.documentElement.requestFullscreen) {
     canvas.requestFullscreen = options => document.documentElement.requestFullscreen(options);
@@ -167,7 +209,7 @@ export function mountRecorder(canvas, room, secret, version, outbox) {
   const ui = panel(press, cancel);
   const idle = () => ui.show("idle", "Memo", prompt);
   idle();
-  ui.notice("Tap the mic or press F4. Do it again to send your voice, game view and flight details.", 7600);
+  ui.notice("Tap the mic or press F4 to record. Press again to send your voice, game view, flight details and recent movement.", 8500);
   const enqueue = outbox(room, secret, version, (state, count, code) => {
     if (state === "sending") ui.notice(count > 1 ? "Sending " + count + " memos…" : "Sending…");
     if (state === "sent") ui.notice("Memo delivered", 3000);
@@ -216,9 +258,16 @@ export function mountRecorder(canvas, room, secret, version, outbox) {
   }
 
   async function start() {
-    if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder ||
-        !window.RTCPeerConnection || !window.crypto?.subtle) {
-      ui.notice("This browser can’t send voice memos.", 5000);
+    if (!window.isSecureContext || !window.crypto?.subtle) {
+      ui.notice("Private delivery needs encryption. Open the HTTPS playtest link in a browser tab.", 7000);
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      ui.notice("This tab has no microphone access. Open the private link directly in your browser.", 7000);
+      return;
+    }
+    if (!window.MediaRecorder) {
+      ui.notice("Audio recording is disabled in this tab.", 7000);
       return;
     }
     const current = take = {
@@ -229,7 +278,9 @@ export function mountRecorder(canvas, room, secret, version, outbox) {
     ui.show("asking", "Allow mic", "Waiting for microphone permission", consent);
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio:{channelCount:1, echoCancellation:true, noiseSuppression:true}, video:false
+        // Call processing can mistake the first few words over the
+        // engine for feedback. Quiet the game at the mixer instead.
+        audio:{channelCount:1, echoCancellation:false, noiseSuppression:false, autoGainControl:false}, video:false
       });
       if (take !== current) { stopTracks(stream); return; }
       current.stream = stream;
@@ -274,10 +325,12 @@ export function mountRecorder(canvas, room, secret, version, outbox) {
 
   return {
     pending: () => Boolean(take?.needsFrame),
+    live: () => take?.mode === "live",
+    motion: trail.motion,
     frame(game) {
       if (!take?.needsFrame) return;
       take.needsFrame = false;
-      take.info.game = game;
+      take.info.game = trail.readings(game);
       take.info.lagMs = Math.min(60000, Math.round(performance.now() - take.at));
       take.info.screen = [canvas.width, canvas.height];
       try { take.image = snapshot(canvas).catch(() => null); } catch { /* Voice and readings survive. */ }

@@ -75,6 +75,7 @@ async def check(game, tmp, out, server, base):
           window.testTracks = [];
           const open = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
           navigator.mediaDevices.getUserMedia = async c => {
+            window.testConstraints = c;
             if (window.testDeny) throw new DOMException("denied", "NotAllowedError");
             const tracks = await open(c);
             window.testTracks.push(...tracks.getTracks());
@@ -116,6 +117,9 @@ async def check(game, tmp, out, server, base):
             await page.evaluate("testDeny = false")
             await mic.click()
             await send.wait_for()
+            assert await page.evaluate("testConstraints") == {
+                "audio": {"channelCount": 1, "echoCancellation": False,
+                          "noiseSuppression": False, "autoGainControl": False}, "video": False}
             await page.keyboard.press("Shift+F4")
             await mic.wait_for()
             await quiet()
@@ -149,6 +153,10 @@ async def check(game, tmp, out, server, base):
             meta = json.loads((first/"report.json").read_text())
             assert (first/"view.jpg").stat().st_size > 7000, "missing or blank frame"
             assert meta["game"].startswith("build ") and "gull" in meta["game"].lower(), meta
+            rows = meta["game"].split("trail ms ", 1)[1].splitlines()[1:]
+            assert 1 <= len(rows) <= 128 and all(len(line.split()) == 12 for line in rows)
+            times = [int(line.split()[0]) for line in rows]
+            assert times == sorted(times) and -8000 <= times[0] <= times[-1] <= 0
             assert 0 <= meta["lagMs"] < 60000 and 1500 <= meta["durationMs"] < 65000, meta
             assert (first/"queued").exists() and (first/"voice.webm").stat().st_size > 512
             assert not await page.evaluate("window.testTracks.length")

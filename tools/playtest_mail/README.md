@@ -5,12 +5,23 @@ access and speak when the button turns red. Tap **Send** or press **F4**
 again to deliver the memo. **Cancel** or **Shift+F4** throws it away.
 Changing tabs or reaching a minute turns off the mic and leaves the choice
 to send or discard. An unsent draft disappears on closing the page.
+The game lowers its own sound while the mic is live and brings it back
+on stopping or cancelling. The recorder asks the browser for one channel
+without call processing so the first words come through over the engine.
 
 Each report includes the original voice recording, one JPEG of the game
 canvas if available, and the game's own readings on the first frame after
 the press. These include the build, scenario, seed and clock, scene,
 locations, weather, aircraft condition, sound settings, camera and nearby
-people. The frame delay is in `lagMs`. This does not request access to
+people. A short trail covers up to eight seconds leading into the
+screenshot. Each row gives milliseconds from the shot, travel mode,
+pleasure passenger ID, subject and camera positions in millimetres,
+and the view vector multiplied by 1,000. It keeps up to 48 consecutive
+frames and samples the earlier seconds about ten times per second.
+While riding a rescue boat the subject is the boat. The trail stays
+in memory unless sent with a memo. It contains no keystrokes or mic
+audio from before recording. The frame delay is in `lagMs`.
+This does not request access to
 the desktop, camera, other windows or files. The image includes any text
 visible in the game. The regular game URL loads none of the mic modules.
 
@@ -24,9 +35,17 @@ send.
 
 ## Receiver
 
-Run this on the machine with the local conversation. Python 3.11+ and a
-browser with WebRTC, WebCrypto, CompressionStream and MediaRecorder are
-needed. From the repository root on Linux, one way to start it is
+Use a secure browser tab with microphone access, MediaRecorder and
+WebCrypto. Normally the game sends the recording over a WebRTC data
+channel. If peer connections are disabled or the channel fails, the browser sends small
+encrypted packets through the same private Sloppy room. The receiver
+confirms every eight packets. The room service can see the room code,
+handshake traffic, packet lengths and timing. The recording, image and
+game readings stay encrypted until they reach the receiver. Both routes
+require the same authenticated receipt.
+
+Run the receiver on the machine with the local conversation using
+Python 3.11 or later. From the repository root on Linux, one way to start it is
 
 ```sh
 umask 077
@@ -75,7 +94,12 @@ modules and lazy assets. No test contacts a live room or local thread.
 python3 tools/playtest_mail/receiver_test.py
 python3 tools/playtest_mail/room_transport_test.py
 python3 tools/playtest_mail/recorder_test.py build/site
+python3 tools/playtest_mail/firefox_test.py
 ```
+
+The last test uses Playwright's Firefox or the executable given by
+`FIREFOX`. It creates a temporary browser profile with fake media and
+peer connections disabled and checks the saved voice, view and readings.
 
 These exercise browser permissions with fake media, keyboard, mouse and
 touch controls, cancellation, storage and reload, receipts, a paused game,

@@ -1127,7 +1127,8 @@
   const invitation = /^#report=([A-Z0-9]{8})\.([0-9a-f]{64})$/.exec(location.hash || "");
   let recorder;
   sloppy.env.__aegean_memo_enabled = () => invitation ? 1 : 0;
-  sloppy.env.__aegean_memo_pending = () => recorder?.pending() ? 1 : 0;
+  sloppy.env.__aegean_memo_motion = (...sample) => recorder?.motion(...sample);
+  sloppy.env.__aegean_memo_pending = () => (recorder?.pending() ? 1 : 0) | (recorder?.live() ? 2 : 0);
   sloppy.env.__aegean_memo_view = (p, n) => {
     // Copy the readings before returning the string to the game. The
     // frame is complete in the microtask, before WebGL presents it.

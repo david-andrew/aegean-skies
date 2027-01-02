@@ -223,6 +223,47 @@ async def main() -> int:
         for pg in pages:
             await pg.close()
 
+        # A peer channel can open but fail before the handshake arrives.
+        await page.evaluate("""() => {
+          window.realSend = RTCDataChannel.prototype.send;
+          RTCDataChannel.prototype.send = function() { throw Error('channel unavailable') };
+        }""")
+        calls = recv.calls
+        r = await send(8000, 33)
+        check("broken peer channel retries over the room once", r["ok"] and recv.calls == calls+1
+              and recv.got[-1] == synth(8000, 33), r)
+        await page.evaluate("() => { RTCDataChannel.prototype.send = window.realSend; }")
+
+        # A site can have microphone permission without permission to
+        # make peer connections. Send over the room's socket instead.
+        await page.evaluate("""() => {
+          window.savedRTC = window.RTCPeerConnection;
+          window.RTCPeerConnection = undefined;
+          window.packets = [];
+          const send = WebSocket.prototype.send;
+          WebSocket.prototype.send = function(s) {
+            if (s.startsWith("reply ~")) window.packets.push(s.length);
+            return send.call(this, s);
+          };
+        }""")
+        calls = recv.calls
+        n = memo_room.ROOM_CHUNK * memo_room.ROOM_WINDOW
+        r = await send(n, 34)
+        check("room transfer ending on a window boundary", r["ok"] and recv.got[-1] == synth(n, 34), r)
+        r = await send(big, 35)
+        packets = await page.evaluate("window.packets")
+        check("4 MiB with no WebRTC", r["ok"] and recv.got[-1] == synth(big, 35)
+              and len(packets) > 1000 and max(packets) < 4096, r)
+        r = await send(300001, 21)
+        check("lost receipt retried on a different path", r["ok"] and recv.calls == calls + 2, r)
+        r = await send(512, 36, secret=secrets.token_hex(32))
+        check("room transfer checks the invitation", r.get("code") == "auth" and recv.calls == calls + 2, r)
+        recv.mode = "refuse"
+        r = await send(n + 1, 37)
+        check("room transfer waits for storage", r.get("code") == "refused", r)
+        recv.mode = "ok"
+        await page.evaluate("() => {window.RTCPeerConnection = window.savedRTC}")
+
         r = await send(500, 8, room="NOBODY00")
         check("room without receiver is offline", not r["ok"] and r["code"] == "offline", r)
 

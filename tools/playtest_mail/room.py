@@ -1,6 +1,6 @@
 """Receiver end of the private voice-memo link: hosts a private room on the Sloppy matchmaking
 server (tools/rendezvous.jo protocol in slop-lang) and takes memos from site/web/memo-room.js over
-WebRTC data channels (aiortc).
+WebRTC data channels (aiortc), or small encrypted room packets when there is no WebRTC.
 
     await serve(room, owner, secret, receive)
 
@@ -47,6 +47,8 @@ GAME = "aegean-memos"
 DEFAULT_STUN = "stun:stun.l.google.com:19302"
 MAX_MEMO_BYTES = 4 * 1024 * 1024
 CHUNK = 16000
+ROOM_CHUNK = 2688
+ROOM_WINDOW = 8
 MAX_FRAME = CHUNK + 1 + 16
 MAX_SIGNAL_CODE = 3900
 MAX_SDP = 32768
@@ -156,6 +158,26 @@ class _Session:
         self.table = host.sessions
         self.reply: asyncio.Future = asyncio.get_running_loop().create_future()
         self.pc: RTCPeerConnection | None = None
+        # One window, a header and handshake. The hello may follow the
+        # answer in the same socket read, before run() sees that answer.
+        self.room_packets = asyncio.Queue(maxsize=ROOM_WINDOW + 4)
+        self.room_closed = False
+
+    def room_packet(self, code: str | None) -> None:
+        if self.room_closed:
+            return
+        if code and not self.room_packets.full():
+            try:
+                packet = _unb64u(code)
+                if len(packet) <= ROOM_CHUNK + 17:
+                    self.room_packets.put_nowait(packet)
+                    return
+            except (ValueError, _Fail):
+                pass
+        self.room_closed = True
+        while not self.room_packets.empty():
+            self.room_packets.get_nowait()
+        self.room_packets.put_nowait(None)
 
     async def run(self) -> None:
         h = self.host
@@ -208,12 +230,17 @@ class _Session:
             if len(raw) < 28:
                 raise _Fail("bad reply")
             try:
-                sdp = _inflate(AESGCM(h.sig_key).decrypt(raw[:12], raw[12:], f"am1 answer {h.room} ".encode() + iv))
-                sdp_text = sdp.decode("utf-8")
+                answer = AESGCM(h.sig_key).decrypt(raw[:12], raw[12:], f"am1 answer {h.room} ".encode() + iv)
+                if answer != b"am1 room":
+                    sdp_text = _inflate(answer).decode("utf-8")
             except _Fail:
                 raise
             except Exception:
                 raise _Fail("reply not from a secret holder")
+            if answer == b"am1 room":
+                await pc.close()
+                await asyncio.wait_for(self.memo(None, self.room_packets), T_TOTAL)
+                return
             await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp_text, type="answer"))
             await asyncio.wait_for(opened.wait(), T_OPEN)
             await self.say(f"done {self.gid}")
@@ -236,6 +263,13 @@ class _Session:
 
     async def memo(self, dc, inbox: asyncio.Queue) -> None:
         h = self.host
+        via_room = dc is None
+
+        async def write(packet: bytes) -> None:
+            if via_room:
+                await self.say(f"invite {self.gid} ~{_b64u(packet)}")
+            else:
+                dc.send(packet)
 
         async def next_msg(t: float) -> bytes:
             m = await asyncio.wait_for(inbox.get(), t)
@@ -256,7 +290,7 @@ class _Session:
         hn = os.urandom(32)
         th = hashlib.sha256(m1 + hn + hpub).digest()
         km = _hkdf(shared, h.psk, b"am1 keys " + th, 128)
-        dc.send(hn + hpub + hmac.new(km[:32], th, hashlib.sha256).digest())
+        await write(hn + hpub + hmac.new(km[:32], th, hashlib.sha256).digest())
         tag_c = await next_msg(T_HANDSHAKE)
         if not hmac.compare_digest(tag_c, hmac.new(km[32:64], th, hashlib.sha256).digest()):
             raise _Fail("sender not a secret holder")
@@ -273,8 +307,8 @@ class _Session:
                 raise _Fail("empty frame")
             return p
 
-        def send_frame(t: int, body: bytes) -> None:
-            dc.send(down.encrypt(_frame_iv(counters["out"]), bytes([t]) + body, b""))
+        async def send_frame(t: int, body: bytes) -> None:
+            await write(down.encrypt(_frame_iv(counters["out"]), bytes([t]) + body, b""))
             counters["out"] += 1
 
         hdr = recv_frame(await next_msg(T_IDLE))
@@ -285,17 +319,22 @@ class _Session:
         if not 0 < length <= MAX_MEMO_BYTES:
             raise _Fail("bad length")
         if h.memos.have(digest):
-            send_frame(0x10, digest)
+            await send_frame(0x10, digest)
             await self.flush(dc)
             return
-        send_frame(0x02, b"")
+        await send_frame(0x02, b"")
         buf = bytearray()
+        chunk = ROOM_CHUNK if via_room else CHUNK
         while True:
             p = recv_frame(await next_msg(T_IDLE))
             if p[0] == 0x03:
-                if len(p) - 1 > CHUNK or len(buf) + len(p) - 1 > length:
-                    raise _Fail("too much data")
+                if len(p) <= 1 or len(p) - 1 > chunk or len(buf) + len(p) - 1 > length:
+                    raise _Fail("invalid memo chunk")
+                if via_room and len(p) - 1 != min(chunk, length - len(buf)):
+                    raise _Fail("short room packet")
                 buf += p[1:]
+                if via_room and len(buf) % (ROOM_WINDOW * chunk) == 0:
+                    await send_frame(0x05, b"")
             elif p[0] == 0x04 and len(p) == 1:
                 break
             else:
@@ -304,10 +343,12 @@ class _Session:
         if len(data) != length or not hmac.compare_digest(hashlib.sha256(data).digest(), digest):
             raise _Fail("memo does not match its header")
         ok = await h.memos.store(digest, data)
-        send_frame(0x10 if ok else 0x11, digest)
+        await send_frame(0x10 if ok else 0x11, digest)
         await self.flush(dc)
 
     async def flush(self, dc) -> None:
+        if dc is None:
+            return  # the receipt and done go over the same ordered socket
         # let the receipt leave before the connection closes
         for _ in range(100):
             if dc.bufferedAmount == 0:
@@ -372,10 +413,14 @@ class _Host:
             s = self.sessions.get(w[1])
             if s and not s.reply.done():
                 s.reply.set_exception(_Fail("sender went away"))
+            elif s:
+                s.room_packet(None)
         elif c == "reply" and len(w) == 3:
             s = self.sessions.get(w[1])
             if s and not s.reply.done():
                 s.reply.set_result(w[2])
+            elif s and w[2].startswith("~"):
+                s.room_packet(w[2][1:])
 
     async def connect_once(self) -> None:
         async with websockets.connect(self.server, max_size=8192, open_timeout=10, ping_interval=None, close_timeout=2) as ws:
@@ -397,6 +442,8 @@ class _Host:
                         self.heard(text)
             finally:
                 p.cancel()
+                for s in self.sessions.values():
+                    s.room_packet(None)
                 self.ws = None
 
     async def run(self) -> None:

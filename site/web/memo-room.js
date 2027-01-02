@@ -1,5 +1,6 @@
 // Private voice-memo transport: sends one memo (bytes) to the receiver hosting a private room on
-// the Sloppy matchmaking server (tools/rendezvous.jo protocol), over a WebRTC data channel.
+// the Sloppy matchmaking server (tools/rendezvous.jo protocol). Prefer a WebRTC data
+// channel. A browser without peer connections can exchange short packets in the room.
 //
 //   import { sendMemo } from "./memo-room.js";
 //   await sendMemo({ room: "AB12CD34", secret: "<64 lower hex>", bytes, signal });
@@ -8,9 +9,9 @@
 // (an Error with .code) on anything else. The wire protocol is mirrored in
 // tools/playtest_mail/room.py; keep the two in step.
 //
-// Security: the secret never leaves this function. The signaling host sees only the room code and
-// SDP blobs sealed with a key derived from the secret (AES-256-GCM), so it can neither read nor
-// swap them. Inside the data channel both sides prove knowledge of the secret and agree fresh
+// The signaling host sees the room code and encrypted connection descriptions. When
+// relaying, it also sees public handshake packets, ciphertext sizes and timing.
+// On either path both sides prove knowledge of the secret and agree fresh
 // session keys (ECDH P-256 + HKDF-SHA256, HMAC key confirmation); every later frame is AES-GCM
 // with direction keys and counters. The receipt is bound to the memo's SHA-256, so a retry after
 // a lost receipt is safe (the receiver acknowledges a memo it already has without storing it
@@ -20,6 +21,8 @@ const SERVER = "wss://matchmaking.sloppy-lang.org";
 const GAME = "aegean-memos";
 export const MAX_MEMO_BYTES = 4 * 1024 * 1024;
 const CHUNK = 16000;                       // plaintext bytes per data channel message
+const ROOM_CHUNK = 2688;                   // base64, tag and command fit in 4096 bytes
+const ROOM_WINDOW = 8;                     // wait for a sealed acknowledgement every 21 KiB
 const MAX_SIGNAL_CODE = 3900;              // the server takes messages up to 4096 bytes
 const MAX_SDP = 32768;                     // decompressed SDP, at most
 const HIGH_WATER = 1 << 20;                // data channel buffered bytes before waiting
@@ -120,9 +123,9 @@ async function open(key, iv, data, aad) {
 }
 
 // SDP sealed for the signaling path: base64url(iv12 | AES-GCM(deflate(sdp)))
-async function sealSignal(key, sdp, aad) {
+async function sealSignal(key, bytes, aad) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const code = b64u(cat(iv, await seal(key, iv, await deflate(enc.encode(sdp)), aad)));
+  const code = b64u(cat(iv, await seal(key, iv, bytes, aad)));
   if (code.length > MAX_SIGNAL_CODE) fail("protocol", "connection description too large for the server");
   return code;
 }
@@ -132,7 +135,7 @@ async function openSignal(key, code, aadOf) {
   if (raw.length < 12 + 16) fail("auth", "bad signal from the receiver");
   const iv = raw.subarray(0, 12);
   const z = await open(key, iv, raw.subarray(12), aadOf(iv));
-  return { sdp: new TextDecoder("utf-8", { fatal: true }).decode(await inflate(z)), iv };
+  return { z, iv };
 }
 
 // frame nonce: 4 zero bytes | u64 counter (big-endian)
@@ -155,13 +158,21 @@ export async function sendMemo({ room, secret, bytes, signal, server = SERVER } 
   if (bytes.length === 0 || bytes.length > MAX_MEMO_BYTES) fail("too-large", "a memo is 1 byte to 4 MiB");
   if (typeof server !== "string" || !/^wss?:\/\//.test(server)) fail("input", "bad server address");
   if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
-  if (typeof RTCPeerConnection === "undefined") fail("unsupported", "this browser has WebRTC turned off");
 
   const data = bytes.slice();              // (the caller may change theirs meanwhile)
   const psk = hexBytes(secret);
   const sigKey = await aesKey(await hkdf(psk, enc.encode("aegean-memos"), enc.encode("am1 signal"), 256));
   const digest = await sha256(data);
+  const job = {room, signal, server, data, psk, sigKey, digest};
+  if (await exchange(job, false)) return;
+  // A browser can offer peer connections yet fail to get a working
+  // channel. Close the first connection before going back to the room.
+  // Both attempts use the same digest, even if the receipt went astray.
+  await exchange(job, true);
+}
 
+async function exchange({room, signal, server, data, psk, sigKey, digest}, roomOnly) {
+  if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
   let ws = null, pc = null, dc = null;
   const timers = new Set();
   let finish;
@@ -212,14 +223,49 @@ export async function sendMemo({ room, secret, bytes, signal, server = SERVER } 
     });
     dc = await channel;
     clear(connectTimer);
-    try { ws.close(); } catch {}
+    if (!dc.viaRoom) { try { ws.close(); } catch {} }
     await transfer(dc);
   };
 
   const answer = async (code, iceServers, resolve) => {
     const aad = enc.encode(`am1 offer ${room}`);
-    const { sdp, iv } = await openSignal(sigKey, code, () => aad);
-    pc = new RTCPeerConnection({ iceServers });
+    const { z, iv } = await openSignal(sigKey, code, () => aad);
+    const binding = cat(enc.encode(`am1 answer ${room} `), iv);
+    if (settled) return;
+    let sdp;
+    if (!roomOnly && typeof RTCPeerConnection === "function" && typeof CompressionStream === "function" &&
+        typeof DecompressionStream === "function") {
+      try {
+        sdp = new TextDecoder("utf-8", {fatal:true}).decode(await inflate(z));
+        pc = new RTCPeerConnection({ iceServers });
+      } catch (e) {
+        if (e instanceof MemoError) throw e;
+      }
+    }
+    if (!pc) {
+      // No SDP or peer address leaves this tab. Bind this choice to the
+      // receiver's fresh offer, then use the very same handshake and receipt.
+      const reply = await sealSignal(sigKey, enc.encode("am1 room"), binding);
+      if (settled) return;
+      const ch = {
+        viaRoom:true, bufferedAmount:0,
+        send(bytes) {
+          if (ws.readyState !== WebSocket.OPEN || bytes.length > ROOM_CHUNK + 17) fail("network", "room unavailable");
+          ws.send("reply ~" + b64u(bytes));
+        }
+      };
+      ws.onclose = () => end(new MemoError("network", "the room closed"));
+      ws.onmessage = ev => {
+        if (settled || typeof ev.data !== "string" || !ev.data.startsWith("invite ~")) return;
+        try {
+          if (ev.data.length > 4096) fail("protocol", "room packet too large");
+          ch.onmessage({data:unb64u(ev.data.slice(8)).buffer});
+        } catch { end(new MemoError("protocol", "invalid room packet")); }
+      };
+      ws.send("reply " + reply);
+      resolve(ch);
+      return;
+    }
     pc.ondatachannel = (ev) => {
       const ch = ev.channel;
       if (ch.label !== "memo" || dc) return;
@@ -237,7 +283,7 @@ export async function sendMemo({ room, secret, bytes, signal, server = SERVER } 
       const t = after(T_GATHER, res);
       pc.addEventListener("icegatheringstatechange", () => { if (pc.iceGatheringState === "complete") { clear(t); res(); } });
     });
-    const reply = await sealSignal(sigKey, pc.localDescription.sdp, cat(enc.encode(`am1 answer ${room} `), iv));
+    const reply = await sealSignal(sigKey, await deflate(enc.encode(pc.localDescription.sdp)), binding);
     if (!settled) ws.send(`reply ${reply}`);
   };
 
@@ -308,7 +354,8 @@ export async function sendMemo({ room, secret, bytes, signal, server = SERVER } 
     if (a[0] !== 0x02) { receipt(a); return; }
 
     ch.bufferedAmountLowThreshold = LOW_WATER;
-    for (let o = 0; o < data.length; o += CHUNK) {
+    const chunk = ch.viaRoom ? ROOM_CHUNK : CHUNK;
+    for (let o = 0; o < data.length; o += chunk) {
       while (ch.bufferedAmount > HIGH_WATER) {
         let t;
         await new Promise((res) => {
@@ -320,7 +367,11 @@ export async function sendMemo({ room, secret, bytes, signal, server = SERVER } 
         clear(t);
         if (settled) fail("closed", "ended");
       }
-      await send(0x03, data.subarray(o, Math.min(o + CHUNK, data.length)));
+      await send(0x03, data.subarray(o, Math.min(o + chunk, data.length)));
+      if (ch.viaRoom && (o + chunk) % (ROOM_WINDOW * chunk) === 0) {
+        const ack = await recv(T_IDLE, "room acknowledgement");
+        if (ack.length !== 1 || ack[0] !== 0x05) fail("protocol", "missing room acknowledgement");
+      }
     }
     await send(0x04, new Uint8Array(0));
     // (the receipt timer starts once everything has left this side)
@@ -342,6 +393,10 @@ export async function sendMemo({ room, secret, bytes, signal, server = SERVER } 
   run().then(() => end(), (e) => end(e instanceof MemoError || e?.name === "AbortError" ? e : new MemoError("network", String(e?.message ?? e))));
   try {
     await done;
+    return true;
+  } catch (error) {
+    if (pc && !signal?.aborted && ["network", "timeout"].includes(error?.code)) return false;
+    throw error;
   } finally {
     settled = true;
     signal?.removeEventListener("abort", onAbort);
