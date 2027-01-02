@@ -4786,8 +4786,15 @@ of it. There are no needs meters and no penalties, ever (`docs/leisure.md`).
 
 **P → Settings → Accessibility → Constellations at night** keeps a chart in the
 sky as you walk, sail and fly. Try **Lines and names** first, then **Lines** to
-see which figures you recognise. **Off** is the default. When you lie back to
-stargaze, the usual Greek and English names take the place of the chart lettering.
+see which figures you recognise. **Off** is the default. While stargazing,
+**Lines and names** keeps the whole chart in view. Look directly at a bright
+star to see its Greek and English names. With either of the other settings,
+the figures you study get their Greek and English names too.
+
+On a hilltop, on the hotel pier or seated on a bench, press **L** to look up
+at night. Set the sky to evening in **World** to practise at any hour.
+Letters and lines disappear behind roofs, vines and clouds. The clock keeps
+running while you look around.
 
 The 31 figures join stars by their numbers in the
 [Yale Bright Star Catalogue](https://github.com/brettonw/YaleBrightStarCatalog).
@@ -4816,7 +4823,7 @@ its fixed summer sky throughout the year.
   at them. T lets an hour pass. The pilot's scarf is not drawn while he lies back (tied at a
   standing neck, it hung over the view).
 - **Code:** `src/stargazing.jo` (`SKY_NAMES`, `sky_star`, `Gaze`, `name_alpha`); `gaze_*` and
-  `draw_gaze_sky` in `aegean.jo`; `tests/stargazing_test.jo`.
+  `prepare_gaze_sky` in `aegean.jo` and `tests/stargazing_test.jo`.
 - **Capture:** `AEGEAN_LEISURE=stars|stars-hill` (`AEGEAN_GAZE_TURN` turns the view).
 
 ### Rising notes

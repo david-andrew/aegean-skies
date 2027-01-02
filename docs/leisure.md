@@ -252,14 +252,15 @@ funny or useful (time passes, people are met, the plane is looked after).
 - The barber: **F** at his chair on the waterfront by the hotel's corner.
 - Swimming: **G** at the water's edge of a beach or the end of a dock; walk to swim (Shift: a
   strong stroke); out where the ground rises, or **F** to climb onto a dock.
-- Stargazing: **L** at night on a hilltop or the end of the hotel's pier; Q, E and the arrows (or a
-  finger) look round; **T** lets an hour pass; **L** gets up. On a phone both are buttons.
+- Press **L** at night on a hilltop, at the end of the hotel's pier, or seated on
+  a bench. Look around with **Q**, **E** and the arrows or a finger. **T** lets
+  an hour pass lying down. From a bench, use **H**. Press **L** again to finish.
 - Options: "Musical notes rising from music played nearby" (on).
 - At one's moored aircraft with someone near: **K** offers them a flight (a seat to spare).
-
 - **K** in the square at Delyavouna or Vathraloria starts the walk to the springs.
   **F** by the pool takes you to the keeper, **R** leaves the pool, and **K**
-  on the terrace walks back to the harbour. Your plane stays where you left it.
+  on the terrace walks back to the harbour. There are seats facing the water under
+  the grapevine at both springs. Your plane stays where you left it.
 
 ## Later (worth adding)
 
