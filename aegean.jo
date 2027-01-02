@@ -324,6 +324,8 @@ use 'src/bath.jo'
 use 'src/picnic.jo'
 use 'src/inland_access_data.jo'
 use 'src/joyride.jo'
+use 'src/living_guest.jo'
+use 'src/guest_transfer.jo'
 use 'src/rescued_rider.jo'
 from 'src/living_events.jo' import emit_event
 from 'src/living_news.jo' import remember, rescue_landing
@@ -3990,6 +3992,12 @@ passenger_flight_ready = () -> bool:
     being_worked_on = repair_port != -1 or job.active or paint_job.active
     fares.passenger_flight_ready(pc.state, pc.spec.fuel_capacity, living_world.aircraft[c], at_hand, being_worked_on)
 
+guest_plane_ready = () -> bool:
+    if offshore == none: return passenger_flight_ready()
+    if not by_launch_dock() or launch.active: return false
+    c = living_world.people[living_world.player].craft
+    c>=0 and fares.passenger_flight_ready(pc.state,pc.spec.fuel_capacity,living_world.aircraft[c],true,repair_port != -1 or job.active or paint_job.active)
+
 # Empty hands on the way to a hold still belong to a cargo job.
 ride_on_duty = (k: int) -> bool:
     f = folks[k]
@@ -3998,17 +4006,22 @@ ride_on_duty = (k: int) -> bool:
 
 # The nearest grown townsperson to take up from the dock, if there is a seat to spare.
 ride_candidate = (reach: f64, in_view: bool = false) -> int:
-    if ride.stage != .none or me.mode != .walking or not passenger_flight_ready(): return -1
-    if lt.AIRFRAMES[int(pc.kind)].seats < 1 or fare_uses_cockpit(): return -1
+    if ride.stage != .none or me.mode != .walking: return -1
+    ready = guest_plane_ready()
+    if not ready and (not in_view or not pc.state.moored or f64(length(me.pos-pc.state.position)) > 24.0): return -1
+    if fare_uses_cockpit() or (rider.stage != .none and not rider.on_wing): return -1
+    if not guest_room(living_world, living_world.people[living_world.player].craft): return -1
     best = -1; bd = reach
     loop k in 0..folks.len():
         f = folks[k]
         if not f.shown or f.performing or f.cycling or ride_on_duty(k): continue
         p = living_world.people[f.person]
         if p.age < 12 or f.person == living_world.player or f.person in living_world.fares or scene_handing(f.person): continue
-        if f.person in ride_declined and living_world.minute - ride_declined[f.person] < 1440: continue
+        if f.person in ride_declined and living_world.minute - ride_declined[f.person] < 1440 and guest_return_port(living_world,f.person)<0: continue
         d = f64(length(f.pos - me.pos))
         if d >= bd: continue
+        if not ready and not ride_can_return(f.person): continue
+        if not guest_available(living_world, f.person): continue
         # Volunteering a seat requires seeing whom we're addressing. Someone asking
         # us for a ride can still call from behind.
         if in_view:
@@ -4023,8 +4036,11 @@ ride_start = (k: int):
     p = living_world.people[f.person]
     home = choose_life_venue(living_world, p.home, .home, f.person)
     # (the town they set off from: where the pilot is, or (taken up mid-air, in a capture) theirs)
-    here = living_world.people[living_world.player].place
-    origin = if here >= 0: here else: p.home
+    origin = lt.person_place(living_world,f.person)
+    back = guest_return_port(living_world,f.person)
+    if not guest_board(living_world,f.person):
+        say_toast("We can't take a passenger just now.")
+        return
     ride = ride_begin(f.person, k, p.traits.boldness < 450, f.pos, if home != none: home!.pos else: vec3(0, 0, 0), home != none and p.home == origin)
     ride.origin = origin
     global ride_boarded
@@ -4033,11 +4049,48 @@ ride_start = (k: int):
     # (their answer, said: in the caption at the top, which a marker at the screen's edge points
     # from toward them while they're out of view, behind the camera or off to the side)
     ride.line = ride_accept_line(ride.nervous); ride.line_until = t + 4.5
+    if back >= 0:
+        ride.dest = back; ride.going_back = true
+        ride.dest_name = living.place_name(living_world,back)
+        ride.dest_at = ride_landing_mark(back)
+        ride.line = "Back to {ride.dest_name}, then. I'll climb in."
+        first = split(p.name," ")[0]
+        log_note(notebook,"Taking {first} back to {ride.dest_name}. {bearing_line(ride.dest_name,pc.state.position,ride.dest_at)}",clock_text(living_world,living_world.minute))
+
+ride_landing_mark = (port: int) -> vec3:
+    docks = harbour_docks(port)
+    if docks.len()>0: return docks[0]
+    if port>=0 and port<living_world.harbors.len(): return living_world.harbors[port].center
+    settlement_registry.world_settlements[settlement_registry.settlement_by_id[port]].center
+
+guest_request = (person: int) -> str:
+    back = guest_return_port(living_world,person)
+    if back<0: return ""
+    there = living.place_name(living_world,back)
+    p = living_world.people[person]
+    if p.guest_springs>=0:
+        if p.guest_until-living_world.minute>120: return "I need some sleep. Come up to the baths with me in the morning?"
+        return "My knees are stiff after that flight. Coming up to the baths with me?"
+    if p.guest_until-living_world.minute>120: return "I’ll be here in the morning. Could you take me back to {there}?"
+    if p.traits.boldness<450: return "I did like the flight. But how am I to get back to {there}?"
+    "A little farther than round the island! Any chance of a lift back to {there}?"
+
+ride_can_return = (person: int) -> bool:
+    if guest_return_port(living_world,person)<0 or ride.stage!=.none or me.mode!=.walking: return false
+    if fare_uses_cockpit() or (rider.stage!=.none and not rider.on_wing): return false
+    c = living_world.people[living_world.player].craft
+    if not guest_room(living_world,c) or not guest_available(living_world,person): return false
+    if guest_plane_ready(): return true
+    # Leave the bollard free. We can agree to go back a few steps up
+    # the same quay, even beyond the pilot's reach to climb aboard.
+    if offshore!=none or not pc.state.moored or length(me.pos-pc.state.position)>24.0: return false
+    if ride_landing()!=lt.person_place(living_world,person): return false
+    fares.passenger_flight_ready(pc.state,pc.spec.fuel_capacity,living_world.aircraft[c],true,repair_port != -1 or job.active or paint_job.active)
 
 # The springs a lift could go to from here: one whose harbour isn't this place and is within a
 # good flight (120 km); the nearest. -1 none.
 ride_lift_choice = () -> int:
-    here = living_world.people[living_world.player].place
+    here = lt.person_place(living_world,living_world.player)
     if not (here in settlement_registry.settlement_by_id): return -1
     at = settlement_registry.world_settlements[settlement_registry.settlement_by_id[here]].center
     best = -1; bd = 120000.0
@@ -4071,9 +4124,8 @@ ride_lift_agree = (k: int):
     global ride
     site = THERMAL_SITES[k]
     ride.dest = INLAND_ACCESS[site.place].landing; ride.dest_name = ride_lift_harbour(k); ride.fare = RIDE_LIFT_CENTS
-    docks=harbour_docks(ride.dest)
     ride.dest_site = site.name
-    ride.dest_at = if docks.len()>0:docks[0] else:settlement_registry.world_settlements[settlement_registry.settlement_by_id[ride.dest]].center
+    ride.dest_at = ride_landing_mark(ride.dest)
     first = if ride.person >= 0: split(living_world.people[ride.person].name, " ")[0] else: "Your passenger"
     note=ride_lift_agreed_note(first, site.name, ride.dest_name, phoenix_text(ride.fare))
     log_note(notebook, "{note} {bearing_line(ride.dest_name,pc.state.position,ride.dest_at)}", clock_text(living_world, living_world.minute))
@@ -4085,15 +4137,177 @@ ride_height = () -> f64:
     p = pc.state.position
     f64(p.y) - max(0.0, surface_height(f64(p.x), f64(p.z)))
 
+# Use the pilot's own step points, including the lower wing on a biplane.
+# A guest on a buoy needs a boat. A guest at a quay waits for the lines.
+ride_prepare_path = (outward: bool, dt: f64) -> bool:
+    global ride
+    m = player_model()
+    seat = ride_seat(m) - vec3(0,1.55,0)
+    yaw = heading_yaw(heading(pc.state))
+    path = GuestPath()
+    if offshore != none:
+        alongside = launch_alongside()
+        dock = launch_dock(if outward: ride.pos else: alongside)
+        if launch.active:
+            # The pilot has already called. Wait for that boat at
+            # the float and sit alongside, with a single driver.
+            if not outward and launch.outward and not launch.hold: return false
+            path.shared = true
+            path.boat = if not outward and launch.outward: guest_put_about(launch) else: launch
+            dock = if outward: path.boat!.from else: path.boat!.to
+        else:
+            path.boat = launch_at_steps(towns,offshore!.place,dock,alongside,outward)
+        landing = shore_point(towns,dock) ?? return false
+        path.quay = guest_steps(towns,path.boat!,landing,t)
+    else:
+        toward = if rope.tied: rope.anchor else: if outward: ride.pos else: me.pos
+        berth = craft_berth_path(towns,seat,m.exit,toward)
+        if berth == none and rope.tied and vessel_mooring.vessel < 0:
+            if xfer_active(xfer): return false
+            before = pc.state.position
+            haul_in(dt)
+            if length(pc.state.position - before) > 0.0005: return false
+        if let b = berth:
+            path.quay = b.quay
+            path.deck = if outward: xfer_board(b,ride.pos,yaw) else: xfer_ashore(b,yaw)
+            if outward: xfer_next(path.deck)   # the street walk is our own
+        else:
+            # Some quays end head-on at a float. Step across where
+            # the line comes ashore, with a full climb at the cockpit.
+            foot = quay_step_toward(towns,pc.state.position,toward) ?? (shore_point(towns,toward) ?? return false)
+            path.quay = foot
+            if length(foot.xz-pc.state.position.xz) > 5.5 and not landplane_parked():
+                dock = if rope.tied: rope.anchor else: foot
+                path.boat = launches.launch_ride(if outward: ride.origin else: ride.landed_at,dock,launch_alongside(),outward)
+            else:
+                rim = vec3(m.exit.x,m.exit.y,seat.z)
+                side = quat_rotate(pc.state.orientation,vec3(1,0,0))
+                if dot(side,foot-pc.state.position) < 0: rim.x = -abs(rim.x)
+                else: rim.x = abs(rim.x)
+                b = BerthPath(seat,rim,rim,foot)
+                path.deck = if outward: xfer_board(b,ride.pos,yaw) else: xfer_ashore(b,yaw)
+                if outward: xfer_next(path.deck)
+    path.leg = if outward: GuestLeg.quay else: if path.boat != none: GuestLeg.into_launch else: GuestLeg.deck
+    if not outward:
+        ride.pos = transform_point(craft_transform(pc),seat)
+        ride.yaw = yaw
+        if path.boat==none: guest_clear_steps(towns,path.deck,me.pos,pc.state.position)
+        if let boat = path.boat:
+            if not path.shared and offshore!=none:
+                path.leg = .fetching
+                path.boat = guest_wait_for_boat(boat)
+            else: path.deck = guest_into_boat(boat,path.quay,seat,launch_rim(),yaw,t)
+    ride.path = path
+    true
+
+# The scene walk planner shares its per-frame budget with cargo hands.
+# Wait for the result rather than walking through a stall or over water.
+ride_quay_step = (dt: f64) -> bool:
+    global ride
+    goal = ride.path.quay
+    if length(ride.pos.xz-goal.xz) < 0.12: return true
+    if ride.path.waypoint >= ride.path.route.len():
+        route = cargo_scene.scene_walk_path(towns,"guest:{ride.person}:{goal}",ride.pos,goal) ?? return false
+        ride.path.route = route; ride.path.waypoint = 0
+    left = 1.35 * dt
+    loop left > 0:
+        direct = ride.path.waypoint >= ride.path.route.len()
+        to = if direct: goal else: ride.path.route[ride.path.waypoint]
+        delta = to.xz - ride.pos.xz
+        d = f64(length(delta))
+        if d < 0.05:
+            if direct: return true
+            ride.path.waypoint += 1; continue
+        step = min(left,d)
+        next = walk_step(towns,ride.pos,delta*f32(step/d))
+        if f64(length(next.xz-ride.pos.xz)) < step*0.25:
+            ride.path.route = []; ride.path.waypoint = 0
+            ride.path.stalled += dt
+            return false
+        ride.pos = next; ride.phase += step*6.0; ride.yaw = atan2(f64(delta.x),f64(delta.y))
+        left -= step
+    false
+
+# A saved crossing resumes on the same leg, down to the step on the float.
+ride_cross = (outward: bool, dt: f64):
+    global ride
+    if world_held() or line_out() or (not pc.state.moored and not landplane_parked()): return
+    if ride.path.leg == .ready and not ride_prepare_path(outward,dt): return
+    match ride.path.leg:
+        .ready: return
+        .quay:
+            if not ride_quay_step(dt):
+                if ride.path.stalled >= 6.0:
+                    say_toast("I can't get through to the aircraft. Another day.")
+                    if guest_land(living_world,ride.person,ride.origin,ride.pos): ride_finish()
+                return
+            if let boat = ride.path.boat:
+                ride.path.deck = guest_into_boat(boat,ride.path.quay,fare_seat_local(player_model(),false),launch_rim(),ride.yaw,t)
+            ride.path.leg = if ride.path.boat != none: GuestLeg.into_launch else: GuestLeg.deck
+            return
+        .fetching:
+            boat = ride.path.boat!
+            side = launch_alongside()
+            boat.to = vec3(side.x,0,side.z)
+            boat.t = min(boat.duration,boat.t+dt)
+            ride.path.boat = boat
+            if launches.launch_done(boat):
+                back = guest_put_about(boat)
+                ride.path.boat = back
+                ride.path.quay = guest_steps(towns,back,shore_point(towns,back.to) ?? ride.path.quay,t)
+                ride.path.deck = guest_into_boat(back,ride.path.quay,fare_seat_local(player_model(),false),launch_rim(),ride.yaw,t)
+                ride.path.leg = .into_launch
+            return
+        .deck, .into_launch, .out_of_launch:
+            at = craft_transform(pc)
+            done = xfer_advance(ride.path.deck,dt)
+            point = xfer_point(ride.path.deck,at)
+            dir = point - ride.pos
+            if xfer_settle(ride.path.deck) > 0.0: ride.yaw = heading_yaw(heading(pc.state))
+            else if length(dir.xz) > 0.001: ride.yaw = approach_angle(ride.yaw,atan2(f64(dir.x),f64(dir.z)),8.0,dt)
+            ride.phase += f64(length(dir.xz))*6.0
+            ride.pos = point
+            if not done: return
+            if ride.path.leg == .into_launch:
+                ride.path.leg = .crossing
+                return
+        .crossing:
+            boat = ride.path.boat!
+            if ride.path.shared and not launch.active: ride.path.shared = false
+            if ride.path.shared:
+                if outward == launch.outward: boat = launch
+                else if not outward: return
+            else:
+                if outward and offshore != none:
+                    side = launch_alongside()
+                    boat.to = vec3(side.x,0,side.z)
+                boat.t = min(boat.duration,boat.t+dt)
+            ride.path.boat = boat
+            ride.pos,ride.yaw = launches.launch_guest_seat(boat,t)
+            if launches.launch_done(boat):
+                ride.path.deck = guest_off_boat(boat,ride.path.quay,fare_seat_local(player_model(),false),launch_rim(),craft_transform(pc),t)
+                if not outward: guest_clear_steps(towns,ride.path.deck,me.pos,boat.to)
+                ride.path.leg = .out_of_launch
+            return
+    if outward:
+        ride.stage = .seated; ride.next_line = t+1.0; ride.path = GuestPath()
+    else:
+        place = if ride.landed_at >= 0: ride.landed_at else: ride.origin
+        springs = -1
+        if ride_delivered(ride):
+            loop site in THERMAL_SITES:
+                if site.name == ride.dest_site: springs = site.place
+        if guest_land(living_world,ride.person,place,ride.pos,springs): ride_finish()
+
 ride_tick = (dt: f64):
     global ride, ride_rolled, ride_asker, ui, leisure_ui
     # (now and then, as the pilot comes to the aircraft, someone near asks to be taken up)
-    near = me.mode == .walking and not xfer_active(xfer) and passenger_flight_ready()
+    near = me.mode == .walking and not xfer_active(xfer) and guest_plane_ready()
     if not near: ride_rolled = false
     else if not ride_rolled and ride.stage == .none and ui == .none:
         ride_rolled = true
         k = ride_candidate(15.0)
-        if k >= 0 and ride_asks(random(0.0, 1.0)):
+        if k >= 0 and guest_return_port(living_world,folks[k].person)<0 and ride_asks(random(0.0, 1.0)):
             ride_asker = k; ui = .leisure; leisure_ui = 16
             # (now and then it's a lift they want: to the springs' harbour, if one is in reach)
             global ride_lift_to
@@ -4101,19 +4315,10 @@ ride_tick = (dt: f64):
             _ = mouse_lock(false)
     if ride.stage == .none: return
     if ride.stage == .walking:
-        # (over to the aircraft's side, then up into the seat)
-        goal = pc.state.position + quat_rotate(pc.state.orientation, vec3(1.6, 0, 0.6))
-        d = vec3(goal.x - ride.pos.x, 0, goal.z - ride.pos.z)
-        l = f64(length(d))
-        if l < 0.3 or l > 40.0: ride.stage = .seated; ride.next_line = t + 1.0
-        else:
-            step = min(l, 1.3 * dt)
-            ride.pos = ride.pos + d / f32(l) * f32(step)
-            ride.pos = vec3(ride.pos.x, f32(walk_height(towns, f64(ride.pos.x), f64(ride.pos.z))), ride.pos.z)
-            ride.yaw = atan2(f64(d.x), f64(d.z)); ride.phase += dt * 6.0
+        ride_cross(true,dt)
         return
     if ride.stage == .thanked:
-        if t > ride.line_until: ride_finish()
+        if t > ride.line_until-3.8: ride_cross(false,dt)
         return
     # (the pilot steps ashore before they have flown: back in a few minutes, or another day. Only
     # once he has been aboard with them: seated while he is still on the dock, they wait for him)
@@ -4132,7 +4337,7 @@ ride_tick = (dt: f64):
             _ = ride_resume(ride, living_world.minute)
             ride.line_until = t + 5.0; ride.next_line = t + 4.0
             return
-        if ride_wait_over(ride, living_world.minute, living_world.people[living_world.player].place == ride.origin):
+        if ride_wait_over(ride, living_world.minute, lt.person_place(living_world,living_world.player) == ride.origin):
             ride_give_up()
             return
         if f64(length(me.pos - pc.state.position)) < 30.0:
@@ -4163,7 +4368,9 @@ ride_tick = (dt: f64):
             ride.line_until=t+8.0
         .arrive:
             _ = ride_thank(ride,t)
-            if ride.dest>=0:
+            if ride.going_back:
+                ride.line="There's our quay. Thanks for bringing me home."
+            else if ride.dest>=0:
                 ride.paid=ride.fare>0 and lift_fare_pay(living_world,ride.person,ride.fare,-1)
                 ride.line=ride_lift_thanks(ride.paid)
                 if ride.paid:say_toast("{phoenix_text(ride.fare)} for the lift.")
@@ -4177,12 +4384,21 @@ ride_give_up = ():
         ride_owed[ride.person] = true
         rep_act(living_world, .cut_short, ride.person)
         log_note(notebook, "{split(living_world.people[ride.person].name, " ")[0]} waited at the {CRAFT_NAMES[int(pc.kind)]} a good while, and went home.", clock_text(living_world, living_world.minute))
-    ride = Joyride()
+    ride.stage = .thanked
+    ride.line = ""; ride.line_until = t
 
 # the ride over: they climb out and are back in the town's routine; the world remembers it
 ride_finish = ():
-    global ride
+    global ride, folks, ride_fig, ride_declined
+    k = add_folk_now(folks,living_world,ride.person)
+    if k >= 0:
+        folks[k].place = lt.person_place(living_world,ride.person)
+        folks[k].pos = ride.pos; folks[k].target = ride.pos; folks[k].yaw = ride.yaw
+        folks[k].precise = world_point(ride.pos); folks[k].published = ride.pos
+        folks[k].precise_ready = true; folks[k].stride = 0; folks[k].posture = 0
+        folks[k].shown = true
     if ride_delivered(ride) and ride.person >= 0:
+        ride_declined[ride.person] = living_world.minute
         # (the pilot's name: a flight given is a small act of kindness, as a gift is (src/reputation.jo
         # rep_act; it warms them and a little of their town); and a private meeting they remember)
         rep_act(living_world, .gift, ride.person)
@@ -4191,10 +4407,16 @@ ride_finish = ():
             ev = emit_event(living_world, .met, place, ride.person, living_world.player, lt.Reason(purpose = .passenger, actor = ride.person, counterparty = living_world.player, origin = place, destination = place), private = true)
             if ev in living_world.events: remember(living_world, ride.person, living_world.player, living_world.events[ev])
         first = split(living_world.people[ride.person].name, " ")[0]
-        log_note(notebook, if ride.dest >= 0: "Gave {first} a lift to the {if ride.dest_site != "": ride.dest_site + ", set down at " else: ""}{ride.dest_name}, for the waters." else: "Took {first} up for a flight{if ride.top > 300.0: " round the island" else: ""}.", clock_text(living_world, living_world.minute))
+        port = living.place_name(living_world,place)
+        note = if ride.going_back: "Brought {first} back to {port}." else: if ride.dest >= 0: "Gave {first} a lift to the {ride.dest_site}, set down at {port}, for the waters." else: if place != ride.origin: "Flew {first} out to {port}." else: "Took {first} up for a flight{if ride.top > 300.0: " round the island" else: ""}."
+        back = guest_return_port(living_world,ride.person)
+        if back>=0:
+            until_clock = clock_text(living_world,living_world.people[ride.person].guest_until)
+            note += if ride.dest>=0: " At the quay until {until_clock}." else: " Might like a lift back to {living.place_name(living_world,back)}. At the quay until {until_clock}."
+        log_note(notebook,note,clock_text(living_world,living_world.minute))
         # (what the pilot did today, for his small talk: src/pilot_talk.jo)
         pilot_did(living_world.pilot_day, Doing(.ride, living_world.minute, who = split(living_world.people[ride.person].name, " ")[0]))
-    ride = Joyride()
+    ride = Joyride(); ride_fig = none
 
 hide_ride_folk = ():
     global folks
@@ -4212,15 +4434,30 @@ resume_ride = (guest:RideCheckpoint?):
             ride.who=folk_of(ride.person)
             ride_fig=if ride.who>=0:folks[ride.who].fig else:person_figure(living_world.people[ride.person])
 
+ride_out_of_seat = () -> bool: ride.stage == .walking or (ride.stage == .thanked and ride.path.leg != .ready and ride.path.leg != .fetching)
+
 draw_ride_walking = (L: Light):
-    if ride.stage != .walking: return
-    if let f = ride_fig: draw_local_walker(f,WALK_RIDE,ride.pos,ride.yaw,ride.phase,0.8,L,t)
+    if not ride.path.shared:
+        if let boat = ride.path.boat: launches.draw_launch(launch_view,boat,L,t)
+    if not ride_out_of_seat(): return
+    if let f = ride_fig:
+        if ride.path.leg == .ready or ride.path.leg == .quay:
+            draw_local_walker(f,WALK_RIDE,ride.pos,ride.yaw,ride.phase,if ride.path.leg == .ready: 0.0 else: 0.8,L,t)
+        else if ride.path.leg == .crossing:
+            boat = if ride.path.shared and launch.active: launch else: ride.path.boat!
+            at = launches.launch_model(boat,t,render_origin(scene_camera()))*translation(launches.launch_guest_local())*rotation_y(PI)
+            draw_figure_at(f,at,0,0,L,t,seated=true)
+        else:
+            sat = xfer_settle(ride.path.deck)
+            if sat > 0.0 and xfer_cockpit(ride.path.deck): draw_cockpit_step(f,ride.pos,ride.yaw,sat,vec2(2.6,2.6),L,t)
+            else if sat > 0.0: draw_figure(f,ride.pos,ride.yaw,0,0,L,t,posture=1,settle=sat)
+            else: draw_figure(f,ride.pos,ride.yaw,ride.phase,0.55,L,t)
 
 # the second seat, in the world (the aircraft as it lies)
 ride_seat_world = () -> vec3: pc.state.position + quat_rotate(pc.state.orientation, ride_seat(player_model()))
 
 draw_ride_seated = (m: CraftModel, at: mat4, L: Light):
-    if ride.stage == .none or ride.stage == .walking: return
+    if ride.stage == .none or ride_out_of_seat(): return
     if let f = ride_fig:
         seat = ride_seat(m)
         # (an arm out at their house; both hands on the cockpit's edge on the take-off run)
@@ -4302,7 +4539,7 @@ draw_ride_talk = ():
     name = split(living_world.people[ride.person].name, " ")[0]
     # (a bubble over them, walking beside him or in the second seat, arriving as it is said; out of
     # view, at the screen's edge on their side)
-    head = if ride.stage == .walking: ride.pos + vec3(0, 1.7, 0) else: ride_seat_world() + vec3(0, 0.6, 0)
+    head = if ride_out_of_seat(): ride.pos + vec3(0, 1.7, 0) else: ride_seat_world() + vec3(0, 0.6, 0)
     heard = spoken_heard("ride-line", ride.line, person_spoken_rate(ride.person))
     if heard.shown == 0: return
     box: BubbleBox? = none
@@ -6879,7 +7116,7 @@ leisure_panel = ():
         16:
             # (someone from the town, at the aircraft, asking to be taken up)
             global ride_asker
-            if ride_asker < 0 or ride_asker >= folks.len() or ride_on_duty(ride_asker) or ride.stage != .none or not passenger_flight_ready():
+            if ride_asker < 0 or ride_asker >= folks.len() or ride_on_duty(ride_asker) or ride.stage != .none or not guest_plane_ready():
                 ui = .none; leisure_ui = 0; ride_asker = -1
                 return
             pp = w.people[folks[ride_asker].person]
@@ -6891,6 +7128,7 @@ leisure_panel = ():
             if r.choice == 0:
                 ui = .none; leisure_ui = 0
                 ride_start(ride_asker)
+                if ride.stage == .none: ride_asker = -1; return
                 if lift >= 0: ride_lift_agree(lift)
                 else: log_note(notebook, ride_flight_agreed_note(split(pp.name, " ")[0]), clock_text(w, w.minute))
                 if env("AEGEAN_RIDE_AGREE") != none: print("RIDE agreed, notebook: {notebook.notes[notebook.notes.len() - 1].text}")
@@ -7151,6 +7389,7 @@ leisure_capture_step = ():
         loop k in 0..folks.len():
             f = folks[k]
             if not f.shown or f.performing or living_world.people[f.person].age < 16: continue
+            if not guest_available(living_world,f.person): continue
             d = f64(length(f.pos - pc.state.position))
             if d < nd: nearest = k; nd = d
         print("RIDE with {if nearest >= 0: living_world.people[folks[nearest].person].name else: ""} {nd:.0} m")
@@ -9261,7 +9500,7 @@ update_walk_around = (dt:f64):
         f=folks[k]
         if f.person in walk_presentations:actor_render_offsets[f.person]=world_local(f.precise,living_world.people[f.person].pose.pos)
         if not f.shown or f.cycling or f.fare_riding:continue
-        if (k==company.who and company.stage!=.none) or (k==ride.who and ride.stage!=.none) or (f.person==rider.person and rider.stage!=.none):continue
+        if (k==company.who and company.stage!=.none) or (f.person==ride.person and ride.stage!=.none) or (f.person==rider.person and rider.stage!=.none):continue
         if active_walk or (f.person in walk_presentations):
             walk_offer(people,folk_walk_subject(f),observer)
     loop k in 0..walkers.len():
@@ -9273,7 +9512,7 @@ update_walk_around = (dt:f64):
     if company.stage==.coming or company.stage==.leaving:
         if active_walk or (WALK_COMPANY in walk_presentations):
             walk_offer(people,WalkSubject(WALK_COMPANY,world_point(company.pos),company.yaw,1.35,phase=company.phase),observer)
-    if ride.stage==.walking:
+    if ride.stage==.walking and ride.path.leg==.quay:
         if active_walk or (WALK_RIDE in walk_presentations):
             walk_offer(people,WalkSubject(WALK_RIDE,world_point(ride.pos),ride.yaw,1.35,phase=ride.phase),observer)
     if rider.stage==.walking and not tender_way_on:
@@ -12248,19 +12487,32 @@ by_launch_dock = () -> bool:
 # launch lies at the steps and the pilot steps down into it. Back: it comes out to her empty first,
 # and the pilot climbs out of the cockpit and down into it alongside.
 start_launch = (outward: bool):
-    global launch, xfer
+    global launch, xfer, ride
     if offshore == none or launch.active: return
     alongside = launch_alongside()
     dock = launch_dock(if outward: me.pos else: alongside)
     fare = launches.pay_launch(living_world, offshore!.place)
-    launch = launches.launch_ride(offshore!.place, dock, alongside, true)
+    launch = launch_at_steps(towns,offshore!.place,dock,alongside,true)
+    if guest_launch_here(ride,outward):
+        boat = ride.path.boat!
+        if ride.path.leg == .fetching:
+            launch = boat
+            ride.path = GuestPath()
+        else:
+            ride.path.shared = true
+            if outward: launch = boat
+            else:
+                launch = guest_wait_for_boat(boat)
+                launch.t = launch.duration
     launch.fare = fare
     if outward:
         launch.hold = true
         seat = launches.launch_seat(launch, t).0
-        quay = quay_step_toward(towns, seat, me.pos) ?? me.pos
+        quay = guest_steps(towns,launch,me.pos,t,true)
+        rail = guest_rail(launch,quay,t,true)
         foot_cancel(false)
-        xfer = xfer_into_launch(quay, seat, me.pos, me.yaw)
+        xfer = xfer_into_launch(quay, rail, me.pos, me.yaw)
+        xfer.legs.push(XferLeg(to=seat,seconds=max(0.2,f64(length(rail-seat))/XFER_WALK_PACE)))
     else:
         launch.passenger = false
     say_toast(if fare > 0: "The harbour launch, {phoenix_text(fare)}" else: "The boatman waves the fare away")
@@ -12274,6 +12526,7 @@ launch_rim = () -> vec3:
 finish_launch = ():
     global launch, xfer
     if not launch.active: return
+    launch.t = launch.duration
     seat = launches.launch_seat(launch, t)
     from = cam_pose_now()
     launch.hold = true
@@ -12282,8 +12535,8 @@ finish_launch = ():
         xfer = xfer_launch_board(seat.0, launch_rim(), seat_feet(), max(0.0, f64(rim_w.y - seat.0.y)), seat.1)
     else:
         landing = shore_point(towns, launch.to) ?? launch.to
-        quay = quay_step_toward(towns, seat.0, landing) ?? landing
-        xfer = xfer_launch_ashore(seat.0, quay, seat.1)
+        quay = guest_steps(towns,launch,landing,t,true)
+        xfer = xfer_deck_ashore(seat.0,guest_rail(launch,quay,t,true),quay,seat.1)
     me.mode = .walking
     place_walker_exactly(seat.0)
     me.yaw = seat.1
@@ -12294,7 +12547,7 @@ launch_errand_step = (dt: f64):
     global launch, xfer
     if not launch.active or launch.passenger or launch.hold: return
     launch_follow_craft()
-    launch.t += dt
+    launch.t = min(launch.duration,launch.t+dt)
     if not launches.launch_done(launch): return
     if not launch.outward:
         launch.active = false
@@ -12318,9 +12571,7 @@ launch_xfer_done = (kind: str):
     global launch
     if kind == "into-launch" or kind == "out-to-launch":
         if kind == "out-to-launch":
-            lay = launches.launch_pose(launch).1
-            launch = launches.launch_ride(launch.place, launch.from, launch.to, false)
-            launch.turn_from = lay
+            launch = guest_put_about(launch)
         launch.hold = false; launch.passenger = true; launch.t = 0.0; launch.active = true
         camera_blend_start(cam_blend, cam_pose_now(), 0.8)
         me.mode = .free
@@ -12329,9 +12580,8 @@ launch_xfer_done = (kind: str):
     else if kind == "launch-board":
         board_from_launch(cam_pose_now(), cam_blend)
         # (the launch runs back to its steps, empty)
-        lay = launches.launch_pose(launch).1
-        launch = launches.launch_ride(launch.place, launch.from, launch.to, false)
-        launch.passenger = false; launch.turn_from = lay
+        launch = guest_put_about(launch)
+        launch.passenger = false
     else if kind == "launch-ashore":
         came_ashore(me.pos, true, true, living_world, game_place_at, town_here, deliver_here)
         launch.active = false
@@ -12365,7 +12615,11 @@ launch_follow_craft = ():
 launch_step = (dt: f64, typing: bool):
     global launch
     launch_follow_craft()
-    launch.t += dt
+    if guest_on_step(ride):
+        place_walker_exactly(launches.launch_seat(launch,t).0)
+        launch_view_now()
+        return
+    launch.t = min(launch.duration,launch.t+dt)
     # (the pilot sits on its foredeck: where they are is where the launch has them)
     place_walker_exactly(launches.launch_seat(launch, t).0)
     launch_view_now()
@@ -19433,7 +19687,11 @@ _walk_offers_now = () -> Offer[]:
     offer_add(o, "cat-name", cat_name_offer(), .k)
     fish_offers(o)
     k_ride = ride_candidate(10.0, in_view = true)
-    if not held and not busy and k_ride >= 0: offer_add(o, "ride-offer", "offer {split(living_world.people[folks[k_ride].person].name, " ")[0]} a flight", .k)
+    if not held and not busy and k_ride >= 0:
+        guest = folks[k_ride].person
+        first = split(living_world.people[guest].name, " ")[0]
+        back = guest_return_port(living_world,guest)
+        offer_add(o, "ride-offer", if back>=0: "fly {first} back to {living.place_name(living_world,back)}" else: "offer {first} a flight", .k)
     if not held and not busy and swim_here(): offer_add(o, "swim", "go for a swim", .g)
     if not held and not busy and wire_fire_near(): offer_add(o, "wire-fire", "sit down by the fire")
     if not held and not busy and rb_kept_near(): offer_add(o, "rb-kept", "sit down at the table")
@@ -20757,6 +21015,10 @@ update_frame = (dt: f64, saves: bool = true):
                       # (the cat at his feet is noticed)
                       cat_said = if ui_turn.question_kind == .safe_ashore: "" else: cat_talk_remark(folks[k].person)
                       if cat_said != "": ui_line = said_by(living_world.people[folks[k].person].name, cat_said)
+                      request = guest_request(folks[k].person)
+                      if request != "" and ui_turn.question_kind != .safe_ashore:
+                          ui_turn = social.ConversationTurn(folks[k].person,living_world.player,.greeting)
+                          ui_line = said_by(living_world.people[folks[k].person].name,request)
                       ui_news = 0
                       mouse_lock(false)
               if act == "map-find":
@@ -20807,7 +21069,7 @@ update_frame = (dt: f64, saves: bool = true):
                   k = ride_candidate(10.0, in_view = true)
                   if k >= 0:
                       ride_start(k)
-                      log_note(notebook, ride_flight_agreed_note(split(living_world.people[ride.person].name, " ")[0]), clock_text(living_world, living_world.minute))
+                      if ride.stage != .none and not ride.going_back: log_note(notebook, ride_flight_agreed_note(split(living_world.people[ride.person].name, " ")[0]), clock_text(living_world, living_world.minute))
               if act == "aboard" and paint_job.active:
                   # (she is in the paint shop: not to be flown until the paint is dry)
                   say_toast("She is in the paint shop until {paint_clock(paint_job.ready_minute)}")
@@ -20998,7 +21260,7 @@ update_frame = (dt: f64, saves: bool = true):
                     if made == "fuel":
                         if let pier = fuel_pier_near(): show_fuel_panel(pier)
                     if made == "ashore": begin_ashore(pc.state.position)
-                    fly(pc, dt, t, fares.fare_on_step(living_world))
+                    fly(pc, dt, t, fares.fare_on_step(living_world) or ride.stage == .walking or ride.stage == .thanked)
                     pc.orbit_dist = wheel_kept(pc.orbit_dist, orbit, menus_open())
             if not dbg.no_damage: collide_vessels(vessels,pc.spec,pc.state,previous_vessel_contact,living_world.people[living_world.player].craft)
             set_drag_scale(1.0)
@@ -21427,6 +21689,8 @@ update_frame = (dt: f64, saves: bool = true):
             if speaker in ride_owed:
                 folks[k].line = ride_gave_up_line(living_world.people[speaker].traits.boldness < 450)
                 ride_owed.remove(speaker)
+            else if guest_return_port(living_world,speaker)>=0 and living_world.people[speaker].guest_until>living_world.minute:
+                folks[k].line = guest_request(speaker)
             else if awaited >= 0:
                 folks[k].line = if let e = errand_of(living_world,awaited): errand_waiting(living_world,e) else: "Is that {job_cargo(awaited)} from {split(living_world.people[living_world.jobs[awaited].poster].name, " ")[0]}?"
             else:
@@ -27361,6 +27625,8 @@ draw_ui = ():
             wait_job = fares.fare_wait_job(living_world,f.person)
             wait_at = if wait_job >= 0: answers.len() else: -1
             if wait_job >= 0: answers.push("Could you wait another hour?")
+            back_at = if ride_can_return(f.person): answers.len() else: -1
+            if back_at>=0: answers.push("I'll fly you back to {living.place_name(living_world,guest_return_port(living_world,f.person))}.")
             quoted = ui_turn.effect=="closing offer" and ui_turn.speaker==f.person
             counter = if quoted: lt.person_place(living_world,f.person) else: baskets.closing_counter(living_world,f.person,living_world.player)
             closing_at = if quoted or (counter>=0 and ui_turn.effect!="closing answer"): answers.len() else: -1
@@ -27564,6 +27830,8 @@ draw_ui = ():
             if world_held() and c >= 0:
                 if c>=sale_start and c<sale_start+sale_opts.len():
                     queue_ui_act(QueuedUiAction(active=true,kind="sign aircraft",i0=f.person,i1=sale_id,i2=sale_opts[c-sale_start]))
+                else if c == back_at:
+                    queue_ui_act(QueuedUiAction(active=true,kind="return flight",i0=f.person))
                 else if c == closing_at:
                     queue_ui_act(QueuedUiAction(active=true,kind="closing",i0=f.person,i1=counter,i2=int(quoted)))
                 else if c == wait_at:
@@ -27584,6 +27852,9 @@ draw_ui = ():
                         ui_line = said_by(p.name,if reason == "": aircraft_exchange_reason(living_world.people[living_world.player].craft,living_world.aircraft_sales.listings[viewing].craft) else: reason)
                 else if c<0 and queued_ui_act.i0==f.person:
                     ui_line=said_by(p.name,"That viewing has ended.")
+                clear_ui_act()
+            else if not world_held() and queued_ui_act.active and queued_ui_act.kind=="return flight":
+                if c<0 and queued_ui_act.i0==f.person: c=back_at
                 clear_ui_act()
             else if not world_held() and queued_ui_act.active and queued_ui_act.kind=="closing":
                 if c<0 and queued_ui_act.i0==f.person and queued_ui_act.i1==counter and queued_ui_act.i2==int(quoted): c=closing_at
@@ -27638,6 +27909,10 @@ draw_ui = ():
                 ui_line = said_by(p.name,agree_cargo_job(id,choice))
                 # (what they had asked before is past: no answers to it left standing)
                 ui_turn.replies = []
+            else if c>=0 and c==back_at:
+                ride_start(ui_folk)
+                if ride.stage!=.none: ui=.none
+                return
             else if c>=0 and c==closing_at:
                 global closing_order
                 if not quoted: closing_order=none

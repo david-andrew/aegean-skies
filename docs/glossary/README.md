@@ -4406,18 +4406,22 @@ of it. There are no needs meters and no penalties, ever (`docs/leisure.md`).
   - **How it starts:** they ask (about one approach in five to the moored aircraft, when someone
     grown is within 15 m), or the pilot offers with K at the dock. Only types with a seat to spare
     can take them.
-  - **Boarding:** they walk to the aircraft's side and sit in the second cockpit (or just behind
-    the pilot), drawn there; the pilot climbs aboard as usual.
+  - **Boarding** reserves one seat and 75 kg. Anyone already moving freight, on a ferry or
+    committed to a delivery can finish it first. The guest walks down the quay, steps over
+    the float or wing root and climbs in. At a buoy the two can take the same harbour launch.
   - **In the air:** each moment is spoken of once, at most every seven seconds, nervous or calm by
     their boldness: aboard, the throttle, the run, up, the boats below, their house (an arm out at
     it) within 450 m, another town by name within 2.5 km, the height, coming down, landed, or a
     ditching.
-  - **Back at a dock:** their thanks fit the flight. They climb out and go back to the town's
-    routine.
-- **Rules:** no fare, no needs, no penalty. On the pilot's name a flight given counts as a small
-  act of kindness, a gift (`rep_act(.gift)`: warmth for them and a little for their town; a kind
-  of its own could be added to `RepKind`); the world also remembers it as a private meeting
-  (`emit_event(.met)` with `remember`). A game saved mid-flight comes back without the passenger.
+  - **Back at a dock** the guest steps onto the quay and stays to talk. At a different
+    harbour the pilot can offer to take them back in conversation or with K at the aircraft.
+    The chart and notebook show the return landing. They have 90 minutes ashore, or until
+    nine in the morning for arrivals between six in the evening and seven in the morning.
+    If the pilot leaves them at one of the six islands, they can book a public ferry home.
+- A pleasure flight is a favour. It warms the passenger toward the pilot and counts as a small
+  kindness in their town. The person, berth, fare, journey and even the current step across
+  the wing survive a save. A return flight is free. A trip to the springs can pay once at
+  the promised port (see [Taking the waters](#taking-the-waters)).
 - **Waiting:** stepping ashore with them seated, before they have flown, asks once: "Back in a few
   minutes" or "Sorry, another day".
   - **Back in a few minutes:** they wait in the seat (`RideStage.waiting`) up to an hour of the
@@ -4438,7 +4442,9 @@ of it. There are no needs meters and no penalties, ever (`docs/leisure.md`).
 - **Code:** `src/joyride.jo` (`Joyride`, `RideView`, `ride_step`, `ride_next`, `ride_thanks`,
   `ride_wait_begin`, `ride_wait_over`, `ride_wait_remark`, `ride_resume`, `ride_put_off`);
   `ride_candidate`, `ride_start`, `ride_tick`, `ride_give_up`, `ride_finish`, `draw_ride_seated`,
-  leisure stage 16 (the asking) and 18 (stepping ashore) in `aegean.jo`; `tests/joyride_test.jo`.
+  leisure stage 16 (the asking) and 18 (stepping ashore) in `aegean.jo`. The manifest and
+  the way ashore live in `src/living_guest.jo` and `src/guest_transfer.jo`. The tests are
+  `tests/joyride_test.jo`, `tests/living_guest_test.jo` and `tests/guest_transfer_test.jo`.
   `AEGEAN_RIDE_WAIT_SKIP=<frame>` moves the world on 25 minutes at that frame, and
   `AEGEAN_RIDE_TRACE` prints the ride's stage.
 - **Capture:** `AEGEAN_LEISURE=ride-ask|ride-seated|ride-house|ride-thanks` (ride-house with
