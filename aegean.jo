@@ -189,6 +189,8 @@ use 'src/townsfolk.jo'
 use 'src/folk_lift.jo'
 use 'src/far_scene.jo'
 use 'src/ambient_crowd.jo'
+use 'src/street_seat.jo'
+use 'src/canal_city.jo'
 use 'src/crowd_figures.jo'
 use 'src/regional_dress.jo'
 use 'src/cat_bonds.jo'
@@ -1667,7 +1669,7 @@ SLEEP_COARSE_STEP = 30
 SLEEP_CORE_STEP = 5
 
 # (the menu's search line has the keyboard: letters don't also work the game's keys)
-leisure_typing = () -> bool: ui == .leisure and (leisure_ui == 0 or leisure_ui == 15 or leisure_ui == 16 or leisure_ui == 18 or leisure_ui == 19 or leisure_ui == 13 or leisure_ui == 14 or leisure_ui == 1 or leisure_ui == 7 or leisure_ui == 9 or leisure_ui == 10 or leisure_ui == 12)
+leisure_typing = () -> bool: ui == .leisure and (leisure_ui == STREET_SEATED or leisure_ui == 0 or leisure_ui == 15 or leisure_ui == 16 or leisure_ui == 18 or leisure_ui == 19 or leisure_ui == 13 or leisure_ui == 14 or leisure_ui == 1 or leisure_ui == 7 or leisure_ui == 9 or leisure_ui == 10 or leisure_ui == 12)
 
 leisure_place = (key: str) -> LeisurePlace: if key == "coffee": coffee_place else: hotel_place
 leisure_items = (key: str) -> MenuItem[]: if key == "coffee": coffee_menu else: hotel_menu
@@ -1692,6 +1694,154 @@ leisure_seat_yaw = (key: str) -> f64: if key == "coffee": coffee.seat_yaw else: 
 # service (set by leisure_sit_with).
 guest_seat = vec3(0, 0, 0)
 guest_yaw = 0.0
+
+# On a public bench the world keeps going. No table, order or session
+# with a waiter. The walking and seating motions are the restaurant's.
+const STREET_SEATED = 25
+street_seated = () -> bool: ui == .leisure and leisure_ui == STREET_SEATED
+street_stand = vec3(0,0,0)
+canal_seats: StreetBench[] = []
+canal_seats_from = -1
+
+street_benches = (at: vec3, reach: f64) -> StreetBench[]:
+    global canal_seats, canal_seats_from
+    out: StreetBench[]
+    if canal_near(at):
+        if canal_seats_from != canal_banks.len():
+            canal_seats_from = canal_banks.len()
+            canal_seats = []
+            loop bank in canal_banks:
+                if let b = canal_bench(bank): canal_seats.push(b)
+        loop b in canal_seats:
+            if f64(length(b.at - at)) <= reach + 1.0: out.push(b)
+    loop k in settlement_registry.settlement_bins.get(geography_bin(f64(at.x),f64(at.z)),[]):
+        s = settlement_registry.world_settlements[k]
+        if s.id == CANAL_CITY_ID or f64(length(s.center.xz - at.xz)) > reach + 42.0: continue
+        loop prop in settlement_registry.place_square(s).props:
+            if prop.kind != 3: continue
+            p = settlement_registry.place_to_world(s,prop.local)
+            dir = s.out
+            if s.legacy >= 0:
+                if s.legacy >= towns.len(): continue
+                if let actual = legacy_square_point(towns[s.legacy],prop):
+                    p = actual; dir = towns[s.legacy].out
+                else: continue
+            if f64(length(at.xz - p)) > reach + 1.0 or settlement_registry.place_ground(p) < 0.4: continue
+            b = square_bench(p,atan2(f64(dir.x),f64(dir.y))+prop.yaw,prop.scale)
+            if f64(length(b.at - at)) <= reach + 1.0: out.push(b)
+    out
+
+street_free = (s: StreetSeat) -> bool:
+    if not seat_empty(s.hips): return false
+    loop f in ambient_town.figures:
+        if f.kind == .sit and length(f.at - s.hips) < 0.65 and ambient_shown(f, live_hour()): return false
+    true
+
+# The two halves can be tapped separately. Target the open pavement in
+# front and keep the intended seat if somebody comes over during the walk.
+street_thing = (b: StreetBench, side: int, s: StreetSeat) -> FootThing:
+    half = b.width*0.25
+    th = _thing("", "", "street-seat", "Sit on the bench", vec3(f32(half*f64(side)),0,0), vec3(f32(half),0,0.34), b.back, s.step)
+    th.origin = b.at
+    th.rot = quat_euler(0,b.yaw,0)
+    th
+
+near_street_seat = (at: vec3, reach: f64) -> FootThing?:
+    best: FootThing? = none
+    d = reach
+    loop b in street_benches(at, reach):
+        loop side in [-1,1]:
+            s = bench_seat(b, side)
+            dist = f64(length(s.hips - at))
+            if dist >= d or not street_free(s): continue
+            best = street_thing(b, side, s)
+            d = dist
+    best
+
+# In a waterfront square favour the water in the background and keep
+# the eye out from under the cafe's canopy.
+street_camera_side = (b: StreetBench, fallback: int) -> int:
+    p = game_place_at(b.at)
+    if p == CANAL_CITY_ID or not (p in settlement_registry.settlement_by_id): return fallback
+    town = settlement_registry.world_settlements[settlement_registry.settlement_by_id[p]]
+    f = bench_front(b)
+    right = vec2(f.z,-f.x)
+    loop prop in settlement_registry.place_square(town).props:
+        if prop.kind != 0: continue
+        canopy = settlement_registry.place_to_world(town,prop.local) - b.at.xz
+        if length(canopy) < 11.0 and abs(dot(canopy,right)) > 1.0: return if dot(canopy,right) > 0: -1 else: 1
+    across = dot(town.out,right)
+    if abs(f64(across)) < 0.1: return fallback
+    if across > 0.0: -1 else: 1
+
+street_sit = (target: vec3):
+    global me, seat_aim_offset, sit_move, street_stand, ui, leisure_ui, ambient_occupied_seat
+    if me.mode != .walking or swim.active or holding_cargo() >= 0 or fish_hands_busy() or ui != .none: return
+    loop b in street_benches(target, 2.0):
+        loop side in [-1,1]:
+            s = bench_seat(b, side)
+            if length(s.step-target) > 0.15 or not seat_in_reach(s,me.pos) or not street_free(s): continue
+            from = me.pos; yaw = me.yaw; aim = seat_aim_offset
+            street_stand = from
+            ambient_occupied_seat = s.hips
+            me.pos = s.hips; me.yaw = s.yaw
+            seat_cam_begin("street", true, street_camera_side(b,side))
+            sit_move = SitMove(true,false,from,s.hips,yaw,s.yaw,t,0.96,aim,seat_aim_offset)
+            me.pos = from; me.yaw = yaw; seat_aim_offset = aim
+            ui = .leisure; leisure_ui = STREET_SEATED
+            mouse_lock(false)
+            return
+    global pilot_word, pilot_word_until
+    pilot_word = "I can't sit there."; pilot_word_until = t + 2.0
+
+# Voice notes can resume with the pilot already seated. Find the matching
+# half of the bench and his way out without replaying the walk.
+street_resume = (eye: vec3, forward: vec3):
+    global street_stand, ambient_occupied_seat, seat_aim_offset, gaze
+    street_stand = me.pos + vec3(f32(sin(me.yaw)),0,f32(cos(me.yaw)))
+    loop b in street_benches(me.pos,2.0):
+        loop side in [-1,1]:
+            s = bench_seat(b,side)
+            if length(me.pos-s.hips) > 0.34: continue
+            ambient_occupied_seat = s.hips
+            street_stand = s.step
+            street_stand.y = f32(walk_height(towns,f64(s.step.x),f64(s.step.z)))
+            seat_aim_offset = bench_front(b)*0.36
+            if length(eye-gaze_eye()) < 0.15 and length(forward)>0.1:
+                gaze_begin()
+                gaze.yaw = atan2(f64(forward.x),f64(forward.z))
+                gaze.pitch = asin(clamp(f64(normalize(forward).y),-1.0,1.0))
+            return
+
+street_get_up = ():
+    global me, sit_move, ui, leisure_ui
+    if sit_move.active and not sit_move.rising: me.pos = sit_move.to; me.yaw = sit_move.to_yaw
+    sit_move = SitMove(true,true,me.pos,street_stand,me.yaw,me.yaw,t,RISE_SECONDS,seat_aim_offset,vec3(0,0,0))
+    seat_cam_end()
+    ui = .none; leisure_ui = 0
+
+street_panel = ():
+    global seat_pill_rects
+    if show_chart or notebook.open or skip.active or paused: return
+    pills = [SeatPill(vec2(0,0), "Get up", "Esc", quiet = true, floating = true),
+             SeatPill(vec2(0,0), "Wait an hour", "H", quiet = true, floating = true)]
+    r = SeatPillResult()
+    if gaze.active:
+        draw_gaze_sky()
+        pills = [SeatPill(vec2(0,0), "Look down", "L", quiet = true, floating = true),
+                 SeatPill(vec2(0,0), "Wait an hour", "H", quiet = true, floating = true)]
+    else if star_night(sky_hour()) >= 0.5:
+        pills.push(SeatPill(vec2(0,0), "Look at the stars", "L", quiet = true, floating = true))
+    if seat_pills_on: r = seat_pills(fonts,pills,touch_controls())
+    seat_pill_rects = r.rects
+    if gaze.active and (vpressed(.escape) or vpressed(.l) or r.pressed == 0):
+        gaze_end()
+    else if not gaze.active and pills.len() == 3 and not sit_move.active and (r.pressed == 2 or vpressed(.l)):
+        gaze_begin()
+    else if vpressed(.escape) or (not sit_move.active and (r.pressed == 0 or vpressed(.f) or length(walk_axis()) > 0.25 or pad.walking) and not gaze.active):
+        street_get_up()
+    else if not sit_move.active and (r.pressed == 1 or key_pressed(.h)):
+        leisure_skip(60,"An hour on the bench.")
 
 leisure_sit = (key: str, chosen: HouseSeat? = none):
     global ui, leisure_ui, leisure_at, leisure_spent, leisure_had, me, follow, waiter, taking
@@ -1950,6 +2100,22 @@ look_paper = -1                     # (the paper stand the look is on: its harbo
 board_outline_place = -1
 board_outline_mesh: Mesh? = none
 look_seat = HouseSeat()
+look_street: FootThing? = none
+canal_bench_mask: Mesh? = none
+street_bench_outline = (th: FootThing, L: Light):
+    global canal_bench_mask
+    model = translation(th.origin)*quat_to_mat4(th.rot)
+    look_capture(true)
+    if th.hi.y < 1.1:
+        if canal_bench_mask == none:
+            vs: Vertex3D[]
+            canal_bench_vertices(vs,rotation_y(PI))
+            canal_bench_mask = custom_mesh(vs)
+        look_take(canal_bench_mask!, obj_params(L,t,model).model)
+    else if world_town_props.len() > 3:
+        look_take(world_town_props[3], obj_params(L,t,model).model)
+    look_capture(false)
+
 foot_things_frame = -1
 foot_things_kept: FootThing[] = []
 foot_things = () -> FootThing[]:
@@ -2005,6 +2171,11 @@ _foot_things_now = () -> FootThing[]:
     if me.mode != .walking or swim.active or gaze.active or leisure.sitting != "" or stay.active: return out
     held = holding_cargo()
     cargo_foot_things(out, held)
+    if held < 0 and not fish_hands_busy():
+        loop b in street_benches(me.pos,45.0):
+            loop side in [-1,1]:
+                s = bench_seat(b, side)
+                if street_free(s): out.push(street_thing(b, side, s))
     if hotel.ok and length(me.pos - hotel.desk) < 45:
         door = _thing("leisure", if hotel_room_paid(): "your room" else: "desk", "", if hotel_room_paid(): "Your room" else: "Ask for a room", hotel.desk, vec3(0.6, 0, 0.6), 2.2, _step_out(hotel.desk, 0.8))
         # (the doors are outlined, not the step before them: that lit a pane of air about him as he
@@ -2575,6 +2746,8 @@ foot_goal_build_anchors = (th: FootThing) -> vec3[]:
         return approach_anchors(towns, me.pos, th.stand, vec2(0, 0), [0.5, 1.1, 1.7], exact_first = true)
     if th.sub == "spare room":
         return approach_anchors(towns, me.pos, family_invite.door, vec2(0, 0), [1.0, 1.6, 2.4, 3.2], exact_first = false)
+    if th.then == "street-seat":
+        return approach_anchors(towns,me.pos,th.stand,quat_rotate(th.rot,vec3(0,0,1)).xz,[0.57])
     if th.act == "cat":
         return approach_anchors(towns, me.pos, th.stand, vec2(0, 0), [0.45, 0.95, 1.45], exact_first = true)
     approach_anchors(towns, me.pos, th.stand, vec2(0, 0), [0.5, 1.1, 1.7], exact_first = true, allow_wade = (bath_site_here() >= 0))
@@ -2621,6 +2794,7 @@ run_then = (what: str):
     else if what == "tip":
         ui = .leisure; leisure_ui = 20; leisure_line = ""
         mouse_lock(false)
+    else if what == "street-seat": street_sit(foot_goal_raw_target)
     else if what == "picnic": picnic_begin()
     else if what == "paint-shop": paint_shop_ask()
     else if what == "bath-keeper":
@@ -3192,13 +3366,27 @@ gaze_begin = ():
 gaze_end = ():
     global gaze
     minutes = max(1, living_world.minute - gaze.started)
-    log_note(notebook, gaze_log(minutes,gaze.seen), clock_text(living_world, living_world.minute))
+    log_note(notebook, gaze_log(minutes,gaze.seen,street_seated()), clock_text(living_world, living_world.minute))
     # (what the pilot did today, for his small talk: src/pilot_talk.jo)
     pilot_did(living_world.pilot_day, Doing(.stars, living_world.minute))
     gaze = Gaze()
 
-# where the eye is, lying back (the head, which lies behind where the figure stood facing)
-gaze_eye = () -> vec3: me.pos - vec3(f32(sin(me.yaw)), 0, f32(cos(me.yaw))) * 0.85 + vec3(0, 0.45, 0)
+gaze_look = (dt: f64):
+    global gaze
+    turn = (if vdown(.q) or vdown(.left): -0.5 else: 0.0) + (if vdown(.e) or vdown(.right): 0.5 else: 0.0) + f64(ctl.look.x) * 0.5
+    tilt = (if vdown(.up): 0.4 else: 0.0) - (if vdown(.down): 0.4 else: 0.0) - f64(ctl.look.y) * 0.4
+    gaze_step(gaze, dt, turn, tilt)
+    # (a finger turns it as it turns every view: touch_look_gain)
+    gaze.yaw -= f64(pad.orbit.x) * touch_look_gain()
+    gaze.pitch = clamp(gaze.pitch + f64(pad.orbit.y) * touch_look_gain() * TOUCH_LOOK_PITCH, 0.35, 1.5)
+    if street_seated() and not pad.on:
+        drag = seat_drag_input().0
+        gaze.yaw -= f64(drag.x)*0.004
+        gaze.pitch = clamp(gaze.pitch + f64(drag.y)*0.004,0.35,1.5)
+
+gaze_eye = () -> vec3:
+    if street_seated(): return me.pos + vec3(0,1.29,0)
+    me.pos - vec3(f32(sin(me.yaw)), 0, f32(cos(me.yaw))) * 0.85 + vec3(0, 0.45, 0)
 
 const GAZE_FOV = 62.0
 
@@ -3234,7 +3422,10 @@ draw_gaze_sky = ():
         d = sky_star(s.ra, s.dec, shown_hour)
         if d.y < 0.02: continue
         if let p = on_screen(d):
-            if not s.group:
+            if street_seated():
+                # Over roofs use the real sky stars, already behind the town.
+                if night < 0.01 or name_alpha(f,d,s.group) <= 0.02 or not sight_clear_of_buildings(towns,gaze_eye(),gaze_eye()+d*52.0): continue
+            else if not s.group:
                 circle_gradient(p, star_size(s.mag) * 3.0, rgba(1, 0.96, 0.85, f32(0.18 * night * star_light(s.mag))), rgba(1, 0.96, 0.85, 0))
                 circle(p, star_size(s.mag), rgba(1, 0.97, 0.9, f32(night * star_light(s.mag))))
             a = name_alpha(f, d, s.group) * night
@@ -3249,6 +3440,7 @@ draw_gaze_sky = ():
     m = sky_moon(shown_hour, days)
     if m.y > 0.02:
         if let p = on_screen(m): label(p + vec2(0, 18), name_alpha(f, m, false) * night, "Selene", "the Moon", false)
+    if street_seated(): return
     if pad.on:
         prompt_card(fonts, "T  let an hour pass", 124.0)
         prompt_card(fonts, "L  get up", 64.0)
@@ -3391,7 +3583,7 @@ when TARGET == "wasm":
 menus_open = () -> bool: overlays_open(Overlays(ui, paused, notebook.open, show_chart, skip.active, leisure.sitting != "", seat_view()))
 
 # sitting with only the table's bar along the bottom (no menu open over it): the view about the seat
-seat_view = () -> bool: leisure.sitting != "" and ui == .leisure and leisure_ui == 0
+seat_view = () -> bool: street_seated() or (leisure.sitting != "" and ui == .leisure and leisure_ui == 0)
 
 # ---------------- notes rising from music in the world ----------------
 
@@ -5602,20 +5794,24 @@ seat_cam_clear_of_people = ():
         if here < SEAT_CAM_ROOM and _seat_cam_room(aim_at, other, follow.pitch, follow.distance, people) > here + 0.3:
             seat_cam.easing = true; seat_cam.yaw = other
 
-seat_cam_begin = (key: str, eased: bool = false):
+seat_cam_begin = (key: str, eased: bool = false, end_of_bench: int = 0):
     global seat_cam, seat_aim_offset, follow
-    front = service_spots(key).table
+    front = if key == "street": me.pos + vec3(f32(sin(me.yaw)),0,f32(cos(me.yaw))) else: service_spots(key).table
     d = vec3(front.x - me.pos.x, 0, front.z - me.pos.z)
-    seat_aim_offset = if f64(length(d)) > 0.05: d * 0.75 else: vec3(0, 0, 0)
-    side = to_float(env("AEGEAN_SEAT_CAM_SIDE") ?? "") ?? SEAT_CAM_SIDE
+    seat_aim_offset = if f64(length(d)) > 0.05: d * (if key == "street": 0.36 else: 0.75) else: vec3(0, 0, 0)
+    # At a bench look in from one end, low enough to see the town
+    # over it. A narrow table view would hide him behind the backrest.
+    side = to_float(env("AEGEAN_SEAT_CAM_SIDE") ?? "") ?? (if key == "street": -2.04*f64(end_of_bench) else: SEAT_CAM_SIDE)
+    pitch = if key == "street": 0.21 else: SEAT_CAM_PITCH
+    dist = if key == "street": 4.10 else: SEAT_CAM_DISTANCE
     # (over the shoulder away from someone sat beside him: the side with more room for the view)
     aim_at = me.pos + seat_aim_offset + vec3(0, f32(SEAT_CAM_HEIGHT), 0)
     people = _seat_people()
-    room_a = _seat_cam_room(aim_at, me.yaw + PI + side, SEAT_CAM_PITCH, SEAT_CAM_DISTANCE, people)
-    room_b = _seat_cam_room(aim_at, me.yaw + PI - side, SEAT_CAM_PITCH, SEAT_CAM_DISTANCE, people)
+    room_a = _seat_cam_room(aim_at, me.yaw + PI + side, pitch, dist, people)
+    room_b = _seat_cam_room(aim_at, me.yaw + PI - side, pitch, dist, people)
     if env("AEGEAN_SEAT_TRACE") != none: print("SEATCAM people {people.len()} room {room_a:.2} other side {room_b:.2}")
     if room_a < SEAT_CAM_ROOM and room_b > room_a + 0.05: side = -side
-    seat_cam = SeatCam(true, me.yaw + PI + side, SEAT_CAM_PITCH, SEAT_CAM_DISTANCE, SEAT_CAM_HEIGHT)
+    seat_cam = SeatCam(true, me.yaw + PI + side, pitch, dist, SEAT_CAM_HEIGHT)
     # (from where the walking view was, round the shorter way)
     follow.yaw = seat_cam.yaw + atan2(sin(follow.yaw - seat_cam.yaw), cos(follow.yaw - seat_cam.yaw))
     if not eased and env("SLOPPY_FRAMES") != none and env("AEGEAN_SEAT_CAM_EASE") == none:
@@ -6063,7 +6259,7 @@ pilot_hand = (pose: ArmPose) -> vec3:
     local = figure_hand_local(f, pilot_posture(), pose.angle, 1.0, 0.0, pose.bend, pose.reach, pose.twist)
     transform_point(translation(me.pos) * rotation_y(me.yaw + PI) * scaling(f64(f.height)), local)
 
-pilot_posture = () -> int: if leisure.sitting != "": 1 else: 0
+pilot_posture = () -> int: if street_seated() or leisure.sitting != "": 1 else: 0
 
 # ---------------- rain at the hotel: everyone goes in ----------------
 # When rain comes on with the terrace in use and in view, nobody is moved by a cut: the diners get
@@ -6954,6 +7150,7 @@ leisure_panel = ():
     global ui, leisure_ui, leisure_at, leisure_line
     w = living_world
     match leisure_ui:
+        STREET_SEATED: street_panel()
         0:
             key = leisure.sitting
             if key == "":
@@ -8608,7 +8805,7 @@ player_figure=()->Figure:
     me_fig
 # how the player's figure is drawn on foot: how much its legs swing, and its posture (see
 # draw_figure_at): his scarf goes by the same
-player_stride = () -> f64: if cat_busy(cat_scene) or presentation.thermal.active or leisure.sitting != "" or (ui == .leisure and leisure_ui == 12): 0.0 else: me.stride
+player_stride = () -> f64: if cat_busy(cat_scene) or presentation.thermal.active or pilot_posture() == 1 or (ui == .leisure and leisure_ui == 12): 0.0 else: me.stride
 # (seated at a table or in the barber's chair; standing at the bar)
 player_posture = () -> int: if presentation.thermal.active: 1 else: if cat_busy(cat_scene): 4 else: if pilot_posture() == 1 or (ui == .leisure and leisure_ui == 12): 1 else: if job.active: work_posture(job.pose) else: 0
 tuft = build_tuft()
@@ -8717,7 +8914,9 @@ sync_walker_point = ():
     global walker_point,walker_published,me
     if me.pos != walker_published:
         walker_point=world_point(me.pos)
-        if me.mode==.walking:walker_point.y=walk_height(towns,walker_point.x,walker_point.z)
+        # A public bench is a level plank even when the ground falls away.
+        if me.mode==.walking and not street_seated() and not (ambient_occupied_seat != none and sit_move.active):
+            walker_point.y=walk_height(towns,walker_point.x,walker_point.z)
         me.pos=world_vec(walker_point);walker_published=me.pos
 step_player_walk = (move: vec2):
     global walker_point,walker_published,me
@@ -10712,6 +10911,8 @@ capture_running_game = (report: bool = false) -> lt.SaveGame | save_types.Living
     kept_pos=if swim.active and me.mode==.walking:swim.shore else:me.pos
     kept_point=if swim.active and me.mode==.walking:world_point(swim.shore) else:if sos.aboard or (report and me.mode==.walking and me.pos!=walker_published): world_point(me.pos) else:walker_point
     kept_yaw=me.yaw
+    if not report and (street_seated() or (ambient_occupied_seat != none and sit_move.active)):
+        kept_pos = street_stand; kept_point = world_point(kept_pos)
     # Keep the outdoor exit as a fallback if the saved room no longer exists.
     if stay.active or way_on(stay_way):
         kept_pos,kept_yaw=way_saved_pose()
@@ -11022,6 +11223,8 @@ apply_saved_game = (game: lt.SaveGame,session: GameSession,prepared_folks: Folk[
     paint_shop_close()
     global swim
     swim=Swim()
+    global ambient_occupied_seat, seat_cam, seat_aim_offset, sit_move
+    ambient_occupied_seat = none; seat_cam = SeatCam(); seat_aim_offset = vec3(0,0,0); sit_move = SitMove()
     leisure_ui=0;leisure_line="";skip=TimeSkip();reset_skip_run();clear_queued_world_actions();served_look_until=session.served_look_until;served_pending=false
     fish=session.fish;fish_upgrade(fish,living_world.player);fish_throws=[];fish_rings=[];fish_landed_at= -100.0;fish_bucket_beside= -1
     restore_house(session.house)
@@ -19666,6 +19869,7 @@ _walk_offers_now = () -> Offer[]:
     if not held and lead_crate_here() >= 0: offer_add(o, "crate-label", "read the label on the crates", .x)
     if hotel_desk_shut():offer_add(o,"wait-desk","wait here until the hotel opens")
     else:offer_add(o, "leisure", offer_words(leisure_prompt()))
+    if not held and not busy and near_street_seat(me.pos,4.2) != none: offer_add(o,"street-seat","sit on the bench")
     if not held and not busy and far_inn_place() >= 0: offer_add(o, "far-inn", "take a room at the inn until dawn ({phoenix_text(FAR_INN_CENTS)})")
     # (the pilot's cargo, to the receiver waiting on the dock)
     ho = handover_here()
@@ -20398,7 +20602,7 @@ update_frame = (dt: f64, saves: bool = true):
     global paper_under
     was = PaperDesk(open = if show_chart: Sheet.chart else: if notebook.open: Sheet.book else: Sheet.none, paused = paused, under = paper_under)
     # (sat at a table with nothing else open, the chart and the notebook come out as anywhere)
-    seated_clear = ui == .leisure and leisure_ui == 0 and leisure.sitting != ""
+    seated_clear = seat_view()
     desk, effect = paper_step(was, intent, typing_text, dbg.picking, dbg.confirm != "", ui == .none or seated_clear, notebook.draft == "")
     if effect == .cancel_confirm: dbg.confirm = ""; take_escape()
     if effect == .took_escape: take_escape()
@@ -20554,11 +20758,14 @@ update_frame = (dt: f64, saves: bool = true):
     else if moved: foot_pointer_lit = foot_pointed
     if foot_pointer_lit >= 0: looked = foot_pointer_lit
     global look_folk, look_craft, look_keeper, look_coffee, ambient_look, look_walker, look_lot, look_seat, look_board, look_paper
+    global look_street
+    look_street = none
     look_lot = -1; look_seat = HouseSeat(); look_board = -1; look_paper = -1
     look_folk = -1; look_craft = false; look_keeper = false; look_coffee = ""; ambient_look = -1; look_walker = -1
     if looked >= 0:
         lt_ = foot_things()[looked]
         look_seat = lt_.seat; look_board = lt_.board_place
+        if lt_.then == "street-seat": look_street = lt_
         if lt_.act == "pick-lot": look_lot = lt_.lot
         if lt_.then.starts_with("paper-stand:"): look_paper = to_int(lt_.then[12..lt_.then.len()]) ?? -1
         if lt_.then == "paper-hotel": look_paper = -2
@@ -20700,7 +20907,8 @@ update_frame = (dt: f64, saves: bool = true):
           # menus_open)
           if seat_cam.out and not seat_view(): seat_cam_step(dt, a_hand_on_the_view())
           if seat_view():
-              seat_orbit_step(dt)
+              if street_seated() and gaze.active: gaze_look(dt)
+              else: seat_orbit_step(dt)
               update_player_follow(dt, input = false)
           else if ui != .none and ui != .talk: update_player_follow(dt, input = false)
           bath_step(dt)
@@ -20886,13 +21094,7 @@ update_frame = (dt: f64, saves: bool = true):
               if holding_cargo() < 0 and not swim.active and on_any_stair(towns, me.pos): speed = max(speed * 1.3, 3.4)
               if talk_follow_speed >= 0.0: speed = talk_follow_speed
               if gaze.active:
-                  # (lying back: the view drifts round the sky; the keys and a finger look about)
-                  turn = (if vdown(.q) or vdown(.left): -0.5 else: 0.0) + (if vdown(.e) or vdown(.right): 0.5 else: 0.0) + f64(ctl.look.x) * 0.5
-                  tilt = (if vdown(.up): 0.4 else: 0.0) - (if vdown(.down): 0.4 else: 0.0) - f64(ctl.look.y) * 0.4
-                  gaze_step(gaze, dt, turn, tilt)
-                  # (a finger turns it as it turns every view: touch_look_gain)
-                  gaze.yaw -= f64(pad.orbit.x) * touch_look_gain()
-                  gaze.pitch = clamp(gaze.pitch + f64(pad.orbit.y) * touch_look_gain() * TOUCH_LOOK_PITCH, 0.35, 1.5)
+                  gaze_look(dt)
                   move = vec3(0, 0, 0)
                   if vpressed(.escape): gaze_end()
               if length(move) > 0.1:
@@ -21030,6 +21232,8 @@ update_frame = (dt: f64, saves: bool = true):
               if act == "leisure":
                   if selected == none: leisure_act()
                   else if selected!.host < 0 or (family_invite_valid() and family_invite.host == selected!.host): leisure_act(selected!.sub)
+              if act == "street-seat":
+                  if let th = near_street_seat(me.pos,4.2): foot_go([th],0)
               if act == "far-inn": take_far_inn(far_inn_place())
               if act == "picnic": picnic_begin()
               if act == "wire-fire": wire_sit_begin()
@@ -21412,6 +21616,8 @@ update_frame = (dt: f64, saves: bool = true):
     if geography_enabled and (fixed_step_run or title_handover_frame < 0 or frame_number() > title_handover_frame + 4):
         amb_cam = if me.mode == .free: free.pos else: if me.mode == .aboard: pc.state.position else: me.pos
         amb_hr = if title.open: title_now.hour else: live_hour()
+        global ambient_occupied_seat
+        if not street_seated() and not sit_move.active: ambient_occupied_seat = none
         if frame_number() % 20 == 0 or (ambient_town.settlement >= 0 and not ambient_town.done):
             ambient_update(amb_cam, ear_forward, t, amb_hr)
         if ambient_town.settlement >= 0:
@@ -22345,6 +22551,7 @@ draw_world = (L: Light):
                 look_capture(true)
                 look_take(paper_stand_mesh, ph.model)
                 look_capture(false)
+        if let b = look_street: street_bench_outline(b,L)
         if look_board >= board_spots.len() and look_board in settlement_registry.settlement_by_id:
             global board_outline_mesh, board_outline_place
             if board_outline_mesh == none or board_outline_place != look_board:

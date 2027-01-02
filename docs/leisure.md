@@ -267,3 +267,17 @@ funny or useful (time passes, people are met, the plane is looked after).
 - Cooking a meal for a family you stay with; bringing wine as a guest.
 - A lighthouse visit. (Stargazing is built.)
 - Night swimming; walking the hill paths; visiting monasteries.
+
+## Sitting out in town
+
+A public bench in a square or along Neravessa's canal has two places.
+Walk up and choose the bench, or tap the end you want. The pilot walks
+around to the front and leaves someone else's seat free. The town keeps
+going while you sit. You can turn the view, read your notebook or open
+the chart. H lets an hour pass. Walk away or press Esc to stand.
+
+After dark, L looks up at the stars from the bench. Q and E turn the view,
+the arrows tilt it, and L lowers your gaze again. The constellation guide
+in Settings under Accessibility works here too. The pilot notes the stars
+you picked out. Ordinary saves put you back on the pavement beside the
+seat. A voice memo can reopen in the seated view.
