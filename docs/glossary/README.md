@@ -20,7 +20,7 @@ on that unmerged branch so far.
 - **Rivers and canals:** [River ribbon](#river-ribbon) · [Confluence](#confluence) · [Opaque river prepass](#opaque-river-prepass) · [Bank plants](#bank-plants) · [Riparian ground](#riparian-ground) · [Chart rivers](#chart-rivers) · [Canal cut](#canal-cut) · [Canal basin](#canal-basin) · [Canal crossings](#canal-crossings) · [Canal mirror](#canal-mirror) · [Canal blocks](#canal-blocks)
 - **Aircraft:** [Prop disc](#prop-disc) · [Prop arcs](#prop-arcs) · [Arc precession](#arc-precession) · [Idle blades](#idle-blades) · [Vapour wisps](#vapour-wisps) · [Buffet](#buffet) · [Floats, hull and step](#floats-hull-and-step) · [Planing](#planing) · [Hydrofoil take-off](#hydrofoil-take-off) · [Contra-rotating and push-pull props](#contra-rotating-and-push-pull-props) · [Prop torque](#prop-torque) · [Aircraft shadow](#aircraft-shadow) · [Speed scale](#speed-scale) · [Chaotic stalls](#chaotic-stalls) · [Flight model v2](#flight-model-v2) · [Sky Barons port](#sky-barons-port) · [Departure resistance](#departure-resistance) · [Flight trim](#flight-trim) · [Altimeter hands](#altimeter-hands) · [Navigation lights](#navigation-lights) · [Schneider racers](#schneider-racers) · [Race classes](#race-classes) · [Sponsons](#sponsons) · [Push-pull pair](#push-pull-pair) · [Big boats](#big-boats) · [One speed rule](#one-speed-rule) · [Wing-strut streamers](#wing-strut-streamers) · [Paint page](#paint-page) · [Paint by part](#paint-by-part) · [Decals](#decals) · [Paint shop](#paint-shop) · [Pilots' liveries](#pilots-liveries) · [Markings](#markings) · [Velos and Fairey IIIF](#velos-and-fairey-iiif) · [Cockpit arrangements and cabins](#cockpit-arrangements-and-cabins) · [Cockpit lamp and luminous dials](#cockpit-lamp-and-luminous-dials)
 - **Sky:** [Cloud body](#cloud-body) · [Cloud forms](#cloud-forms) · [Cumulus field](#cumulus-field) · [Tower growth](#tower-growth) · [Cloud relief](#cloud-relief) · [Cloud shadows](#cloud-shadows) · [Overcast deck](#overcast-deck) · [Deck climb](#deck-climb) · [Anvil](#anvil) · [Storm system](#storm-system) · [Storm sighting](#storm-sighting) · [Storm sound](#storm-sound) · [Weather fixtures](#weather-fixtures) · [Sunset](#sunset) · [Sunset palettes](#sunset-palettes) · [Sun disc](#sun-disc) · [Horizon flash](#horizon-flash) · [Bishop's ring](#bishops-ring) · [Day's air](#days-air) · [Horizon air](#horizon-air) · [Afterglow](#afterglow) · [Warm bounce](#warm-bounce) · [Moon](#moon) · [Planet lights](#planet-lights) · [Solar eclipse](#solar-eclipse) · [Eclipse corona](#eclipse-corona) · [Umbra](#umbra) · [Lunar eclipse](#lunar-eclipse) · [Painted terminator](#painted-terminator) · [Shadow masses](#shadow-masses) · [Cloud bank and tower](#cloud-bank-and-tower) · [Brushwork](#brushwork) · [Lightning](#lightning) · [Rain shafts](#rain-shafts) · [Storm turbulence](#storm-turbulence) · [Windscreen rain](#windscreen-rain) · [Inside a cloud](#inside-a-cloud)
-- **Ground and vegetation:** [Grass blades](#grass-blades) · [Prop wash on grass](#prop-wash-on-grass) · [Grass frontier](#grass-frontier) · [Ground tint](#ground-tint) · [Wind sheen](#wind-sheen) · [Wind study grass (trial)](#wind-study-grass-trial) · [Terrain stripes (historical bug)](#terrain-stripes-historical-bug) · [Coast refinement](#coast-refinement) · [Vegetation kinds and groves](#vegetation-kinds-and-groves) · [Far canopy](#far-canopy) · [Crowns](#crowns) · [Woods' canopy](#woods-canopy) · [Land's outline](#lands-outline) · [Far land layers](#far-land-layers) · [Farmland](#farmland) · [Rural landmarks and goat paths](#rural-landmarks-and-goat-paths) · [Grass egg](#grass-egg)
+- **Ground and vegetation:** [Grass blades](#grass-blades) · [Prop wash on grass](#prop-wash-on-grass) · [Grass frontier](#grass-frontier) · [Ground tint](#ground-tint) · [Wind sheen](#wind-sheen) · [Wind study grass](#wind-study-grass) · [Terrain stripes (historical bug)](#terrain-stripes-historical-bug) · [Coast refinement](#coast-refinement) · [Vegetation kinds and groves](#vegetation-kinds-and-groves) · [Far canopy](#far-canopy) · [Crowns](#crowns) · [Woods' canopy](#woods-canopy) · [Land's outline](#lands-outline) · [Far land layers](#far-land-layers) · [Farmland](#farmland) · [Rural landmarks and goat paths](#rural-landmarks-and-goat-paths) · [Grass egg](#grass-egg)
 - **Towns and people:** [Quay (code) and dock (player)](#quay-code-and-dock-player) · [Offshore mooring](#offshore-mooring) · [Harbour launch](#harbour-launch) · [Fuel lighter](#fuel-lighter) · [Legacy towns](#legacy-towns) · [Close kit](#close-kit) · [Frontage](#frontage) · [Plinth](#plinth) · [Hill house](#hill-house) · [Regional character](#regional-character) · [Farmstead](#farmstead) · [Paving](#paving) · [Townsfolk](#townsfolk) · [Wardrobe](#wardrobe) · [Town look](#town-look) · [Town lights](#town-lights) · [Wildlife](#wildlife) · [Dolphins](#dolphins) · [Pilot's scarf](#pilots-scarf) · [Camera wall check](#camera-wall-check) · [Path desk](#path-desk) · [Ambient crowd](#ambient-crowd) · [Action cards](#action-cards) · [Readable type](#readable-type) · [Wading](#wading) · [Met in the crowd](#met-in-the-crowd) · [Regional dress](#regional-dress)
 - **Night sky:** [Moon](#moon) · [Night's air](#nights-air) · [Stars](#stars) · [Milky Way](#milky-way) · [Planet lights](#planet-lights) · [Lunar eclipse](#lunar-eclipse)
 - **Living world:** [Far people](#far-people) · [Notices](#notices) · [Dock handover](#dock-handover) · [Provenance](#provenance) · [Phoenix (money)](#phoenix-money) · [Standing](#standing) · [The pilot's name](#the-pilots-name) · [Small talk](#small-talk) · [Pilot's wireless](#pilots-wireless) · [Spoken lines](#spoken-lines) · [Talk bubbles](#talk-bubbles) · [Talk hold](#talk-hold) · [Leads](#leads) · [The club's table](#the-clubs-table) · [Errands of the islands](#errands-of-the-islands) · [A boat adrift](#a-boat-adrift) · [Contracts](#contracts) · [Battle cards](#battle-cards) · [Voices](#voices) · [Openers and tiered topics](#openers-and-tiered-topics) · [Rotating far checks](#rotating-far-checks) · [Spread minute](#spread-minute)
@@ -2062,108 +2062,108 @@ On the rivers branch until it lands.
 
 ### Grass blades
 
-- **Aliases:** meadow blades, the tuft (the mesh), the far tuft.
-- **Definition:** single-triangle blades, instanced in 1 m cells on a fixed world grid and drawn inside
-  the **grass egg**. A blade is about 0.6-1.1 m tall (twice the old height and width), so a cell holds a
-  third of the old blade count and covers the same ground. Cells past half way out use the **far tuft**
-  (about half as many blades, half again as wide) so the vertex work goes where the eye is. Wind, the
-  prop's slipstream and contact with the walker are done in the vertex shader. Blades are lit by the
-  ground beneath them: the cell carries the terrain's surface-detail slope (`grass_detail_slope`), so
-  hill shading and the soft sun shadows of the relief carry through the field; the cloud-shadow pass is a
-  screen-space multiply and covers blades like any other pixel.
-- **Clumps and turning:** each cell turns its tuft by its own angle (no one-metre lattice of rows), and
-  blades gather toward the centres of a jittered ~0.9 m world lattice. A clump has its own height, lean
-  and a slight tint; each blade also has its own height, lean and yaw off the wind's line.
-- **Code:** `src/grass.jo` (`grass_vs`, `grass_fs`, `build_tuft`, `build_grass`, `draw_grass`,
-  `grass_cover` for where grass may grow).
-- **Rules:** blades per cell (near / far tuft) are 24 / 12 on low, 72 / 36 on medium and 1024 / 506 on
-  high; the base radius is 8, 11 and 12 m (see the egg for the reach). No alpha fade or discard in the
-  grass material. No grass on streets, plots, quays, steep slopes or below 3 m above sea level.
-- **Capture:** `tools/grass_sample.jo`; `AEGEAN_GRASS_DENSITY`, `AEGEAN_GRASS_RADIUS`.
+The meadow is made of one-metre cells on a fixed world grid. A cell holds a
+**tuft** of opaque blades. A continuous field varies their height, lean and
+colour across cell boundaries. Each blade also has a little individual splay.
+A full-grown stem is roughly a metre tall before the wind bends it.
+
+A **far tuft** uses one triangle per blade. The near tuft includes these
+same triangles and adds a mixture of straight leaves, jointed leaves and a
+few wildflower stems. A flower's cup follows the tip even when a passing
+wing lays the grass down. The walker's legs part the grass locally.
+
+| Quality | Blades per near cell | Blades per far cell | Base radius | Reach ahead |
+| --- | ---: | ---: | ---: | ---: |
+| Low | 32 | 10 | 8 m | 26 m |
+| Medium | 64 | 18 | 11 m | 35.75 m |
+| High | 144 | 32 | 12 m | 39 m |
+
+The field reserves space for streets, plots, quays, steep slopes, water and
+the village square. Short turf comes down to the sandy margin on the large
+islands. See `grass_cover`, `grass_vertices`, `grass_root` and `grass_stem`
+in `src/grass.jo`. Use `tools/grass_sample.jo` for fixed views.
 
 ![Grass blades, the grass frontier, and the ground tint beyond it](img/grass.png)
 
 ### Grass egg
 
-- **Aliases:** the drawn region, the reach, the grass shape.
-- **Definition:** the region of cells that grow blades, shaped like an egg stretched along the view: it
-  reaches 2.5 times the base radius ahead of the camera (20, 27.5 and 30 m on low, medium and high), 1.2
-  times to each side and 0.8 times behind (so a quick turn does not show grass growing in). Looking steeply down, as from a low aircraft, it relaxes
-  toward a disc a little wider than the base radius. Chunks and cells outside it (or the view frustum)
-  are never uploaded.
-- **Code:** `src/grass.jo grass_shape`, `grass_view_shape`, `grass_reach_for`, `draw_grass`; the shader
-  reads it from `GroundParams.grass_view` and `grass_actor.w`.
-- **Rules:** the egg is centred on the camera, not the player, so a walker seen from behind stands well
-  inside it; one normalized distance (1.0 on the rim) drives culling, thinning and the near/far split.
+The drawn region stretches along the view. With a level camera it reaches
+3.25 base radii forward, 2 to either side and 1.13 behind. As the camera
+points down it rounds into a disc of radius 1.65 times the base radius.
+The eye is at the centre, so a walker seen from behind stands well within
+the field.
+
+`grass_shape` returns normalized distance from the eye to a root, with
+1.0 on the rim. `draw_grass` rejects whole eight-metre chunks, then cells
+outside the view. A larger resident field holds the roots for a turn or
+the next few metres of travel. Even the largest resident square fits in
+the 128 × 128 lighting cache.
 
 ### Prop wash on grass
 
-- **Aliases:** slipstream, airflow.
-- **Definition:** grass pressed flat in a widening cone behind a running propeller, and pushed
-  outward under low wings, weakening with height and engine load.
-- **Code:** the `grass_airflow` branch of `src/grass.jo grass_vs`.
-- **Capture:** `tools/grass_sample.jo GRASS_CASE=wash`.
+The propeller flattens grass in a widening cone behind it, and low wings
+push the blades outwards. Both effects weaken with height and engine load.
+See `grass_stem` in `src/grass.jo` and `GRASS_CASE=wash` in
+`tools/grass_sample.jo`.
 
 ![Prop wash flattening grass behind a Gull](img/prop-wash-grass.png)
 
 ### Grass frontier
 
-- **Aliases:** the frontier, the growth edge, the thinning, the noisy frontier.
-- **Definition:** the outer part of the grass egg, where the field thins out. From 30% of the way to the
-  rim, every blade has its own threshold and shrinks away to nothing (height and width) when the
-  field's density, which falls smoothly to zero at the rim, passes it; a little value noise moves the rim.
-  The field therefore scatters out over most of the reach instead of ending in a ring.
-- **Code:** `src/grass.jo grass_keep` and the `pick`/`fade` thinning in `grass_vs`.
-- **Rules:** the last blades are small and take the ground's own colour and value (their
-  root-to-tip contrast fades with their size), so no silhouette stands against a different ground band.
-- **Not to be confused with:** the war frontier (`war_frontier_hops` in `src/living_war.jo`).
+The two tuft meshes share their first blades. Between 18% and 34% of
+the way to the rim, those blades broaden as the extra leaves shrink away.
+No cell changes mesh until even its nearest root is ready.
+
+The far blades stay at full density until just past halfway on a typical
+patch. The height, width and contrast of each then fall with distance and
+its own rank within the cell. The last blades take the ground colour.
+`grass_nearest_root`, `grass_rank` and `grass_keep` in `src/grass.jo`
+let the renderer skip groups of blades whose area has fallen to zero.
 
 ### Ground tint
 
-- **Aliases:** blade-root colour, pigment wash, ground mean.
-- **Definition:** the ground colour under the grass, which is also the blade-root colour, so the
-  field fades into the terrain with no visible edge. (In the terrain shader, `tint` is also the
-  per-vertex dryness, maquis, ridge and high-land values that drive the ground material.)
-- **Code:** `src/terrain.jo ground_material`; `src/look.jo meadow_blade_response` and the
-  projected pigment wash in `src/grass.jo grass_vs`.
-- **Rules:** the grass-2 gate was a mean colour difference under ΔE 3 between the grass field and
-  the bare ground, seen edge-on.
+The root colour comes from the same terrain material as the slope beneath
+it. This includes the original island palette, the mainland's summer cover
+and the small flecks of straw and green on rough ground. The lighting cache
+holds local colour and the strength of the wind sheen. Warm light reaches
+the tips of backlit grass, with cool shadows among the roots.
+
+See `ground_turf` and `ground_surface` in `src/terrain.jo`, and
+`grass_bake_fs` and `grass_glow` in `src/grass.jo`.
 
 ### Wind sheen
 
-- **Aliases:** meadow wave, wind wash, gusts over the grass, bands.
-- **Definition:** bands of paler, bent grass that roll downwind across meadows, shared by the blades and
-  the ground under them. The sheen is additive: it brightens and never darkens the base colour. The
-  bands have a fixed wavelength (5.5 m); wind speed raises how often a blade is swept (0.4 Hz in a calm,
-  about 1 Hz at 8 m/s, 3 Hz at 30 m/s) and the steady lean (and so how far the bands swing on top of
-  it), never the spacing. Each blade is sampled at its own root, with a few percent of flutter, so
-  neighbours never move in lockstep.
-- **Code:** `src/look.jo meadow_wave`, `meadow_step`, `meadow_wind`, `meadow_lean`; used in
-  `src/grass.jo grass_vs` and `src/terrain.jo ground_material`.
-- **Rules:** the phase is one scalar carried in f64 on the CPU (anchored at the viewer, turned with the
-  wind about the viewer) so a turning wind never swirls the pattern; it is passed to the shaders as
-  `wind.w`. Like all ground detail it is full strength to 60 m and gone by 260 m (the near-detail
-  envelope); it must never repeat over whole hills seen from altitude (see terrain stripes).
+Bands of paler bent grass roll downwind over the blades and the ground
+beyond them. Three waves of about 4.5, 7.6 and 11.3 metres travel at
+different speeds. Each has a spring response and a phase lag. A broad
+envelope bends the wave fronts and a smooth pressure curve lets a gust
+crest and subside without holding the blades at either extreme.
 
-### Wind study grass (trial)
+The CPU advances each displacement in world space. The shader samples at
+each root and adds a small flutter. The ground uses the same waves at full
+strength to 60 m and fades them out by 260 m. See `meadow_step`,
+`meadow_wave`, `meadow_lean` and `meadow_spring` in `src/look.jo`.
 
-- **Aliases:** gust patches, dabs, cat's paws on grass, the wind study.
-- **Definition:** a Tweaks trial (off by default, "Wind study grass"; `AEGEAN_TWEAKS=windstudy`) that
-  replaces the wind sheen's wave trains from 5 m/s up (below 2.5 m/s the trains are untouched). Built
-  from a study of videos of wind over grass: **gust patches** (100-250 m, about a third of the field or
-  less, drifting downwind and changing shape as they go) and
-  **dabs** (3-8 m spots of laid-over grass that form, run and fade within a second or two, at about half
-  strength between gusts, full strength inside them). Blades lean further and flutter more in a gust and
-  read the field a moment late by clump (0.1-0.5 s), so they lay over and stand again unevenly. The
-  ground's sheen uses the same field: dabs out to 150-600 m, the gust patches over far fields to
-  1.4-2.6 km (the trains stop at 260 m).
-- **Code:** `src/look.jo` (`meadow_noise_texture`, `build_meadow_noise`, the `sa`/`sb`/`r1`/`r2`
-  offsets in `meadow_step`), `src/terrain.jo` (`meadow_study`, `meadow_study_share`, `meadow_fill`,
-  the sheen in `ground_surface`), `src/grass.jo grass_vs`.
-- **Rules:** the noise tile is procedural (a 128-square tileable fBm made by the game when the trial is
-  first switched on); every layer's period divides `GUST_PERIOD`, so wrapped offsets are seamless.
-  The gust layers are large enough not to repeat over a hill, which is why they may go further than the
-  near-detail envelope (see terrain stripes).
+### Wind study grass
+
+This is the default wind over the fields. Below 2.5 m/s the three waves
+carry the whole motion. Between 2.5 and 5 m/s they give way to broad
+patches of wind. Turn off **Wind study grass** under **Tweaks**, or set
+`AEGEAN_WIND_STUDY=0`, to keep the three waves at every speed.
+
+A **gust patch** crosses 100 to 250 metres of grass. Within it, smaller
+ripples a few metres across form and fade. The broad patches travel
+at slightly different rates. The ripples run at an angle to one another
+and bend the fronts as they pass. Stiffer stems stand up among the
+softer ones and each clump follows the wind a fraction of a second late.
+The flash of light on a crest follows that same bend. The ripples fade
+over 150 to 600 metres and the gusts over 1.4 to 2.6 km, depending on
+quality.
+
+The game builds a 128-square tile of noise. Each period divides
+`GUST_PERIOD` so the offsets can wrap without a step. See `meadow_step`
+in `src/look.jo`, `meadow_study` and `meadow_front` in `src/terrain.jo`,
+and `grass_cell_study_nm` and `grass_stem` in `src/grass.jo`.
 
 ### Terrain stripes (historical bug)
 

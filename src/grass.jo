@@ -17,7 +17,7 @@ use 'terrain_lod.jo'
 use 'settlements.jo'
 use 'town_exclusions.jo'
 use 'depth_space.jo'
-# Short distributed meadow blades; persistent world-grid placement, shader wind and contact.
+# World-grid meadow cells, grass and flowers, wind and contact.
 
 use 'quality.jo'
 use 'render_space.jo'
@@ -29,7 +29,6 @@ use 'world_source.jo'
 use 'geography.jo'
 use 'world_terrain.jo'
 
-const GRASS_RADIUS = 42.0
 const GRASS_STEP = 1.0
 
 struct GrassOut:
@@ -72,34 +71,53 @@ grass_shape = (delta: vec2, view: vec4, reach: f32) -> f32:
     ahead = along / mix(view.w, reach, step(0.0, along))
     sqrt(ahead * ahead + across * across)
 
-# Share of the blades still standing at normalized distance d: all of them to 0.30, none at the rim.
-grass_keep = (d: f32) -> f32: 1.0 - smoothstep(0.30, 1.0, d)
+# Keep the stand full to just past halfway. The last small blades
+# take on the ground colour as they thin away.
+const GRASS_EDGE_MIN = 0.96
+const GRASS_DENSITY_MAX = 1.25
+const GRASS_ROOT_REACH = 0.97
+grass_edge = (d:f32,patch:f32)->f32: d*mix(1.16,GRASS_EDGE_MIN,patch)
+grass_density = (patch:f32)->f32: mix(0.96,GRASS_DENSITY_MAX,patch)
+grass_keep = (d: f32) -> f32: 1.0 - smoothstep(0.52, 1.0, d)
+
+# A cell wholly ahead of the eye need only allow for the two front
+# half-axes. Near or behind the eye keep the short back axis too.
+grass_nearest_root = (shape:f32,delta:vec2,view:vec4,reach:f32,slope:f32)->f32:
+    bound=if dot(delta,view.xy)>GRASS_ROOT_REACH: 1.0/min(reach,view.z) else: slope
+    max(0.0,shape-GRASS_ROOT_REACH*bound)
 
 # Past this normalized distance a cell is drawn with the cheaper far tuft (fewer, wider blades).
-const GRASS_FAR_START = 0.5
+const GRASS_FAR_START = 0.34
 
 # Both meshes carry the same first blades. Spread the change of
 # density over several metres, finishing before any root switches mesh.
-grass_thin = (d: f32) -> f32: smoothstep(0.29,GRASS_FAR_START,d)
+grass_thin = (d: f32) -> f32: smoothstep(0.18,GRASS_FAR_START,d)
 # Densest patches can reach 1.25. Even there, the very first missing
 # blade must have shrunk to nothing when we stop submitting its vertices.
 grass_far_rank = (k:int, count:int) -> f32:
-    if k>=count:1.25 else:f32(k)*f32(1.0/f64(count))
+    if k>=count:GRASS_DENSITY_MAX else:f32(k)*f32(1.0/f64(count))
 grass_rank = (rank: f32, step_near: f32, step_far: f32, rank_far: f32, jitter: f32, thin: f32) -> f32:
     mix(rank+jitter*step_near,rank_far+jitter*step_far,thin)
 
 # Short grass has short stems. Keep the roots broad enough to read,
 # but scale the splay and the wind travel with the height of the tip.
 grass_span = (tip:f32, growth:f32, thin:f32) -> f32:
-    mix((0.64+0.36*growth)*(1.0+0.5*thin),growth,tip)
+    mix((0.69+0.31*growth)*(1.0+0.91*thin),growth,tip)
 
-grass_vs = (v: Vertex3D, inst: GrassCell, u: GroundParams) -> GrassOut: grass_vs_at(v,inst,u,0)
-# (the wind study's (Tweaks): its field compiled in; made the first time its box is on)
-grass_vs_ws = (v: Vertex3D, inst: GrassCell, u: GroundParams) -> GrassOut: grass_vs_at(v,inst,u,1)
-grass_vs_ws_low = (v: Vertex3D, inst: GrassCell, u: GroundParams) -> GrassOut: grass_vs_at(v,inst,u,2)
-grass_vs_at = (v: Vertex3D, inst: GrassCell, u: GroundParams, wind_study: int) -> GrassOut:
-    # The cell is the terrain sample, not a fence. Scatter each blade independently, then
-    # add the tuft's small rotated offset. Adjacent samples overlap through a soft shoulder.
+# All the vertices of a blade have one root, one rank in the patch
+# and one gust. Keep these identical in both shading paths.
+struct BladeRoot:
+    root: vec3
+    patch: f32
+    d: f32
+    keep: f32
+    thin: f32
+    variation: f32
+    fleck: f32
+    size: f32
+
+grass_root = (v:Vertex3D,inst:GrassCell,origin:vec3,cam:vec3,view:vec4,reach:f32)->BladeRoot:
+    # Scatter through the cell boundaries on a stable world grid.
     cell = inst.model[3].xz
     seed = cell+v.color.yz
     bits = hash21(seed)*4096.0
@@ -107,92 +125,152 @@ grass_vs_at = (v: Vertex3D, inst: GrassCell, u: GroundParams, wind_study: int) -
     cs = inst.model[1].x
     sn = inst.model[1].z
     uv = scatter+vec2(v.uv.x*cs-v.uv.y*sn,v.uv.x*sn+v.uv.y*cs)
-    slope_xz = vec2(inst.model[0].y,inst.model[2].y)
-    root = (inst.model[3].xyz-u.origin)+vec3(uv.x,dot(uv,slope_xz),uv.y)
-    tip = v.color.x
-    # One continuous world field sets density, height and tint across metre cells and 8 m draw tiles.
-    world_root = cell+uv
-    patch = vnoise(vec2(0.20*world_root.x+0.11*world_root.y,0.20*world_root.y-0.11*world_root.x))
-    d = grass_shape(root.xz-u.cam.xz,u.grass_view,u.grass_actor.w)
-    # A dense pocket reaches farther along the rim. Fade its last blades in size and contrast
-    # as well as in number. From overhead the ground material takes over across the whole field.
-    edge = d*(1.45-0.55*patch)
-    eye = u.cam-root
-    clearance = abs(eye.y-dot(eye.xz,slope_xz))
-    relief = 1.0-smoothstep(4.0,27.0,clearance)
-    keep = grass_keep(edge)*relief
-    pick_j = hash21(seed+vec2(83,173))
-    # Stratified threshold in [k/N, (k+1)/N) preserves uniform spatial density across any blade
-    # prefix while letting the CPU omit blade tails guaranteed to have size <= 0.
+    slope = vec2(inst.model[0].y,inst.model[2].y)
+    root = (inst.model[3].xyz-origin)+vec3(uv.x,dot(uv,slope),uv.y)
+    p = cell+uv
+    patch = vnoise(vec2(0.20*p.x+0.11*p.y,0.20*p.y-0.11*p.x))
+    d = grass_shape(root.xz-cam.xz,view,reach)
+    eye = cam-root
+    clearance = abs(eye.y-dot(eye.xz,slope))
+    keep = grass_keep(grass_edge(d,patch))*(1.0-smoothstep(4.0,27.0,clearance))
     thin = grass_thin(d)
-    pick = grass_rank(v.color.w,v.normal.x,v.normal.y,v.normal.z,pick_j,thin)
-    pick2 = fract(pick_j*7.31+patch)
-    fade = smoothstep(0.0,0.25,keep*(0.76+0.49*patch)-pick)
-    size = fade*keep
-    # A fully shrunk blade has zero area. Skip its wind/contact work as a unit;
-    # every vertex shares the root and therefore takes the same branch.
-    if size<=0.0:return GrassOut(vec4(2,2,2,1),vec4(0,0,0,0))
+    variation = hash21(seed+vec2(83,173))
+    pick = grass_rank(v.color.w,v.normal.x,v.normal.y,v.normal.z,variation,thin)
+    fade = smoothstep(0.0,0.25,keep*grass_density(patch)-pick)
+    size = fade*sqrt(keep)*smoothstep(0.6,1.85,length(eye))
+    BladeRoot(root,patch,d,keep,thin,variation,fract(variation*7.31+patch),size)
+
+# A few stems among the new grass carry small open cups. They are
+# extra faces of a living stem, so they flatten and sway with it.
+grass_bloom = (v:Vertex3D,b:BladeRoot,growth:f32,tilt:vec2,along:vec2,contact:f32)->vec3:
+    j = v.color.x
+    side = normalize(v.pos.xz)
+    wing = vec2(side.y,-side.x)
+    angle = j*1.04719755+b.variation*4.0
+    axis = side*cos(angle)+wing*sin(angle)
+    spread = if j<2.5: 0.0 else: 1.0
+    bud = smoothstep(0.53,0.76,b.patch+(b.fleck-0.5)*0.44)*smoothstep(0.34,0.88,growth)
+    reach = (0.032+0.020*b.variation)*spread*bud*(1.0-contact*0.7)
+    rise = 0.56+dot(wing,axis)*0.23-dot(axis,along)*tilt.y*0.6+fract(j*0.455)*0.33
+    vec3(axis.x+along.x*0.25,rise,axis.y+along.y*0.25)*reach
+
+grass_flower_paint = (v:Vertex3D,b:BladeRoot,lit:vec3,sun:vec3)->vec3:
+    if v.color.x<2.0:return lit
+    cream = vec3(1.0,0.973,0.873)
+    warm = vec3(1.0,0.309,0.165)
+    red = smoothstep(0.64,0.70,b.patch-0.13*b.variation)
+    pigment = mix(cream,warm,red)
+    if v.color.x<2.5:pigment=mix(vec3(1.0,0.68,0.18),vec3(0.245,0.057,0.062),red)
+    pigment*min(1.03,dot(lit,vec3(0.41,0.94,0.21))+0.22*sun.y)*(0.71+0.37*fract(v.color.x*0.73))*mix(vec3(0.88,0.94,1),sun,0.53)
+
+grass_tilt = (pressure:f32)->vec2:
+    normalize(vec2(sqrt(1.0+1.10*pressure*pressure),pressure))
+
+# v.pos holds the height and the half-width vector. v.color.x runs
+# from -1/+1 at the roots through -0.5/+0.5 at the joint to 0 at
+# the tip. A flower's centre (2) and rim (3..8) follow that tip.
+grass_stem = (v:Vertex3D,inst:GrassCell,b:BladeRoot,t:f32,wind:vec4,time:f32,actor:vec4,airflow:vec4,view:vec4,sun:vec3,wave:f32,study:f32,front:vec3)->vec4:
     growth = inst.model[1].y
-    blade = (v.pos.xz-v.uv)*grass_span(tip,growth,thin)
-    rel = vec2(blade.x*cs-blade.y*sn,blade.x*sn+blade.y*cs)
-    height = v.pos.y*growth*(0.8+0.4*patch)*(0.85+0.3*pick2)
-    curve=tip
-    lean = meadow_lean(u.wind.z)
-    flutter = 0.08*sin(u.time*(4.0+3.0*pick_j)+pick_j*40.0)
-    sway = (0.6+0.8*pick2)*(0.85+0.3*patch)
-    known = vec3(-1,0,0)
-    underside: f32 = 0.0
-    bend: f32 = 0.0
-    drop: f32 = 0.0
-    yaw = (pick_j-0.5)*0.9
-    if wind_study > 0:
-        # Use the existing gust front and its delayed, shorter ripples. Convert their pressure
-        # to a tilt of this blade's own height, so a strong gust lays it down without stretching it.
-        late = (0.1+0.4*patch*pick2)*u.meadow_c.z
-        f = meadow_study(root.xz+u.wind.xy*late,u,1.0,0.0,if wind_study == 2: 1 else: 0)
-        known = f
-        study = meadow_study_share(u)
-        load = lean.x*(0.95+3.2*f.y)+lean.y*(0.55+6.5*f.x)
-        tilt = normalize(vec2(1.0,sway*(load+1.65*f.z)*(1.0+flutter*(0.6+1.6*f.y))))
-        # At the crest the tips turn nearly horizontal. The reverse face catches sunlight
-        # according to the blade's own azimuth, with no change of pigment at its root.
-        underside = f.z*tilt.y*tip*(0.62-1.7*dot(rel,u.sun_dir.xz))
-        bend = study*height*tilt.y
-        drop = study*height*(1.0-tilt.x)
-        yaw += study*flutter*(0.4+1.5*f.x+0.9*f.y)
-        if study < 1.0:
-            wave = meadow_wave(root.xz,u.grass_gust,u.drift,u.wind.z,u.grass_spring,u.grass_lag)
-            light_bend = (1.0-study)*tip*sway*growth*(lean.x*(1.0+flutter)+lean.y*wave)
-            bend += light_bend
-            drop += light_bend*0.18
-    else:
-        wave = meadow_wave(root.xz,u.grass_gust,u.drift,u.wind.z,u.grass_spring,u.grass_lag)
-        bend = tip*sway*growth*(lean.x*(1.0+flutter)+lean.y*wave)
-        drop = bend*0.18
-    along = normalize(u.wind.xy+vec2(-u.wind.y,u.wind.x)*yaw)
-    delta = root.xz-u.grass_actor.xz
+    cs = inst.model[1].x
+    sn = inst.model[1].z
+    side = vec2(v.pos.x*cs-v.pos.z*sn,v.pos.x*sn+v.pos.z*cs)
+    edge = vec2(-view.y,view.x)
+    shape = grass_span(0.0,growth,b.thin)
+    across = (side*0.43+edge*(length(side)*0.88))*((if v.color.x>=2.0:0.0 else:v.color.x)*shape)
+    slope = vec2(inst.model[0].y,inst.model[2].y)
+    if t<=0.0: return vec4(b.root+vec3(across.x,dot(across,slope),across.y)*b.size,0)
+    patch=b.patch
+    pick=b.fleck
+    height = v.pos.y*growth*(0.785+0.43*patch)*(0.92+0.16*pick)
+    lean = meadow_lean(wind.z)
+    flutter = 0.08*sin(time*(4.0+3.0*b.variation)+b.variation*40.0)
+    sway = (0.81+0.48*pick)*(0.78+0.55*patch)
+    yaw = (b.variation-0.5)*0.57+1.03*(patch-0.5)+(wave-0.24)*0.24
+    # Stiffer stalks still stand among the ones the wind lays over.
+    sway *= mix(0.32,1.10,smoothstep(0.04,0.57,b.variation))
+    tilt = grass_tilt(sway*(0.038+lean.x*(0.85+flutter)+lean.y*wave*4.65))
+    splay = normalize(vec2(side.y,-side.x))*(0.088*grass_span(1.0,growth,b.thin))
+    underside:f32 = 0.0
+    if study>0.0:
+        load = lean.x*(0.53+1.38*front.y)+lean.y*(0.16+3.75*front.x)
+        laid = grass_tilt(sway*(load+1.32*front.z)*(1.0+flutter*(0.6+1.6*front.y)))
+        tilt = normalize(mix(tilt,laid,study))
+        underside = front.z*laid.y*t*(0.46-1.5*dot(splay,sun.xz))*study
+        yaw += study*(flutter*(0.4+1.15*front.x+0.65*front.y)+0.27*(front.z-wave))
+    along = normalize(wind.xy+vec2(-wind.y,wind.x)*yaw)
+    # Bend towards the uphill tangent so the tip clears the slope.
+    tilt = normalize(vec2(tilt.x+max(0.0,dot(slope,along))*tilt.y*1.38,tilt.y))
+    # Upright at the foot and arched over at the tip. The middle
+    # stays outside the chord as the wind lays down the grass.
+    bow = t*(1.0-t)
+    bend = (tilt.y*t-tilt.x*bow*0.48)*height
+    lift = (tilt.x*t+tilt.y*bow*0.48)*height
+    rel = across*(1.0+0.94*bow)+splay*(t-bow)
+    delta = b.root.xz-actor.xz
     distance = length(delta)
-    # The walker only brushes the blades its legs touch: a small radius, a few degrees of lean away and a slight
-    # squash; the blades keep waving with the wind. (The aircraft's wash below replaces this.)
-    contact = (1.0-smoothstep(0.1,0.42,distance))*(1.0-smoothstep(0.5,1.2,abs(u.grass_actor.y-root.y)))
+    contact = (1.0-smoothstep(0.12,0.60,distance))*(1.0-smoothstep(0.5,1.2,abs(actor.y-b.root.y)))
     away = delta/max(distance,0.1)
-    offset = along*bend+away*contact*tip*0.07
-    squash = 0.15
-    if u.grass_airflow.w>2.0:
-        # A widening slipstream trails behind the propeller; low wings push
-        # air outwards. Both weaken continuously with clearance and engine load.
-        behind = -dot(delta,u.grass_airflow.xy)
-        across = dot(delta,vec2(-u.grass_airflow.y,u.grass_airflow.x))
-        width = u.grass_airflow.w*0.3+max(behind,0.0)*0.22
-        cone = smoothstep(-2.0,1.0,behind)*(1.0-smoothstep(10.0,26.0,behind))*(1.0-smoothstep(width*0.45,width,abs(across)))
-        wing = (1.0-smoothstep(1.0,u.grass_airflow.w,distance))*0.6
-        clearance = 1.0-smoothstep(2.0,14.0,max(u.grass_actor.y-root.y,0.0))
-        ripple = 0.78+0.22*sin(behind*2.5-u.time*18.0+across*0.7)
-        contact = clamp((cone+wing)*clearance*u.grass_airflow.z*ripple,0.0,1.0)
+    offset = along*bend+away*contact*t*0.112
+    squash = 0.26
+    if airflow.w>2.0:
+        # A widening slipstream trails behind the propeller; low wings
+        # push outwards. Both weaken with clearance and engine load.
+        behind = -dot(delta,airflow.xy)
+        x = dot(delta,vec2(-airflow.y,airflow.x))
+        width = airflow.w*0.3+max(behind,0.0)*0.22
+        cone = smoothstep(-2.0,1.0,behind)*(1.0-smoothstep(10.0,26.0,behind))*(1.0-smoothstep(width*0.45,width,abs(x)))
+        wing = (1.0-smoothstep(1.0,airflow.w,distance))*0.6
+        low = 1.0-smoothstep(2.0,14.0,max(actor.y-b.root.y,0.0))
+        ripple = 0.78+0.22*sin(behind*2.5-time*18.0+x*0.7)
+        contact = clamp((cone+wing)*low*airflow.z*ripple,0.0,1.0)
         squash = 0.8
-        offset = along*bend+(-u.grass_airflow.xy*cone+away*wing)*clearance*u.grass_airflow.z*curve*0.55
-    rise = (height+dot(rel,slope_xz)-drop)*(1.0-contact*squash)
-    w = vec4(root+vec3(rel.x+offset.x,rise,rel.y+offset.y)*size,1)
+        offset = along*bend+(-airflow.xy*cone+away*wing)*low*airflow.z*t*0.55
+    rise = (lift+dot(rel,slope))*(1.0-contact*squash)
+    stem = vec3(rel.x+offset.x,rise,rel.y+offset.y)
+    if v.color.x>=2.0: stem+=grass_bloom(v,b,growth,tilt,along,contact)
+    vec4(b.root+stem*b.size,underside)
+
+grass_glow = (b:BladeRoot, tip:f32, growth:f32, eye:vec3, light:vec3, sun:vec3, visible:f32, actor:vec3, radius:f32) -> vec3:
+    # Light comes through the thin end, deep green at the roots.
+    against=smoothstep(-0.20,0.92,dot(normalize(b.root-eye),light))
+    diffuse=smoothstep(0.04,0.84,sun.x)
+    depth=tip-mix(0.565,0.845,visible)
+    warm=vec3(0.46,0.32,0.34)*against*diffuse
+    glint=(vec3(0.33,0.23,0.47)+warm)*depth
+    wash=mix(vec3(1.0,1.0,1.0),vec3(0.79,0.96,0.85),b.patch-0.5)
+    close=(1.0-smoothstep(0.18,0.76,b.d))*smoothstep(0.015,0.6,growth)
+    tint=glint+wash*(0.935+0.13*b.fleck)+vec3(0.036,0.048,0.002)*(1.0-against)
+    tint=mix(vec3(1,1,1),tint+vec3(0.032,0.030,0.077)*tip*diffuse,close)
+    # Local occlusion at the walker's feet. The moving shadow map
+    # supplies the longer cast shadow, including the pilot's limbs.
+    if radius<2.0: tint*=mix(vec3(0.52,0.67,0.86),vec3(1,1,1),smoothstep(0.28,0.94,length(b.root-actor)))
+    mix(vec3(1,1,1),tint,b.keep)
+
+grass_vs = (v: Vertex3D, inst: GrassCell, u: GroundParams) -> GrassOut: grass_vs_at(v,inst,u,0)
+# (the wind study's (Tweaks): its field compiled in; made the first time its box is on)
+grass_vs_ws = (v: Vertex3D, inst: GrassCell, u: GroundParams) -> GrassOut: grass_vs_at(v,inst,u,1)
+grass_vs_ws_low = (v: Vertex3D, inst: GrassCell, u: GroundParams) -> GrassOut: grass_vs_at(v,inst,u,2)
+grass_vs_at = (v: Vertex3D, inst: GrassCell, u: GroundParams, wind_study: int) -> GrassOut:
+    b = grass_root(v,inst,u.origin,u.cam,u.grass_view,u.grass_actor.w)
+    if b.size<=0.0:return GrassOut(vec4(2,2,2,1),vec4(0,0,0,0))
+    tip = if v.color.x>=2.0: 1.0 else:1.0-abs(v.color.x)
+    root = b.root
+    patch = b.patch
+    pick2 = b.fleck
+    size = b.size
+    keep = b.keep
+    d = b.d
+    growth = inst.model[1].y
+    known = vec3(-1,0,0)
+    study:f32 = 0.0
+    if wind_study>0:
+        late = (0.1+0.4*patch*pick2)*u.meadow_c.z
+        known = meadow_study(root.xz+u.wind.xy*late,u,1.0,0.0,if wind_study == 2: 1 else: 0)
+        study = meadow_study_share(u)
+    wave = meadow_wave(root.xz,u.grass_gust,u.drift,u.wind.z,u.grass_spring,u.grass_lag)
+    blade = grass_stem(v,inst,b,tip,u.wind,u.time,u.grass_actor,u.grass_airflow,u.grass_view,u.sun_dir,wave,study,known)
+    underside = blade.w
+    w = vec4(blade.xyz,1)
     drawn = render_warped(w.xyz,u.cam,u.warp_a,u.warp_b)
     normal = inst.material.xyz
     clip=u.view_proj*vec4(drawn,1)
@@ -201,7 +279,7 @@ grass_vs_at = (v: Vertex3D, inst: GrassCell, u: GroundParams, wind_study: int) -
     ground_normal=vec3(-inst.model[0].y,1,-inst.model[2].y)
     grazing=1.0-smoothstep(0.20,0.55,abs(dot(ground_normal,root-u.cam))/max(length(root.xz-u.cam.xz),0.1))
     visible_mean=mix(u.flow.w,0.95,grazing*0.8)
-    response=meadow_blade_response(tip,size*(0.32+0.68*growth),visible_mean)+underside*keep*0.48
+    response=meadow_blade_response(tip,size*(0.32+0.68*growth)*(1.0-smoothstep(0.34,0.78,d)),visible_mean)+underside*keep*0.48
     # Project only the pigment wash; lighting still uses the root terrain normal.
     ray=w.xyz-u.cam
     projection=clamp(dot(ground_normal,root-u.cam)/min(dot(ground_normal,ray),-0.001),1.0,4.0)
@@ -215,12 +293,12 @@ grass_vs_at = (v: Vertex3D, inst: GrassCell, u: GroundParams, wind_study: int) -
     gi=GroundOut(clip,shade_point,normal,inst.color,inst.material.w,0.0,relief_normal,land=dot(normal,u.land_light.xyz),working=inst.working,air=land_air_weights(shade_point,u.cam,u.fog),wall_sun=cliff_light(normal,shade_point,u))
     strata=vec3(0,0,0)
     if 1.0-normal.y>0.28:strata=ground_strata(gi,u)
-    large=abs(root.x+u.origin.x)>20000.0 or abs(root.z+u.origin.z)>20000.0
+    large=abs(root.x+u.origin.x)>=20000.0 or abs(root.z+u.origin.z)>=20000.0
     col=if wind_study > 0: ground_surface(gi,u,large,true,0.01,strata,0.08,0.015,response,1,study_known=known,wind_study=wind_study) else: ground_surface(gi,u,large,true,0.01,strata,0.08,0.015,response)
     # clump-to-clump tint, fading out with the field so the rim keeps the ground's own colour
-    tint = mix(vec3(0.95,0.975,0.93),vec3(1.05,1.03,0.985),patch)
+    tint = grass_glow(b,tip,growth,u.cam,u.sun_dir,u.sun,grazing,u.grass_actor.xyz,u.grass_airflow.w)
     col.xyz *= mix(vec3(1,1,1),vec3(0.66,0.86,0.83),inst.model[0].z)
-    GrassOut(clip,vec4(col.xyz*mix(vec3(1,1,1),tint,keep),col.w))
+    GrassOut(clip,vec4(grass_flower_paint(v,b,col.xyz*tint,u.sun),col.w))
 
 # The blades use the terrain's material and lighting, including its colour bands.
 # This also carries the distant wind wash after the geometry has faded away.
@@ -269,7 +347,7 @@ grass_cell_study_nm = (local: vec2, gp: GroundParams, lite: bool) -> vec4:
         qb = local + gp.meadow_a.zw
         b = meadow_noise_sample((qb.x - 2.0 * qb.y) / 1344.0, (2.0 * qb.x + qb.y) / 1344.0).y
         n = 0.62 * a + 0.38 * b
-    gust = smoothstep(0.5, 0.72, n) * smoothstep(2.5, 10.0, gp.wind.z)
+    gust = meadow_patch(n,gp.wind.z)
     q1 = local + gp.meadow_b.xy
     r1 = meadow_noise_sample((q1.x + 2.0 * q1.y) / 144.0, (q1.y - 2.0 * q1.x) / 144.0).z
     m = 0.5 + 0.72 * (r1 - 0.5)
@@ -277,7 +355,7 @@ grass_cell_study_nm = (local: vec2, gp: GroundParams, lite: bool) -> vec4:
         q2 = local + gp.meadow_b.zw
         r2 = meadow_noise_sample(q2.x / 224.0, q2.y / 224.0).w
         m = 0.6 * r1 + 0.4 * r2
-    dab = smoothstep(0.49, 0.71, m)
+    dab = meadow_dab(m)
     vec4(n, gust, m, dab)
 
 grass_bake_vs = (v: Vertex3D, inst: GrassCell, u: GroundParams) -> GroundOut:
@@ -294,11 +372,13 @@ grass_bake_vs = (v: Vertex3D, inst: GrassCell, u: GroundParams) -> GroundOut:
 grass_bake_fs = (i: GroundOut, u: GroundParams) -> vec4:
     strata = vec3(0, 0, 0)
     if 1.0 - normalize(i.normal).y > 0.28: strata = ground_strata(i, u)
-    ndl = dot(render_normal(normalize(i.relief_normal), i.world, u.cam), normalize(u.sun_dir))
-    g = ground_surface_lit_hi(i, u, true, 0.01, strata, 0.08, 0.015, vec2(0, 0), ndl)
-    meadow_g = g.meadow * g.near * (1.0 - g.riparian)
-    meadow_w: f32 = if meadow_g > 0.0 and g.y > 3.0: meadow_g * smoothstep(3.0, 9.0 + i.tint.x * 8.0, g.y) else: 0.0
-    grass = g.col * mix(vec3(1,1,1),vec3(0.66,0.86,0.83),i.forest)
+    absolute = i.world.xz+u.origin.xz
+    large = abs(absolute.x)>=20000.0 or abs(absolute.y)>=20000.0
+    # The original islands and the mainland use different ground
+    # palettes. Sample the one actually drawn under this cell.
+    g = ground_surface(i,u,large,true,0.01,strata,0.08,0.015,bake_grass=true)
+    meadow_w = g.w
+    grass = g.xyz * mix(vec3(1,1,1),vec3(0.66,0.86,0.83),i.forest)
     c0 = clamp(grass * 0.5, vec3(0, 0, 0), vec3(1, 1, 1))
     vec4(vec3(sqrt(c0.x), sqrt(c0.y), sqrt(c0.z)), clamp(meadow_w, 0.0, 1.0))
 
@@ -306,122 +386,60 @@ grass_fast_vs = (v: Vertex3D, inst: GrassCell, u: GrassFastParams) -> GrassOut: 
 grass_fast_vs_ws = (v: Vertex3D, inst: GrassCell, u: GrassFastParams) -> GrassOut: grass_fast_vs_at(v, inst, u, 1)
 
 grass_fast_vs_at = (v: Vertex3D, inst: GrassCell, u: GrassFastParams, wind_study: int) -> GrassOut:
-    cell = inst.model[3].xz
-    seed = cell+v.color.yz
-    bits = hash21(seed)*4096.0
-    scatter = vec2(floor(bits)/4096.0,fract(bits))-vec2(0.5,0.5)
-    cs = inst.model[1].x
-    sn = inst.model[1].z
-    uv = scatter+vec2(v.uv.x*cs-v.uv.y*sn,v.uv.x*sn+v.uv.y*cs)
-    slope_xz = vec2(inst.model[0].y,inst.model[2].y)
-    root = (inst.model[3].xyz-u.origin)+vec3(uv.x,dot(uv,slope_xz),uv.y)
-    tip = v.color.x
-    world_root = cell+uv
-    patch = vnoise(vec2(0.20*world_root.x+0.11*world_root.y,0.20*world_root.y-0.11*world_root.x))
-    d = grass_shape(root.xz-u.cam.xz,u.grass_view,u.grass_actor.w)
-    edge = d*(1.45-0.55*patch)
-    eye = u.cam-root
-    clearance = abs(eye.y-dot(eye.xz,slope_xz))
-    relief = 1.0-smoothstep(4.0,27.0,clearance)
-    keep = grass_keep(edge)*relief
-    pick_j = hash21(seed+vec2(83,173))
-    thin = grass_thin(d)
-    pick = grass_rank(v.color.w,v.normal.x,v.normal.y,v.normal.z,pick_j,thin)
-    fade = smoothstep(0.0,0.25,keep*(0.76+0.49*patch)-pick)
-    size = fade*keep
-    if size<=0.0:return GrassOut(vec4(2,2,2,1),vec4(0,0,0,0))
+    b = grass_root(v,inst,u.origin,u.cam,u.grass_view,u.grass_actor.w)
+    if b.size<=0.0:return GrassOut(vec4(2,2,2,1),vec4(0,0,0,0))
+    tip = if v.color.x>=2.0: 1.0 else:1.0-abs(v.color.x)
+    root = b.root
+    patch = b.patch
+    pick2 = b.fleck
+    size = b.size
+    keep = b.keep
+    d = b.d
+    growth = inst.model[1].y
     idx = inst.model[1].w
     py = floor(idx / 128.0)
     px = idx - py * 128.0
     baked = sample_lod(u.baked, vec2((px + 0.5) / 128.0, (py + 0.5) / 128.0), 0.0)
-    growth = inst.model[1].y
-    blade = (v.pos.xz-v.uv)*grass_span(tip,growth,thin)
-    rel = vec2(blade.x*cs-blade.y*sn,blade.x*sn+blade.y*cs)
-    pick2 = fract(pick_j*7.31+patch)
     known = vec3(0,0,0)
     study: f32 = 0.0
     wave: f32 = 0.0
-    underside: f32 = 0.0
-    if tip > 0.0 or baked.w > 0.0:
+    if tip > 0.0:
         if wind_study > 0:
             late = (0.1+0.4*patch*pick2)*u.meadow_c.z
             nm = inst.working
             q1 = root.xz+u.wind.xy*late+u.meadow_b.xy
-            ridge = sin(q1*vec2(0.34906585,0.39269908)+vec2(nm.z*5.0+nm.x*7.0,nm.x*8.0-nm.z*4.0))
-            crest = dot(ridge,u.wind.xy*u.wind.xy)
-            front = smoothstep(0.08,0.82,crest)*(0.38+0.62*nm.y)*smoothstep(4.0,14.0,u.wind.z)
-            known = vec3(nm.w*(0.42+0.58*nm.y),nm.y,front)
+            known = meadow_front(q1,u.wind,nm.x,nm.z,nm.y,nm.w)
             study = u.meadow_c.w*smoothstep(2.5,5.0,u.wind.z)
             if study < 1.0:
                 wave = meadow_wave(root.xz,u.grass_gust,u.drift,u.wind.z,u.grass_spring,u.grass_lag)
         else:
             wave = meadow_wave(root.xz,u.grass_gust,u.drift,u.wind.z,u.grass_spring,u.grass_lag)
-    w_xyz = root+vec3(rel.x,dot(rel,slope_xz),rel.y)*size
-    if tip > 0.0:
-        height = v.pos.y*growth*(0.8+0.4*patch)*(0.85+0.3*pick2)
-        lean = meadow_lean(u.wind.z)
-        flutter = 0.08*sin(u.time*(4.0+3.0*pick_j)+pick_j*40.0)
-        sway = (0.6+0.8*pick2)*(0.85+0.3*patch)
-        yaw = (pick_j-0.5)*0.9
-        bend: f32 = 0.0
-        drop: f32 = 0.0
-        if wind_study > 0:
-            load = lean.x*(0.95+3.2*known.y)+lean.y*(0.55+6.5*known.x)
-            tilt = normalize(vec2(1.0,sway*(load+1.65*known.z)*(1.0+flutter*(0.6+1.6*known.y))))
-            underside = known.z*tilt.y*(0.62-1.7*dot(rel,u.sun_dir.xz))
-            bend = study*height*tilt.y
-            drop = study*height*(1.0-tilt.x)
-            yaw += study*flutter*(0.4+1.5*known.x+0.9*known.y)
-            if study < 1.0:
-                light_bend = (1.0-study)*sway*growth*(lean.x*(1.0+flutter)+lean.y*wave)
-                bend += light_bend
-                drop += light_bend*0.18
-        else:
-            bend = sway*growth*(lean.x*(1.0+flutter)+lean.y*wave)
-            drop = bend*0.18
-        along = normalize(u.wind.xy+vec2(-u.wind.y,u.wind.x)*yaw)
-        delta = root.xz-u.grass_actor.xz
-        distance = length(delta)
-        contact = (1.0-smoothstep(0.1,0.42,distance))*(1.0-smoothstep(0.5,1.2,abs(u.grass_actor.y-root.y)))
-        away = delta/max(distance,0.1)
-        offset = along*bend+away*contact*0.07
-        squash = 0.15
-        if u.grass_airflow.w>2.0:
-            behind = -dot(delta,u.grass_airflow.xy)
-            across = dot(delta,vec2(-u.grass_airflow.y,u.grass_airflow.x))
-            width = u.grass_airflow.w*0.3+max(behind,0.0)*0.22
-            cone = smoothstep(-2.0,1.0,behind)*(1.0-smoothstep(10.0,26.0,behind))*(1.0-smoothstep(width*0.45,width,abs(across)))
-            wing = (1.0-smoothstep(1.0,u.grass_airflow.w,distance))*0.6
-            clear_a = 1.0-smoothstep(2.0,14.0,max(u.grass_actor.y-root.y,0.0))
-            ripple = 0.78+0.22*sin(behind*2.5-u.time*18.0+across*0.7)
-            contact = clamp((cone+wing)*clear_a*u.grass_airflow.z*ripple,0.0,1.0)
-            squash = 0.8
-            offset = along*bend+(-u.grass_airflow.xy*cone+away*wing)*clear_a*u.grass_airflow.z*0.55
-        rise = (height+dot(rel,slope_xz)-drop)*(1.0-contact*squash)
-        w_xyz = root+vec3(rel.x+offset.x,rise,rel.y+offset.y)*size
+    blade = grass_stem(v,inst,b,tip,u.wind,u.time,u.grass_actor,u.grass_airflow,u.grass_view,u.sun_dir,wave,study,known)
+    underside = blade.w
+    w_xyz = blade.xyz
     drawn = render_warped(w_xyz,u.cam,u.warp_a,u.warp_b)
     clip = u.view_proj*vec4(drawn,1)
     ground_normal = vec3(-inst.model[0].y,1,-inst.model[2].y)
     grazing = 1.0-smoothstep(0.20,0.55,abs(dot(ground_normal,root-u.cam))/max(length(root.xz-u.cam.xz),0.1))
     visible_mean = mix(u.blade_mean,0.95,grazing*0.8)
-    response = meadow_blade_response(tip,size*(0.32+0.68*growth),visible_mean)+underside*keep*0.48
+    response = meadow_blade_response(tip,size*(0.32+0.68*growth)*(1.0-smoothstep(0.34,0.78,d)),visible_mean)+underside*keep*0.48
     shade_point = w_xyz
     if tip > 0.0:
         ray = w_xyz-u.cam
         projection = clamp(dot(ground_normal,root-u.cam)/min(dot(ground_normal,ray),-0.001),1.0,4.0)
         shade_point = u.cam+ray*projection
     col = baked.xyz * baked.xyz * 2.0 * response
-    if baked.w > 0.0:
+    if baked.w > 0.0 and tip > 0.0:
         if wind_study > 0:
             if study < 1.0:
-                col += vec3(0.055,0.048,0.026)*u.sun*(wave*(1.0-study)*baked.w)
+                col += MEADOW_SHEEN*u.sun*(wave*(1.0-study)*baked.w)
             if study > 0.0:
-                col += vec3(0.055,0.048,0.026)*u.sun*((known.y*2.2+known.x*2.6+known.z*1.8)*study*baked.w)
+                col += meadow_flash(known)*u.sun*(study*baked.w)
         else:
-            col += vec3(0.055,0.048,0.026)*u.sun*(wave*baked.w)
+            col += MEADOW_SHEEN*u.sun*(wave*baked.w)
     col = apply_land_air(col,u.haze,land_air_weights(shade_point,u.cam,u.fog))
-    tint = mix(vec3(0.95,0.975,0.93),vec3(1.05,1.03,0.985),patch)
-    GrassOut(clip,vec4(col*mix(vec3(1,1,1),tint,keep),1.0))
+    tint = grass_glow(b,tip,growth,u.cam,u.sun_dir,u.sun,grazing,u.grass_actor.xyz,u.grass_airflow.w)
+    GrassOut(clip,vec4(grass_flower_paint(v,b,col*tint,u.sun),1.0))
 
 grass_fast_fs_log = (i: GrassOut, u: GrassFastParams) -> vec4:
     set_depth(world_depth_encode(1.0 / i.pos.w))
@@ -444,34 +462,34 @@ grass_bake_quad: Mesh
 _grass_density_env = env("AEGEAN_GRASS_DENSITY") ?? ""
 _grass_far_env = to_float(env("AEGEAN_GRASS_FAR") ?? "") ?? 1.0
 _grass_radius_env = to_float(env("AEGEAN_GRASS_RADIUS") ?? "")
-_grass_ahead_env = f32(clamp(to_float(env("AEGEAN_GRASS_AHEAD") ?? "") ?? 2.5,1.0,6.0))
+_grass_ahead_env = f32(clamp(to_float(env("AEGEAN_GRASS_AHEAD") ?? "") ?? 3.25,1.0,6.0))
 
-# One opaque triangle per blade. The blades are twice the old size (height and width), so a third of the
-# old count covers more ground; the saved triangles go into the longer reach ahead of the walker.
+# A single triangle for each distant blade. On foot, interleave
+# those with blades that bend at a joint and a few flowers.
 grass_blade_count=()->int:
     density=_grass_density_env
     if density=="dense":return 1024
     count=to_int(density) ?? 0
     if count>0:return clamp(count/72,1,128)*24
-    if render_quality.tier==0:24 else:if render_quality.tier==1:72 else:1024
+    if render_quality.tier==0:32 else:if render_quality.tier==1:64 else:144
 
 grass_visible_blades=0
 
 # The far tuft: fewer, wider blades of the same height, for cells beyond GRASS_FAR_START.
 grass_far_blade_count=()->int:
     blades=grass_blade_count()
-    far=if blades==24:12 else:if blades==72:36 else:if blades==1024:506 else:max(6,blades/2)
+    far=if blades==32:10 else:if blades==64:18 else:if blades==144:32 else:max(6,blades/2)
     clamp(int(f64(far)*_grass_far_env),4,blades)
 
-# The base radius of the drawn region (8/11/12 m by tier, the old disc's). The egg reaches 2.5 times as far
+# The base radius of the drawn region (8/11/12 m by tier, the old disc's). The egg reaches 3.25 times as far
 # ahead, `grass_side_scale` times to each side and `grass_back_scale` behind.
 grass_draw_radius=()->f32:
     f32(clamp(_grass_radius_env ?? (if render_quality.tier==0:8.0 else:if render_quality.tier==1:11.0 else:12.0),4.0,36.0))
 grass_ahead_scale=()->f32:_grass_ahead_env
 # AEGEAN_GRASS_HIDE=1 draws no grass; AEGEAN_GRASS_FAR=x scales the far tuft's blade count (cost experiments)
 grass_hidden=env("AEGEAN_GRASS_HIDE")!=none
-const GRASS_SIDE_SCALE=1.2
-const GRASS_BACK_SCALE=0.8
+const GRASS_SIDE_SCALE=2.0
+const GRASS_BACK_SCALE=1.13
 grass_forward_reach=()->f32:grass_draw_radius()*grass_ahead_scale()
 
 # The egg for a camera looking along `look` (3D unit vector). Looking steeply down (from the air, or at the
@@ -481,41 +499,44 @@ grass_view_shape=(look:vec3)->vec4:
     flat=length(look.xz)
     aim=if flat>0.0001:look.xz/flat else:vec2(0,1)
     level=smoothstep(0.25,0.75,flat)
-    disc=radius*1.1
+    disc=radius*1.65
     vec4(aim.x,aim.y,mix(disc,radius*GRASS_SIDE_SCALE,level),mix(disc,radius*GRASS_BACK_SCALE,level))
 grass_reach_for=(look:vec3)->f32:
     radius=grass_draw_radius()
-    mix(radius*1.1,radius*grass_ahead_scale(),smoothstep(0.25,0.75,length(look.xz)))
+    mix(radius*1.65,radius*grass_ahead_scale(),smoothstep(0.25,0.75,length(look.xz)))
 
-# Rows and columns of a blade grid for n blades: the factor pair nearest a square.
-grass_columns=(n:int)->int:
-    best=1
-    loop c in 1..n+1:
-        if n%c==0 and abs(f64(c)-sqrt(f64(n)))<abs(f64(best)-sqrt(f64(n))):best=c
-    best
-
-build_tuft = (far:bool=false, frac:f64=1.0) -> Mesh:
+grass_vertices = (far:bool=false, frac:f64=1.0) -> Vertex3D[]:
     vs:Vertex3D[]
     blades=if far:grass_far_blade_count() else:grass_blade_count()
     limit=if frac>=1.0:blades else:clamp(int(ceil(f64(blades)*frac)),1,blades)
     inv_blades=f32(1.0/f64(blades))
     far_count=grass_far_blade_count()
     inv_far=f32(1.0/f64(far_count))
-    half=f32(if render_quality.tier==0:0.084 else:if render_quality.tier==1:0.045 else:0.018)
+    half=f32(if render_quality.tier==0:0.054 else:if render_quality.tier==1:0.036 else:0.022)
     loop k in 0..limit:
         angle=f64(k)*2.39996
         direction=vec3(f32(cos(angle)),0,f32(sin(angle)))
         side=vec3(-direction.z,0,direction.x)*half
         base=vec3(hash21(vec2(f32(k),3))-0.5,0,hash21(vec2(f32(k),9))-0.5)*0.36
-        height=f32(0.60+0.50*f64(hash21(vec2(f32(k),7))))
-        tip=base+vec3(0,height,0)+direction*0.22
+        height=f32(0.715+0.41*f64(hash21(vec2(f32(k),7))))
         strat=f32(k)*inv_blades
         far_rank=grass_far_rank(k,far_count)
-        loop q in 0..3:
-            t=if q==2:1.0 else:0.0
-            point=if q==0:base-side else:if q==1:base+side else:tip
+        # The far prefix is shared exactly. The extra curved leaves
+        # shrink away before a cell can switch to the far mesh.
+        wild = k>=far_count and k<far_count+2
+        if wild:
+            side*=0.45
+            height=1.005+f32(0.104*hash21(vec2(f32(k),17)))
+        joint = k>=far_count and (wild or k%(if render_quality.tier==0:5 else:2)==0)
+        corners = if not joint: [-1.0,1.0,0.0] else: [-1.0,1.0,-0.5, 1.0,0.5,-0.5, -0.5,0.5,0.0]
+        if wild:corners.extend([2.0,3.0,4.0, 2.0,4.0,5.0, 2.0,5.0,6.0, 2.0,6.0,7.0, 2.0,7.0,8.0, 2.0,8.0,3.0])
+        loop t in corners:
+            point=vec3(side.x,height,side.z)
             vs.push(Vertex3D(point,vec3(inv_blades,inv_far,far_rank),base.xz,vec4(f32(t),f32(k*103),f32(k*37),strat)))
-    town_mesh(vs)
+    vs
+
+build_tuft = (far:bool=false, frac:f64=1.0) -> Mesh:
+    town_mesh(grass_vertices(far,frac))
 
 # where grass grows: gentle ground above the beach, green rather than bare (as the ground's
 # shader decides), and not on a quay or in a house
@@ -615,7 +636,7 @@ grass_town_growth = (p: vec2) -> f64:
         square=smoothstep(41.0,64.0,r)
         if s.size>=100: square*=smoothstep(37.0,56.0,f64(length(q-s.old)))
         margin=smoothstep(s.radius*0.55,s.radius+70.0,r)
-        growth=min(growth,square*lerp(0.56,1.0,margin))
+        growth=min(growth,square*lerp(0.78,1.0,margin))
     growth
 
 grass_cover = (towns: Town[], x: f64, z: f64) -> f64:
@@ -638,7 +659,7 @@ grass_cover = (towns: Town[], x: f64, z: f64) -> f64:
         cell=grass_terrain(x,z)
         if cell.ground<1.35 or cell.ecology<0.5:return 0.0
         if walk_height_from_surface(towns,x,z,cell.ground)>cell.ground+0.2:return 0.0
-        shore=smoothstep(1.35,5.4,cell.ground*0.75+cell.ecology*0.25)
+        shore=smoothstep(1.35,3.9,cell.ground*0.75+cell.ecology*0.25)
         return (1.0-smoothstep(0.15,0.4,cell.slope))*shore*grass_town_growth(p)
     h = height(x, z)
     if h < 3.0 or risen_rock(x, z): return 0.0
@@ -655,16 +676,18 @@ grass_hillside_cover=(x:f64,z:f64)->f64:
 
 # Keep the full noisy draw disk plus camera offset and the 12 m movement
 # reserve. Whole-metre radii keep every rebuild on the same world-root lattice.
-# Retain the old maximum for distant orbit/aircraft views.
+# Bound the resident square to 126 by 126 cells so even a completely
+# covered field fits the 128 by 128 lighting cache.
+grass_radius_limit = () -> f64: min(63.0,max(render_quality.grass_radius+16.0,ceil(f64(grass_forward_reach())+22.0)))
 grass_resident_radius=(center:vec3,eye:vec3)->f64:
-    min(render_quality.grass_radius+16.0,ceil(f64(grass_forward_reach())+16.0+f64(length(eye.xz-center.xz))))
+    min(grass_radius_limit(),ceil(f64(grass_forward_reach())+16.0+f64(length(eye.xz-center.xz))))
 
 grass_needs_refresh=(f:GrassField,center:vec3,eye:vec3)->bool:
     if not f.material_ready and grass_ground_material(f64(center.x),f64(center.z),center.y).tint.w>=0.0:return true
     if not f.built or length(f.center.xz-center.xz)>12.0 or f.road_stamp!=grass_road_stamp(f.center.xz):return true
     # A camera orbit/zoom may leave a reduced resident field even while the
     # actor stands still. Grow it before the visible disk reaches its edge.
-    f.resident_radius<render_quality.grass_radius+16.0 and f64(length(eye.xz-f.center.xz))+f64(grass_forward_reach())+3.0>f.resident_radius
+    f.resident_radius<grass_radius_limit() and f64(length(eye.xz-f.center.xz))+f64(grass_forward_reach())+3.0>f.resident_radius
 
 # A cell's cover is fixed by the world: the terrain, the settlements made so far and the
 # roads laid so far. Keep it per metre cell, so a field moved 12 m on computes only the
@@ -706,7 +729,7 @@ struct GrassBuild:
     list: GrassCell[]
 
 grass_build_start = (towns: Town[], center: vec3) -> GrassBuild:
-    lanes=grass_road_lanes(center.xz,render_quality.grass_radius+18.0)
+    lanes=grass_road_lanes(center.xz,grass_radius_limit()+2.0)
     loop tw in towns:
         if length(tw.center.xz-center.xz)>500.0:continue
         lanes.extend(site_lanes(tw.sites))
@@ -788,6 +811,7 @@ _grass_sel_far_cells: GrassCell[][] = [[], [], [], []]
 _grass_sel_blades = 0
 _grass_sel_total = 0
 _grass_sel_baked = false
+_grass_sel_study = false
 _grass_wind_a = vec4(1e30, 0, 0, 0)
 _grass_wind_b = vec4(1e30, 0, 0, 0)
 _grass_wind_z: f32 = -1.0
@@ -875,6 +899,31 @@ grass_contact_radius: f32 = 1.2
 # Heading (x,z), strength: supplied by the simulation, never inferred from camera.
 grass_airflow = vec3(0,-1,0)
 
+# The field's lighting cache survives a camera turn. Both a new
+# selection and a held view draw the same buffers nearest first.
+grass_draw_selected = (tuft:Mesh, f:GrassField, gp:GroundParams, large:bool):
+    global _grass_bake_valid,_grass_bake_gen,_grass_bake_origin,_grass_bake_large,_grass_bake_sun_dir,_grass_bake_sun,_grass_bake_shade,_grass_bake_field
+    if _grass_sel_total==0:return
+    if _grass_sel_baked:
+        if not _grass_bake_valid or _grass_bake_gen != f.gen or _grass_bake_origin != gp.origin or _grass_bake_large != large or _grass_bake_sun_dir != gp.sun_dir or _grass_bake_sun != gp.sun or _grass_bake_shade != gp.shade or _grass_bake_field != gp.field_window:
+            grass_run_bake(f.buf, gp)
+            _grass_bake_valid = true; _grass_bake_gen = f.gen; _grass_bake_origin = gp.origin; _grass_bake_large = large; _grass_bake_sun_dir = gp.sun_dir
+            _grass_bake_sun = gp.sun; _grass_bake_shade = gp.shade; _grass_bake_field = gp.field_window
+        sh = grass_fast_active_shader(_grass_sel_study)
+        fp = grass_fast_params(gp, large)
+        blend(.none)
+        loop level in 0..4:
+            tier = 3-level
+            if _grass_sel_near_n[tier] > 0: draw_instanced(sh, if tier == 3: tuft else: grass_near_meshes[tier], grass_near_bufs[tier], fp)
+            if _grass_sel_far_n[tier] > 0: draw_instanced(sh, grass_far_meshes[tier], grass_far_bufs[tier], fp)
+        blend(.alpha)
+    else:
+        sh = grass_fallback_shader(_grass_sel_study)
+        loop level in 0..4:
+            tier = 3-level
+            if _grass_sel_near_n[tier] > 0: draw_instanced(sh, if tier == 3: tuft else: grass_near_meshes[tier], grass_near_bufs[tier], gp)
+            if _grass_sel_far_n[tier] > 0: draw_instanced(sh, grass_far_meshes[tier], grass_far_bufs[tier], gp)
+
 draw_grass = (tuft: Mesh, f: GrassField, L: Light, t: f64):
     global grass_visible_blades
     grass_visible_blades=0
@@ -885,7 +934,7 @@ draw_grass = (tuft: Mesh, f: GrassField, L: Light, t: f64):
     p = obj_params(L,t,sway=1.0)
     gp = GroundParams(p.view_proj,p.cam,p.sun_dir,p.sun,p.sky,p.shade,p.haze,p.fog,p.time,p.wind,meadow_gust_w(p.origin),p.origin,p.pigment,p.pigment,vec4(0,0,0,0),p.warp_a,p.warp_b,p.pigment)
     gp.flow.w=if render_quality.tier==0:0.45 else:if render_quality.tier==1:0.56 else:0.78
-    # (the blades take the canopy's mean colour: no crowns at their roots, no texture reads)
+    # Match the terrain at the root without placing a tree crown on a blade.
     gp.canopy=canopy_sheet();gp.grove=vec4(0,0,0,0);gp.land_light=land_light(p.sun_dir);gp.land_palette=field_palette;gp.coast_pattern=coast_pattern_texture;gp.field_map=field_map_texture();gp.field_window=field_map_window
     # The camera's look direction is the view matrix's fourth row (see render_rays).
     look=normalize(vec3(gp.view_proj[0].w,gp.view_proj[1].w,gp.view_proj[2].w))
@@ -900,14 +949,11 @@ draw_grass = (tuft: Mesh, f: GrassField, L: Light, t: f64):
     # Bound the actual root footprint, tip lean, widest blade and maximum wind
     # displacement. Airflow adds its own larger bound; terrain tilt is per cell.
     contact_reach=if gp.grass_airflow.w>2.0:(length(gp.grass_airflow.xy)+0.6)*abs(gp.grass_airflow.z)*0.55 else:0.3
-    lean_reach=meadow_lean(gp.wind.z)
-    # Root: at most 0.5 + sqrt(2)*0.18 m on either axis. A study tip can bend its full height.
-    tip_reach=1.62*(lean_reach.x*1.08+lean_reach.y*1.2)
-    horizontal=1.0+max(1.52,tip_reach)+contact_reach
+    horizontal=1.0+1.53+contact_reach
     global grass_near_bufs,grass_far_bufs
     global _grass_sel_valid,_grass_sel_gen,_grass_sel_tier,_grass_sel_warped,_grass_sel_origin,_grass_sel_cam,_grass_sel_vp,_grass_sel_gv,_grass_sel_reach,_grass_sel_horiz,_grass_sel_near_n,_grass_sel_far_n,_grass_sel_near_cells,_grass_sel_far_cells,_grass_sel_blades,_grass_sel_total,_grass_sel_baked
     global _grass_wind_a,_grass_wind_b,_grass_wind_z
-    global _grass_bake_valid,_grass_bake_gen,_grass_bake_origin,_grass_bake_large,_grass_bake_sun_dir,_grass_bake_sun,_grass_bake_shade,_grass_bake_field
+    global _grass_sel_study
     large = abs(f.center.x) > 20000.0 or abs(f.center.z) > 20000.0
     warped = gp.warp_b.x > 0.0
     study_on = gp.meadow_c.w > 0.0
@@ -915,40 +961,25 @@ draw_grass = (tuft: Mesh, f: GrassField, L: Light, t: f64):
     use_bake = can_bake and f.count > 0 and f.count <= GRASS_BAKE_MAX
     lite = render_quality.tier == 0
     wind_shift = gp.wind.xy * (0.25 * gp.meadow_c.z)
-    if _grass_sel_valid and _grass_sel_baked == use_bake and _grass_sel_gen == f.gen and _grass_sel_tier == render_quality.tier and _grass_sel_warped == warped and _grass_sel_origin == gp.origin and _grass_sel_cam == gp.cam and _grass_sel_vp == gp.view_proj and _grass_sel_gv == gp.grass_view and _grass_sel_reach == reach and _grass_sel_horiz == horizontal:
+    if _grass_sel_valid and _grass_sel_study == study_on and _grass_sel_baked == use_bake and _grass_sel_gen == f.gen and _grass_sel_tier == render_quality.tier and _grass_sel_warped == warped and _grass_sel_origin == gp.origin and _grass_sel_cam == gp.cam and _grass_sel_vp == gp.view_proj and _grass_sel_gv == gp.grass_view and _grass_sel_reach == reach and _grass_sel_horiz == horizontal:
         grass_visible_blades = _grass_sel_blades
-        if _grass_sel_total == 0: return
-        if use_bake:
-            if not _grass_bake_valid or _grass_bake_gen != f.gen or _grass_bake_origin != gp.origin or _grass_bake_large != large or _grass_bake_sun_dir != gp.sun_dir or _grass_bake_sun != gp.sun or _grass_bake_shade != gp.shade or _grass_bake_field != gp.field_window:
-                grass_run_bake(f.buf, gp)
-                _grass_bake_valid = true; _grass_bake_gen = f.gen; _grass_bake_origin = gp.origin; _grass_bake_large = large; _grass_bake_sun_dir = gp.sun_dir
-                _grass_bake_sun = gp.sun; _grass_bake_shade = gp.shade; _grass_bake_field = gp.field_window
-            if study_on and (_grass_wind_a != gp.meadow_a or _grass_wind_b != gp.meadow_b or _grass_wind_z != gp.wind.z):
-                loop tier in 0..4:
-                    if _grass_sel_near_n[tier] > 0:
-                        loop ci in 0.._grass_sel_near_cells[tier].len():
-                            at_xz = _grass_sel_near_cells[tier][ci].model[3].xz - gp.origin.xz
-                            _grass_sel_near_cells[tier][ci].working = grass_cell_study_nm(at_xz + wind_shift, gp, lite)
-                        set_instances(grass_near_bufs[tier], _grass_sel_near_cells[tier])
-                    if _grass_sel_far_n[tier] > 0:
-                        loop ci in 0.._grass_sel_far_cells[tier].len():
-                            at_xz = _grass_sel_far_cells[tier][ci].model[3].xz - gp.origin.xz
-                            _grass_sel_far_cells[tier][ci].working = grass_cell_study_nm(at_xz + wind_shift, gp, lite)
-                        set_instances(grass_far_bufs[tier], _grass_sel_far_cells[tier])
-                _grass_wind_a = gp.meadow_a; _grass_wind_b = gp.meadow_b; _grass_wind_z = gp.wind.z
-            fsh = grass_fast_active_shader(study_on)
-            fp = grass_fast_params(gp, large)
+        if use_bake and study_on and (_grass_wind_a != gp.meadow_a or _grass_wind_b != gp.meadow_b or _grass_wind_z != gp.wind.z):
             loop tier in 0..4:
-                if _grass_sel_near_n[tier] > 0: draw_instanced(fsh, if tier == 3: tuft else: grass_near_meshes[tier], grass_near_bufs[tier], fp)
-                if _grass_sel_far_n[tier] > 0: draw_instanced(fsh, grass_far_meshes[tier], grass_far_bufs[tier], fp)
-        else:
-            sh = grass_fallback_shader(study_on)
-            loop tier in 0..4:
-                if _grass_sel_near_n[tier] > 0: draw_instanced(sh, if tier == 3: tuft else: grass_near_meshes[tier], grass_near_bufs[tier], gp)
-                if _grass_sel_far_n[tier] > 0: draw_instanced(sh, grass_far_meshes[tier], grass_far_bufs[tier], gp)
+                if _grass_sel_near_n[tier] > 0:
+                    loop ci in 0.._grass_sel_near_cells[tier].len():
+                        at_xz = _grass_sel_near_cells[tier][ci].model[3].xz - gp.origin.xz
+                        _grass_sel_near_cells[tier][ci].working = grass_cell_study_nm(at_xz + wind_shift, gp, lite)
+                    set_instances(grass_near_bufs[tier], _grass_sel_near_cells[tier])
+                if _grass_sel_far_n[tier] > 0:
+                    loop ci in 0.._grass_sel_far_cells[tier].len():
+                        at_xz = _grass_sel_far_cells[tier][ci].model[3].xz - gp.origin.xz
+                        _grass_sel_far_cells[tier][ci].working = grass_cell_study_nm(at_xz + wind_shift, gp, lite)
+                    set_instances(grass_far_bufs[tier], _grass_sel_far_cells[tier])
+            _grass_wind_a = gp.meadow_a; _grass_wind_b = gp.meadow_b; _grass_wind_z = gp.wind.z
+        grass_draw_selected(tuft,f,gp,large)
         return
     # The egg's normalized distance changes by at most one over the shortest of its half-axes per metre.
-    slope=1.0/min(gp.grass_view.z,gp.grass_view.w)
+    slope=1.0/min(reach,min(gp.grass_view.z,gp.grass_view.w))
     # Reject coarse tiles first, then upload only visible one-metre cells grouped by exact live-blade
     # prefix tier (12.5/25/50/100%) and front-to-back distance bins (for early depth rejection).
     empty:GrassCell[]
@@ -962,7 +993,7 @@ draw_grass = (tuft: Mesh, f: GrassField, L: Light, t: f64):
     abs_planes: vec3[] = [loop pl in planes: abs(pl.xyz)]
     loop chunk in f.chunks:
         center=chunk.center-gp.origin
-        if grass_shape(center.xz-gp.cam.xz,gp.grass_view,reach)-chunk.radius*slope>1.1:continue
+        if grass_shape(center.xz-gp.cam.xz,gp.grass_view,reach)-(chunk.radius+GRASS_ROOT_REACH)*slope>1.0/GRASS_EDGE_MIN:continue
         visible=true
         inside=true
         loop pi in 0..planes.len():
@@ -980,13 +1011,12 @@ draw_grass = (tuft: Mesh, f: GrassField, L: Light, t: f64):
             if clearance>=27.0:continue
             # Root distance is at most sqrt(0.5) + 0.18*sqrt(2) from the sample.
             shape=grass_shape(at.xz-gp.cam.xz,gp.grass_view,reach)
-            if shape-0.97*slope>1.1:continue
+            nearest=grass_nearest_root(shape,at.xz-gp.cam.xz,gp.grass_view,reach,slope)
             relief=1.0-smoothstep(4.0,27.0,clearance)
-            edge_min=max(0.0,shape-0.97*slope)*0.90
-            max_frac=min(1.0,grass_keep(edge_min)*relief*1.25)
+            max_frac=min(1.0,grass_keep(nearest*GRASS_EDGE_MIN)*relief*GRASS_DENSITY_MAX)
             if max_frac<=0.0:continue
             if not inside:
-                extent=vec3(horizontal,1.35*(abs(cell.model[0].y)+abs(cell.model[2].y))+1.35,horizontal)
+                extent=vec3(horizontal,1.10*(abs(cell.model[0].y)+abs(cell.model[2].y))+1.60,horizontal)
                 keep=true
                 loop pi in 0..planes.len():
                     plane=planes[pi]
@@ -997,21 +1027,13 @@ draw_grass = (tuft: Mesh, f: GrassField, L: Light, t: f64):
             total_cells += 1
             bin=clamp(int(shape*15.0),0,15)
             ptier=if max_frac<=0.125: 0 else: if max_frac<=0.25: 1 else: if max_frac<=0.5: 2 else: 3
-            if shape-0.97*slope>=GRASS_FAR_START:
+            if nearest>=GRASS_FAR_START:
                 far_bins[ptier][bin].push(cell);far_counts[ptier]+=1
             else:
                 near_bins[ptier][bin].push(cell);near_counts[ptier]+=1
     nb = grass_blade_count()
     fb = grass_far_blade_count()
     fracs = [0.125, 0.25, 0.5, 1.0]
-    if use_bake and total_cells > 0:
-        if not _grass_bake_valid or _grass_bake_gen != f.gen or _grass_bake_origin != gp.origin or _grass_bake_large != large or _grass_bake_sun_dir != gp.sun_dir or _grass_bake_sun != gp.sun or _grass_bake_shade != gp.shade or _grass_bake_field != gp.field_window:
-            grass_run_bake(f.buf, gp)
-            _grass_bake_valid = true; _grass_bake_gen = f.gen; _grass_bake_origin = gp.origin; _grass_bake_large = large; _grass_bake_sun_dir = gp.sun_dir
-            _grass_bake_sun = gp.sun; _grass_bake_shade = gp.shade; _grass_bake_field = gp.field_window
-    fsh = grass_fast_active_shader(study_on)
-    fp = grass_fast_params(gp, large)
-    sh = if not use_bake and total_cells > 0: grass_fallback_shader(study_on) else: grass_sh
     near_saved: GrassCell[][] = [[], [], [], []]
     far_saved: GrassCell[][] = [[], [], [], []]
     loop tier in 0..4:
@@ -1021,15 +1043,12 @@ draw_grass = (tuft: Mesh, f: GrassField, L: Light, t: f64):
             loop bin in 0..16: cells_out.extend(near_bins[tier][bin])
             set_instances(grass_near_bufs[tier], cells_out)
             near_saved[tier] = cells_out
-            if use_bake: draw_instanced(fsh, if tier == 3: tuft else: grass_near_meshes[tier], grass_near_bufs[tier], fp)
-            else: draw_instanced(sh, if tier == 3: tuft else: grass_near_meshes[tier], grass_near_bufs[tier], gp)
         if far_counts[tier] > 0:
             cells_out: GrassCell[]
             loop bin in 0..16: cells_out.extend(far_bins[tier][bin])
             set_instances(grass_far_bufs[tier], cells_out)
             far_saved[tier] = cells_out
-            if use_bake: draw_instanced(fsh, grass_far_meshes[tier], grass_far_bufs[tier], fp)
-            else: draw_instanced(sh, grass_far_meshes[tier], grass_far_bufs[tier], gp)
+    _grass_sel_study = study_on
     _grass_sel_valid = true; _grass_sel_baked = use_bake; _grass_sel_gen = f.gen; _grass_sel_tier = render_quality.tier
     _grass_sel_warped = warped; _grass_sel_origin = gp.origin; _grass_sel_cam = gp.cam
     _grass_sel_vp = gp.view_proj; _grass_sel_gv = gp.grass_view; _grass_sel_reach = reach; _grass_sel_horiz = horizontal
@@ -1037,6 +1056,7 @@ draw_grass = (tuft: Mesh, f: GrassField, L: Light, t: f64):
     _grass_sel_blades = grass_visible_blades; _grass_sel_total = total_cells
     if use_bake and study_on:
         _grass_wind_a = gp.meadow_a; _grass_wind_b = gp.meadow_b; _grass_wind_z = gp.wind.z
+    grass_draw_selected(tuft,f,gp,large)
 
 
 grass_near_bufs:InstanceBuffer[GrassCell][] = []
