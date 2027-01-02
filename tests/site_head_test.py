@@ -236,6 +236,24 @@ def check_site(site, base_url=BASE_URL):
 
 
 class SiteHeadTest(unittest.TestCase):
+    def test_orchestra_reserve_only_changes_the_audio_pump_once(self):
+        sys.path.insert(0, str(ROOT / "tools"))
+        import stage_web_assets as web
+        with tempfile.TemporaryDirectory() as tmp:
+            site = Path(tmp)
+            page = site / "index.html"
+            pump = "function pump() { const ex = getExports(); const ahead = 0.09; ex.__audio_fill(n); }"
+            page.write_text(pump)
+            web.stage_title_audio(site)
+            expected = pump.replace("0.09;", "ex.aegean_title_audio?.() ? 0.29 : 0.09;")
+            self.assertEqual(page.read_text(), expected)
+            web.stage_title_audio(site)
+            self.assertEqual(page.read_text(), expected)
+            foreign = "function unrelated() { const ahead = 0.09; }"
+            page.write_text(foreign)
+            web.stage_title_audio(site)
+            self.assertEqual(page.read_text(), foreign)
+
     def test_aegean_build_block_wires_head_and_page_files(self):
         src = (ROOT / "aegean.jo").read_text("utf-8")
         m = re.search(r"^build:\n((?:    .*\n)+)", src, re.M)

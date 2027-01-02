@@ -23,14 +23,16 @@ hour means tomorrow.
 ```sh
 sloppy --release tools/bake.jo                     # once: bake the original islands and compact world data
 sloppy aegean.jo                                   # play
+AEGEAN_TITLE=1 SLOPPY_SOFTWARE=1 SLOPPY_NO_AUDIO=1 sloppy --release tools/bake_far_opening.jo
 sloppy build aegean.jo --target wasm --release --wasm-file -o site/index.html
-                                                   # the page and index.wasm beside it (serve over http)
+python3 tools/stage_web_assets.py site             # prepare the soundtrack and situations, then serve over HTTP
 ```
 
-The world spans 500 × 400 km around the unchanged original archipelago. Open the
-chart with **M**; **Tab** switches between the whole world and the original local
-chart. New land has no towns or harbors yet. `AEGEAN_WORLD=0` disables the expanded
-geography for comparisons.
+The world spans 500 × 400 km around the original archipelago. Open the chart
+with **M** and use **Tab** to switch between the local chart and the whole sea.
+Beyond the six home ports, coasters carry goods, orders and news between the
+settlements of Kalyra, Orenthia and the islands. See [how the ports trade](docs/living-logistics.md).
+`AEGEAN_WORLD=0` disables the expanded geography for comparisons.
 
 The game derives the original 14 m render surface from its existing 8 m source at
 startup. This saves a second terrain download without changing any source heights
