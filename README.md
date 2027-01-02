@@ -18,6 +18,11 @@ The cockpit clock, work and travel keep their own schedule. To advance them too,
 choose **Wait until** while ashore or moored and confirm the interval. An earlier
 hour means tomorrow.
 
+To learn the night sky, open **P → Settings → Accessibility → Constellations at night**.
+Choose **Lines and names** to find the figures, **Lines** to practise recognising
+them or **Off** for the unaided sky. A small ring marks Polaris in the named view.
+The horizon directly below it is north.
+
 ## Running it
 
 ```sh

@@ -1,0 +1,204 @@
+# A pencil chart on the celestial sphere. Both the strokes and the
+# letters go in the sky pass, before the stars themselves. Cloud, land,
+# wings and even the frame of the windscreen can cover them.
+use 'night_sky.jo'
+use 'sky_figures.jo'
+use 'render_space.jo'
+use 'depth_space.jo'
+use 'look.jo'
+use 'celestial.jo'
+
+struct GuideVertex:
+    a: vec3
+    b: vec3
+    corner: vec2
+    pin: f32                   # zero for a line, otherwise the size of a point
+
+struct GuideOut:
+    pos: vec4
+    ray: vec3
+    at: vec2
+    pin: f32
+
+# Use the same reference pixels as the stars. Form the screen tangent
+# before the divide by w so that a line cutting the side of the view
+# keeps its width and direction even if one end is behind the eye.
+guide_vs = (v: GuideVertex, u: StarParams) -> GuideOut:
+    a = u.ax * v.a.x + u.ay * v.a.y + u.az * v.a.z
+    b = u.ax * v.b.x + u.ay * v.b.y + u.az * v.b.z
+    p = u.view_proj * vec4(a, 0)
+    q = u.view_proj * vec4(b, 0)
+    size = max(1.0, u.screen.z)
+    scale = u.screen.xy * size
+    if v.pin > 0.0:
+        reach = if v.pin > 1.3: 6.2 else: 3.4
+        xy = p.xy + v.corner * scale * (p.w * reach * v.pin)
+        return GuideOut(vec4(xy, p.w * u.far_z, p.w), a, v.corner * reach, v.pin)
+    span = (q.xy * p.w - p.xy * q.w) / scale
+    reach = max(length(span), 0.0001)
+    along = span / reach
+    side = vec2(-along.y, along.x)
+    # Leave the middle of each star clear, even on the short side of a bowl.
+    gap = min(3.0, reach * 0.25 / max(abs(p.w * q.w), 0.0001))
+    xy = (side * (v.corner.y * 1.65) - along * (v.corner.x * gap)) * scale
+    c = if v.corner.x < 0.0: p else: q
+    d = if v.corner.x < 0.0: a else: b
+    GuideOut(vec4(c.xy + xy * c.w, c.w * u.far_z, c.w), d, v.corner, 0.0)
+
+# A faint construction point still marks a star too weak to see in
+# moonlight. The whole figure goes with the last bright stars at dawn.
+guide_light = (dir: vec3, air: vec4, moon: vec4, glow: vec4) -> f32:
+    d = normalize(dir)
+    seen = night_seen(d, d.y + air.z, -0.4, vec4(air.x, air.y, air.w, 0.0), moon, glow)
+    seen.x * mix(0.36, 1.0, seen.y)
+
+guide_fs = (i: GuideOut, u: StarParams) -> vec4:
+    light = guide_light(i.ray, u.air, u.moon, u.glow)
+    if i.pin > 0.0:
+        r2 = dot(i.at, i.at)
+        c = vec3(0.68, 0.81, 0.94) * (0.74 * exp(-r2) + 0.10 * exp(-0.30 * r2))
+        # A sighting ring marks the pole star on the named chart.
+        if i.pin > 1.3 and u.screen.w > 0.5:
+            r = sqrt(r2) - 5.0
+            c += vec3(0.72, 0.56, 0.32) * exp(-r * r * 5.0)
+        return vec4(c * light, 0)
+    return vec4(vec3(0.47, 0.72, 0.91) * (light * 0.52 * exp(-i.at.y * i.at.y * 5.7)), 0)
+
+guide_strokes = () -> Mesh:
+    positions: {int:vec3}
+    loop s in BRIGHT_STARS: positions[s.hr] = celestial_place(s.ra, s.dec)
+    vs: GuideVertex[]
+    ix: u32[]
+    put = (a: vec3, b: vec3, pin: f32):
+        n = u32(vs.len())
+        loop c in [vec2(-1,-1), vec2(1,-1), vec2(1,1), vec2(-1,1)]:
+            vs.push(GuideVertex(a, b, c, pin))
+        ix.extend([n, n+1, n+2, n, n+2, n+3])
+    marked: {int:bool}
+    loop f in SKY_FIGURES:
+        previous = 0
+        loop h in f.path:
+            if h > 0:
+                q = positions[h]
+                if previous > 0: put(positions[previous], q, 0.0)
+                if h not in marked:
+                    put(q, q, if h == 424: 1.6 else: 1.26)
+                    marked[h] = true
+            previous = h
+    mesh(vs, ix)
+
+# The same signed-distance font as the instruments. Letter positions
+# are set once in the chart. The lettering stays upright in a bank.
+struct GuideLetter:
+    q: vec3
+    offset: vec2
+    uv: vec2
+
+struct GuideType:
+    vp: mat4
+    ax: vec3
+    ay: vec3
+    az: vec3
+    screen: vec4
+    air: vec4
+    moon: vec4
+    glow: vec4
+    sheet: Texture
+
+struct GuidePrint:
+    pos: vec4
+    uv: vec2
+    light: f32
+
+guide_type_vs = (v: GuideLetter, u: GuideType) -> GuidePrint:
+    dir = u.ax * v.q.x + u.ay * v.q.y + u.az * v.q.z
+    p = u.vp * vec4(dir, 0)
+    offset = v.offset * u.screen.xy * (p.w * u.screen.z)
+    lit = guide_light(dir, u.air, u.moon, u.glow) * smoothstep(0.02, 0.18, dir.y + u.air.z)
+    edge = max(abs(p.x),abs(p.y)) / max(0.001, p.w)
+    fade = 1.0 - smoothstep(0.67, 0.96, edge)
+    GuidePrint(vec4(p.xy + offset, p.w * u.screen.w, p.w), v.uv, lit * fade)
+
+guide_type_fs = (i: GuidePrint, u: GuideType) -> vec4:
+    d = sample(u.sheet, i.uv).x
+    w = max(fwidth(d) * 0.74, 0.02)
+    a = smoothstep(0.50 - w, 0.50 + w, d) * (i.light * 0.86)
+    vec4(vec3(1.0, 0.87, 0.63) * a, a)
+
+guide_typeset = (font: Font) -> Mesh:
+    vs: GuideLetter[]
+    ix: u32[]
+    unit = 14.25 / font.px
+    cell = font.cell * unit
+    atlas = vec2(f32(font.cell / f64(font.texture.width)), f32(font.cell / f64(font.texture.height)))
+    put = (name: str, q: vec3):
+        width = 0.0
+        cells: int[]
+        pos = 0
+        loop pos < name.len():
+            c, next = __next_char(name, pos)
+            slot = font.slots.get(c, font.ascii[int(c'?')])
+            cells.push(slot)
+            width += font.adv[slot] * unit + 1.35
+            pos = next
+        pen = -0.5 * (width - 1.35)
+        loop slot in cells:
+            if slot != font.ascii[int(c' ')]:
+                origin = vec2(f32(slot % font.cols), f32(slot / font.cols))
+                x = pen - font.spread * unit
+                y = font.base * unit - 5.0
+                n = u32(vs.len())
+                loop c in [vec2(0,0),vec2(1,0),vec2(1,1),vec2(0,1)]:
+                    offset = vec2(f32(x), f32(y)) + c * vec2(f32(cell), -f32(cell))
+                    vs.push(GuideLetter(q, offset, (origin + c) * atlas))
+                ix.extend([n, n+1, n+2, n, n+2, n+3])
+            pen += font.adv[slot] * unit + 1.35
+    loop f in SKY_FIGURES: put(upper(f.name).replace("ö","Ö"), celestial_place(f.ra, f.dec))
+    # Opposite the handle of the Little Dipper, in a gap whichever
+    # way the sky has turned.
+    put("Polaris", celestial_place(5.4, 84.55))
+    mesh(vs, ix)
+
+guide_mode = StarGuide.off
+guide_drawn = false
+guide_printed = false
+guide_shader = Shader()
+guide_mesh = Mesh()
+guide_letter_shader = Shader()
+guide_letter_mesh = Mesh()
+guide_sheet = Texture()
+
+prepare_star_guide = (mode: StarGuide, font: Font, gazing: bool):
+    global guide_mode, guide_drawn, guide_printed, guide_shader, guide_mesh, guide_letter_shader, guide_letter_mesh, guide_sheet
+    # Lying down has its own bilingual names. Keep the lines there too.
+    guide_mode = if gazing and mode == .names: .lines else: mode
+    if mode == .off: return
+    if not guide_drawn:
+        guide_shader = make_shader(shader(guide_vs, guide_fs))
+        guide_mesh = guide_strokes()
+        guide_drawn = true
+    if mode == .names and not guide_printed:
+        guide_letter_shader = make_shader(shader(guide_type_vs, guide_type_fs))
+        guide_letter_mesh = guide_typeset(font)
+        guide_sheet = font.texture
+        guide_printed = true
+
+draw_star_guide = (L: Light, air: NightAir):
+    if guide_mode == .off or air.limit <= -0.4 or L.sun_dir.y >= 0.0: return
+    turn = sky_turn(L.sun_dir)
+    dip = f32(night_horizon_dip(f64(scene_camera().y)))
+    vp = scene_view_proj()
+    unit = vec2(f32(2.0 / 720.0 / aspect_ratio()), 2.0 / 720.0)
+    scale = f32(720.0 / night_picture_height())
+    sky = vec4(air.limit, air.extinction, dip, moon_disc_radius())
+    glare = vec4(air.moon, air.moonlight * 0.6 + air.glow * air.lit * 0.25 * air.moon_left)
+    cull(.none)
+    blend(.premultiplied)
+    draw(guide_shader, guide_mesh, StarParams(vp, turn.ax, turn.ay, turn.az, sky, glare, L.afterglow, vec4(unit, scale, if guide_mode == .names: 1.0 else: 0.0), far_depth()))
+    if guide_mode == .names:
+        # Allow for a low-resolution scene, but keep the letters within
+        # their angular clearances as the flight camera widens.
+        up = vec3(vp[0].y, vp[1].y, vp[2].y)
+        text_scale = min(max(1.0, scale * 0.76), length(up) * 0.69)
+        draw(guide_letter_shader, guide_letter_mesh, GuideType(vp, turn.ax, turn.ay, turn.az, vec4(unit, text_scale, far_depth()), sky, glare, L.afterglow, guide_sheet))
+    blend(.alpha)

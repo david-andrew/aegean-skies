@@ -1923,7 +1923,7 @@ On the rivers branch until it lands.
 ### Stars
 
 - **Definition:** points of light standing on the celestial sphere, which turns with the hour:
-  about 150 of the brighter real stars at their places (the summer figures: the Scorpion, the
+  228 catalogue stars at their places (the summer figures: the Scorpion, the
   Swan, the Lyre, the Plough, Cassiopeia; [stargazing](#stargazing)'s named stars among them) and
   3,400 fainter ones strewn by a fixed rule, three times as many for each magnitude fainter and
   thicker along the Milky Way. Each is an over-bright emitter: a small near-white **core** with a
@@ -4772,6 +4772,19 @@ of it. There are no needs meters and no penalties, ever (`docs/leisure.md`).
 - **Capture:** `AEGEAN_LEISURE=swim-dock|swim-beach|swim-wade|swim-night`.
 
 ### Stargazing
+
+**P → Settings → Accessibility → Constellations at night** keeps a chart in the
+sky as you walk, sail and fly. Try **Lines and names** first, then **Lines** to
+see which figures you recognise. **Off** is the default. When you lie back to
+stargaze, the usual Greek and English names take the place of the chart lettering.
+
+The 31 figures join stars by their numbers in the
+[Yale Bright Star Catalogue](https://github.com/brettonw/YaleBrightStarCatalog).
+The [IAU](https://www.iau.org/IAU/IAU/Astronomy-FAQs/Constellations.aspx)
+defines the areas of sky and leaves the choice of lines to the mapmaker.
+For Ursa Major we trace the Big Dipper. For Sagittarius, look for a teapot.
+The figures turn with the stars, disappear behind cloud and fade with daylight.
+See `src/sky_figures.jo`, `src/constellations.jo` and `tests/constellations_test.jo`.
 
 To find north in the early evening, follow the outer edge of the Big
 Dipper's bowl from Merak to Dubhe. Continue about five times that span to
