@@ -2936,10 +2936,11 @@ and `grass_cell_study_nm` and `grass_stem` in `src/grass.jo`.
     back to the cabin, and comes out dressed.
 - **Lifts:** now and then the one who asks at the aircraft for a flight wants a lift instead: to the
   harbour below the nearest springs within 120 km ("Would you be going anywhere near the
-  Saryerenos baths? I'd pay for a lift as far as Delyavouna."). Set down there, they pay ¤1.50 if
-  they have it and thank the pilot ("there" is moored within 1.5 km of the harbour on the map:
-  the living world's own places are the old harbours only). Set down anywhere else, they say "Not here, I'm afraid" and
-  stay in the seat (`ride_lift_choice`, `Joyride.dest`).
+  Saryerenos baths? I'd pay for a lift as far as Delyavouna."). The pilot marks the landing
+  on the chart and writes its bearing and distance in the notebook. At another harbour the
+  passenger gives the bearing from there and waits aboard for the next leg, even across a save.
+  Once moored at the promised harbour they thank the pilot and pay ¤1.50 if they have it
+  (`ride_lift_choice`, `Joyride.dest`, `ride_landing`).
 - **The sign** reads "THERMAL BATHS", by the game's convention for signs: Latin capitals and plain
   English trade words ("BARBER", "INN", the notice boards, the airfields' names), with only the
   hotel's own Italian name, "HOTEL ANCORA". There is no Greek lettering anywhere. Both springs
