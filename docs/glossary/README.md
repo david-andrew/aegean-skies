@@ -4811,17 +4811,23 @@ compass north. Look for the other six stars of the Little Dipper on a
 clear, dark night. The pilot records the bearing in the notebook after
 recognising the pointers or the Pole Star.
 
+Try the Summer Triangle on a clear night. At 22:00 face east-northeast
+and look about halfway up the sky. Vega is high beside the little
+parallelogram of Lyra. Look down to the left for Deneb at the tail of
+Cygnus, then across to the right for Altair in Aquila. Switch the guide
+off and see if you can pick out the same three stars.
+
 The [Little Dipper catalogue](https://atlas.starparty.ca/asterisms/little-dipper)
 gives the positions and magnitudes of the seven stars. The game keeps
 its fixed summer sky throughout the year.
 
-- **Definition:** lying back at night on a hilltop or the end of the hotel's pier, the view drifting
+- **Definition:** Look up from a bench, a hilltop or the end of the hotel's pier. The view drifts
   slowly round the sky. The brighter stars stand at their places on the game's own celestial
   sphere (its pole 20 degrees up toward the north, the summer sun at 6h on the equator, as
   `src/celestial.jo` turns the sun and moon), and the names of stars, constellations, the
   planets and the moon show faintly, in transliterated period Greek and in English, as one looks
-  at them. T lets an hour pass. The pilot's scarf is not drawn while he lies back (tied at a
-  standing neck, it hung over the view).
+  at them. Pass an hour with **T** lying down or **H** on a bench. The pilot's scarf stays
+  out of view when he lies back.
 - **Code:** `src/stargazing.jo` (`SKY_NAMES`, `sky_star`, `Gaze`, `name_alpha`); `gaze_*` and
   `prepare_gaze_sky` in `aegean.jo` and `tests/stargazing_test.jo`.
 - **Capture:** `AEGEAN_LEISURE=stars|stars-hill` (`AEGEAN_GAZE_TURN` turns the view).
